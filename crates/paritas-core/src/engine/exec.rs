@@ -57,7 +57,7 @@ fn read_vec<I: MemberIo>(
 }
 
 /// Reconstructs `target`'s bytes in `range` using `plan`.
-fn reconstruct<I: MemberIo>(
+pub(crate) fn reconstruct<I: MemberIo>(
     io: &mut I,
     plan: &RecoveryPlan,
     target: Member,
@@ -183,7 +183,7 @@ pub fn execute_write<I: MemberIo>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::ArrayView;
     use crate::engine::plan::WriteMode;
@@ -199,7 +199,7 @@ mod tests {
     }
 
     /// Whether data slot `s` is included in parity at `o`.
-    fn model_in_parity(entries: &[MemberEntry], s: usize, o: u64) -> bool {
+    pub(crate) fn model_in_parity(entries: &[MemberEntry], s: usize, o: u64) -> bool {
         let Some(e) = model_entry(entries, Member::Data(s)) else {
             return false;
         };
@@ -214,7 +214,7 @@ mod tests {
     }
 
     /// Whether member `m` holds correct bytes at `o`.
-    fn model_readable(entries: &[MemberEntry], m: Member, o: u64) -> bool {
+    pub(crate) fn model_readable(entries: &[MemberEntry], m: Member, o: u64) -> bool {
         let Some(e) = model_entry(entries, m) else {
             return false;
         };
@@ -233,11 +233,11 @@ mod tests {
     /// An in-memory array. `physical` is what each member disk holds;
     /// `logical` is what each data slot should read as.
     #[derive(Debug)]
-    struct MemArray {
-        view: ArrayView,
-        entries: Vec<MemberEntry>,
-        physical: BTreeMap<Member, Vec<u8>>,
-        logical: BTreeMap<usize, Vec<u8>>,
+    pub(crate) struct MemArray {
+        pub(crate) view: ArrayView,
+        pub(crate) entries: Vec<MemberEntry>,
+        pub(crate) physical: BTreeMap<Member, Vec<u8>>,
+        pub(crate) logical: BTreeMap<usize, Vec<u8>>,
     }
 
     impl MemberIo for BTreeMap<Member, Vec<u8>> {
@@ -262,7 +262,10 @@ mod tests {
         /// Builds physical contents consistent with `logical` and the member
         /// states. Unreadable bytes hold garbage, so any plan that wrongly
         /// relies on them produces wrong results.
-        fn new(entries: Vec<MemberEntry>, logical: BTreeMap<usize, Vec<u8>>) -> MemArray {
+        pub(crate) fn new(
+            entries: Vec<MemberEntry>,
+            logical: BTreeMap<usize, Vec<u8>>,
+        ) -> MemArray {
             let view = ArrayView::from_entries(entries.iter().copied());
             let mut physical = BTreeMap::new();
             for e in &entries {
@@ -296,9 +299,15 @@ mod tests {
             }
         }
 
+        /// Replaces the member table, e.g. after an operation changes states.
+        pub(crate) fn set_entries(&mut self, entries: Vec<MemberEntry>) {
+            self.view = ArrayView::from_entries(entries.iter().copied());
+            self.entries = entries;
+        }
+
         /// Every slot reads back its logical contents wherever it is
         /// recoverable, and every valid parity byte is consistent.
-        fn check(&mut self) -> Result<(), String> {
+        pub(crate) fn check(&mut self) -> Result<(), String> {
             let slots: Vec<usize> = self.view.data_slots().collect();
             for &s in &slots {
                 let len = self.logical[&s].len() as u64;
@@ -356,7 +365,7 @@ mod tests {
             Ok(())
         }
 
-        fn write(
+        pub(crate) fn write(
             &mut self,
             slot: usize,
             start: u64,
@@ -384,13 +393,18 @@ mod tests {
         }
     }
 
-    fn entry(member: Member, size: u64, state: MemberState, checkpoint: u64) -> MemberEntry {
+    pub(crate) fn entry(
+        member: Member,
+        size: u64,
+        state: MemberState,
+        checkpoint: u64,
+    ) -> MemberEntry {
         crate::engine::tests::entry(member, size, state, checkpoint)
     }
 
     /// A random array: 1–6 data disks in scattered slots with mixed sizes,
     /// 0–4 parity rows, and every member in a random state.
-    fn random_array() -> impl Strategy<Value = MemArray> {
+    pub(crate) fn random_array() -> impl Strategy<Value = MemArray> {
         let slots = proptest::sample::subsequence((0..12usize).collect::<Vec<_>>(), 1..=6);
         let rows = proptest::sample::subsequence((0..6usize).collect::<Vec<_>>(), 0..=4);
         (slots, rows, any::<u64>())
@@ -431,7 +445,7 @@ mod tests {
             })
     }
 
-    fn mode(n: u8) -> WriteMode {
+    pub(crate) fn mode(n: u8) -> WriteMode {
         [
             WriteMode::Auto,
             WriteMode::ReadModifyWrite,

@@ -143,6 +143,8 @@ Device *k* while emulated is labelled `emulated` in the UI and API, so users kno
 
 All long-running operations are **resumable**: they record a checkpoint in the superblock at each completed region and continue from it after a reboot or restart. All are **throttled** by default to keep the array responsive, and run while the array is in use.
 
+Each operation is a loop of region-sized **steps**: take the stripe lock, **mark the region dirty and persist the bitmap**, run the step, then advance and persist the checkpoint. Marking the region dirty first makes a crash mid-step safe. On restart, dirty regions are resynced against the last persisted checkpoint before the operation resumes. This matters for folding, which XORs a disk into or out of parity, so repeating a fold step without the resync would undo it. The implementation is `crates/paritas-core/src/engine/ops.rs`.
+
 ### 7.1 Rebuild (replace a failed data disk)
 1. Partition the new disk, write a superblock with state `rebuilding` and checkpoint 0.
 2. Walk the regions in order, reconstructing each from parity and the other disks onto the new disk.
@@ -168,8 +170,7 @@ The reverse of fold-in. The disk's contribution is XORed back out of P and Q reg
 3. Grow the filesystem.
 
 ### 7.5 Replace a parity disk with a larger one (parity swap)
-1. Copy the existing parity onto the new disk.
-2. Zero-fill the part beyond the old size. No current data disk reaches it, so its correct parity is zero.
+Mark the parity disk missing, then rebuild it onto the larger disk (§7.1). The rebuild recomputes parity from the data disks. Beyond the largest data disk no data contributes, so the parity there is zero. (Copying the old parity disk instead would be faster but needs it to still be healthy; this can be added as an optimisation.)
 
 This allows data disks larger than the old parity to be added afterwards.
 
@@ -184,7 +185,19 @@ A scheduled, throttled, resumable pass that reads every member region by region 
 - **P and Q both present:** the RAID 6 syndrome identifies a single corrupt member at that offset.
 - **btrfs or ZFS data disks:** filesystem checksums can also identify the corrupt disk.
 
-**Policy options:** *report only* (default for scheduled checks) or *correct*. Where the corrupt member is identified, *correct* repairs that member. Where it is not identified, *correct* rewrites parity to match the data, which is the safe assumption, since the filesystem's own data is what users see.
+Ranges where a data disk in parity is unreadable cannot be checked and are reported as skipped.
+
+**Locating the corrupt member.** At each mismatched offset the check computes a syndrome per parity row (stored ⊕ expected), assuming at most one member is wrong there:
+
+- **One non-zero syndrome:** that parity row is wrong.
+- **Every syndrome equal to c(r, j) · e for a single data slot j:** data disk j is off by e. With two or more parity rows this identifies j uniquely, because the coefficients are distinct (ADR 0004).
+- **Anything else,** or only one parity row: not attributable.
+
+**Policy options:**
+
+- *Report:* count and attribute mismatches, change nothing. Default for scheduled checks.
+- *Rewrite parity:* make parity match the data. Used to resync dirty regions after a crash.
+- *Repair:* fix the identified member, data or parity, and rewrite parity elsewhere. Rewriting parity is the safe default, since the filesystem's own data is what users see.
 
 ## 9. Power management
 

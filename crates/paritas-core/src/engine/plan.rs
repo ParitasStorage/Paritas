@@ -160,25 +160,45 @@ impl ArrayView {
     }
 
     /// The recovery plan for reconstructing data slot `slot` at `offset`, if
-    /// possible. Lost members are every unreadable data disk in parity there;
-    /// sources are the readable ones and the valid parity rows.
+    /// possible.
     fn reconstruction(&self, slot: usize, offset: u64) -> Option<RecoveryPlan> {
+        self.reconstruction_of(Member::Data(slot), offset)
+    }
+
+    /// The recovery plan for reconstructing `target` (data or parity) at
+    /// `offset`, if possible. Lost members are `target` and every unreadable
+    /// data disk in parity there; sources are the readable data disks in
+    /// parity and the valid parity rows. A data target must be in parity at
+    /// `offset`.
+    pub(crate) fn reconstruction_of(&self, target: Member, offset: u64) -> Option<RecoveryPlan> {
         let in_parity: Vec<usize> = self
             .data_slots()
             .filter(|&s| self.in_parity(s, offset))
             .collect();
-        if !in_parity.contains(&slot) {
-            return None;
-        }
-        let rows: Vec<usize> = self
+        let mut rows: Vec<usize> = self
             .parity_rows()
             .filter(|&r| self.readable(Member::Parity(r), offset))
             .collect();
-        let lost: Vec<Member> = in_parity
+        let mut lost: Vec<Member> = in_parity
             .iter()
             .filter(|&&s| !self.readable(Member::Data(s), offset))
             .map(|&s| Member::Data(s))
             .collect();
+        match target {
+            Member::Data(slot) if !in_parity.contains(&slot) => return None,
+            Member::Data(slot) => {
+                if !lost.contains(&target) {
+                    lost.push(Member::Data(slot));
+                }
+            }
+            Member::Parity(row) => {
+                self.entry(target)?;
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+                lost.push(target);
+            }
+        }
         RecoveryPlan::new(&in_parity, &rows, &lost).ok()
     }
 

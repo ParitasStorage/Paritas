@@ -11,6 +11,7 @@
 pub mod assembly;
 pub mod exec;
 pub mod locks;
+pub mod ops;
 pub mod plan;
 
 use crate::format::superblock::{MemberEntry, MemberState, Superblock};
