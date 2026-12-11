@@ -13,4 +13,5 @@ pub mod coefficients;
 pub mod gf;
 pub mod matrix;
 pub mod parity;
+pub mod recovery;
 pub mod region;

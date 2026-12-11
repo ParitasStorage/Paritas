@@ -2,6 +2,7 @@
 //!
 //! Run with: `cargo run --release -p paritas-core --example gf_bench`
 
+use paritas_core::recovery::{Member, RecoveryPlan};
 use paritas_core::{coefficients, parity, region};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -53,4 +54,22 @@ fn main() {
         parity::compute_row(&qc, black_box(&data), &mut q);
     });
     println!("\nP+Q over 12 data disks: {rate:.2} GB/s of data");
+
+    // Rebuild 2 lost data disks out of 12 data + 2 parity: GB/s of lost data rebuilt.
+    let plan = RecoveryPlan::new(
+        &(0..12).collect::<Vec<_>>(),
+        &[0, 1],
+        &[Member::Data(3), Member::Data(7)],
+    )
+    .expect("recoverable");
+    let (mut a, mut b) = (vec![0u8; BUF], vec![0u8; BUF]);
+    let rate = gbps(BUF * 2, &mut || {
+        let read = |m: Member| match m {
+            Member::Data(i) => disks[i].as_slice(),
+            Member::Parity(0) => p.as_slice(),
+            Member::Parity(_) => q.as_slice(),
+        };
+        plan.recover(read, &mut [&mut a, &mut b]);
+    });
+    println!("Rebuild 2 of 12 data disks: {rate:.2} GB/s of lost data");
 }
