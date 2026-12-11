@@ -1,0 +1,11 @@
+[package]
+name = "paritas-core"
+version = "0.1.0"
+description = "Core logic for the Paritas parity array: parity maths, on-disk format and state machines"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+proptest = "1"
