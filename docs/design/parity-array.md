@@ -101,7 +101,11 @@ A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
 3. **Choose an update method** for each stripe:
    - **Read-modify-write (RMW):** read old *Dᵢ*, old P and old Q. Compute Δ = *Dᵢ* ⊕ *Dᵢ′*, then P′ = P ⊕ Δ and Q′ = Q ⊕ gⁱ·Δ. Touches only disk *i* and the parity disks, so other disks can stay asleep.
    - **Reconstruct-write (RCW):** read the other data disks at the same offsets and compute P′ and Q′ from scratch. Fewer total reads for large writes, but wakes every disk.
-   - **Automatic mode (default):** use RCW only when every data disk is already spinning *and* the write covers enough of the stripe to make it cheaper. Otherwise use RMW. Users can force either method.
+   - **Automatic mode (default):** use RCW when every other data disk in parity is readable and already spinning, and RMW otherwise. RCW reads more disks, but the parity disks, which every write must touch, are then only written, never read. That avoids a read-then-write on the busiest disks and makes large writes much faster (Unraid calls this "turbo write"). RMW never wakes a sleeping disk. Users can force either method.
+   - **Data only:** where the target is not in parity (being folded in or out) or no parity is valid, only the target is written.
+   - **Missing target:** where the target is missing or not yet rebuilt, it is not written. Its old contents are reconstructed for RMW, or skipped by RCW, and parity alone records the new data.
+
+   Before choosing, a write is split into segments at every offset where any member's role changes: the end of each data region and each progress checkpoint. The implementation is `crates/paritas-core/src/engine/plan.rs`.
 4. **Write** *Dᵢ′*, P′ and Q′.
 5. **Unlock** and complete the I/O.
 
@@ -204,3 +208,4 @@ A scheduled, throttled, resumable pass that reads every member region by region 
 3. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
 4. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
 5. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.
+6. **A disk failing mid-fold:** a disk that fails while being folded in or out is partly in parity, up to its checkpoint. Marking it `missing` discards the checkpoint, after which the engine would treat it as fully in parity. The format needs a way to keep the checkpoint, such as a "missing while folding" state, so its data below the checkpoint can be emulated and the rest reported as lost.
