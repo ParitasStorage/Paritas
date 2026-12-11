@@ -4,26 +4,7 @@
 //! A data disk shorter than the parity contributes zeros beyond its end
 //! (ADR 0002, rule 3), so data slices may be shorter than the output.
 
-use crate::{gf, region};
-
-/// Highest number of distinct Q coefficients (2⁰ … 2²⁵⁴). Slots must stay below this.
-pub const RAID6_MAX_SLOTS: usize = gf::ORDER;
-
-/// The coefficient of data slot `slot` in parity row `row`, for the
-/// RAID 6-compatible rows: 0 (P, always 1) and 1 (Q, 2^slot).
-///
-/// Rows 2–5 come from the verified coefficient table (ADR 0004), not yet built.
-///
-/// # Panics
-/// If `row` > 1, or `slot` >= [`RAID6_MAX_SLOTS`] (Q coefficients would repeat).
-pub fn raid6_coefficient(row: usize, slot: usize) -> u8 {
-    assert!(slot < RAID6_MAX_SLOTS, "slot {slot} out of range");
-    match row {
-        0 => 1,
-        1 => gf::exp2(slot),
-        _ => panic!("parity row {row} is not a RAID 6 row"),
-    }
-}
+use crate::region;
 
 /// Computes one parity row: `out = ⊕ coeffs[i] · data[i]`.
 ///
@@ -54,6 +35,7 @@ pub fn apply_delta(parity: &mut [u8], coeff: u8, delta: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coefficients::coefficient;
     use proptest::prelude::*;
 
     /// Linux md RAID 6 syndrome generation, as in the kernel's lib/raid6/int.uc:
@@ -82,7 +64,7 @@ mod tests {
 
     fn pq(data: &[&[u8]], len: usize) -> (Vec<u8>, Vec<u8>) {
         let row = |r: usize| -> Vec<u8> {
-            let coeffs: Vec<u8> = (0..data.len()).map(|i| raid6_coefficient(r, i)).collect();
+            let coeffs: Vec<u8> = (0..data.len()).map(|i| coefficient(r, i)).collect();
             let mut out = vec![0u8; len];
             compute_row(&coeffs, data, &mut out);
             out
@@ -98,20 +80,6 @@ mod tests {
                 (disks, len)
             },
         )
-    }
-
-    #[test]
-    fn coefficients() {
-        assert_eq!(raid6_coefficient(0, 7), 1);
-        assert_eq!(raid6_coefficient(1, 0), 1);
-        assert_eq!(raid6_coefficient(1, 1), 2);
-        assert_eq!(raid6_coefficient(1, 8), 0x1D);
-    }
-
-    #[test]
-    #[should_panic(expected = "out of range")]
-    fn slot_limit() {
-        raid6_coefficient(1, RAID6_MAX_SLOTS);
     }
 
     #[test]
@@ -160,8 +128,8 @@ mod tests {
             let new: Vec<u8> = old.iter().map(|b| b.wrapping_mul(7) ^ seed).collect();
             let delta: Vec<u8> = old.iter().zip(&new).map(|(a, b)| a ^ b).collect();
             let n = delta.len();
-            apply_delta(&mut p[..n], raid6_coefficient(0, k), &delta);
-            apply_delta(&mut q[..n], raid6_coefficient(1, k), &delta);
+            apply_delta(&mut p[..n], coefficient(0, k), &delta);
+            apply_delta(&mut q[..n], coefficient(1, k), &delta);
 
             disks[k] = new;
             let data: Vec<&[u8]> = disks.iter().map(Vec::as_slice).collect();

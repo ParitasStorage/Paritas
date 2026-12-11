@@ -9,6 +9,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod coefficients;
 pub mod gf;
+pub mod matrix;
 pub mod parity;
 pub mod region;

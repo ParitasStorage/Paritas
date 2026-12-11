@@ -69,13 +69,13 @@ See [ADR 0004](../adr/0004-parity-coding-scheme.md). For data slot *i* with byte
 |---|---|---|
 | 0 | P | 1 (plain XOR) |
 | 1 | Q | 2ⁱ (identical to Linux md RAID 6) |
-| 2–5 | parity 3–6 | Cauchy-derived, from the committed coefficient table |
+| 2–5 | parity 3–6 | 1 / (2ᵖ⁻¹ + 2⁻ⁱ), i.e. Cauchy rows with xₚ = 2, 4, 8, 16 |
 
 Consequences:
 
 - **The slot number is part of the maths.** A disk's contribution to every parity row except P depends on *i*, so slots are permanent. Moving a disk to a different slot means removing it and adding it again.
 - **Disks can be added to or removed from parity on their own.** Each disk's contribution (*cₚ,ᵢ · Dᵢ*) can be computed separately. Adding or removing a disk is therefore a pass over that disk and the parity disks only (§7).
-- **Slot limit:** set by the coefficient table's verification (ADR 0004), target 200 data slots.
+- **Slot limit:** 251 data slots. Each slot uses the field element 2⁻ⁱ, and rows 3–6 use four other elements, which exhausts the 255 non-zero elements (ADR 0004).
 - **Recovery:** one general routine. For each set of failed members (up to the number of parity disks), the matching submatrix is inverted once, cached, and applied to every stripe.
 
 Computation uses ISA-L's SIMD routines where available, with a pure-Rust implementation as fallback and as the reference for tests.
@@ -187,9 +187,8 @@ A scheduled, throttled, resumable pass that reads every member region by region 
 
 ## 11. Open questions
 
-1. **Maximum data slots:** determined by running the coefficient verification tool (ADR 0004).
-2. **Write journal (§5):** whether to include it in the first version, and its on-disk format.
-3. **Region size:** 64 MiB is a guess. Smaller regions mean faster crash resync but more frequent bitmap writes. To be benchmarked.
-4. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
-5. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
-6. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.
+1. **Write journal (§5):** whether to include it in the first version, and its on-disk format.
+2. **Region size:** 64 MiB is a guess. Smaller regions mean faster crash resync but more frequent bitmap writes. To be benchmarked.
+3. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
+4. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
+5. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.

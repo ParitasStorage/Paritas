@@ -2,7 +2,7 @@
 //!
 //! Run with: `cargo run --release -p paritas-core --example gf_bench`
 
-use paritas_core::{parity, region};
+use paritas_core::{coefficients, parity, region};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,8 @@ fn main() {
     let data: Vec<&[u8]> = disks.iter().map(Vec::as_slice).collect();
     let mut p = vec![0u8; BUF];
     let mut q = vec![0u8; BUF];
-    let pc: Vec<u8> = (0..12).map(|i| parity::raid6_coefficient(0, i)).collect();
-    let qc: Vec<u8> = (0..12).map(|i| parity::raid6_coefficient(1, i)).collect();
+    let pc: Vec<u8> = (0..12).map(|i| coefficients::coefficient(0, i)).collect();
+    let qc: Vec<u8> = (0..12).map(|i| coefficients::coefficient(1, i)).collect();
     let rate = gbps(BUF * 12, &mut || {
         parity::compute_row(&pc, black_box(&data), &mut p);
         parity::compute_row(&qc, black_box(&data), &mut q);

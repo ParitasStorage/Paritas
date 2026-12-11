@@ -13,19 +13,36 @@ Options considered:
 
 - **Powers-of-generators (Vandermonde-style):** simple and RAID 6-compatible, but limited to three parities.
 - **Pure Cauchy matrix for every row:** MDS by construction, but P is no longer plain XOR (slower) and P/Q are incompatible with Linux md RAID 6.
-- **RAID 6 rows plus Cauchy rows:** row 1 all ones (P), row 2 powers of 2 (Q), rows 3–6 derived from a Cauchy matrix, with the whole matrix verified MDS up to a maximum number of data slots. This is the construction published with SnapRAID's RAID library, which supports up to six parity levels.
+- **RAID 6 rows plus Cauchy rows:** row 1 all ones (P), row 2 powers of 2 (Q), rows 3–6 derived from a Cauchy matrix, with the whole matrix verified MDS up to a maximum number of data slots. SnapRAID's RAID library uses a construction of this kind to support up to six parity levels.
 
 ## Decision
 
 1. Paritas uses the **RAID 6 rows plus Cauchy rows** construction, supporting up to **6 parity disks**.
    - Row 0 (P): *c₀,ᵢ* = 1.
    - Row 1 (Q): *c₁,ᵢ* = 2ⁱ, polynomial 0x11D, identical to Linux md RAID 6.
-   - Rows 2–5: Cauchy-derived coefficients following the published construction, adjusted so the full matrix remains MDS.
-2. Paritas includes its own **verification tool** that checks every square submatrix of the coefficient matrix: exhaustively where feasible, and by large-scale random sampling beyond that. The maximum number of data slots is set to what the tool proves, capped at a round number (target: 200).
+   - Rows 2–5: *cₚ,ᵢ* = 1 / (*xₚ* + 2⁻ⁱ) with *xₚ* = 2, 4, 8, 16.
+
+   This is a Cauchy matrix *cₚ,ᵢ* = 1 / (*xₚ* + *yᵢ*) with *yᵢ* = 2⁻ⁱ, plus an all-ones row (the "point at infinity"). Q is the Cauchy row with *x* = 0, which gives exactly 2ⁱ. Every square submatrix of such a matrix is invertible provided all *xₚ* are distinct, all *yᵢ* are distinct, and no *xₚ* equals any *yᵢ*. The *yᵢ* for slots 0–250 are 2⁰ and 2⁵ … 2²⁵⁴; the *xₚ* are 0 and 2¹ … 2⁴. Together they use all 256 elements, so the maximum is **251 data slots**.
+2. Paritas includes its own **verification tool** that checks every square submatrix of the coefficient matrix: exhaustively where feasible, and by large-scale random sampling beyond that. The tool independently confirms what the construction guarantees.
 3. The coefficient table is generated once, committed to the repository as a constant, and checked against the verification tool in CI. Changing it is a format-breaking change.
 4. Recovery uses one general routine: for each set of failed members, invert the relevant submatrix once, cache the result, and apply it with SIMD multiply-and-add over each stripe.
 5. The engine and format support 1–6 parity disks. The UI defaults to 2.
-6. Paritas uses its own implementation of the published construction, not SnapRAID's source code.
+6. The construction is derived independently from standard properties of Cauchy matrices. Paritas does not use SnapRAID's source code or tables, and its rows 3–6 are not expected to match SnapRAID's.
+
+## Result
+
+The verification tool (`crates/paritas-core/examples/verify_coefficients.rs`) checks the committed table exhaustively across all 251 data slots.
+
+| Size k | Submatrices | Result |
+|---|---|---|
+| 1 | 1,506 | No singular submatrix |
+| 2 | 470,625 | No singular submatrix |
+| 3 | 52,082,500 | No singular submatrix |
+| 4 | 2,421,836,250 | No singular submatrix |
+| 5 | | Pending |
+| 6 | | Pending |
+
+The limit is 251 data slots with no further cap; Unraid allows 28.
 
 ## Consequences
 
