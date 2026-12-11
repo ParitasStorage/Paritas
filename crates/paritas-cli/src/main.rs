@@ -4,13 +4,19 @@
 //! service, the commands that change a running array will go through it.
 
 use clap::{Parser, Subcommand};
+use paritas_core::engine::ops::CheckPolicy;
+use paritas_core::format::Uuid;
 use paritas_core::format::superblock::CopyStatus;
 use paritas_core::recovery::Member;
 use paritasd::array::{CreateSpec, create, inspect};
 use paritasd::device::BlockDevice;
+use paritasd::runtime::{Array, StartOptions};
 use paritasd::scan::{Probe, candidates, probe, probe_all};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +51,27 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Start the array, repair parity after an unclean stop, run any pending
+    /// rebuilds, and stop it cleanly. Ctrl-C stops cleanly after the current step.
+    Run {
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        devices: Vec<PathBuf>,
+    },
+    /// Start the array, check its parity, and stop it cleanly.
+    Check {
+        /// What to do about mismatches: report, rewrite (parity) or repair
+        /// (fix the member identified as corrupt, data or parity).
+        #[arg(long, value_parser = ["report", "rewrite", "repair"], default_value = "report")]
+        policy: String,
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        devices: Vec<PathBuf>,
+    },
     /// Show an array's members and health, as recorded on its disks.
     Status {
         /// Which array, if disks from several are present.
@@ -66,6 +93,12 @@ fn main() -> ExitCode {
             force,
         } => create_cmd(parity, data, region_size, force),
         Command::Status { array, devices } => status(array, devices),
+        Command::Run { array, devices } => run(array, devices),
+        Command::Check {
+            policy,
+            array,
+            devices,
+        } => check(&policy, array, devices),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -216,10 +249,211 @@ fn create_cmd(
     Ok(())
 }
 
-fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
-    let array = array
+fn parse_array(array: Option<String>) -> Result<Option<Uuid>, String> {
+    array
         .map(|s| parse_uuid(&s).ok_or_else(|| format!("bad array UUID '{s}'")))
-        .transpose()?;
+        .transpose()
+}
+
+/// Prints progress at most every two seconds, with a rate.
+struct Meter {
+    label: String,
+    started: Instant,
+    last: Option<Instant>,
+}
+
+impl Meter {
+    fn new(label: impl Into<String>) -> Meter {
+        Meter {
+            label: label.into(),
+            started: Instant::now(),
+            last: None,
+        }
+    }
+
+    /// `done` and `total` in bytes, or in units if `bytes` is false.
+    fn update(&mut self, done: u64, total: u64, start: u64, bytes: bool) {
+        let now = Instant::now();
+        let finished = done >= total;
+        if !finished && self.last.is_some_and(|t| now - t < Duration::from_secs(2)) {
+            return;
+        }
+        self.last = Some(now);
+        let pct = 100.0 * done as f64 / total.max(1) as f64;
+        if bytes {
+            let secs = (now - self.started).as_secs_f64().max(1e-3);
+            let rate = (done - start) as f64 / secs;
+            println!(
+                "{}: {pct:5.1}%  {} of {}  {}/s",
+                self.label,
+                human(done),
+                human(total),
+                human(rate as u64)
+            );
+        } else {
+            println!("{}: {pct:5.1}%  {done} of {total}", self.label);
+        }
+    }
+}
+
+fn start_array(
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> Result<Array, Box<dyn std::error::Error>> {
+    let options = StartOptions {
+        array: parse_array(array)?,
+    };
+    let (mut started, report) = Array::start(probe_all(&devices_or_scan(devices)?), &options)?;
+    let sb = started.superblock();
+    println!(
+        "started array {} (generation {})",
+        sb.array_uuid, sb.generation
+    );
+    for (path, e) in &report.unusable {
+        println!("warning: {} is unusable: {e}", path.display());
+    }
+    for (path, what) in &report.repaired {
+        println!("repaired {}: {what}", path.display());
+    }
+    for m in &report.newly_missing {
+        println!(
+            "{} was not found and is now marked missing",
+            member_name(*m)
+        );
+    }
+    for (m, path) in &report.stale {
+        println!(
+            "{} ({}) is out of date and must be rebuilt",
+            member_name(*m),
+            path.display()
+        );
+    }
+    if !report.was_clean {
+        if report.bitmap_lost {
+            println!(
+                "the array was not stopped cleanly and no write record survived: resyncing all parity"
+            );
+        } else {
+            println!(
+                "the array was not stopped cleanly: resyncing {} region(s)",
+                report.dirty_regions
+            );
+        }
+        let mut meter = Meter::new("resync");
+        let fixed = started.resync(|done, total| meter.update(done, total, 0, false))?;
+        println!(
+            "resync done: {} parity byte(s) corrected{}",
+            fixed.mismatched,
+            if fixed.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(", {} range(s) could not be checked", fixed.skipped.len())
+            }
+        );
+    }
+    Ok(started)
+}
+
+fn stop_array(array: Array) -> CmdResult {
+    let sb = array.stop()?;
+    println!("stopped cleanly (generation {})", sb.generation);
+    Ok(())
+}
+
+fn interrupt_flag() -> Result<Arc<AtomicBool>, Box<dyn std::error::Error>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    ctrlc::set_handler(move || {
+        if f.swap(true, Ordering::SeqCst) {
+            eprintln!("still finishing the current step; it will stop shortly");
+        } else {
+            eprintln!("stopping after the current step...");
+        }
+    })?;
+    Ok(flag)
+}
+
+fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+    let stop = interrupt_flag()?;
+    let mut started = start_array(array, devices)?;
+    let mut meter: Option<(Vec<Member>, Meter, u64)> = None;
+    while !stop.load(Ordering::SeqCst) {
+        let step_started = Instant::now();
+        let Some(step) = started.step()? else { break };
+        let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
+        let label = format!(
+            "{} {}",
+            names.join(" + "),
+            format!("{:?}", step.state).to_lowercase()
+        );
+        if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
+            // Measure the rate from the start of this first step.
+            let mut m = Meter::new(label.clone());
+            m.started = step_started;
+            let start = step.from;
+            meter = Some((step.members.clone(), m, start));
+        }
+        let (_, m, start) = meter.as_mut().unwrap();
+        m.update(step.reached, step.total, *start, true);
+        if step.done {
+            println!("{label}: done");
+            meter = None;
+        }
+    }
+    report_health(&started);
+    stop_array(started)
+}
+
+fn report_health(array: &Array) {
+    let h = array.health();
+    match h.spare_redundancy {
+        None => println!("health: DATA LOST: more disks are unavailable than parity can cover"),
+        Some(0) => println!("health: unprotected: another failure loses data"),
+        Some(n) => println!("health: can survive {n} more disk failure(s)"),
+    }
+}
+
+fn check(policy: &str, array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+    let policy = match policy {
+        "report" => CheckPolicy::Report,
+        "rewrite" => CheckPolicy::RewriteParity,
+        _ => CheckPolicy::Repair,
+    };
+    let mut started = start_array(array, devices)?;
+    let mut meter = Meter::new("check");
+    let report = started.check(policy, |done, total| meter.update(done, total, 0, true))?;
+    if report.checked == 0 {
+        println!("nothing could be checked: no parity disk is complete yet");
+    } else {
+        println!(
+            "checked {}: {} mismatched byte(s)",
+            human(report.checked),
+            report.mismatched
+        );
+    }
+    for (m, n) in &report.attributed {
+        println!("  {n} attributed to {}", member_name(*m));
+    }
+    if report.unattributed > 0 {
+        println!(
+            "  {} could not be attributed to a single disk",
+            report.unattributed
+        );
+    }
+    if !report.skipped.is_empty() {
+        println!(
+            "  {} range(s) skipped: data disks there are unavailable",
+            report.skipped.len()
+        );
+    }
+    if policy == CheckPolicy::Report && report.mismatched > 0 {
+        println!("run `paritas check --policy repair` to fix them");
+    }
+    stop_array(started)
+}
+
+fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+    let array = parse_array(array)?;
     let (inspection, unusable) = inspect(probe_all(&devices_or_scan(devices)?), array);
     for (path, e) in &unusable {
         println!("warning: {} is unusable: {e}", path.display());

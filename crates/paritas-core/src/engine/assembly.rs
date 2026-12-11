@@ -230,38 +230,41 @@ impl<D> Assembly<D> {
 
     /// The array's protection level after starting.
     pub fn health(&self) -> Health {
-        let view = ArrayView::new(&self.next_superblock());
-        let missing = |m: Member| view.entry(m).is_some_and(|e| e.state.is_missing());
-        let unavailable_data: Vec<usize> = view
-            .data_slots()
-            .filter(|&s| missing(Member::Data(s)))
-            .collect();
-        let unavailable_parity: Vec<usize> = view
-            .parity_rows()
-            .filter(|&r| missing(Member::Parity(r)))
-            .collect();
-        let rebuilding: Vec<Member> = view
-            .data_slots()
-            .map(Member::Data)
-            .chain(view.parity_rows().map(Member::Parity))
-            .filter(|&m| {
-                view.entry(m)
-                    .is_some_and(|e| e.state == MemberState::Rebuilding)
-            })
-            .collect();
-        let rebuilding_parity = rebuilding
-            .iter()
-            .filter(|m| matches!(m, Member::Parity(_)))
-            .count();
-        let rebuilding_data = rebuilding.len() - rebuilding_parity;
-        let parity_left = view.parity_rows().count() - unavailable_parity.len() - rebuilding_parity;
-        let spare_redundancy = parity_left.checked_sub(unavailable_data.len() + rebuilding_data);
-        Health {
-            unavailable_data,
-            unavailable_parity,
-            rebuilding,
-            spare_redundancy,
-        }
+        health_of(&self.next_superblock())
+    }
+}
+
+/// The protection level of an array described by `sb`.
+pub fn health_of(sb: &Superblock) -> Health {
+    let view = ArrayView::new(sb);
+    let state = |m: Member| view.entry(m).map(|e| e.state);
+    let missing = |m: Member| state(m).is_some_and(MemberState::is_missing);
+    let unavailable_data: Vec<usize> = view
+        .data_slots()
+        .filter(|&s| missing(Member::Data(s)))
+        .collect();
+    let unavailable_parity: Vec<usize> = view
+        .parity_rows()
+        .filter(|&r| missing(Member::Parity(r)))
+        .collect();
+    let rebuilding: Vec<Member> = view
+        .data_slots()
+        .map(Member::Data)
+        .chain(view.parity_rows().map(Member::Parity))
+        .filter(|&m| state(m) == Some(MemberState::Rebuilding))
+        .collect();
+    let rebuilding_parity = rebuilding
+        .iter()
+        .filter(|m| matches!(m, Member::Parity(_)))
+        .count();
+    let rebuilding_data = rebuilding.len() - rebuilding_parity;
+    let parity_left = view.parity_rows().count() - unavailable_parity.len() - rebuilding_parity;
+    let spare_redundancy = parity_left.checked_sub(unavailable_data.len() + rebuilding_data);
+    Health {
+        unavailable_data,
+        unavailable_parity,
+        rebuilding,
+        spare_redundancy,
     }
 }
 

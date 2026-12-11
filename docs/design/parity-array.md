@@ -127,6 +127,7 @@ If power is lost mid-write, a data disk and its parity can disagree (the **write
 - At start, `paritasd` clears the `clean` flag. At clean stop, it sets it again and clears the bitmap.
 - A region's dirty bit is cleared lazily, once the region has had no writes for a while (default 5 s) and its writes have been flushed. Hot regions stay dirty without extra metadata writes.
 - **Recovery:** if the array starts unclean, `paritasd` recomputes parity from the data disks for each dirty region only, not the whole array. The array is usable during this resync.
+- **Start-up order:** assemble; open every present member exclusively; repair damaged primary GPTs; write the next superblock generation (not clean, absent members marked missing) to every present member, which also repairs damaged or out-of-date superblock copies; then load the bitmap from the parity disks (cleared after a clean stop; all regions dirty after an unclean stop with no usable bitmap) and write it to both slots of every parity disk so they agree. Only then are dirty regions resynchronised. The code is `crates/paritasd/src/runtime.rs`.
 - **Remaining risk:** if a disk fails before the resync finishes, rebuilt data in dirty regions may be wrong. Those regions are reported to the user by file, where the filesystem allows mapping offsets to files.
 - **Future option:** a write journal on the cache SSD that records data and parity before they are written, as in md RAID 5's journal. This closes the write hole entirely, at the cost of SSD wear and write speed.
 
@@ -155,6 +156,8 @@ Each operation is a loop of region-sized **steps**: take the stripe lock, **mark
 4. When the checkpoint reaches the end, mark the disk `active`.
 
 Rebuilding a **parity** disk works the same way, recomputing parity from the data disks.
+
+**Running operations.** Members rebuilding from the same checkpoint, with the same size, are rebuilt together in one pass that reads every source once; this is how a new array computes P and Q. A member that is behind goes first, and its step stops at the next member's checkpoint, so they meet and continue together. Each step covers several regions (512 MiB by default): all its regions are marked dirty in one bitmap write, and the checkpoint is persisted once at the end, so a crash repeats at most one step. Within a step, the members to be read are read in parallel, one thread per disk, and writes are issued in parallel.
 
 ### 7.2 Add a data disk (fold-in)
 1. Assign the next free slot *n*, partition the disk, write a superblock with state `folding_in` and checkpoint 0.

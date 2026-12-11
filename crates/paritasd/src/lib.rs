@@ -4,7 +4,8 @@
 //! - [`gpt`]: reading and writing GPT partition tables;
 //! - [`member`]: a member disk's layout, and its superblocks and bitmap on disk;
 //! - [`scan`]: finding member disks by their superblocks;
-//! - [`array`]: creating an array and inspecting one from the disks found.
+//! - [`array`]: creating an array and inspecting one from the disks found;
+//! - [`runtime`]: a started array: start-up, crash resync, member operations and stop.
 //!
 //! The logic these build on (formats, assembly, parity) lives in `paritas-core`.
 
@@ -16,9 +17,11 @@ pub mod device;
 pub mod error;
 pub mod gpt;
 pub mod member;
+pub mod runtime;
 pub mod scan;
 
 mod aligned;
+mod chunkio;
 mod random;
 
 pub use error::{Error, Result};

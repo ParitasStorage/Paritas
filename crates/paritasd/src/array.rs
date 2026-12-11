@@ -38,9 +38,7 @@ pub fn write_superblocks(disks: &[(&MemberDisk, Uuid)], sb: &Superblock) -> Resu
             };
             disk.write_superblock(&mine, copy)?;
         }
-        for (disk, _) in disks {
-            disk.flush()?;
-        }
+        crate::member::flush_parallel(disks.iter().map(|(d, _)| *d))?;
     }
     Ok(())
 }

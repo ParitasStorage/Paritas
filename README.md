@@ -7,6 +7,7 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 ## Goals
 
 - **Mixed-drive parity array**: combine disks of different sizes and add them one at a time, protected by one or two parity drives.
+- **Power-loss safety**: abrupt power loss should be avoided (a UPS is recommended), but when it happens the system recovers as cleanly as possible, without losing data: on-disk metadata is never left half-written, writes are tracked so only the affected parts of the array need their parity repaired, and interrupted operations resume where they left off.
 - **Cache pools**: fast SSD/NVMe pools in front of the array.
 - **Shares**: user shares spanning disks, exported over SMB and NFS.
 - **Containers**: first-class Docker/OCI app management from the web UI.

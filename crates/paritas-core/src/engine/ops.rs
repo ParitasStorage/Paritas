@@ -24,7 +24,7 @@
 //! [`Superblock::validate`] checks the whole table before it is written.
 
 use super::ArrayView;
-use super::exec::{ExecError, MemberIo, reconstruct};
+use super::exec::{ExecError, MemberIo, reconstruct_all};
 use crate::coefficients::{MAX_DATA_SLOTS, coefficient};
 use crate::format::Uuid;
 use crate::format::superblock::{MemberEntry, MemberState, Superblock};
@@ -236,22 +236,31 @@ fn read_vec<I: MemberIo>(
     Ok(buf)
 }
 
-/// Rebuilds `range` of a rebuilding member (data or parity) from the others.
+/// Rebuilds `range` of one or more rebuilding members (data or parity) from
+/// the others, reading each source once. Every member must be rebuilding,
+/// and `range` must be its next step (see [`next_step`]), so the same range
+/// for all of them.
 pub fn rebuild_step<I: MemberIo>(
     io: &mut I,
     view: &ArrayView,
-    member: Member,
+    members: &[Member],
     range: Range<u64>,
 ) -> Result<(), StepError<I::Error>> {
-    if view.entry(member).map(|e| e.state) != Some(MemberState::Rebuilding) {
-        return Err(StepError::WrongState(member));
+    for &member in members {
+        if view.entry(member).map(|e| e.state) != Some(MemberState::Rebuilding) {
+            return Err(StepError::WrongState(member));
+        }
     }
     for seg in view.segments(range) {
         let plan = view
-            .reconstruction_of(member, seg.start)
+            .reconstruction_of_all(members, seg.start)
             .ok_or_else(|| StepError::Unrecoverable(seg.clone()))?;
-        let bytes = reconstruct(io, &plan, member, &seg)?;
-        io.write(member, seg.start, &bytes).map_err(StepError::Io)?;
+        let outputs = reconstruct_all(io, &plan, &seg)?;
+        for (lost, bytes) in plan.lost().iter().zip(&outputs) {
+            if members.contains(lost) {
+                io.write(*lost, seg.start, bytes).map_err(StepError::Io)?;
+            }
+        }
     }
     Ok(())
 }
@@ -306,7 +315,7 @@ pub enum CheckPolicy {
 /// What a parity check found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckReport {
-    /// Bytes of offset range checked.
+    /// Bytes of offset range checked against at least one parity row.
     pub checked: u64,
     /// Offsets where stored parity disagreed with the data.
     pub mismatched: u64,
@@ -400,10 +409,10 @@ pub fn check_step<I: MemberIo>(
             .parity_rows()
             .filter(|&r| view.readable(Member::Parity(r), at))
             .collect();
-        report.checked += seg.end - seg.start;
         if rows.is_empty() {
             continue;
         }
+        report.checked += seg.end - seg.start;
 
         let mut data: Vec<Vec<u8>> = slots
             .iter()
@@ -763,7 +772,7 @@ mod tests {
                     Member::Data(slot) if !matches!(kind, Kind::Rebuild) => {
                         fold_step(&mut array.physical, &array.view, slot, range.clone())
                     }
-                    _ => rebuild_step(&mut array.physical, &array.view, member, range.clone()),
+                    _ => rebuild_step(&mut array.physical, &array.view, &[member], range.clone()),
                 };
                 match result {
                     Ok(()) => {}
@@ -786,6 +795,81 @@ mod tests {
             if let (Kind::Rebuild, Member::Data(slot)) = (kind, member) {
                 prop_assert_eq!(&array.physical[&member], &array.logical[&slot], "rebuilt disk matches");
             }
+        }
+
+        /// Rebuilds several members at once: every missing member plus a few
+        /// failed at random, with members whose next steps coincide rebuilt
+        /// in one pass. After every step and write, every slot must read back
+        /// correctly and valid parity must be consistent.
+        #[test]
+        fn several_members_rebuilt_in_one_pass(
+            mut array in random_array(),
+            region in prop_oneof![Just(1u64), Just(4), Just(16), Just(64)],
+            fail in proptest::collection::vec(any::<prop::sample::Index>(), 0..3),
+            writes in proptest::collection::vec(
+                (any::<prop::sample::Index>(), 0u64..120, 1u64..40, any::<u8>(), any::<u8>(), any::<u64>()),
+                0..20,
+            ),
+        ) {
+            let mut sb = superblock(array.entries.clone(), region);
+            for f in &fail {
+                let active: Vec<Member> = sb.members.iter()
+                    .filter(|e| e.state == MemberState::Active)
+                    .map(|e| e.member)
+                    .collect();
+                if active.is_empty() {
+                    break;
+                }
+                let m = active[f.index(active.len())];
+                sb.members.iter_mut().find(|e| e.member == m).unwrap().state = MemberState::Missing;
+                array.physical.remove(&m);
+            }
+            let missing: Vec<Member> = sb.members.iter()
+                .filter(|e| e.state == MemberState::Missing)
+                .map(|e| e.member)
+                .collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for (i, &m) in missing.iter().enumerate() {
+                let size = sb.members.iter().find(|e| e.member == m).unwrap().data_region_bytes;
+                start_rebuild(&mut sb, m, uuid(200 + i as u8), size).unwrap();
+                array.physical.insert(m, vec![0xA5; size as usize]);
+            }
+            array.set_entries(sb.members.clone());
+            prop_assert_eq!(array.check(), Ok(()));
+            let mut writes = writes.iter().cycle().take(writes.len().max(1) * 4);
+            let mut grouped = false;
+            loop {
+                if let Some(w) = writes.next() {
+                    prop_assert_eq!(random_write(&mut array, w), Ok(()));
+                }
+                let steps: Vec<(Member, Range<u64>)> = missing.iter()
+                    .filter_map(|&m| Some((m, next_step(&array.view, m, region)?)))
+                    .collect();
+                let Some((_, range)) = steps.first().cloned() else { break };
+                let group: Vec<Member> = steps.iter()
+                    .filter(|(_, r)| *r == range)
+                    .map(|(m, _)| *m)
+                    .collect();
+                grouped |= group.len() > 1;
+                match rebuild_step(&mut array.physical, &array.view, &group, range.clone()) {
+                    Ok(()) => {}
+                    Err(StepError::Unrecoverable(_)) => return Ok(()),
+                    Err(e) => return Err(TestCaseError::fail(format!("{e:?}"))),
+                }
+                for &m in &group {
+                    advance(&mut sb, m, range.end).unwrap();
+                }
+                array.set_entries(sb.members.clone());
+                prop_assert_eq!(array.check(), Ok(()));
+            }
+            for m in missing {
+                if let Member::Data(slot) = m {
+                    prop_assert_eq!(&array.physical[&m], &array.logical[&slot], "rebuilt disk matches");
+                }
+            }
+            let _ = grouped;
         }
 
         /// A crash after a fold step ran but before its checkpoint was

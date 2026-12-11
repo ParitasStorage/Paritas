@@ -166,11 +166,17 @@ impl ArrayView {
     }
 
     /// The recovery plan for reconstructing `target` (data or parity) at
-    /// `offset`, if possible. Lost members are `target` and every unreadable
-    /// data disk in parity there; sources are the readable data disks in
-    /// parity and the valid parity rows. A data target must be in parity at
-    /// `offset`.
+    /// `offset`, if possible. See [`reconstruction_of_all`](Self::reconstruction_of_all).
     pub(crate) fn reconstruction_of(&self, target: Member, offset: u64) -> Option<RecoveryPlan> {
+        self.reconstruction_of_all(&[target], offset)
+    }
+
+    /// The recovery plan for reconstructing every member in `targets` (data
+    /// or parity) at `offset` in one pass, if possible. Lost members are the
+    /// targets and every unreadable data disk in parity there; sources are
+    /// the readable data disks in parity and the valid parity rows. Data
+    /// targets must be in parity at `offset`, and targets must be distinct.
+    pub fn reconstruction_of_all(&self, targets: &[Member], offset: u64) -> Option<RecoveryPlan> {
         let in_parity: Vec<usize> = self
             .data_slots()
             .filter(|&s| self.in_parity(s, offset))
@@ -184,19 +190,23 @@ impl ArrayView {
             .filter(|&&s| !self.readable(Member::Data(s), offset))
             .map(|&s| Member::Data(s))
             .collect();
-        match target {
-            Member::Data(slot) if !in_parity.contains(&slot) => return None,
-            Member::Data(slot) => {
-                if !lost.contains(&target) {
-                    lost.push(Member::Data(slot));
+        for &target in targets {
+            match target {
+                Member::Data(slot) if !in_parity.contains(&slot) => return None,
+                Member::Data(_) => {
+                    if !lost.contains(&target) {
+                        lost.push(target);
+                    }
                 }
-            }
-            Member::Parity(row) => {
-                self.entry(target)?;
-                if !rows.contains(&row) {
-                    rows.push(row);
+                Member::Parity(row) => {
+                    self.entry(target)?;
+                    if !rows.contains(&row) {
+                        rows.push(row);
+                    }
+                    if !lost.contains(&target) {
+                        lost.push(target);
+                    }
                 }
-                lost.push(target);
             }
         }
         RecoveryPlan::new(&in_parity, &rows, &lost).ok()

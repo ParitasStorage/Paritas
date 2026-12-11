@@ -160,7 +160,7 @@ pub enum Copy {
 pub struct MemberDisk {
     dev: BlockDevice,
     layout: Layout,
-    primary_gpt_valid: bool,
+    table: gpt::Gpt,
 }
 
 impl MemberDisk {
@@ -182,11 +182,7 @@ impl MemberDisk {
                 "data region extends past the end of the disk",
             ));
         }
-        Ok(MemberDisk {
-            dev,
-            layout,
-            primary_gpt_valid: table.primary_valid,
-        })
+        Ok(MemberDisk { dev, layout, table })
     }
 
     /// Partitions a disk as a new member, destroying its contents: wipes the
@@ -205,11 +201,8 @@ impl MemberDisk {
             &layout.partitions(dev.logical_block_size(), role),
         )?;
         dev.flush()?;
-        Ok(MemberDisk {
-            dev,
-            layout,
-            primary_gpt_valid: true,
-        })
+        let table = gpt::read(&dev)?.ok_or_else(|| Error::NotMember(dev.path().into()))?;
+        Ok(MemberDisk { dev, layout, table })
     }
 
     /// The device.
@@ -229,7 +222,43 @@ impl MemberDisk {
 
     /// Whether the primary GPT is damaged (the backup was used).
     pub fn gpt_needs_repair(&self) -> bool {
-        !self.primary_gpt_valid
+        !self.table.primary_valid
+    }
+
+    /// Rewrites both GPT copies from the table that was read, repairing a
+    /// damaged primary, and has the kernel re-read it. Flushes.
+    pub fn repair_gpt(&mut self) -> Result<()> {
+        gpt::write(&self.dev, self.table.disk_guid, &self.table.partitions)?;
+        self.dev.flush()?;
+        self.dev.reread_partitions()?;
+        self.table.primary_valid = true;
+        Ok(())
+    }
+
+    fn data_range(&self, offset: u64, len: usize) -> Result<u64> {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.layout.data_bytes)
+        {
+            return Err(Error::Invalid(format!(
+                "{}: {len} bytes at {offset} is past the end of the data region ({} bytes)",
+                self.path().display(),
+                self.layout.data_bytes
+            )));
+        }
+        Ok(self.layout.data_offset + offset)
+    }
+
+    /// Reads from the data region, at an offset relative to its start.
+    pub fn read_data(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let at = self.data_range(offset, buf.len())?;
+        self.dev.read_at(buf, at)
+    }
+
+    /// Writes to the data region, at an offset relative to its start.
+    pub fn write_data(&self, buf: &[u8], offset: u64) -> Result<()> {
+        let at = self.data_range(offset, buf.len())?;
+        self.dev.write_at(buf, at)
     }
 
     /// Reads both superblock copies and chooses one.
@@ -321,6 +350,19 @@ impl MemberDisk {
         }
         Ok(())
     }
+}
+
+/// Flushes several disks at once, one thread each.
+pub fn flush_parallel<'a>(disks: impl IntoIterator<Item = &'a MemberDisk>) -> Result<()> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = disks
+            .into_iter()
+            .map(|d| s.spawn(move || d.flush()))
+            .collect();
+        handles
+            .into_iter()
+            .try_for_each(|h| h.join().expect("flush thread panicked"))
+    })
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ pub enum Error {
     Assembly(AssemblyError),
     /// The request itself is invalid.
     Invalid(String),
+    /// The array is in a state that does not allow this.
+    State(String),
 }
 
 /// Result alias for this crate.
@@ -86,7 +88,7 @@ impl fmt::Display for Error {
                 write!(f, "{}: {what}: {source}", path.display())
             }
             Error::Assembly(e) => write!(f, "{e}"),
-            Error::Invalid(why) => f.write_str(why),
+            Error::Invalid(why) | Error::State(why) => f.write_str(why),
         }
     }
 }

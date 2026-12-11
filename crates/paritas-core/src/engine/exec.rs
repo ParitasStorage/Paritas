@@ -63,6 +63,22 @@ pub(crate) fn reconstruct<I: MemberIo>(
     target: Member,
     range: &Range<u64>,
 ) -> Result<Vec<u8>, ExecError<I::Error>> {
+    let mut outputs = reconstruct_all(io, plan, range)?;
+    let index = plan
+        .lost()
+        .iter()
+        .position(|&m| m == target)
+        .expect("target is among the plan's lost members");
+    Ok(outputs.swap_remove(index))
+}
+
+/// Reconstructs every lost member of `plan` over `range`, reading each
+/// source once. Outputs are in the order of [`RecoveryPlan::lost`].
+pub(crate) fn reconstruct_all<I: MemberIo>(
+    io: &mut I,
+    plan: &RecoveryPlan,
+    range: &Range<u64>,
+) -> Result<Vec<Vec<u8>>, ExecError<I::Error>> {
     let sources = plan
         .sources()
         .iter()
@@ -81,12 +97,7 @@ pub(crate) fn reconstruct<I: MemberIo>(
         },
         &mut out,
     );
-    let index = plan
-        .lost()
-        .iter()
-        .position(|&m| m == target)
-        .expect("target is among the plan's lost members");
-    Ok(outputs.swap_remove(index))
+    Ok(outputs)
 }
 
 /// Reads data slot `slot` according to `plan`, which must cover exactly the
