@@ -72,6 +72,12 @@ pub enum MemberState {
     FoldingIn,
     /// A data disk being folded out of parity. Below the checkpoint parity excludes it.
     FoldingOut,
+    /// A data disk that failed while folding in. Below the checkpoint parity
+    /// includes it, so its data there can be emulated; above, its data is lost.
+    MissingFoldingIn,
+    /// A data disk that failed while folding out. At and above the checkpoint
+    /// parity includes it, so its data there can be emulated; below, its data is lost.
+    MissingFoldingOut,
 }
 
 impl MemberState {
@@ -82,6 +88,8 @@ impl MemberState {
             MemberState::Rebuilding => 2,
             MemberState::FoldingIn => 3,
             MemberState::FoldingOut => 4,
+            MemberState::MissingFoldingIn => 5,
+            MemberState::MissingFoldingOut => 6,
         }
     }
 
@@ -92,6 +100,8 @@ impl MemberState {
             2 => MemberState::Rebuilding,
             3 => MemberState::FoldingIn,
             4 => MemberState::FoldingOut,
+            5 => MemberState::MissingFoldingIn,
+            6 => MemberState::MissingFoldingOut,
             _ => return None,
         })
     }
@@ -100,8 +110,42 @@ impl MemberState {
     pub fn has_checkpoint(self) -> bool {
         matches!(
             self,
-            MemberState::Rebuilding | MemberState::FoldingIn | MemberState::FoldingOut
+            MemberState::Rebuilding
+                | MemberState::FoldingIn
+                | MemberState::FoldingOut
+                | MemberState::MissingFoldingIn
+                | MemberState::MissingFoldingOut
         )
+    }
+
+    /// Whether the disk is absent or failed.
+    pub fn is_missing(self) -> bool {
+        matches!(
+            self,
+            MemberState::Missing | MemberState::MissingFoldingIn | MemberState::MissingFoldingOut
+        )
+    }
+
+    /// Whether this is a state only a data disk can be in.
+    pub fn is_folding(self) -> bool {
+        matches!(
+            self,
+            MemberState::FoldingIn
+                | MemberState::FoldingOut
+                | MemberState::MissingFoldingIn
+                | MemberState::MissingFoldingOut
+        )
+    }
+
+    /// The state a member in this state moves to when its disk fails.
+    pub fn on_failure(self) -> MemberState {
+        match self {
+            MemberState::FoldingIn | MemberState::MissingFoldingIn => MemberState::MissingFoldingIn,
+            MemberState::FoldingOut | MemberState::MissingFoldingOut => {
+                MemberState::MissingFoldingOut
+            }
+            _ => MemberState::Missing,
+        }
     }
 }
 
@@ -182,9 +226,7 @@ impl Superblock {
                 Member::Parity(r) if r >= MAX_PARITY => {
                     return Err(invalid(format!("parity row {r} out of range")));
                 }
-                Member::Parity(_)
-                    if matches!(m.state, MemberState::FoldingIn | MemberState::FoldingOut) =>
-                {
+                Member::Parity(_) if m.state.is_folding() => {
                     return Err(invalid(format!("{} cannot be folding", m.member)));
                 }
                 _ => {}

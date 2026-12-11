@@ -4,18 +4,23 @@
 //! chooses each disk's superblock copy, and passes the results here. The
 //! newest generation is authoritative. Each disk is then classified:
 //!
-//! - **present:** listed in the authoritative member table, and its own
-//!   superblock is from the newest generation, so its contents are current;
-//! - **stale:** listed, but its superblock is older. It missed at least one
-//!   state change (typically, it failed or was absent and writes continued
-//!   without it), so its contents cannot be trusted and it must be rebuilt;
+//! - **present:** listed in the authoritative member table and not marked
+//!   missing there, so its contents are current. If its own superblock is
+//!   older (a crash interrupted a superblock update), it is also listed in
+//!   [`Assembly::behind`] and its superblock should be rewritten;
+//! - **stale:** marked missing in the authoritative table. The array carried
+//!   on without it, so its contents cannot be trusted and it must be rebuilt;
 //! - **foreign:** from another array, or no longer in this array's table.
 //!
 //! Members in the table that were not found are **missing**.
+//!
+//! This relies on one rule for the engine: **a member is marked missing in a
+//! persisted superblock before any write proceeds without it.** A disk whose
+//! newest table entry is not missing has therefore received every write.
 
 use super::ArrayView;
 use crate::format::Uuid;
-use crate::format::superblock::{MemberState, Superblock};
+use crate::format::superblock::Superblock;
 use crate::recovery::Member;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -36,8 +41,11 @@ pub struct Assembly<D> {
     pub superblock: Superblock,
     /// Current members, by role, with the disk each was found on.
     pub present: BTreeMap<Member, D>,
-    /// Members found with an older superblock: out of date, not to be used as-is.
+    /// Members marked missing in the newest table but found: out of date,
+    /// not to be used as-is.
     pub stale: BTreeMap<Member, D>,
+    /// Present members whose superblock is older than the newest; rewrite it.
+    pub behind: Vec<Member>,
     /// Members in the table that were not found.
     pub missing: Vec<Member>,
     /// Disks from another array, or not in this array's table.
@@ -152,6 +160,7 @@ pub fn assemble<D>(
 
     let mut present = BTreeMap::new();
     let mut stale = BTreeMap::new();
+    let mut behind = Vec::new();
     for f in ours {
         let entry = authoritative
             .members
@@ -159,14 +168,18 @@ pub fn assemble<D>(
             .find(|m| m.uuid == f.superblock.member_uuid);
         match entry {
             None => foreign.push(f.disk),
-            Some(e) if f.superblock.generation == newest && e.state != MemberState::Missing => {
-                present.insert(e.member, f.disk);
+            Some(e) if e.state.is_missing() => {
+                stale.insert(e.member, f.disk);
             }
             Some(e) => {
-                stale.insert(e.member, f.disk);
+                if f.superblock.generation < newest {
+                    behind.push(e.member);
+                }
+                present.insert(e.member, f.disk);
             }
         }
     }
+    behind.sort_unstable();
     let missing = authoritative
         .members
         .iter()
@@ -178,6 +191,7 @@ pub fn assemble<D>(
         superblock: authoritative,
         present,
         stale,
+        behind,
         missing,
         foreign,
     })
@@ -192,16 +206,19 @@ impl<D> Assembly<D> {
 
     /// The superblock to write to every present member when starting the
     /// array: next generation, not clean, and every member that is not
-    /// present marked missing. `member_uuid` is left as found; set it per
-    /// disk when writing.
+    /// present marked missing ([`on_failure`](crate::format::superblock::MemberState::on_failure)). `member_uuid` is
+    /// left as found; set it per disk when writing.
     pub fn next_superblock(&self) -> Superblock {
         let mut sb = self.superblock.clone();
         sb.generation += 1;
         sb.clean = false;
         for m in &mut sb.members {
             if !self.present.contains_key(&m.member) {
-                m.state = MemberState::Missing;
-                m.checkpoint = 0;
+                let state = m.state.on_failure();
+                if !state.has_checkpoint() {
+                    m.checkpoint = 0;
+                }
+                m.state = state;
             }
         }
         sb
@@ -210,10 +227,7 @@ impl<D> Assembly<D> {
     /// The array's protection level after starting.
     pub fn health(&self) -> Health {
         let view = ArrayView::new(&self.next_superblock());
-        let missing = |m: Member| {
-            view.entry(m)
-                .is_some_and(|e| e.state == MemberState::Missing)
-        };
+        let missing = |m: Member| view.entry(m).is_some_and(|e| e.state.is_missing());
         let unavailable_data: Vec<usize> = view
             .data_slots()
             .filter(|&s| missing(Member::Data(s)))
@@ -235,7 +249,7 @@ impl<D> Assembly<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::superblock::MemberEntry;
+    use crate::format::superblock::{MemberEntry, MemberState};
 
     fn uuid(n: u8) -> Uuid {
         Uuid([n; 16])
@@ -300,16 +314,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_stale_disks() {
+    fn missing_disks() {
         let mut disks = healthy();
         disks.remove(1); // Data(1) not found
-        disks[2].superblock = superblock(4, 6); // P is a generation behind
+        disks.remove(2); // P not found
         let a = assemble(disks, None).unwrap();
-        assert_eq!(a.missing, vec![Member::Data(1)]);
-        assert_eq!(
-            a.stale.keys().copied().collect::<Vec<_>>(),
-            vec![Member::Parity(0)]
-        );
+        assert_eq!(a.missing, vec![Member::Data(1), Member::Parity(0)]);
         let next = a.next_superblock();
         let state = |m| next.members.iter().find(|e| e.member == m).unwrap().state;
         assert_eq!(state(Member::Data(1)), MemberState::Missing);
@@ -319,6 +329,39 @@ mod tests {
         assert_eq!(h.unavailable_data, vec![1]);
         assert_eq!(h.unavailable_parity, vec![0]);
         assert_eq!(h.spare_redundancy, Some(0));
+    }
+
+    /// A crash during a superblock update leaves some disks a generation
+    /// behind. They received every write, so they are present, not stale.
+    #[test]
+    fn interrupted_superblock_update() {
+        let mut disks = healthy();
+        disks[3].superblock = superblock(4, 6);
+        let a = assemble(disks, None).unwrap();
+        assert!(a.stale.is_empty());
+        assert_eq!(a.present.len(), 5);
+        assert_eq!(a.behind, vec![Member::Parity(0)]);
+    }
+
+    #[test]
+    fn folding_disk_keeps_its_checkpoint_when_missing() {
+        let mut disks = healthy();
+        for d in &mut disks {
+            d.superblock.members[2].state = MemberState::FoldingIn;
+            d.superblock.members[2].checkpoint = 128 << 20;
+        }
+        disks.remove(2); // Data(2) not found
+        let next = assemble(disks, None).unwrap().next_superblock();
+        let e = next
+            .members
+            .iter()
+            .find(|e| e.member == Member::Data(2))
+            .unwrap();
+        assert_eq!(
+            (e.state, e.checkpoint),
+            (MemberState::MissingFoldingIn, 128 << 20)
+        );
+        next.validate().unwrap();
     }
 
     #[test]

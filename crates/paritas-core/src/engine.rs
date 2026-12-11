@@ -74,8 +74,8 @@ impl ArrayView {
         offset < e.data_region_bytes
             && match e.state {
                 MemberState::Active | MemberState::Missing | MemberState::Rebuilding => true,
-                MemberState::FoldingIn => offset < e.checkpoint,
-                MemberState::FoldingOut => offset >= e.checkpoint,
+                MemberState::FoldingIn | MemberState::MissingFoldingIn => offset < e.checkpoint,
+                MemberState::FoldingOut | MemberState::MissingFoldingOut => offset >= e.checkpoint,
             }
     }
 
@@ -89,9 +89,9 @@ impl ArrayView {
         };
         offset < e.data_region_bytes
             && match e.state {
-                MemberState::Missing => false,
+                s if s.is_missing() => false,
                 MemberState::Rebuilding => offset < e.checkpoint,
-                MemberState::Active | MemberState::FoldingIn | MemberState::FoldingOut => true,
+                _ => true,
             }
     }
 

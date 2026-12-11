@@ -207,8 +207,8 @@ mod tests {
             return false;
         }
         match e.state {
-            MemberState::FoldingIn => o < e.checkpoint,
-            MemberState::FoldingOut => o >= e.checkpoint,
+            MemberState::FoldingIn | MemberState::MissingFoldingIn => o < e.checkpoint,
+            MemberState::FoldingOut | MemberState::MissingFoldingOut => o >= e.checkpoint,
             _ => true,
         }
     }
@@ -222,7 +222,9 @@ mod tests {
             return false;
         }
         match e.state {
-            MemberState::Missing => false,
+            MemberState::Missing
+            | MemberState::MissingFoldingIn
+            | MemberState::MissingFoldingOut => false,
             MemberState::Rebuilding => o < e.checkpoint,
             _ => true,
         }
@@ -282,7 +284,7 @@ mod tests {
                         }
                     })
                     .collect();
-                if e.state != MemberState::Missing {
+                if !e.state.is_missing() {
                     physical.insert(e.member, bytes);
                 }
             }
@@ -402,6 +404,8 @@ mod tests {
                 let parity_size = sizes.iter().copied().max().unwrap() + 7;
                 let pick = |(kind, cp): (u8, u64), size: u64, data: bool| match kind {
                     0 => (MemberState::Missing, 0),
+                    4 if data => (MemberState::MissingFoldingIn, cp % (size + 1)),
+                    5 if data => (MemberState::MissingFoldingOut, cp % (size + 1)),
                     1 => (MemberState::Rebuilding, cp % (size + 1)),
                     2 if data => (MemberState::FoldingIn, cp % (size + 1)),
                     3 if data => (MemberState::FoldingOut, cp % (size + 1)),

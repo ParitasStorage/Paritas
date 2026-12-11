@@ -59,9 +59,11 @@ Fixed size (16 KiB, enough for a full member table of 257 entries), little-endia
 | `member_table` | One 40-byte entry per member: UUID, role (data or parity), slot or parity row, state, data region size, and a progress checkpoint. |
 | `checksum` | CRC32C of everything before it. |
 
-Member states: `active`, `missing`, `rebuilding`, `folding_in` and `folding_out` (data disks only). The checkpoint is used only by the last three, and must be region-aligned or equal to the data region size. "Emulated" is not stored: it is how the UI describes a missing data disk that parity can reconstruct.
+Member states: `active`, `missing`, `rebuilding`, `folding_in`, `folding_out`, `missing_folding_in` and `missing_folding_out`. The folding states are for data disks only. A disk that fails while folding moves to the matching `missing_folding_*` state and keeps its checkpoint: its data is emulated where parity includes it and reported lost elsewhere. The checkpoint is used by every state except `active` and `missing`, and must be region-aligned or equal to the data region size. "Emulated" is not stored: it is how the UI describes a missing data disk that parity can reconstruct.
 
 Decoding rejects anything that breaks a format rule, including a data disk larger than the smallest parity disk (ADR 0002, rule 4).
+
+**Superblock updates.** Every superblock write increments the generation and goes to every present member. At assembly, a disk is *stale* (untrusted, must be rebuilt) only if the newest member table marks it missing. A disk whose own superblock is merely older, because a crash interrupted an update, has received every write and is used normally; its superblock is rewritten. This relies on one rule: **a member is marked missing in a persisted superblock before any write proceeds without it.**
 
 Every member carries the full member table, so the array can be reassembled correctly from the disks alone, regardless of which ports they are plugged into, even if the boot device is lost.
 
@@ -208,4 +210,3 @@ A scheduled, throttled, resumable pass that reads every member region by region 
 3. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
 4. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
 5. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.
-6. **A disk failing mid-fold:** a disk that fails while being folded in or out is partly in parity, up to its checkpoint. Marking it `missing` discards the checkpoint, after which the engine would treat it as fully in parity. The format needs a way to keep the checkpoint, such as a "missing while folding" state, so its data below the checkpoint can be emulated and the rest reported as lost.
