@@ -39,8 +39,11 @@ The verification tool (`crates/paritas-core/examples/verify_coefficients.rs`) ch
 | 2 | 470,625 | No singular submatrix |
 | 3 | 52,082,500 | No singular submatrix |
 | 4 | 2,421,836,250 | No singular submatrix |
-| 5 | | Pending |
-| 6 | | Pending |
+| 5 | 47,855,484,300 | No singular submatrix |
+| 6 | 327,012,476,050 | No singular submatrix |
+| **Total** | **377,342,351,231** | **PASS** |
+
+Run on 2026-12-11 with 16 threads: sizes 1–4 took under 20 seconds, size 5 about 9 minutes, size 6 about 100 minutes. To reproduce: `cargo run --release -p paritas-core --example verify_coefficients -- 6 0`.
 
 The limit is 251 data slots with no further cap; Unraid allows 28.
 
