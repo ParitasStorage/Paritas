@@ -1,0 +1,190 @@
+# Parity array design
+
+- **Status:** Draft
+- **Related:** [ADR 0002](../adr/0002-array-model.md) (array model), [ADR 0003](../adr/0003-userspace-parity-engine.md) (userspace engine)
+
+This document describes how the Paritas array stores data and parity on disk, and how the parity engine (`paritasd`) handles writes, failures, rebuilds and changes to the set of disks.
+
+## 1. Terms
+
+| Term | Meaning |
+|---|---|
+| **Member** | Any disk in the array, data or parity. |
+| **Data disk** | A member holding a filesystem. Identified by a permanent **slot** number. |
+| **Parity disk** | A member holding parity. P (XOR) is parity 1; Q (Reed–Solomon) is parity 2. |
+| **Data region** | The part of a member covered by parity (partition 2, see §2). Offsets in this document are relative to its start. |
+| **Array device** | The ublk block device `paritasd` serves for one data disk, e.g. `/dev/ublkb3`. The filesystem is mounted from here, never from the raw disk. |
+| **Region** | A fixed-size range of offsets (default 64 MiB) used for dirty tracking and progress checkpoints. |
+| **Stripe** | All members' bytes at the same offset range. Concurrent writes to one stripe are serialised. |
+
+## 2. On-disk layout
+
+Every member uses a GPT partition table with two partitions:
+
+```
+┌──────────┬──────────────────────────┬───────────────────────────────────────────┐
+│ GPT      │ Partition 1: metadata    │ Partition 2: data region                  │
+│          │ (16 MiB, Paritas type)   │ (rest of disk, 1 MiB aligned)             │
+└──────────┴──────────────────────────┴───────────────────────────────────────────┘
+```
+
+- **Partition 1 (metadata)** has a Paritas-specific GPT type GUID. It holds two copies of the superblock (at the start and end of the partition) and, on parity disks, the dirty-region bitmap.
+- **Partition 2 (data region)**
+  - On a **data disk**, it contains the filesystem directly (XFS, btrfs, ZFS, optionally inside LUKS) and uses the standard Linux filesystem type GUID. This keeps ADR 0002's promise: the disk can be mounted on any Linux machine without Paritas.
+  - On a **parity disk**, it holds raw parity.
+- Parity covers partition 2 only. Because every member uses the same metadata size, "data disk ≤ parity disk" holds at the partition level.
+
+> **Caution for users:** mounting a data disk read-write outside the array changes its contents without updating parity. The array marks the disk as possibly modified if its filesystem shows a mount it did not make, and recommends a parity check.
+
+### 2.1 Superblock
+
+Fixed-size (4 KiB), little-endian, protected by CRC32C. Two copies; on read, the valid copy with the higher generation wins.
+
+| Field | Notes |
+|---|---|
+| `magic`, `format_version` | Identify and version the format. |
+| `array_uuid` | Same on every member. |
+| `member_uuid` | Unique to this disk. |
+| `role` | `data` or `parity`. |
+| `slot` / `parity_index` | Data slot number (permanent, see §3), or parity index (0 = P, 1 = Q, …). |
+| `region_size`, `data_region_bytes` | Region size; size of this member's partition 2. |
+| `generation` | Incremented on every array state change (start, stop, member change). Detects stale members. |
+| `clean` | Cleared at array start, set at clean stop. |
+| `member_table` | Every member's UUID, role, slot, size and state (`active`, `missing`, `emulated`, `rebuilding`, `folding_in`, `folding_out`), plus a progress checkpoint for operations in progress. |
+| `checksum` | CRC32C of the above. |
+
+Every member carries the full member table, so the array can be reassembled correctly from the disks alone, regardless of which ports they are plugged into, even if the boot device is lost.
+
+### 2.2 Dirty-region bitmap
+
+One bit per region of the largest data region (20 TB ÷ 64 MiB ≈ 300,000 bits ≈ 37 KiB). Stored on **every parity disk's** metadata partition, so tracking writes never wakes a sleeping data disk. See §5.
+
+## 3. Parity maths
+
+For data slot *i* with byte *Dᵢ* at offset *X* (0 if the disk's data region is shorter than *X*):
+
+- **P = ⊕ Dᵢ** (XOR of all data disks)
+- **Q = ⊕ gⁱ·Dᵢ** in GF(2⁸) with generator *g* = 2 and polynomial 0x11D, the same as Linux md RAID 6.
+
+Consequences:
+
+- **The slot number is part of the maths.** A disk's contribution to Q depends on *i*, so slots are permanent. Moving a disk to a different slot means removing it and adding it again.
+- **Disks can be added to or removed from parity on their own.** Each disk's contribution can be computed separately. Adding or removing a disk is therefore a pass over that disk and the parity disks only (§7).
+- **Slot limit:** the RAID 6 construction supports up to 255 data slots.
+- **Triple parity and beyond:** open question (§11).
+
+Computation uses ISA-L's SIMD routines where available, with a pure-Rust implementation as fallback and as the reference for tests.
+
+## 4. Write path
+
+A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
+
+1. **Lock** the affected stripes.
+2. **Mark dirty:** if any affected region is not already marked in the bitmap, set it and persist it to all parity disks before continuing (§5).
+3. **Choose an update method** for each stripe:
+   - **Read-modify-write (RMW):** read old *Dᵢ*, old P and old Q. Compute Δ = *Dᵢ* ⊕ *Dᵢ′*, then P′ = P ⊕ Δ and Q′ = Q ⊕ gⁱ·Δ. Touches only disk *i* and the parity disks, so other disks can stay asleep.
+   - **Reconstruct-write (RCW):** read the other data disks at the same offsets and compute P′ and Q′ from scratch. Fewer total reads for large writes, but wakes every disk.
+   - **Automatic mode (default):** use RCW only when every data disk is already spinning *and* the write covers enough of the stripe to make it cheaper. Otherwise use RMW. Users can force either method.
+4. **Write** *Dᵢ′*, P′ and Q′.
+5. **Unlock** and complete the I/O.
+
+**Flush and FUA:** a flush on an array device flushes the underlying data disk and all parity disks. A FUA write completes only after the data and parity writes are durable.
+
+**Alignment:** I/O is handled in 4 KiB units. Array devices report a 4 KiB logical block size.
+
+**Discard (TRIM):** not advertised on array devices in the first version. A discarded block may read back as anything, which would silently break parity. Supporting it later means translating discards into "write zeros" with a parity update.
+
+## 5. Crash consistency
+
+If power is lost mid-write, a data disk and its parity can disagree (the **write hole**).
+
+- At start, `paritasd` clears the `clean` flag. At clean stop, it sets it again and clears the bitmap.
+- A region's dirty bit is cleared lazily, once the region has had no writes for a while (default 5 s) and its writes have been flushed. Hot regions stay dirty without extra metadata writes.
+- **Recovery:** if the array starts unclean, `paritasd` recomputes parity from the data disks for each dirty region only, not the whole array. The array is usable during this resync.
+- **Remaining risk:** if a disk fails before the resync finishes, rebuilt data in dirty regions may be wrong. Those regions are reported to the user by file, where the filesystem allows mapping offsets to files.
+- **Future option:** a write journal on the cache SSD that records data and parity before they are written, as in md RAID 5's journal. This closes the write hole entirely, at the cost of SSD wear and write speed.
+
+## 6. Failures and degraded operation
+
+When a member fails (I/O errors beyond the retry policy, or the disk disappears), it is marked `missing`, the generation is bumped, and the array keeps running.
+
+| Situation | Reads | Writes |
+|---|---|---|
+| **Data disk *k* missing** | Reads to *k* are reconstructed from P and the other data disks (or from Q if P is also unavailable). | Writes to *k* update parity only, by RCW: P′ = ⊕ (all other *Dⱼ*) ⊕ *Dₖ′*, and likewise for Q. Writes to other disks use RMW as normal. |
+| **Parity disk missing** | Unaffected. | The remaining parity is updated; the missing parity is ignored. |
+| **More failures than parity** | Surviving data disks remain readable. Failed disks are lost; their array devices return errors. | Writes to surviving data disks continue, with whatever parity remains. |
+
+Device *k* while emulated is labelled `emulated` in the UI and API, so users know its data is being reconstructed and the array is unprotected against further failures.
+
+## 7. Member operations
+
+All long-running operations are **resumable**: they record a checkpoint in the superblock at each completed region and continue from it after a reboot or restart. All are **throttled** by default to keep the array responsive, and run while the array is in use.
+
+### 7.1 Rebuild (replace a failed data disk)
+1. Partition the new disk, write a superblock with state `rebuilding` and checkpoint 0.
+2. Walk the regions in order, reconstructing each from parity and the other disks onto the new disk.
+3. Below the checkpoint, reads and writes go to the new disk normally. Above it, the disk is treated as emulated.
+4. When the checkpoint reaches the end, mark the disk `active`.
+
+Rebuilding a **parity** disk works the same way, recomputing parity from the data disks.
+
+### 7.2 Add a data disk (fold-in)
+1. Assign the next free slot *n*, partition the disk, write a superblock with state `folding_in` and checkpoint 0.
+2. Walk the regions: read the new disk's data, then update P and Q with its contribution (P ⊕= *Dₙ*, Q ⊕= gⁿ·*Dₙ*).
+3. Below the checkpoint, the disk is a full member. Above it, writes to the disk do not update parity yet; the fold pass covers them when it gets there. The stripe lock prevents a write and the fold pass from racing on the same stripe.
+4. The new disk can be formatted and used immediately.
+
+**Pre-clear alternative:** if the user chooses to zero the disk first, as Unraid does, its contribution is zero and step 2 can skip the parity updates. This is slower overall, but a common way to stress-test new disks.
+
+### 7.3 Remove a data disk (fold-out)
+The reverse of fold-in. The disk's contribution is XORed back out of P and Q region by region, in state `folding_out`. When complete, the slot is freed and the disk can be removed with its filesystem intact.
+
+### 7.4 Replace a data disk with a larger one
+1. Rebuild the old disk's contents onto the new disk (§7.1).
+2. Fold in the extra space beyond the old size. It is zero after partitioning, so this is just a checkpoint advance.
+3. Grow the filesystem.
+
+### 7.5 Replace a parity disk with a larger one (parity swap)
+1. Copy the existing parity onto the new disk.
+2. Zero-fill the part beyond the old size. No current data disk reaches it, so its correct parity is zero.
+
+This allows data disks larger than the old parity to be added afterwards.
+
+### 7.6 New configuration (recompute all parity)
+The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.
+
+## 8. Parity check
+
+A scheduled, throttled, resumable pass that reads every member region by region and recomputes P and Q to compare.
+
+- **P mismatch only:** with P alone, it is impossible to say which disk is wrong.
+- **P and Q both present:** the RAID 6 syndrome identifies a single corrupt member at that offset.
+- **btrfs or ZFS data disks:** filesystem checksums can also identify the corrupt disk.
+
+**Policy options:** *report only* (default for scheduled checks) or *correct*. Where the corrupt member is identified, *correct* repairs that member. Where it is not identified, *correct* rewrites parity to match the data, which is the safe assumption, since the filesystem's own data is what users see.
+
+## 9. Power management
+
+- Idle data disks can spin down. RMW writes (§4) and bitmap updates (§2.2) never wake a data disk other than the one being written.
+- Parity disks spin up for any write, so they see the most wear and should be the most reliable disks.
+- Reads touch only the disk being read, unless that disk is emulated.
+
+## 10. Components
+
+| Component | Role |
+|---|---|
+| `paritasd` | Daemon: assembles the array from superblocks, serves ublk devices, runs the write path and member operations. |
+| `paritas-core` (Rust crate) | Pure logic: on-disk format, parity maths, region and stripe state machines. No I/O, so it can be tested exhaustively. |
+| `paritas` CLI | Start/stop the array, add/remove/replace members, run checks, show status. |
+| Control API | Local socket API used by the CLI and, later, the web UI. |
+
+**Start-up order:** `paritasd` assembles the array and serves the array devices, then mounts the filesystems and starts shares, containers and VMs. Shutdown reverses this, and the array is marked clean only after every array device is closed.
+
+## 11. Open questions
+
+1. **Triple parity and beyond:** the RAID 6 construction does not extend cleanly past two parity disks. Options are a Cauchy Reed–Solomon code for parity 3+ (ISA-L supports this) or Cauchy for all parity, which would break compatibility with md RAID 6 maths. Decide before the on-disk format is frozen.
+2. **Write journal (§5):** whether to include it in the first version, and its on-disk format.
+3. **Region size:** 64 MiB is a guess. Smaller regions mean faster crash resync but more frequent bitmap writes. To be benchmarked.
+4. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
+5. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
+6. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.
