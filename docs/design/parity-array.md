@@ -61,17 +61,22 @@ One bit per region of the largest data region (20 TB ÷ 64 MiB ≈ 300,000 bits 
 
 ## 3. Parity maths
 
-For data slot *i* with byte *Dᵢ* at offset *X* (0 if the disk's data region is shorter than *X*):
+See [ADR 0004](../adr/0004-parity-coding-scheme.md). For data slot *i* with byte *Dᵢ* at offset *X* (0 if the disk's data region is shorter than *X*), parity row *p* is:
 
-- **P = ⊕ Dᵢ** (XOR of all data disks)
-- **Q = ⊕ gⁱ·Dᵢ** in GF(2⁸) with generator *g* = 2 and polynomial 0x11D, the same as Linux md RAID 6.
+**Pₚ = ⊕ cₚ,ᵢ · Dᵢ** in GF(2⁸), polynomial 0x11D
+
+| Row | Name | Coefficient *cₚ,ᵢ* |
+|---|---|---|
+| 0 | P | 1 (plain XOR) |
+| 1 | Q | 2ⁱ (identical to Linux md RAID 6) |
+| 2–5 | parity 3–6 | Cauchy-derived, from the committed coefficient table |
 
 Consequences:
 
-- **The slot number is part of the maths.** A disk's contribution to Q depends on *i*, so slots are permanent. Moving a disk to a different slot means removing it and adding it again.
-- **Disks can be added to or removed from parity on their own.** Each disk's contribution can be computed separately. Adding or removing a disk is therefore a pass over that disk and the parity disks only (§7).
-- **Slot limit:** the RAID 6 construction supports up to 255 data slots.
-- **Triple parity and beyond:** open question (§11).
+- **The slot number is part of the maths.** A disk's contribution to every parity row except P depends on *i*, so slots are permanent. Moving a disk to a different slot means removing it and adding it again.
+- **Disks can be added to or removed from parity on their own.** Each disk's contribution (*cₚ,ᵢ · Dᵢ*) can be computed separately. Adding or removing a disk is therefore a pass over that disk and the parity disks only (§7).
+- **Slot limit:** set by the coefficient table's verification (ADR 0004), target 200 data slots.
+- **Recovery:** one general routine. For each set of failed members (up to the number of parity disks), the matching submatrix is inverted once, cached, and applied to every stripe.
 
 Computation uses ISA-L's SIMD routines where available, with a pure-Rust implementation as fallback and as the reference for tests.
 
@@ -182,7 +187,7 @@ A scheduled, throttled, resumable pass that reads every member region by region 
 
 ## 11. Open questions
 
-1. **Triple parity and beyond:** the RAID 6 construction does not extend cleanly past two parity disks. Options are a Cauchy Reed–Solomon code for parity 3+ (ISA-L supports this) or Cauchy for all parity, which would break compatibility with md RAID 6 maths. Decide before the on-disk format is frozen.
+1. **Maximum data slots:** determined by running the coefficient verification tool (ADR 0004).
 2. **Write journal (§5):** whether to include it in the first version, and its on-disk format.
 3. **Region size:** 64 MiB is a guess. Smaller regions mean faster crash resync but more frequent bitmap writes. To be benchmarked.
 4. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
