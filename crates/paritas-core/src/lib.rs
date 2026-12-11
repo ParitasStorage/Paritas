@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod coefficients;
+pub mod format;
 pub mod gf;
 pub mod matrix;
 pub mod parity;

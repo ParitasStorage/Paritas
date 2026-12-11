@@ -28,7 +28,15 @@ Every member uses a GPT partition table with two partitions:
 └──────────┴──────────────────────────┴───────────────────────────────────────────┘
 ```
 
-- **Partition 1 (metadata)** has a Paritas-specific GPT type GUID. It holds two copies of the superblock (at the start and end of the partition) and, on parity disks, the dirty-region bitmap.
+- **Partition 1 (metadata)** has the Paritas GPT type GUID `2d2ba867-ffb4-4505-bdfd-d380b8dba6dc` and this layout:
+
+  | Offset | Size | Contents |
+  |---|---|---|
+  | 0 | 16 KiB | Superblock, copy A |
+  | 1 MiB | 7 MiB | Dirty-region bitmap, slot 0 (parity disks only) |
+  | 8 MiB | 7 MiB | Dirty-region bitmap, slot 1 (parity disks only) |
+  | 16 MiB − 16 KiB | 16 KiB | Superblock, copy B |
+
 - **Partition 2 (data region)**
   - On a **data disk**, it contains the filesystem directly (XFS, btrfs, ZFS, optionally inside LUKS) and uses the standard Linux filesystem type GUID. This keeps ADR 0002's promise: the disk can be mounted on any Linux machine without Paritas.
   - On a **parity disk**, it holds raw parity.
@@ -38,26 +46,30 @@ Every member uses a GPT partition table with two partitions:
 
 ### 2.1 Superblock
 
-Fixed-size (4 KiB), little-endian, protected by CRC32C. Two copies; on read, the valid copy with the higher generation wins.
+Fixed size (16 KiB, enough for a full member table of 257 entries), little-endian, protected by CRC32C. Two copies; on read, the valid copy with the higher generation wins, and the other is rewritten. The exact byte layout is documented in `crates/paritas-core/src/format/superblock.rs`.
 
 | Field | Notes |
 |---|---|
-| `magic`, `format_version` | Identify and version the format. |
+| `magic`, `format_version` | `PARITAS\0`, version 1. |
 | `array_uuid` | Same on every member. |
-| `member_uuid` | Unique to this disk. |
-| `role` | `data` or `parity`. |
-| `slot` / `parity_index` | Data slot number (permanent, see §3), or parity index (0 = P, 1 = Q, …). |
-| `region_size`, `data_region_bytes` | Region size; size of this member's partition 2. |
+| `member_uuid` | The disk this copy is stored on. Its role and slot come from its member table entry. |
 | `generation` | Incremented on every array state change (start, stop, member change). Detects stale members. |
+| `region_size` | Bytes per region: a power of two from 1 MiB to 1 GiB, default 64 MiB. |
 | `clean` | Cleared at array start, set at clean stop. |
-| `member_table` | Every member's UUID, role, slot, size and state (`active`, `missing`, `emulated`, `rebuilding`, `folding_in`, `folding_out`), plus a progress checkpoint for operations in progress. |
-| `checksum` | CRC32C of the above. |
+| `member_table` | One 40-byte entry per member: UUID, role (data or parity), slot or parity row, state, data region size, and a progress checkpoint. |
+| `checksum` | CRC32C of everything before it. |
+
+Member states: `active`, `missing`, `rebuilding`, `folding_in` and `folding_out` (data disks only). The checkpoint is used only by the last three, and must be region-aligned or equal to the data region size. "Emulated" is not stored: it is how the UI describes a missing data disk that parity can reconstruct.
+
+Decoding rejects anything that breaks a format rule, including a data disk larger than the smallest parity disk (ADR 0002, rule 4).
 
 Every member carries the full member table, so the array can be reassembled correctly from the disks alone, regardless of which ports they are plugged into, even if the boot device is lost.
 
 ### 2.2 Dirty-region bitmap
 
 One bit per region of the largest data region (20 TB ÷ 64 MiB ≈ 300,000 bits ≈ 37 KiB). Stored on **every parity disk's** metadata partition, so tracking writes never wakes a sleeping data disk. See §5.
+
+The bitmap has two slots written alternately (slot = sequence number mod 2), each with its own sequence number and CRC32C. A write torn by power loss leaves the previous copy intact, and the valid slot with the higher sequence wins. If neither slot is valid after an unclean stop, every region is treated as dirty. A 7 MiB slot holds about 58.7 million regions: 3.5 PiB at the default region size, or 56 TiB at the 1 MiB minimum.
 
 ## 3. Parity maths
 
