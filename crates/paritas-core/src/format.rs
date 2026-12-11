@@ -42,6 +42,27 @@ pub const METADATA_PARTITION_TYPE: Uuid = Uuid([
     0x2d, 0x2b, 0xa8, 0x67, 0xff, 0xb4, 0x45, 0x05, 0xbd, 0xfd, 0xd3, 0x80, 0xb8, 0xdb, 0xa6, 0xdc,
 ]);
 
+/// GPT partition type GUID of a parity disk's data region (raw parity, no filesystem).
+pub const PARITY_PARTITION_TYPE: Uuid = Uuid([
+    0x99, 0x25, 0x2c, 0x02, 0xa7, 0xd9, 0x42, 0xef, 0xbf, 0xe1, 0xe5, 0x1c, 0x48, 0x71, 0x51, 0x32,
+]);
+
+/// GPT partition type GUID of a data disk's data region: the standard Linux
+/// filesystem type, so the disk can be mounted on any Linux machine.
+pub const LINUX_FILESYSTEM_PARTITION_TYPE: Uuid = Uuid([
+    0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+]);
+
+/// Byte offset of the metadata partition from the start of the disk.
+pub const METADATA_PARTITION_OFFSET: u64 = 1 << 20;
+
+/// Byte offset of the data region partition from the start of the disk.
+pub const DATA_PARTITION_OFFSET: u64 = METADATA_PARTITION_OFFSET + METADATA_PARTITION_BYTES;
+
+/// The data region's size is rounded down to a multiple of this, so disks of
+/// the same size always get the same data region size.
+pub const DATA_PARTITION_ALIGN: u64 = 1 << 20;
+
 /// Default region size for dirty tracking and progress checkpoints.
 pub const DEFAULT_REGION_SIZE: u64 = 64 << 20;
 
@@ -242,6 +263,14 @@ mod tests {
         assert_eq!(
             METADATA_PARTITION_TYPE.to_string(),
             "2d2ba867-ffb4-4505-bdfd-d380b8dba6dc"
+        );
+        assert_eq!(
+            PARITY_PARTITION_TYPE.to_string(),
+            "99252c02-a7d9-42ef-bfe1-e51c48715132"
+        );
+        assert_eq!(
+            LINUX_FILESYSTEM_PARTITION_TYPE.to_string(),
+            "0fc63daf-8483-4772-8e79-3d69d8477de4"
         );
     }
 

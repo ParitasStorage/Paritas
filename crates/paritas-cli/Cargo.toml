@@ -1,0 +1,17 @@
+[package]
+name = "paritas-cli"
+version = "0.1.0"
+description = "The paritas command: create, inspect and manage arrays"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "paritas"
+path = "src/main.rs"
+
+[dependencies]
+paritas-core = { path = "../paritas-core" }
+paritasd = { path = "../paritasd" }
+clap = { version = "4.6", features = ["derive"] }

@@ -41,6 +41,9 @@ Every member uses a GPT partition table with two partitions:
   - On a **data disk**, it contains the filesystem directly (XFS, btrfs, ZFS, optionally inside LUKS) and uses the standard Linux filesystem type GUID. This keeps ADR 0002's promise: the disk can be mounted on any Linux machine without Paritas.
   - On a **parity disk**, it holds raw parity.
 - Parity covers partition 2 only. Because every member uses the same metadata size, "data disk ≤ parity disk" holds at the partition level.
+- **Exact placement:** partition 1 starts at 1 MiB; partition 2 starts at 17 MiB and ends at the last usable byte rounded down to 1 MiB, so disks of the same size always get the same data region. On a parity disk, partition 2 has the Paritas parity type GUID `99252c02-a7d9-42ef-bfe1-e51c48715132`, so tools do not mistake it for a filesystem. The partition names are `paritas-metadata`, `paritas-data` and `paritas-parity`.
+- **Finding members:** a disk is a member if its GPT has exactly one metadata partition; its data region is the partition that starts right after it. Members are identified by the UUIDs in their superblocks, never by device name or port. At assembly, a disk whose data region size or partition type does not match its member table entry is refused.
+- **Creating an array** wipes the first 18 MiB and last 1 MiB of each disk (old partition tables and filesystem signatures), zeroes the metadata partitions, and writes the GPT and superblocks. The parity disks start `rebuilding` from zero (§7.6), so parity is computed on first start.
 
 > **Caution for users:** mounting a data disk read-write outside the array changes its contents without updating parity. The array marks the disk as possibly modified if its filesystem shows a mount it did not make, and recommends a parity check.
 
@@ -204,6 +207,7 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 - Idle data disks can spin down. RMW writes (§4) and bitmap updates (§2.2) never wake a data disk other than the one being written.
 - Parity disks spin up for any write, so they see the most wear and should be the most reliable disks.
 - Reads touch only the disk being read, unless that disk is emulated.
+- **Phased spin-up (optional, set in the web UI):** start disks in groups with a delay between them, so a large chassis does not draw every drive's peak spin-up current at once. Assembly reads every member's superblock, which spins each disk up, so assembly must probe disks in those groups too.
 
 ## 10. Components
 
@@ -211,7 +215,8 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 |---|---|
 | `paritasd` | Daemon: assembles the array from superblocks, serves ublk devices, runs the write path and member operations. |
 | `paritas-core` (Rust crate) | Pure logic: on-disk format, parity maths, region and stripe state machines. No I/O, so it can be tested exhaustively. |
-| `paritas` CLI | Start/stop the array, add/remove/replace members, run checks, show status. |
+| `paritasd` (Rust crate) | Library and, later, the daemon: direct I/O on member disks, GPT, superblock and bitmap persistence, disk scanning, array creation and assembly. |
+| `paritas` CLI (`paritas-cli` crate) | Start/stop the array, add/remove/replace members, run checks, show status. For now it works on the disks directly (`scan`, `create`, `status`). |
 | Control API | Local socket API used by the CLI and, later, the web UI. |
 
 **Start-up order:** `paritasd` assembles the array and serves the array devices, then mounts the filesystems and starts shares, containers and VMs. Shutdown reverses this, and the array is marked clean only after every array device is closed.

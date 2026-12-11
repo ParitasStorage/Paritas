@@ -1,0 +1,24 @@
+//! The Paritas array daemon's library: everything that touches real disks.
+//!
+//! - [`device`]: positional, direct I/O on a block device (or a plain file in tests);
+//! - [`gpt`]: reading and writing GPT partition tables;
+//! - [`member`]: a member disk's layout, and its superblocks and bitmap on disk;
+//! - [`scan`]: finding member disks by their superblocks;
+//! - [`array`]: creating an array and inspecting one from the disks found.
+//!
+//! The logic these build on (formats, assembly, parity) lives in `paritas-core`.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_docs)]
+
+pub mod array;
+pub mod device;
+pub mod error;
+pub mod gpt;
+pub mod member;
+pub mod scan;
+
+mod aligned;
+mod random;
+
+pub use error::{Error, Result};

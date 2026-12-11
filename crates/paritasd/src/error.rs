@@ -1,0 +1,109 @@
+//! The error type for disk operations.
+
+use paritas_core::engine::assembly::AssemblyError;
+use paritas_core::format::FormatError;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Why a disk operation failed.
+#[derive(Debug)]
+pub enum Error {
+    /// An I/O error on a device.
+    Io {
+        /// The device.
+        path: PathBuf,
+        /// What was being done.
+        action: &'static str,
+        /// The underlying error.
+        source: io::Error,
+    },
+    /// The disk is not a Paritas member: no valid GPT, or no metadata partition.
+    NotMember(PathBuf),
+    /// The disk's partition table is not a Paritas member layout.
+    Layout {
+        /// The device.
+        path: PathBuf,
+        /// What is wrong.
+        why: String,
+    },
+    /// A Paritas structure on the disk could not be decoded.
+    Format {
+        /// The device.
+        path: PathBuf,
+        /// Which structure.
+        what: &'static str,
+        /// The underlying error.
+        source: FormatError,
+    },
+    /// The disks found do not form an array.
+    Assembly(AssemblyError),
+    /// The request itself is invalid.
+    Invalid(String),
+}
+
+/// Result alias for this crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub(crate) fn io(path: &Path, action: &'static str) -> impl FnOnce(io::Error) -> Error {
+        let path = path.to_path_buf();
+        move |source| Error::Io {
+            path,
+            action,
+            source,
+        }
+    }
+
+    pub(crate) fn layout(path: &Path, why: impl Into<String>) -> Error {
+        Error::Layout {
+            path: path.to_path_buf(),
+            why: why.into(),
+        }
+    }
+
+    pub(crate) fn format(path: &Path, what: &'static str) -> impl FnOnce(FormatError) -> Error {
+        let path = path.to_path_buf();
+        move |source| Error::Format { path, what, source }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io {
+                path,
+                action,
+                source,
+            } => write!(f, "{}: {action}: {source}", path.display()),
+            Error::NotMember(path) => write!(
+                f,
+                "{}: not a Paritas member disk (no GPT with a Paritas metadata partition)",
+                path.display()
+            ),
+            Error::Layout { path, why } => write!(f, "{}: {why}", path.display()),
+            Error::Format { path, what, source } => {
+                write!(f, "{}: {what}: {source}", path.display())
+            }
+            Error::Assembly(e) => write!(f, "{e}"),
+            Error::Invalid(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io { source, .. } => Some(source),
+            Error::Format { source, .. } => Some(source),
+            Error::Assembly(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<AssemblyError> for Error {
+    fn from(e: AssemblyError) -> Error {
+        Error::Assembly(e)
+    }
+}

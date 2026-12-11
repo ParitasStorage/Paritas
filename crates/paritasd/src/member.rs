@@ -1,0 +1,439 @@
+//! A member disk: its partition layout, and its superblocks and bitmap.
+//!
+//! Every member has a GPT with two partitions (design doc §2): the 16 MiB
+//! metadata partition at 1 MiB, and the data region directly after it,
+//! filling the rest of the disk rounded down to 1 MiB. Offsets here are bytes
+//! from the start of the whole disk; the partition devices are not used.
+
+use crate::device::BlockDevice;
+use crate::gpt::{self, Geometry, Partition};
+use crate::random::uuid_v4;
+use crate::{Error, Result};
+use paritas_core::format::bitmap::{self, DirtyBitmap};
+use paritas_core::format::superblock::{CopyStatus, SUPERBLOCK_SIZE, Superblock, choose_copy};
+use paritas_core::format::{
+    BITMAP_SLOT_BYTES, BITMAP_SLOT_OFFSETS, DATA_PARTITION_ALIGN, DATA_PARTITION_OFFSET,
+    LINUX_FILESYSTEM_PARTITION_TYPE, METADATA_PARTITION_BYTES, METADATA_PARTITION_OFFSET,
+    METADATA_PARTITION_TYPE, MIN_REGION_SIZE, PARITY_PARTITION_TYPE, SUPERBLOCK_A_OFFSET,
+    SUPERBLOCK_B_OFFSET, Uuid,
+};
+use paritas_core::recovery::Member;
+use std::path::Path;
+
+/// Whether a disk holds data or parity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A data disk: its data region holds a filesystem.
+    Data,
+    /// A parity disk: its data region holds raw parity.
+    Parity,
+}
+
+impl Role {
+    /// The role of a member.
+    pub fn of(member: Member) -> Role {
+        match member {
+            Member::Data(_) => Role::Data,
+            Member::Parity(_) => Role::Parity,
+        }
+    }
+
+    /// The GPT type of the data region partition for this role.
+    pub fn partition_type(self) -> Uuid {
+        match self {
+            Role::Data => LINUX_FILESYSTEM_PARTITION_TYPE,
+            Role::Parity => PARITY_PARTITION_TYPE,
+        }
+    }
+}
+
+/// Where a member's partitions are, in bytes from the start of the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Offset of the metadata partition.
+    pub metadata_offset: u64,
+    /// Offset of the data region.
+    pub data_offset: u64,
+    /// Size of the data region.
+    pub data_bytes: u64,
+    /// Partition number of the data region (2 when Paritas created it).
+    pub data_partition: u32,
+    /// GPT type of the data region partition.
+    pub data_type: Uuid,
+}
+
+impl Layout {
+    /// The layout Paritas gives a disk of `size` bytes, or `None` if it is too small.
+    pub fn plan(size: u64, block_size: u32, role: Role) -> Option<Layout> {
+        let g = Geometry::new(size, block_size)?;
+        let usable_end = (g.last_usable_lba + 1) * block_size as u64;
+        let data_end = usable_end / DATA_PARTITION_ALIGN * DATA_PARTITION_ALIGN;
+        let data_bytes = data_end.checked_sub(DATA_PARTITION_OFFSET)?;
+        (data_bytes >= MIN_REGION_SIZE).then_some(Layout {
+            metadata_offset: METADATA_PARTITION_OFFSET,
+            data_offset: DATA_PARTITION_OFFSET,
+            data_bytes,
+            data_partition: 2,
+            data_type: role.partition_type(),
+        })
+    }
+
+    /// Finds the layout in a partition table: the one metadata partition, and
+    /// the partition starting right after it. `None` if there is no metadata partition.
+    pub fn find(table: &gpt::Gpt) -> std::result::Result<Option<Layout>, String> {
+        let bs = table.block_size;
+        let mut meta = table
+            .partitions
+            .iter()
+            .filter(|p| p.type_guid == METADATA_PARTITION_TYPE);
+        let Some(m) = meta.next() else {
+            return Ok(None);
+        };
+        if meta.next().is_some() {
+            return Err("more than one Paritas metadata partition".into());
+        }
+        if m.len(bs) != METADATA_PARTITION_BYTES || m.offset(bs) % 4096 != 0 {
+            return Err(format!(
+                "metadata partition is {} bytes at {} (expected {METADATA_PARTITION_BYTES}, 4 KiB aligned)",
+                m.len(bs),
+                m.offset(bs)
+            ));
+        }
+        let d = table
+            .partitions
+            .iter()
+            .find(|p| p.first_lba == m.last_lba + 1)
+            .ok_or("no data region partition after the metadata partition")?;
+        Ok(Some(Layout {
+            metadata_offset: m.offset(bs),
+            data_offset: d.offset(bs),
+            data_bytes: d.len(bs),
+            data_partition: d.number,
+            data_type: d.type_guid,
+        }))
+    }
+
+    /// The partition entries for this layout.
+    fn partitions(&self, block_size: u32, role: Role) -> Vec<Partition> {
+        let bs = block_size as u64;
+        let span = |number, type_guid, offset: u64, len: u64, name: &str| Partition {
+            number,
+            type_guid,
+            unique_guid: uuid_v4(),
+            first_lba: offset / bs,
+            last_lba: (offset + len) / bs - 1,
+            name: name.into(),
+        };
+        vec![
+            span(
+                1,
+                METADATA_PARTITION_TYPE,
+                self.metadata_offset,
+                METADATA_PARTITION_BYTES,
+                "paritas-metadata",
+            ),
+            span(
+                2,
+                role.partition_type(),
+                self.data_offset,
+                self.data_bytes,
+                match role {
+                    Role::Data => "paritas-data",
+                    Role::Parity => "paritas-parity",
+                },
+            ),
+        ]
+    }
+}
+
+/// Which superblock copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copy {
+    /// Copy A, at the start of the metadata partition. Written first.
+    A,
+    /// Copy B, at the end of the metadata partition.
+    B,
+}
+
+/// An open member disk.
+#[derive(Debug)]
+pub struct MemberDisk {
+    dev: BlockDevice,
+    layout: Layout,
+    primary_gpt_valid: bool,
+}
+
+impl MemberDisk {
+    /// Opens a disk and finds its member layout.
+    pub fn open(path: &Path, writable: bool) -> Result<MemberDisk> {
+        MemberDisk::from_device(BlockDevice::open(path, writable)?)
+    }
+
+    /// Finds the member layout on an open device.
+    pub fn from_device(dev: BlockDevice) -> Result<MemberDisk> {
+        let not_member = || Error::NotMember(dev.path().into());
+        let table = gpt::read(&dev)?.ok_or_else(not_member)?;
+        let layout = Layout::find(&table)
+            .map_err(|why| Error::layout(dev.path(), why))?
+            .ok_or_else(not_member)?;
+        if layout.data_offset + layout.data_bytes > dev.size() {
+            return Err(Error::layout(
+                dev.path(),
+                "data region extends past the end of the disk",
+            ));
+        }
+        Ok(MemberDisk {
+            dev,
+            layout,
+            primary_gpt_valid: table.primary_valid,
+        })
+    }
+
+    /// Partitions a disk as a new member, destroying its contents: wipes the
+    /// start and end of the disk (old partition tables and filesystem
+    /// signatures), zeroes the metadata partition, and writes the GPT.
+    pub fn initialise(dev: BlockDevice, role: Role) -> Result<MemberDisk> {
+        let layout = Layout::plan(dev.size(), dev.logical_block_size(), role)
+            .ok_or_else(|| Error::Invalid(format!("{}: disk too small", dev.path().display())))?;
+        let tail = 1 << 20;
+        dev.zero(0, layout.data_offset + (1 << 20))?;
+        let end = dev.size() / tail * tail;
+        dev.zero(end - tail, tail)?;
+        gpt::write(
+            &dev,
+            uuid_v4(),
+            &layout.partitions(dev.logical_block_size(), role),
+        )?;
+        dev.flush()?;
+        Ok(MemberDisk {
+            dev,
+            layout,
+            primary_gpt_valid: true,
+        })
+    }
+
+    /// The device.
+    pub fn device(&self) -> &BlockDevice {
+        &self.dev
+    }
+
+    /// The disk's path.
+    pub fn path(&self) -> &Path {
+        self.dev.path()
+    }
+
+    /// Where its partitions are.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Whether the primary GPT is damaged (the backup was used).
+    pub fn gpt_needs_repair(&self) -> bool {
+        !self.primary_gpt_valid
+    }
+
+    /// Reads both superblock copies and chooses one.
+    pub fn read_superblock(&self) -> Result<(Superblock, CopyStatus)> {
+        let mut a = vec![0u8; SUPERBLOCK_SIZE];
+        let mut b = vec![0u8; SUPERBLOCK_SIZE];
+        self.dev
+            .read_at(&mut a, self.layout.metadata_offset + SUPERBLOCK_A_OFFSET)?;
+        self.dev
+            .read_at(&mut b, self.layout.metadata_offset + SUPERBLOCK_B_OFFSET)?;
+        choose_copy(&a, &b).map_err(Error::format(self.path(), "superblock"))
+    }
+
+    /// Writes one superblock copy. The superblock's `member_uuid` must be
+    /// this disk's. Not durable until [`flush`](Self::flush).
+    pub fn write_superblock(&self, sb: &Superblock, copy: Copy) -> Result<()> {
+        let bytes = sb
+            .encode()
+            .map_err(Error::format(self.path(), "superblock"))?;
+        let offset = match copy {
+            Copy::A => SUPERBLOCK_A_OFFSET,
+            Copy::B => SUPERBLOCK_B_OFFSET,
+        };
+        self.dev
+            .write_at(&bytes, self.layout.metadata_offset + offset)
+    }
+
+    /// Reads both bitmap slots and chooses one.
+    pub fn read_bitmap(&self, array_uuid: Uuid) -> Result<DirtyBitmap> {
+        let mut slots = [
+            vec![0u8; BITMAP_SLOT_BYTES as usize],
+            vec![0u8; BITMAP_SLOT_BYTES as usize],
+        ];
+        for (slot, buf) in slots.iter_mut().enumerate() {
+            self.dev
+                .read_at(buf, self.layout.metadata_offset + BITMAP_SLOT_OFFSETS[slot])?;
+        }
+        bitmap::choose_slot(&slots[0], &slots[1], array_uuid)
+            .map_err(Error::format(self.path(), "dirty bitmap"))
+    }
+
+    /// Writes an encoded bitmap to a slot, as returned by
+    /// [`DirtyBitmap::encode_next`]. Not durable until [`flush`](Self::flush).
+    pub fn write_bitmap(&self, slot: usize, bytes: &[u8]) -> Result<()> {
+        assert!(
+            bytes.len() as u64 <= BITMAP_SLOT_BYTES,
+            "bitmap larger than its slot"
+        );
+        let bs = self.dev.logical_block_size() as usize;
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().next_multiple_of(bs), 0);
+        self.dev.write_at(
+            &padded,
+            self.layout.metadata_offset + BITMAP_SLOT_OFFSETS[slot],
+        )
+    }
+
+    /// Makes completed writes durable.
+    pub fn flush(&self) -> Result<()> {
+        self.dev.flush()
+    }
+
+    /// Checks the disk against its entry in a superblock: the data region's
+    /// size and partition type must match.
+    pub fn check_against(&self, sb: &Superblock) -> Result<()> {
+        let entry = sb
+            .members
+            .iter()
+            .find(|m| m.uuid == sb.member_uuid)
+            .ok_or_else(|| Error::layout(self.path(), "superblock does not list this disk"))?;
+        if entry.data_region_bytes != self.layout.data_bytes {
+            return Err(Error::layout(
+                self.path(),
+                format!(
+                    "data region partition is {} bytes but the array recorded {}",
+                    self.layout.data_bytes, entry.data_region_bytes
+                ),
+            ));
+        }
+        let expected = Role::of(entry.member).partition_type();
+        if self.layout.data_type != expected {
+            return Err(Error::layout(
+                self.path(),
+                format!(
+                    "data region partition type is {} but {} needs {expected}",
+                    self.layout.data_type, entry.member
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::tests::TempDisk;
+    use paritas_core::format::DEFAULT_REGION_SIZE;
+    use paritas_core::format::superblock::{MemberEntry, MemberState};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn plan() {
+        // 100 MiB disk, 512-byte blocks: backup GPT takes the last 33 blocks,
+        // so the data region ends at 99 MiB.
+        let l = Layout::plan(100 * MIB, 512, Role::Data).unwrap();
+        assert_eq!(l.metadata_offset, MIB);
+        assert_eq!(l.data_offset, 17 * MIB);
+        assert_eq!(l.data_bytes, 82 * MIB);
+        assert_eq!(
+            Layout::plan(100 * MIB + 3 * 512, 4096, Role::Parity)
+                .unwrap()
+                .data_bytes,
+            82 * MIB
+        );
+        assert!(Layout::plan(18 * MIB, 512, Role::Data).is_none());
+        assert!(Layout::plan(19 * MIB, 512, Role::Data).is_some());
+    }
+
+    fn superblock(disk: Uuid, size: u64) -> Superblock {
+        Superblock {
+            array_uuid: Uuid([7; 16]),
+            member_uuid: disk,
+            generation: 5,
+            region_size: DEFAULT_REGION_SIZE,
+            clean: true,
+            members: vec![MemberEntry {
+                uuid: disk,
+                member: Member::Parity(0),
+                state: MemberState::Active,
+                data_region_bytes: size,
+                checkpoint: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn initialise_and_metadata_round_trip() {
+        for bs in [512, 4096] {
+            let disk = TempDisk::new(100 * MIB);
+            // Old contents everywhere, which initialise must clear where it matters.
+            let dev = disk.open(true).with_file_block_size(bs);
+            dev.write_at(&vec![0xAB; 18 * MIB as usize], 0).unwrap();
+            dev.write_at(&vec![0xAB; MIB as usize], 99 * MIB).unwrap();
+
+            let m = MemberDisk::initialise(dev, Role::Parity).unwrap();
+            let layout = *m.layout();
+            drop(m);
+            let m = MemberDisk::from_device(disk.open(true).with_file_block_size(bs)).unwrap();
+            assert_eq!(*m.layout(), layout);
+            assert_eq!(layout.data_type, PARITY_PARTITION_TYPE);
+            assert!(!m.gpt_needs_repair());
+            assert!(m.read_superblock().is_err());
+
+            let me = Uuid([1; 16]);
+            let mut sb = superblock(me, layout.data_bytes);
+            m.write_superblock(&sb, Copy::A).unwrap();
+            assert_eq!(
+                m.read_superblock().unwrap(),
+                (sb.clone(), CopyStatus::RepairB)
+            );
+            m.write_superblock(&sb, Copy::B).unwrap();
+            assert_eq!(
+                m.read_superblock().unwrap(),
+                (sb.clone(), CopyStatus::BothCurrent)
+            );
+            sb.generation += 1;
+            m.write_superblock(&sb, Copy::B).unwrap();
+            assert_eq!(
+                m.read_superblock().unwrap(),
+                (sb.clone(), CopyStatus::RepairA)
+            );
+            m.check_against(&sb).unwrap();
+
+            let mut wrong = sb.clone();
+            wrong.members[0].data_region_bytes -= MIB;
+            assert!(m.check_against(&wrong).is_err());
+            let mut wrong = sb.clone();
+            wrong.members[0].member = Member::Data(0);
+            assert!(m.check_against(&wrong).is_err());
+
+            let mut bm =
+                DirtyBitmap::new(sb.array_uuid, DEFAULT_REGION_SIZE, layout.data_bytes).unwrap();
+            assert!(m.read_bitmap(sb.array_uuid).is_err());
+            bm.mark(0, 1);
+            let (slot, bytes) = bm.encode_next();
+            m.write_bitmap(slot, &bytes).unwrap();
+            assert_eq!(m.read_bitmap(sb.array_uuid).unwrap(), bm);
+            bm.clear_all();
+            let (slot2, bytes) = bm.encode_next();
+            assert_ne!(slot, slot2);
+            m.write_bitmap(slot2, &bytes).unwrap();
+            assert_eq!(m.read_bitmap(sb.array_uuid).unwrap(), bm);
+            m.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn not_a_member() {
+        let disk = TempDisk::new(100 * MIB);
+        assert!(matches!(
+            MemberDisk::open(&disk.path, false),
+            Err(Error::NotMember(_))
+        ));
+    }
+}

@@ -20,7 +20,7 @@
 
 use super::ArrayView;
 use crate::format::Uuid;
-use crate::format::superblock::Superblock;
+use crate::format::superblock::{MemberState, Superblock};
 use crate::recovery::Member;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -59,7 +59,11 @@ pub struct Health {
     pub unavailable_data: Vec<usize>,
     /// Parity rows that are missing or stale.
     pub unavailable_parity: Vec<usize>,
-    /// How many more disks can fail without losing data. Zero means
+    /// Members being rebuilt. Past its checkpoint a rebuilding member is not
+    /// yet usable, so until the rebuild finishes it counts against redundancy.
+    pub rebuilding: Vec<Member>,
+    /// How many more disks can fail without losing data, in the worst part
+    /// of the array (rebuilding members count as unavailable). Zero means
     /// unprotected; `None` means data is already lost.
     pub spare_redundancy: Option<usize>,
 }
@@ -236,11 +240,26 @@ impl<D> Assembly<D> {
             .parity_rows()
             .filter(|&r| missing(Member::Parity(r)))
             .collect();
-        let parity_left = view.parity_rows().count() - unavailable_parity.len();
-        let spare_redundancy = parity_left.checked_sub(unavailable_data.len());
+        let rebuilding: Vec<Member> = view
+            .data_slots()
+            .map(Member::Data)
+            .chain(view.parity_rows().map(Member::Parity))
+            .filter(|&m| {
+                view.entry(m)
+                    .is_some_and(|e| e.state == MemberState::Rebuilding)
+            })
+            .collect();
+        let rebuilding_parity = rebuilding
+            .iter()
+            .filter(|m| matches!(m, Member::Parity(_)))
+            .count();
+        let rebuilding_data = rebuilding.len() - rebuilding_parity;
+        let parity_left = view.parity_rows().count() - unavailable_parity.len() - rebuilding_parity;
+        let spare_redundancy = parity_left.checked_sub(unavailable_data.len() + rebuilding_data);
         Health {
             unavailable_data,
             unavailable_parity,
+            rebuilding,
             spare_redundancy,
         }
     }
@@ -328,6 +347,22 @@ mod tests {
         let h = a.health();
         assert_eq!(h.unavailable_data, vec![1]);
         assert_eq!(h.unavailable_parity, vec![0]);
+        assert_eq!(h.spare_redundancy, Some(0));
+    }
+
+    #[test]
+    fn rebuilding_counts_against_redundancy() {
+        let mut disks = healthy();
+        for d in &mut disks {
+            for m in &mut d.superblock.members {
+                if m.member == Member::Parity(1) || m.member == Member::Data(0) {
+                    m.state = MemberState::Rebuilding;
+                }
+            }
+        }
+        let h = assemble(disks, None).unwrap().health();
+        assert_eq!(h.rebuilding, vec![Member::Data(0), Member::Parity(1)]);
+        assert!(h.unavailable_data.is_empty() && h.unavailable_parity.is_empty());
         assert_eq!(h.spare_redundancy, Some(0));
     }
 
