@@ -582,6 +582,14 @@ const ALLOCATIONS = {
   'least-used': 'Fill evenly',
 };
 
+// A share's settings, with the network parts an older server may leave out.
+function c0(s) {
+  const c = s.config;
+  c.smb = c.smb || { security: 'off', hidden: false, read: [], write: [] };
+  c.nfs = c.nfs || { hosts: '', read_only: false };
+  return c;
+}
+
 let lastShares = [];
 let lastSharesKey = '';
 
@@ -595,12 +603,17 @@ function renderShares(body) {
     const hint = session.logged_in
       ? 'No shares yet: create one with New share.'
       : 'No shares yet: create one with paritas share set <name>.';
-    $('shares').replaceChildren(el('tr', {}, el('td', { colSpan: 6, className: 'muted' }, hint)));
+    $('shares').replaceChildren(el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, hint)));
     return;
   }
   $('shares').replaceChildren(
     ...lastShares.map((s) => {
-      const c = s.config;
+      const c = c0(s);
+      const net = [];
+      if (c.smb.security !== 'off') net.push(`SMB ${c.smb.security}${c.smb.hidden ? ', hidden' : ''}`);
+      if (c.nfs.hosts.trim()) net.push(`NFS ${c.nfs.hosts}${c.nfs.read_only ? ' (read-only)' : ''}`);
+      const network = el('td', { className: net.length ? 'wrap' : 'wrap muted' }, net.join('; ') || 'Not shared');
+      for (const w of s.warnings || []) network.append(el('div', { className: 'crit-text small-text' }, w));
       let place;
       if (s.space) {
         const pct = s.space.bytes ? Math.min(100, (100 * s.space.used) / s.space.bytes) : 0;
@@ -639,6 +652,7 @@ function renderShares(body) {
         el('td', { className: 'wrap' }, rules.join(', ')),
         el('td', { className: 'wrap' }, c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks'),
         el('td', { className: s.on_disks.length ? 'wrap' : 'wrap muted' }, s.on_disks.join(', ') || 'No disk yet'),
+        network,
         actions,
       );
     }),
@@ -659,8 +673,37 @@ let editingShare = null;
 function openShare(name) {
   const share = lastShares.find((s) => s.config.name === name);
   const c = share
-    ? share.config
-    : { name: '', allocation: 'most-free', keep_together: false, min_free: 0, disks: null };
+    ? c0(share)
+    : {
+        name: '',
+        allocation: 'most-free',
+        keep_together: false,
+        min_free: 0,
+        disks: null,
+        smb: { security: 'off', hidden: false, read: [], write: [] },
+        nfs: { hosts: '', read_only: false },
+      };
+  $('share-smb').value = c.smb.security;
+  $('share-hidden').checked = c.smb.hidden;
+  $('share-nfs').value = c.nfs.hosts;
+  $('share-nfs-ro').checked = c.nfs.read_only;
+  $('share-access').replaceChildren(
+    ...lastUsers.map((u) => {
+      const pick = el('select', {});
+      pick.dataset.user = u;
+      pick.setAttribute('aria-label', `Access for ${u}`);
+      for (const [value, label] of [
+        ['none', 'None'],
+        ['read', 'Read'],
+        ['write', 'Read and write'],
+      ]) {
+        pick.append(el('option', { value }, label));
+      }
+      pick.value = c.smb.write.includes(u) ? 'write' : c.smb.read.includes(u) ? 'read' : 'none';
+      return el('tr', {}, el('td', {}, u), el('td', {}, pick));
+    }),
+  );
+  syncSmb();
   editingShare = share ? name : null;
   $('share-title').textContent = share ? `Share ${name}` : 'New share';
   $('share-submit').textContent = share ? 'Save' : 'Create';
@@ -684,6 +727,18 @@ function openShare(name) {
   if (!share) $('share-name').focus();
 }
 
+function syncSmb() {
+  const security = $('share-smb').value;
+  $('share-smb-more').hidden = security === 'off' || security === 'public';
+  $('share-access-table').hidden = !lastUsers.length;
+  $('share-nousers').hidden = Boolean(lastUsers.length);
+  // A secure share's readers are everyone: only writing is chosen.
+  for (const pick of $('share-access').querySelectorAll('select')) {
+    pick.querySelector('option[value="read"]').disabled = security === 'secure';
+    if (security === 'secure' && pick.value === 'read') pick.value = 'none';
+  }
+}
+
 function syncDiskPicks() {
   const all = $('share-all').checked;
   $('share-disks').setAttribute('aria-disabled', String(all));
@@ -705,12 +760,20 @@ async function submitShare(event) {
     $('share-error').textContent = 'Choose at least one disk.';
     return;
   }
+  const access = [...$('share-access').querySelectorAll('select')];
   const config = {
     name,
     allocation: $('share-allocation').value,
     keep_together: $('share-together').checked,
     min_free: Math.round(gib * 2 ** 30),
     disks,
+    smb: {
+      security: $('share-smb').value,
+      hidden: $('share-hidden').checked,
+      read: access.filter((p) => p.value === 'read').map((p) => p.dataset.user),
+      write: access.filter((p) => p.value === 'write').map((p) => p.dataset.user),
+    },
+    nfs: { hosts: $('share-nfs').value.trim(), read_only: $('share-nfs-ro').checked },
   };
   $('share-submit').disabled = true;
   const [ok, body] = await post('/api/share', config);
@@ -731,6 +794,117 @@ async function removeShare(name) {
   showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The share could not be removed.'));
   lastSharesKey = '';
   refreshShares();
+}
+
+// --- Users ---
+
+let lastUsers = [];
+let lastUsersKey = '';
+
+async function refreshUsers() {
+  if (!session.logged_in) {
+    $('users-panel').hidden = true;
+    lastUsers = [];
+    lastUsersKey = '';
+    return;
+  }
+  try {
+    const response = await fetch('/api/users', { cache: 'no-store' });
+    if (!response.ok) {
+      $('users-panel').hidden = true;
+      return;
+    }
+    renderUsers((await response.json()).users || []);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function renderUsers(users) {
+  const key = JSON.stringify([users, lastShares.map((s) => c0(s).smb)]);
+  $('users-panel').hidden = false;
+  lastUsers = users;
+  if (key === lastUsersKey) return;
+  lastUsersKey = key;
+  if (!users.length) {
+    $('users').replaceChildren(
+      el('tr', {}, el('td', { colSpan: 3, className: 'muted' }, 'No users yet: add one to sign in to SMB shares.')),
+    );
+    return;
+  }
+  $('users').replaceChildren(
+    ...users.map((u) => {
+      const access = lastShares
+        .map((s) => c0(s))
+        .filter((c) => c.smb.security !== 'off')
+        .map((c) => {
+          if (c.smb.write.includes(u) || c.smb.security === 'public') return `${c.name} (write)`;
+          if (c.smb.read.includes(u) || c.smb.security === 'secure') return `${c.name} (read)`;
+          return null;
+        })
+        .filter(Boolean);
+      const password = el('button', { type: 'button', className: 'button small' }, 'Password…');
+      password.dataset.userPassword = u;
+      const remove = el('button', { type: 'button', className: 'button small' }, 'Remove');
+      remove.dataset.userRemove = u;
+      return el(
+        'tr',
+        {},
+        el('th', { scope: 'row' }, u),
+        el('td', { className: access.length ? 'wrap' : 'wrap muted' }, access.join(', ') || 'None'),
+        el('td', { className: 'actions' }, password, remove),
+      );
+    }),
+  );
+}
+
+let userMode = null;
+
+function openUser(name) {
+  userMode = name ? { password: name } : { add: true };
+  $('user-title').textContent = name ? `Password for ${name}` : 'Add user';
+  $('user-submit').textContent = name ? 'Change' : 'Add';
+  $('user-name').value = name || '';
+  $('user-name').disabled = Boolean(name);
+  $('user-name-note').hidden = Boolean(name);
+  $('user-password').value = '';
+  $('user-again').value = '';
+  $('user-error').textContent = '';
+  $('user-dialog').showModal();
+  (name ? $('user-password') : $('user-name')).focus();
+}
+
+async function submitUser(event) {
+  event.preventDefault();
+  if ($('user-password').value !== $('user-again').value) {
+    $('user-error').textContent = 'The passwords differ.';
+    return;
+  }
+  const name = userMode.password || $('user-name').value.trim();
+  $('user-submit').disabled = true;
+  const [ok, body] = await post(userMode.password ? '/api/user/password' : '/api/user/add', {
+    name,
+    password: $('user-password').value,
+  });
+  $('user-submit').disabled = false;
+  if (!ok) {
+    $('user-error').textContent = body.error || 'That did not work.';
+    return;
+  }
+  $('user-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  lastUsersKey = '';
+  refreshUsers();
+}
+
+async function removeUser(name) {
+  if (!window.confirm(`Remove user ${name}? Their files stay; they are taken off every share.`)) return;
+  const [ok, body] = await post('/api/user/remove', { name });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The user could not be removed.'));
+  lastUsersKey = '';
+  lastSharesKey = '';
+  await refreshShares();
+  refreshUsers();
 }
 
 let formatting = null;
@@ -797,6 +971,9 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.shareEdit) openShare(target.dataset.shareEdit);
   else if (target.dataset.shareRemove) removeShare(target.dataset.shareRemove);
   else if (target.id === 'share-new') openShare(null);
+  else if (target.dataset.userPassword) openUser(target.dataset.userPassword);
+  else if (target.dataset.userRemove) removeUser(target.dataset.userRemove);
+  else if (target.id === 'user-new') openUser(null);
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
@@ -816,6 +993,8 @@ $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
 $('share-form').addEventListener('submit', submitShare);
 $('share-all').addEventListener('change', syncDiskPicks);
+$('share-smb').addEventListener('change', syncSmb);
+$('user-form').addEventListener('submit', submitUser);
 
 function renderError(title, detail) {
   document.body.classList.add('stale');
@@ -843,6 +1022,7 @@ async function refresh() {
     } else {
       render(body);
       await refreshShares();
+      await refreshUsers();
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }
   } catch {

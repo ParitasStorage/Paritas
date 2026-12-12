@@ -2,7 +2,8 @@
 # Drives a running `paritas serve` through its control socket and the web
 # interface: live status, refusing a second start, formatting disks from the
 # shell and the web (mounted at /mnt/disk<N>), refusing to stop while a
-# filesystem is mounted elsewhere or in use, logging in to the web
+# filesystem is mounted elsewhere or in use, sharing over SMB and NFS (with
+# a test user, if Samba and the NFS server are installed), logging in to the web
 # interface, listing disks and replacing a disk that failed under the server
 # from it (rebuilt in the background, its files intact), and stopping (which
 # unmounts the disks). Then runs the same array and web interface under
@@ -126,6 +127,50 @@ echo new > /mnt/user/backup/new
 paritas share set empty > /dev/null
 expect_ok "an empty share is removed" "share empty removed" paritas share remove empty
 [ ! -e /mnt/disk1/empty ] && pass "its folders are gone" || fail "folder left"
+# Network sharing, if Samba and the NFS server are installed (and smb.conf
+# includes the share definitions Paritas writes).
+smbconf=/etc/samba/paritas-shares.conf
+if command -v smbd > /dev/null && command -v exportfs > /dev/null \
+    && grep -q "include = $smbconf" /etc/samba/smb.conf; then
+  userdel ftuser 2> /dev/null || true
+  expect_refused "a bad user name is refused" "cannot be a user name" \
+    sh -c 'echo pw | paritas user add Bad --stdin'
+  expect_ok "add a user" "user ftuser added" sh -c 'echo "ft pass 1" | paritas user add ftuser --stdin'
+  expect_ok "the web lists the users" '"users":\["ftuser"\]' api /api/users
+  expect_refused "an unknown user is refused" "no Paritas user nobody2" \
+    paritas share set backup --smb private --smb-write nobody2
+  paritas share set media --smb public > /dev/null
+  expect_ok "share over SMB, public" "file 1" smbclient -N //127.0.0.1/media -c ls
+  expect_ok "set a private share from the web" "share backup" api /api/share \
+    '{"name":"backup","allocation":"fill-up","disks":[1],"smb":{"security":"private","write":["ftuser"]}}'
+  expect_refused "a private share refuses guests" "ACCESS_DENIED\|LOGON_FAILURE" \
+    smbclient -N //127.0.0.1/backup -c ls
+  echo over-smb > /tmp/ft-smb.txt
+  expect_ok "a listed user writes to it" "putting file" smbclient -U 'ftuser%ft pass 1' \
+    //127.0.0.1/backup -c 'put /tmp/ft-smb.txt smb.txt'
+  [ "$(cat /mnt/disk1/backup/smb.txt)" = over-smb ] && [ "$(stat -c %G /mnt/disk1/backup/smb.txt)" = users ] \
+    && pass "it lands on the disk, in the users group" || fail "SMB file"
+  expect_ok "change the password" "password of ftuser changed" \
+    sh -c 'echo "ft pass 2" | paritas user password ftuser --stdin'
+  expect_refused "the old password is refused" "LOGON_FAILURE" \
+    smbclient -U 'ftuser%ft pass 1' //127.0.0.1/backup -c ls
+  expect_ok "share over NFS" "/mnt/user/media" sh -c \
+    'paritas share set media --nfs 127.0.0.1 --nfs-read-only yes > /dev/null && exportfs -v'
+  mkdir -p /mnt/ftnfs
+  mount -t nfs -o vers=4.2 127.0.0.1:/mnt/user/media /mnt/ftnfs \
+    && (cd /mnt/ftnfs && sha256sum "file 1") | sed 's|  |  media/|' > /tmp/ft-nfs.sha256 \
+    && (cd /mnt/user && sha256sum --quiet -c /tmp/ft-nfs.sha256) && pass "an NFS client reads it" \
+    || fail "NFS read"
+  if touch /mnt/ftnfs/x 2> /dev/null; then fail "an NFS read-only share took a write"; fi
+  pass "a read-only NFS share refuses writes"
+  umount /mnt/ftnfs
+  expect_ok "share list shows network sharing" "SMB private, write: ftuser" paritas share list
+  rm /mnt/user/backup/smb.txt
+  expect_ok "remove the user" "user ftuser removed" paritas user remove ftuser
+  grep -q ftuser $shares && fail "user left in the share lists" || pass "they are taken off the shares"
+  expect_refused "and can no longer sign in" "LOGON_FAILURE\|ACCESS_DENIED" \
+    smbclient -U 'ftuser%ft pass 2' //127.0.0.1/backup -c ls
+fi
 # A mount Paritas did not make blocks stopping.
 mkdir -p /mnt/ft0
 mount /dev/ublkb0 /mnt/ft0
@@ -222,6 +267,10 @@ expect_ok "stop" "^stopped$" paritas stop
 findmnt /mnt/disk1 > /dev/null || findmnt /mnt/disk2 > /dev/null || findmnt /mnt/user > /dev/null \
   && fail "still mounted after stopping" || pass "stopping unmounted the disks and shares"
 pgrep -x mergerfs > /dev/null && fail "mergerfs left running" || pass "no mergerfs left running"
+if [ -n "$smbconf" ] && command -v smbd > /dev/null; then
+  grep -q '^\[' $smbconf && fail "SMB shares left after stopping" || pass "stopping ends SMB sharing"
+  exportfs | grep -q /mnt/user && fail "NFS exports left after stopping" || pass "stopping ends NFS sharing"
+fi
 expect_ok "the web interface shows the array stopped" '"running":false' web 18080
 kill $webpid
 pgrep -f '^paritas serve' > /dev/null && fail "the server is still running"

@@ -123,6 +123,7 @@
               <th scope="col">New files go to</th>
               <th scope="col">May use</th>
               <th scope="col">On</th>
+              <th scope="col">Network</th>
               <th scope="col"><span class="visually-hidden">Actions</span></th>
             </tr>
           </thead>
@@ -131,6 +132,27 @@
       </div>
       <p class="note">A share is a folder of the same name on each disk, seen as one at
         <code>/mnt/user/&lt;share&gt;</code>. Each file lives whole on one disk.</p>
+    </section>
+
+    <section class="panel" id="users-panel" hidden>
+      <div class="panel-head">
+        <h2>Users</h2>
+        <button type="button" class="button small" id="user-new">Add user…</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">User</th>
+              <th scope="col">Shares over SMB</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="users"></tbody>
+        </table>
+      </div>
+      <p class="note">Users sign in to SMB shares with their name and password. They
+        cannot log in to the server itself.</p>
     </section>
   </div>
 </main>
@@ -228,10 +250,47 @@
       <label class="confirm"><input type="checkbox" id="share-all" checked> <span>All disks, including ones added later</span></label>
       <div class="disk-picks" id="share-disks"></div>
     </fieldset>
+    <h3>Network</h3>
+    <label for="share-smb">SMB (Windows, macOS and Linux file sharing)</label>
+    <select id="share-smb">
+      <option value="off">Not shared</option>
+      <option value="public">Public: anyone reads and writes, no sign-in</option>
+      <option value="secure">Secure: anyone reads; chosen users write</option>
+      <option value="private">Private: only chosen users</option>
+    </select>
+    <div id="share-smb-more" hidden>
+      <label class="confirm"><input type="checkbox" id="share-hidden"> <span>Hidden: left out of the shares clients browse</span></label>
+      <table class="access" id="share-access-table">
+        <thead><tr><th scope="col">User</th><th scope="col">Access</th></tr></thead>
+        <tbody id="share-access"></tbody>
+      </table>
+      <p class="dialog-note" id="share-nousers" hidden>No users yet: add them in the Users panel.</p>
+    </div>
+    <label for="share-nfs">NFS clients (such as <code>192.168.1.0/24</code>; empty: not shared)</label>
+    <input type="text" id="share-nfs" autocomplete="off" spellcheck="false">
+    <label class="confirm"><input type="checkbox" id="share-nfs-ro"> <span>NFS clients only read</span></label>
     <p class="form-error" id="share-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="share-submit">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="user-dialog" aria-labelledby="user-title">
+  <form id="user-form">
+    <h2 id="user-title">Add user</h2>
+    <label for="user-name">Name</label>
+    <input type="text" id="user-name" autocomplete="off" spellcheck="false" maxlength="32" required>
+    <p class="dialog-note" id="user-name-note">A lower-case letter, then lower-case letters, digits, <code>_</code> or <code>-</code>.</p>
+    <label for="user-password">Password</label>
+    <input type="password" id="user-password" autocomplete="new-password" required>
+    <label for="user-again">Again</label>
+    <input type="password" id="user-again" autocomplete="new-password" required>
+    <p class="form-error" id="user-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="user-submit">Add</button>
     </div>
   </form>
 </dialog>

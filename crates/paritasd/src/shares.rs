@@ -96,6 +96,12 @@ pub struct ShareConfig {
     /// The data disks it may use, by number (1 for disk 1); all if `None`.
     #[serde(default)]
     pub disks: Option<Vec<usize>>,
+    /// Sharing over SMB.
+    #[serde(default)]
+    pub smb: crate::exports::SmbExport,
+    /// Sharing over NFS.
+    #[serde(default)]
+    pub nfs: crate::exports::NfsExport,
 }
 
 /// The shares file.
@@ -151,6 +157,10 @@ pub struct ShareStatus {
     pub space: Option<crate::fs::Space>,
     /// Why it is not mounted, if mounting failed.
     pub error: Option<String>,
+    /// Why its network sharing may not work (Samba missing, or not
+    /// including the share definitions, …).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Checks a share name: letters, digits, spaces, `.`, `-` and `_`, at most
@@ -178,7 +188,10 @@ pub fn check_name(name: &str) -> Result<(), String> {
 
 /// Folders at the top of a disk that are not shares.
 fn is_reserved(name: &str) -> bool {
-    matches!(name, "lost+found") || name.eq_ignore_ascii_case("user")
+    name == "lost+found"
+        || ["user", "global", "homes", "printers"]
+            .iter()
+            .any(|r| name.eq_ignore_ascii_case(r))
 }
 
 /// Whether a folder found at the top of a disk is a share.
@@ -245,7 +258,7 @@ pub fn host_path(path: &Path) -> PathBuf {
 pub fn mount_options(config: &ShareConfig) -> String {
     format!(
         "category.create={},minfreespace={},moveonenospc=true,cache.files=off,\
-         dropcacheonclose=true,fsname=share:{}",
+         dropcacheonclose=true,noforget,inodecalc=path-hash,fsname=share:{}",
         config.allocation.policy(config.keep_together),
         config.min_free,
         config.name.replace([' ', ','], "_"),
@@ -333,6 +346,25 @@ mod sys {
         }
     }
 
+    /// Makes a share's folder on a disk if missing: owned by root and the
+    /// `users` group, which may write to it, and whose group new files and
+    /// folders inside take (setgid).
+    pub fn make_share_dir(dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = host_path(dir);
+        let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+        match std::fs::DirBuilder::new().mode(0o755).create(&path) {
+            Ok(()) => {
+                let gid = crate::exports::lookup_id("/etc/group", "users").unwrap_or(100);
+                std::os::unix::fs::chown(&path, Some(0), Some(gid)).map_err(fail)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2775))
+                    .map_err(fail)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(fail(e)),
+        }
+    }
+
     /// The share folders at the top of the filesystem mounted on `disk`.
     pub fn folders_on(disk: &Path) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(host_path(disk)) else {
@@ -400,6 +432,8 @@ mod tests {
             "..",
             "lost+found",
             "user",
+            "Global",
+            "homes",
             "tab\tname",
             "é",
             &"x".repeat(65),
@@ -434,12 +468,12 @@ mod tests {
             allocation: Allocation::LeastUsed,
             keep_together: true,
             min_free: 1 << 30,
-            disks: None,
+            ..ShareConfig::default()
         });
         assert_eq!(
             options,
             "category.create=eplup,minfreespace=1073741824,moveonenospc=true,cache.files=off,\
-             dropcacheonclose=true,fsname=share:My__Films"
+             dropcacheonclose=true,noforget,inodecalc=path-hash,fsname=share:My__Films"
         );
     }
 

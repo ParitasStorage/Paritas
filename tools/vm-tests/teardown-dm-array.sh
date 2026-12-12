@@ -2,6 +2,7 @@
 # Removes the throwaway array made by setup-dm-array.sh (unmounting and
 # stopping it first if it is being served).
 for i in 0 1 2; do umount -l /mnt/ft$i 2>/dev/null; done
+umount -l /mnt/ftnfs 2>/dev/null
 # The server's own mounts, only where they hold array devices or shares.
 for p in /mnt/user/*; do
   [ "$(findmnt -no FSTYPE "$p" 2>/dev/null)" = fuse.mergerfs ] && umount -l "$p"
@@ -29,4 +30,7 @@ for f in /dev/shm/ft/*; do
   losetup -j "$f" | cut -d: -f1 | xargs -r -n1 losetup -d
 done
 rm -rf /dev/shm/ft
+true
+# The control test's user, if it is still there.
+grep -q '^ftuser:.*:Paritas user:' /etc/passwd && paritas user remove ftuser > /dev/null
 true

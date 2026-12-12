@@ -131,8 +131,34 @@ it is done (the commit that does it should say so).
 - **Share folders are made on every disk a share may use.** mergerfs needs
   each branch to exist, so an empty `media` folder appears on every disk,
   where Unraid makes it on demand.
-- **Share folders belong to root, mode 755.** Ownership and permissions
-  for network users come with SMB and NFS.
+- **Share folders made before network sharing keep root, mode 755.**
+  Folders Paritas makes now are `root:users` `2775`, but older ones (and
+  folders copied in by hand) are not changed; a "fix permissions" action,
+  as Unraid has, would reset ownership and modes across a share.
+- **SMB permissions are share-wide.** Access is per share and per user, as
+  on Unraid; there are no groups of users, per-folder permissions or ACLs,
+  and no SMB settings beyond these (signing, encryption, macOS Time
+  Machine, recycle bin). Samba's global settings are left to the system's
+  `smb.conf`, which must include Paritas's file by hand.
+- **NFS has no per-user access.** Every client is squashed to
+  `nobody:users`; access is by client address only, without Kerberos.
+  NFS clients with `root_squash` off, or other export options, cannot be
+  set.
+- **Users are system accounts.** Each Paritas user takes a uid in
+  `/etc/passwd`, and their files keep that uid after they are removed (a
+  new user may get it). A separate uid range, or Samba-only accounts mapped
+  to one uid, would avoid that. Passwords pass through the control socket
+  and `smbpasswd` on standard input (never on a command line), and are not
+  checked for strength.
+- **Network sharing needs Samba and the NFS server set up by hand.**
+  Installing them and adding the include line to `smb.conf` is manual;
+  `share list` and the web page only warn. The minimal OS image should
+  ship both, configured.
+- **Network sharing is not refused while clients are connected.** At stop,
+  the shares are withdrawn from Samba and NFS and their connections closed
+  before unmounting; a client in the middle of a copy sees it fail. Unraid
+  behaves the same; a warning listing connected clients (`smbstatus`)
+  before stopping would help.
 - **A share's size is not shown.** Status shows the free space on the
   disks a share may use, not how much the share holds, which needs a walk
   of its files (or filesystem quotas).

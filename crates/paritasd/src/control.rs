@@ -73,6 +73,27 @@ pub enum Request {
         /// Its name.
         name: String,
     },
+    /// The users who may use the shares (see [`crate::users`]).
+    Users,
+    /// Add a user.
+    AddUser {
+        /// Their name.
+        name: String,
+        /// Their password.
+        password: String,
+    },
+    /// Change a user's password.
+    SetPassword {
+        /// Their name.
+        name: String,
+        /// The new password.
+        password: String,
+    },
+    /// Remove a user, and take them off every share's lists.
+    RemoveUser {
+        /// Their name.
+        name: String,
+    },
 }
 
 /// The server's answer.
@@ -85,6 +106,8 @@ pub enum Response {
     Disks(Vec<DiskInfo>),
     /// The answer to [`Request::Shares`].
     Shares(Vec<crate::shares::ShareStatus>),
+    /// The answer to [`Request::Users`].
+    Users(Vec<String>),
     /// The request was carried out; a message for the user.
     Done(String),
     /// The request failed; why.

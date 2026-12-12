@@ -34,11 +34,12 @@ failures, bad sectors (corrected from parity) and crashes, and
 runs as a systemd service with a local control API (status, replace, stop),
 mounts each data disk's filesystem at `/mnt/disk1`, `/mnt/disk2`, …
 (`paritas format` makes one), and user shares spanning the disks at
-`/mnt/user/<share>` (`paritas share`). `paritas web` serves a web page
+`/mnt/user/<share>` (`paritas share`), shared over SMB (public, secure or
+private, with users from `paritas user`) and NFS. `paritas web` serves a web page
 showing the array, the space on each disk and the shares, from which a
-logged-in administrator can format a new disk, manage shares, replace a
-failed disk or stop the array, over HTTPS from the network or on
-localhost. Shares are not yet exported over SMB or NFS. See the [command-line reference](docs/cli.md) and the
+logged-in administrator can format a new disk, manage shares and users,
+replace a failed disk or stop the array, over HTTPS from the network or on
+localhost. See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

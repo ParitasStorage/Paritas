@@ -73,6 +73,10 @@ pub struct ServeOptions {
     pub mount_root: Option<PathBuf>,
     /// The shares file.
     pub shares_file: PathBuf,
+    /// Where Samba share definitions are written.
+    pub smb_conf: PathBuf,
+    /// Where NFS exports are written.
+    pub exports: PathBuf,
 }
 
 impl Default for ServeOptions {
@@ -82,6 +86,8 @@ impl Default for ServeOptions {
             socket: Some(crate::control::DEFAULT_SOCKET.into()),
             mount_root: Some(crate::fs::DEFAULT_MOUNT_ROOT.into()),
             shares_file: crate::shares::DEFAULT_CONFIG.into(),
+            smb_conf: crate::exports::DEFAULT_SMB_CONF.into(),
+            exports: crate::exports::DEFAULT_EXPORTS.into(),
         }
     }
 }
@@ -108,6 +114,12 @@ struct Shared<'a> {
     /// Why each share that failed to mount did. Held while shares are
     /// changed, so that changes do not interleave.
     share_errors: Mutex<BTreeMap<String, String>>,
+    /// Where Samba share definitions are written.
+    smb_conf: PathBuf,
+    /// Where NFS exports are written.
+    exports: PathBuf,
+    /// The shares exported over SMB, as last written.
+    smb_shares: Mutex<Vec<String>>,
 }
 
 /// What is known about the filesystem on a device.
@@ -135,6 +147,18 @@ impl Shared<'_> {
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
             Request::RemoveShare { name } => self.remove_share(&name),
+            Request::Users => {
+                return match crate::users::list() {
+                    Ok(u) => Response::Users(u),
+                    Err(e) => Response::Error(e),
+                };
+            }
+            Request::AddUser { name, password } => {
+                crate::users::add(&name, &password).map(|()| format!("user {name} added"))
+            }
+            Request::SetPassword { name, password } => crate::users::set_password(&name, &password)
+                .map(|()| format!("password of {name} changed")),
+            Request::RemoveUser { name } => self.remove_user(&name),
             Request::Replace {
                 member,
                 disk,
@@ -366,7 +390,7 @@ impl Shared<'_> {
                 .as_ref()
                 .is_none_or(|d| d.contains(&(slot + 1)));
             if create {
-                crate::shares::make_dir(&dir)?;
+                crate::shares::make_share_dir(&dir)?;
             } else if !crate::shares::host_path(&dir).is_dir() {
                 continue;
             }
@@ -377,7 +401,124 @@ impl Shared<'_> {
 
     /// Mounts every share not mounted yet at `/mnt/user/<name>`, and brings
     /// mounted ones up to date with their settings and the disks mounted.
+    /// Mounts every share not mounted yet, brings mounted ones up to date,
+    /// and shares them over the network as set.
     fn sync_shares(&self, events: &mut impl FnMut(Event)) {
+        self.mount_shares(events);
+        if let Err(e) = self.apply_exports(true) {
+            events(Event::Error(format!("network sharing: {e}")));
+        }
+    }
+
+    /// Writes the Samba and NFS configurations for the mounted shares (or,
+    /// if not `live`, for none), and has them reloaded if they changed.
+    fn apply_exports(&self, live: bool) -> std::result::Result<(), String> {
+        if self.mount_root.is_none() {
+            return Ok(());
+        }
+        let shares: Vec<(ShareConfig, PathBuf)> = if live {
+            let user_root = self.user_root().expect("mount root set");
+            self.share_configs()?
+                .into_iter()
+                .map(|(c, _)| {
+                    let point = user_root.join(&c.name);
+                    (c, point)
+                })
+                .filter(|(_, p)| crate::shares::is_mount_point(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let smb: Vec<String> = shares
+            .iter()
+            .filter(|(c, _)| c.smb.security != crate::exports::SmbSecurity::Off)
+            .map(|(c, _)| c.name.clone())
+            .collect();
+        let nfs_used = shares.iter().any(|(c, _)| !c.nfs.hosts.trim().is_empty());
+        let mut problems = Vec::new();
+        let mut last = self.smb_shares.lock().unwrap();
+        // Samba: only touch its files once Paritas has something to share.
+        if !smb.is_empty() || !last.is_empty() || self.smb_conf.exists() {
+            match crate::exports::write_if_changed(
+                &self.smb_conf,
+                &crate::exports::smb_conf(&shares),
+            ) {
+                Ok(true) => {
+                    let closed: Vec<String> =
+                        last.iter().filter(|n| !smb.contains(n)).cloned().collect();
+                    if let Err(e) = crate::exports::reload_smb(&closed) {
+                        problems.push(e);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => problems.push(e),
+            }
+        }
+        *last = smb;
+        if nfs_used || self.exports.exists() {
+            let (uid, gid) = crate::exports::anon_ids();
+            match crate::exports::write_if_changed(
+                &self.exports,
+                &crate::exports::exports(&shares, uid, gid),
+            ) {
+                Ok(true) => {
+                    if let Err(e) = crate::exports::reload_nfs() {
+                        problems.push(e);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => problems.push(e),
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Why a share's network sharing may not work.
+    fn export_warnings(&self, config: &ShareConfig) -> Vec<String> {
+        use crate::exports::{SMB_MAIN_CONF, SmbSecurity, installed, smb_included};
+        let mut warnings = Vec::new();
+        if config.smb.security != SmbSecurity::Off {
+            if !installed("smbd") {
+                warnings.push("Samba is not installed (apt install samba)".into());
+            } else if !std::fs::read_to_string(SMB_MAIN_CONF)
+                .is_ok_and(|c| smb_included(&c, &self.smb_conf))
+            {
+                warnings.push(format!(
+                    "{SMB_MAIN_CONF} does not include {}: add `include = {}` to its [global] section",
+                    self.smb_conf.display(),
+                    self.smb_conf.display()
+                ));
+            }
+        }
+        if !config.nfs.hosts.trim().is_empty() && !installed("exportfs") {
+            warnings.push("the NFS server is not installed (apt install nfs-kernel-server)".into());
+        }
+        warnings
+    }
+
+    fn remove_user(&self, name: &str) -> std::result::Result<String, String> {
+        crate::users::remove(name)?;
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let mut changed = false;
+        for share in &mut file.shares {
+            for list in [&mut share.smb.read, &mut share.smb.write] {
+                let before = list.len();
+                list.retain(|u| u != name);
+                changed |= list.len() != before;
+            }
+        }
+        if changed {
+            file.save(&self.shares_file)?;
+            self.apply_exports(true)?;
+        }
+        Ok(format!("user {name} removed"))
+    }
+
+    fn mount_shares(&self, events: &mut impl FnMut(Event)) {
         let Some(user_root) = self.user_root() else {
             return;
         };
@@ -442,6 +583,7 @@ impl Shared<'_> {
                         .map(|(slot, _)| member_name(Member::Data(*slot)))
                         .collect(),
                     space: mount_point.as_deref().and_then(crate::fs::space),
+                    warnings: self.export_warnings(&config),
                     mount_point,
                     error: errors.get(&config.name).cloned(),
                     configured,
@@ -453,6 +595,19 @@ impl Shared<'_> {
 
     fn save_share(&self, config: ShareConfig) -> std::result::Result<String, String> {
         crate::shares::check_name(&config.name)?;
+        crate::exports::check(&config)?;
+        let users = crate::users::list()?;
+        if let Some(u) = config
+            .smb
+            .read
+            .iter()
+            .chain(&config.smb.write)
+            .find(|u| !users.contains(u))
+        {
+            return Err(format!(
+                "there is no Paritas user {u}: add them with paritas user add"
+            ));
+        }
         if self.mount_root.is_none() {
             return Err("shares need the disks mounted (paritas serve without --no-mount)".into());
         }
@@ -514,10 +669,26 @@ impl Shared<'_> {
                 ));
             }
         }
+        // Stop sharing it over the network first, so that no client holds
+        // it; put its settings back if it cannot be unmounted.
+        let old = file.get(name).cloned();
+        file.remove(name);
+        file.save(&self.shares_file)?;
+        if let Err(e) = self.apply_exports(true) {
+            eprintln!("paritasd: network sharing: {e}");
+        }
         let _guard = self.share_errors.lock().unwrap();
         if let Some(point) = self.user_root().map(|r| r.join(name)) {
             if crate::shares::is_mount_point(&point) {
-                unmount_busy(&point)?;
+                if let Err(e) = unmount_busy(&point) {
+                    drop(_guard);
+                    if let Some(old) = old {
+                        file.put(old);
+                        file.save(&self.shares_file)?;
+                        let _ = self.apply_exports(true);
+                    }
+                    return Err(e);
+                }
             }
             let _ = std::fs::remove_dir(crate::shares::host_path(&point));
         }
@@ -525,8 +696,6 @@ impl Shared<'_> {
             std::fs::remove_dir(crate::shares::host_path(dir))
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        file.remove(name);
-        file.save(&self.shares_file)?;
         let message = format!("share {name} removed");
         eprintln!("paritasd: {message}");
         Ok(message)
@@ -538,6 +707,11 @@ impl Shared<'_> {
         let Some(user_root) = self.user_root() else {
             return Ok(());
         };
+        // Stop sharing over the network first, so that no client holds a
+        // share.
+        if let Err(e) = self.apply_exports(false) {
+            eprintln!("paritasd: network sharing: {e}");
+        }
         let points: Vec<PathBuf> = std::fs::read_to_string("/proc/1/mountinfo")
             .unwrap_or_default()
             .lines()
@@ -1087,6 +1261,9 @@ pub fn serve(
             formatting: Mutex::new(None),
             shares_file: options.shares_file.clone(),
             share_errors: Mutex::new(BTreeMap::new()),
+            smb_conf: options.smb_conf.clone(),
+            exports: options.exports.clone(),
+            smb_shares: Mutex::new(Vec::new()),
         };
         thread::scope(|s| {
             if let Some(server) = &server {

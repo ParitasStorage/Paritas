@@ -177,6 +177,11 @@ td.share-space .bar { min-width: 0; flex-wrap: wrap; gap: 0.2rem 0.6rem; }
 .disk-picks { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: 1.6rem; }
 .disk-picks .confirm { margin: 0; }
 .disk-picks[aria-disabled="true"] { opacity: 0.5; }
+dialog h3 { margin: 1rem 0 0.5rem; font-size: 0.95rem; border-top: 1px solid var(--border); padding-top: 0.9rem; }
+dialog form { max-height: 85vh; overflow-y: auto; }
+table.access { margin: 0 0 0.75rem; }
+table.access th, table.access td { padding: 0.3rem 0.5rem; }
+table.access select { margin: 0; width: auto; padding: 0.2rem 0.4rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td {

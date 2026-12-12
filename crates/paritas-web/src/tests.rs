@@ -115,6 +115,18 @@ fn status_api() {
         fn remove_share(&self, _: &str) -> Result<String, String> {
             unimplemented!()
         }
+        fn users(&self) -> Result<Vec<String>, String> {
+            unimplemented!()
+        }
+        fn add_user(&self, _: &str, _: &str) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn set_password(&self, _: &str, _: &str) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn remove_user(&self, _: &str) -> Result<String, String> {
+            unimplemented!()
+        }
     }
     let off = Fixed(Ok(None));
     assert_eq!(

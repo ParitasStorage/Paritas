@@ -37,6 +37,35 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum UserCommand {
+    /// List the users.
+    List,
+    /// Add a user who may use the shares over SMB. Asks for their password
+    /// twice, or reads one line from standard input with --stdin.
+    Add {
+        /// Their name: a lower-case letter, then lower-case letters, digits,
+        /// '_' or '-'.
+        name: String,
+        /// Read the password from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Change a user's password.
+    Password {
+        /// Their name.
+        name: String,
+        /// Read the password from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove a user (their files stay), and take them off the shares.
+    Remove {
+        /// Their name.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ShareCommand {
     /// List the shares, with their settings and the disks holding them.
     List,
@@ -59,6 +88,27 @@ enum ShareCommand {
         /// The disks it may use, such as 1,2,4, or "all".
         #[arg(long, value_name = "LIST")]
         disks: Option<String>,
+        /// Share it over SMB: off, public (anyone reads and writes), secure
+        /// (anyone reads, --smb-write users write) or private (only
+        /// --smb-read and --smb-write users).
+        #[arg(long, value_parser = paritasd::exports::SmbSecurity::NAMES)]
+        smb: Option<String>,
+        /// Leave it out of the shares clients browse (yes or no).
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), value_name = "yes|no")]
+        smb_hidden: Option<bool>,
+        /// Users who may read it over SMB, such as alice,bob ("" for none).
+        #[arg(long, value_name = "USERS")]
+        smb_read: Option<String>,
+        /// Users who may write to it over SMB ("" for none).
+        #[arg(long, value_name = "USERS")]
+        smb_write: Option<String>,
+        /// Share it over NFS with these clients, such as 192.168.1.0/24 (space
+        /// or comma separated), or "off".
+        #[arg(long, value_name = "HOSTS")]
+        nfs: Option<String>,
+        /// NFS clients only read (yes or no).
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), value_name = "yes|no")]
+        nfs_read_only: Option<bool>,
     },
     /// Remove an empty share: its folder on each disk, and its settings.
     Remove {
@@ -160,6 +210,13 @@ enum Command {
         /// Where share settings are kept.
         #[arg(long, value_name = "PATH", default_value = paritasd::shares::DEFAULT_CONFIG)]
         shares_file: PathBuf,
+        /// Where the Samba share definitions are written (Samba's smb.conf
+        /// must include it).
+        #[arg(long, value_name = "PATH", default_value = paritasd::exports::DEFAULT_SMB_CONF)]
+        smb_conf: PathBuf,
+        /// Where the NFS exports are written.
+        #[arg(long, value_name = "PATH", default_value = paritasd::exports::DEFAULT_EXPORTS)]
+        exports: PathBuf,
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
@@ -183,6 +240,12 @@ enum Command {
     Share {
         #[command(subcommand)]
         action: ShareCommand,
+    },
+    /// Users who may use the shares over SMB: system accounts without a
+    /// login, with a Samba password. Linux only; needs Samba.
+    User {
+        #[command(subcommand)]
+        action: UserCommand,
     },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
@@ -255,6 +318,7 @@ fn main() -> ExitCode {
             yes,
         } => format_cmd(&disk, &filesystem, yes),
         Command::Share { action } => share_cmd(action),
+        Command::User { action } => user_cmd(action),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -293,6 +357,8 @@ fn main() -> ExitCode {
             mount_root,
             no_mount,
             shares_file,
+            smb_conf,
+            exports,
             devices,
         } => serve(
             &write_mode,
@@ -300,7 +366,7 @@ fn main() -> ExitCode {
             Duration::from_secs(wait),
             array,
             (!no_mount).then_some(mount_root),
-            shares_file,
+            (shares_file, smb_conf, exports),
             devices,
         ),
         Command::Check {
@@ -348,7 +414,7 @@ fn done(response: Response) -> CmdResult {
             Ok(())
         }
         Response::Error(why) => Err(why.into()),
-        Response::Status(_) | Response::Disks(_) | Response::Shares(_) => {
+        Response::Status(_) | Response::Disks(_) | Response::Shares(_) | Response::Users(_) => {
             Err("unexpected answer from paritas serve".into())
         }
     }
@@ -755,7 +821,7 @@ fn serve(
     wait: Duration,
     array: Option<String>,
     mount_root: Option<PathBuf>,
-    shares_file: PathBuf,
+    (shares_file, smb_conf, exports): (PathBuf, PathBuf, PathBuf),
     devices: Vec<PathBuf>,
 ) -> CmdResult {
     use paritasd::serve::{Event, ServeOptions, serve};
@@ -770,6 +836,8 @@ fn serve(
         socket: SOCKET.get().cloned(),
         mount_root,
         shares_file,
+        smb_conf,
+        exports,
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -837,7 +905,7 @@ fn serve(
     _: Duration,
     _: Option<String>,
     _: Option<PathBuf>,
-    _: PathBuf,
+    _: (PathBuf, PathBuf, PathBuf),
     _: Vec<PathBuf>,
 ) -> CmdResult {
     Err("serving the array devices needs Linux (ublk)".into())
@@ -1031,9 +1099,37 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                 } else {
                     format!("on {}", s.on_disks.join(", "))
                 };
+                let mut net = Vec::new();
+                if c.smb.security != paritasd::exports::SmbSecurity::Off {
+                    let mut smb = format!("SMB {}", c.smb.security.name());
+                    if c.smb.hidden {
+                        smb.push_str(", hidden");
+                    }
+                    if !c.smb.read.is_empty() {
+                        smb.push_str(&format!(", read: {}", c.smb.read.join(",")));
+                    }
+                    if !c.smb.write.is_empty() {
+                        smb.push_str(&format!(", write: {}", c.smb.write.join(",")));
+                    }
+                    net.push(smb);
+                }
+                if !c.nfs.hosts.trim().is_empty() {
+                    net.push(format!(
+                        "NFS to {}{}",
+                        c.nfs.hosts,
+                        if c.nfs.read_only { ", read-only" } else { "" }
+                    ));
+                }
+                if net.is_empty() {
+                    net.push("not shared over the network".into());
+                }
                 println!("{}", c.name);
                 println!("  {place}");
                 println!("  {how}; may use {may}; {on}");
+                println!("  {}", net.join("; "));
+                for w in &s.warnings {
+                    println!("  warning: {w}");
+                }
                 if !s.configured {
                     println!("  (found on the disks; default settings)");
                 }
@@ -1046,6 +1142,12 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             keep_together,
             min_free,
             disks,
+            smb,
+            smb_hidden,
+            smb_read,
+            smb_write,
+            nfs,
+            nfs_read_only,
         } => {
             paritasd::shares::check_name(&name)?;
             let mut config = list_shares()?
@@ -1085,6 +1187,37 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                     )
                 };
             }
+            let users = |list: &str| -> Vec<String> {
+                list.split([',', ' '])
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            if let Some(s) = smb {
+                config.smb.security = paritasd::exports::SmbSecurity::parse(&s)?;
+            }
+            if let Some(h) = smb_hidden {
+                config.smb.hidden = h;
+            }
+            if let Some(r) = smb_read {
+                config.smb.read = users(&r);
+            }
+            if let Some(w) = smb_write {
+                config.smb.write = users(&w);
+            }
+            if let Some(n) = nfs {
+                config.nfs.hosts = if n.trim() == "off" {
+                    String::new()
+                } else {
+                    n.split([',', ' '])
+                        .filter(|h| !h.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+            }
+            if let Some(r) = nfs_read_only {
+                config.nfs.read_only = r;
+            }
             match ask_server(&Request::SaveShare { config })? {
                 Some(r) => done(r),
                 None => Err("paritas serve stopped".into()),
@@ -1095,6 +1228,98 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             None => Err("shares need the array served: start `paritas serve` first".into()),
         },
     }
+}
+
+fn read_new_password(stdin: bool, whose: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let first = rpassword::prompt_password(format!("Password for {whose}: "))?;
+    let again = rpassword::prompt_password("Again: ")?;
+    if first != again {
+        return Err("the passwords differ".into());
+    }
+    Ok(first)
+}
+
+fn user_cmd(action: UserCommand) -> CmdResult {
+    // Through the server if it runs, so that it can update the shares;
+    // otherwise directly.
+    let request = match &action {
+        UserCommand::List => Request::Users,
+        UserCommand::Add { name, stdin } => {
+            paritasd::exports::check_user_name(name)?;
+            Request::AddUser {
+                name: name.clone(),
+                password: read_new_password(*stdin, name)?,
+            }
+        }
+        UserCommand::Password { name, stdin } => Request::SetPassword {
+            name: name.clone(),
+            password: read_new_password(*stdin, name)?,
+        },
+        UserCommand::Remove { name } => Request::RemoveUser { name: name.clone() },
+    };
+    match ask_server(&request)? {
+        Some(Response::Users(users)) => {
+            print_users(&users);
+            Ok(())
+        }
+        Some(other) => done(other),
+        None => user_local(request),
+    }
+}
+
+fn print_users(users: &[String]) {
+    if users.is_empty() {
+        println!("no users yet: add one with `paritas user add <name>`");
+    }
+    for u in users {
+        println!("{u}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn user_local(request: Request) -> CmdResult {
+    use paritasd::users;
+    let message = match request {
+        Request::Users => {
+            print_users(&users::list()?);
+            return Ok(());
+        }
+        Request::AddUser { name, password } => {
+            users::add(&name, &password)?;
+            format!("user {name} added")
+        }
+        Request::SetPassword { name, password } => {
+            users::set_password(&name, &password)?;
+            format!("password of {name} changed")
+        }
+        Request::RemoveUser { name } => {
+            users::remove(&name)?;
+            // Take them off the shares' lists, as the server would.
+            let path = Path::new(paritasd::shares::DEFAULT_CONFIG);
+            let mut file = paritasd::shares::SharesFile::load(path)?;
+            for share in &mut file.shares {
+                share.smb.read.retain(|u| u != &name);
+                share.smb.write.retain(|u| u != &name);
+            }
+            if path.exists() {
+                file.save(path)?;
+            }
+            format!("user {name} removed")
+        }
+        _ => unreachable!("user requests only"),
+    };
+    println!("{message}");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn user_local(_: Request) -> CmdResult {
+    Err("users need Linux".into())
 }
 
 fn rescan() -> CmdResult {

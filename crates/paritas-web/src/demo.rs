@@ -12,6 +12,7 @@
 
 use crate::backend::{Backend, StatusResult};
 use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, MemberStatus};
+use paritasd::exports::{NfsExport, SmbExport, SmbSecurity};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,6 +39,8 @@ struct State {
     formatted: Option<String>,
     /// Shares with settings, and whether each has files.
     shares: Option<Vec<(ShareConfig, bool)>>,
+    /// The users; `None` until first changed.
+    users: Option<Vec<String>>,
 }
 
 /// Shares with files that have no settings: found on disk 1.
@@ -51,6 +54,12 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
                 allocation: Allocation::FillUp,
                 min_free: 50 << 30,
                 disks: Some(vec![1, 2]),
+                smb: SmbExport {
+                    security: SmbSecurity::Private,
+                    hidden: true,
+                    write: vec!["alice".into()],
+                    ..SmbExport::default()
+                },
                 ..ShareConfig::default()
             },
             true,
@@ -60,6 +69,15 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
                 name: "media".into(),
                 keep_together: true,
                 min_free: 20 << 30,
+                smb: SmbExport {
+                    security: SmbSecurity::Secure,
+                    write: vec!["alice".into(), "bob".into()],
+                    ..SmbExport::default()
+                },
+                nfs: NfsExport {
+                    hosts: "192.168.1.0/24".into(),
+                    read_only: true,
+                },
                 ..ShareConfig::default()
             },
             true,
@@ -362,6 +380,7 @@ impl Backend for Demo {
                         on_disks,
                         space,
                         error: None,
+                        warnings: Vec::new(),
                         configured,
                         config,
                     }
@@ -372,6 +391,19 @@ impl Backend for Demo {
 
     fn save_share(&self, config: ShareConfig) -> Result<String, String> {
         paritasd::shares::check_name(&config.name)?;
+        paritasd::exports::check(&config)?;
+        let users = self.users()?;
+        if let Some(u) = config
+            .smb
+            .read
+            .iter()
+            .chain(&config.smb.write)
+            .find(|u| !users.contains(u))
+        {
+            return Err(format!(
+                "there is no Paritas user {u}: add them with paritas user add"
+            ));
+        }
         if let Some(disks) = &config.disks {
             if disks.is_empty() {
                 return Err("a share needs at least one disk".into());
@@ -419,6 +451,54 @@ impl Backend for Demo {
         }
         shares.retain(|(c, _)| c.name != name);
         Ok(format!("share {name} removed"))
+    }
+
+    fn users(&self) -> Result<Vec<String>, String> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .users
+            .clone()
+            .unwrap_or_else(|| vec!["alice".into(), "bob".into()]))
+    }
+
+    fn add_user(&self, name: &str, password: &str) -> Result<String, String> {
+        paritasd::exports::check_user_name(name)?;
+        if password.is_empty() {
+            return Err("a password must not be empty or span lines".into());
+        }
+        let mut users = self.users()?;
+        if users.iter().any(|u| u == name) || name == "root" {
+            return Err(format!("{name} already has an account on this system"));
+        }
+        users.push(name.into());
+        users.sort();
+        self.state.lock().unwrap().users = Some(users);
+        Ok(format!("user {name} added"))
+    }
+
+    fn set_password(&self, name: &str, password: &str) -> Result<String, String> {
+        if !self.users()?.iter().any(|u| u == name) {
+            return Err(format!("there is no Paritas user {name}"));
+        }
+        if password.is_empty() {
+            return Err("a password must not be empty or span lines".into());
+        }
+        Ok(format!("password of {name} changed"))
+    }
+
+    fn remove_user(&self, name: &str) -> Result<String, String> {
+        let mut users = self.users()?;
+        if !users.iter().any(|u| u == name) {
+            return Err(format!("there is no Paritas user {name}"));
+        }
+        users.retain(|u| u != name);
+        let mut state = self.state.lock().unwrap();
+        state.users = Some(users);
+        for (share, _) in state.shares.get_or_insert_with(initial_shares).iter_mut() {
+            share.smb.read.retain(|u| u != name);
+            share.smb.write.retain(|u| u != name);
+        }
+        Ok(format!("user {name} removed"))
     }
 
     fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
@@ -490,6 +570,44 @@ mod tests {
         assert_eq!(names(&demo), ["backup", "docs", "isos", "media"]);
         demo.remove_share("docs").unwrap();
         assert!(!names(&demo).contains(&"docs".to_owned()));
+    }
+
+    #[test]
+    fn users() {
+        let demo = Demo::new();
+        assert_eq!(demo.users().unwrap(), ["alice", "bob"]);
+        assert!(demo.add_user("Carol", "pw").is_err());
+        demo.add_user("carol", "pw").unwrap();
+        assert!(demo.add_user("carol", "pw").is_err());
+        let share = |d: &Demo, users: Vec<String>| {
+            d.save_share(ShareConfig {
+                name: "docs".into(),
+                smb: SmbExport {
+                    security: SmbSecurity::Private,
+                    read: users,
+                    ..SmbExport::default()
+                },
+                ..ShareConfig::default()
+            })
+        };
+        assert!(
+            share(&demo, vec!["dave".into()])
+                .unwrap_err()
+                .contains("no Paritas user")
+        );
+        share(&demo, vec!["carol".into()]).unwrap();
+        demo.remove_user("bob").unwrap();
+        let media = demo
+            .shares()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.config.name == "media");
+        assert_eq!(
+            media.unwrap().config.smb.write,
+            ["alice"],
+            "taken off the lists"
+        );
     }
 
     #[test]

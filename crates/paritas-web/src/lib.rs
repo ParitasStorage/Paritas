@@ -38,6 +38,9 @@
 //! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). |
 //! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
 //! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share. Logged in. |
+//! | `GET /api/users` | `{"users":["alice",…]}`: who may use the shares. Logged in. |
+//! | `POST /api/user/add`, `/api/user/password` | `{"name":"alice","password":"…"}`. Logged in. |
+//! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
@@ -255,13 +258,21 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
+            "/api/users" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.users() {
+                    Ok(users) => Reply::json(200, json!({ "users": users })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
             "/api/shares" => match self.backend.shares() {
                 Ok(Some(s)) => Reply::json(200, json!({ "running": true, "shares": s })),
                 Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),
                 Err(why) => Reply::error(502, &why),
             },
             "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach"
-            | "/api/rescan" | "/api/format" | "/api/share" | "/api/share/remove" => {
+            | "/api/rescan" | "/api/format" | "/api/share" | "/api/share/remove"
+            | "/api/user/add" | "/api/user/password" | "/api/user/remove" => {
                 Reply::error(405, "use POST")
             }
             _ => Reply::error(404, "not found"),
@@ -331,6 +342,9 @@ impl<'a> App<'a> {
                 | "/api/format"
                 | "/api/share"
                 | "/api/share/remove"
+                | "/api/user/add"
+                | "/api/user/password"
+                | "/api/user/remove"
         ) {
             return Reply::error(404, "not found");
         }
@@ -392,6 +406,27 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("remove share {name:?}"));
                 Reply::done(self.backend.remove_share(name))
+            }
+            "/api/user/add" | "/api/user/password" => {
+                let (Some(name), Some(password)) =
+                    (body["name"].as_str(), body["password"].as_str())
+                else {
+                    return Reply::error(400, "give name and password");
+                };
+                if path == "/api/user/add" {
+                    log(req, &format!("add user {name:?}"));
+                    Reply::done(self.backend.add_user(name, password))
+                } else {
+                    log(req, &format!("change the password of {name:?}"));
+                    Reply::done(self.backend.set_password(name, password))
+                }
+            }
+            "/api/user/remove" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                log(req, &format!("remove user {name:?}"));
+                Reply::done(self.backend.remove_user(name))
             }
             _ => unreachable!("checked above"),
         }

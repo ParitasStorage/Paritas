@@ -32,8 +32,9 @@ the built-in help.
   second `serve`) refuse while it runs: stop it first with `paritas stop`.
 - **System tools.** `serve` and `format` use `blkid`, `mount` and
   `umount` (util-linux), `mkfs.xfs` (xfsprogs), `mkfs.btrfs` (btrfs-progs)
-  or `mkfs.ext4` (e2fsprogs), and shares use `mergerfs`, all Debian
-  packages.
+  or `mkfs.ext4` (e2fsprogs), shares use `mergerfs`, sharing them over the
+  network uses Samba (`samba`) and the NFS server (`nfs-kernel-server`),
+  and users need `useradd` and `smbpasswd`, all Debian packages.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
 - **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
   `replace`) correct unreadable sectors from parity as they meet them, and
@@ -98,7 +99,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [DEVICES]...`
+### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -111,7 +112,9 @@ is mounted at `/mnt/disk1`, `/mnt/disk2`, … (`noatime`), for every program
 on the system to see; one without a filesystem is left alone until
 `paritas format` makes one. A device holding something else (another
 filesystem type, a partition table) is not mounted, and `status` says why.
-Then each share is mounted at `/mnt/user/<share>` (see `paritas share`).
+Then each share is mounted at `/mnt/user/<share>` (see `paritas share`),
+and shared over SMB and NFS as set. Stopping ends the network sharing
+first, then unmounts the shares and disks.
 
 While serving, pending operations (parity builds, rebuilds) run in the
 background, one region at a time, and progress is shown. If a member disk
@@ -126,6 +129,8 @@ is reported on stderr.
 | `--mount-root <DIR>` | Mount the filesystems at `<DIR>/disk1`, `<DIR>/disk2`, … instead of under `/mnt`. |
 | `--no-mount` | Mount nothing, disks or shares: mount the devices yourself (and unmount them before stopping). |
 | `--shares-file <PATH>` | Where share settings are kept. Default `/etc/paritas/shares.json`. |
+| `--smb-conf <PATH>` | Where the Samba share definitions are written, while the shares are mounted. Default `/etc/samba/paritas-shares.conf`, which `/etc/samba/smb.conf` must include (see `paritas share`). |
+| `--exports <PATH>` | Where the NFS exports are written. Default `/etc/exports.d/paritas.exports`. |
 | `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
 
 It answers requests from `paritas status`, `replace`, `format` and `stop`
@@ -224,7 +229,9 @@ Logged in (with the password set by `paritas web-password`), it can also:
 - **Manage shares**, as `paritas share` does: the Shares panel lists them
   (to anyone who can see the page) with their free space and settings;
   logged in, *New share…*, *Edit…* and *Remove* create, change and remove
-  them.
+  them, including who may use them over SMB and NFS.
+- **Manage users** (logged in): add users, change their passwords and remove
+  them, and see the shares each may use over SMB.
 - **Stop the array**, as `paritas stop` does (unmounting its shares and filesystems,
   and refused while one is in use). It cannot start it again yet: use
   `systemctl start paritas`.
@@ -354,8 +361,50 @@ disk (and is lost at stop).
 | `--keep-together yes\|no` | Put a new file or folder only on a disk that already holds its parent folder, so that a folder's contents stay on one disk (Unraid's split level, at every level). Default no. |
 | `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
 | `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
+| `--smb off\|public\|secure\|private` | Share it over SMB (Windows, macOS and Linux file sharing). **public**: anyone on the network reads and writes, without signing in. **secure**: anyone reads; the `--smb-write` users write. **private**: only the `--smb-read` users read and the `--smb-write` users read and write. Default off. |
+| `--smb-hidden yes\|no` | Leave it out of the list of shares clients browse (it can still be opened by name). |
+| `--smb-read <USERS>` | The users who may read it, such as `alice,bob` (private shares); `""` for none. Users come from `paritas user`. |
+| `--smb-write <USERS>` | The users who may write to it (secure and private shares); `""` for none. |
+| `--nfs <HOSTS>` | Share it over NFS with these clients, such as `192.168.1.0/24`, `pc.lan` or `*`, comma or space separated; `off` to stop. Every client's files are made as `nobody` in the `users` group. |
+| `--nfs-read-only yes\|no` | NFS clients only read. |
 
 The settings are kept in `/etc/paritas/shares.json` (`serve --shares-file`).
+
+**Network sharing.** While the shares are mounted, `serve` writes their SMB
+definitions to `/etc/samba/paritas-shares.conf` and their NFS exports to
+`/etc/exports.d/paritas.exports`, and has Samba and the NFS server reload
+them; at stop it empties both first. Install them and have Samba read the
+file once:
+
+    apt install samba nfs-kernel-server
+    # in the [global] section of /etc/samba/smb.conf:
+    include = /etc/samba/paritas-shares.conf
+
+`share list` (and the web page) warns about a share set to be shared while
+either is missing. Files made over SMB belong to the user who made them
+and the `users` group, and are writable by the group (`0664`, folders
+`2775`), so users who may write to a share can change each other's files
+there; share folders made by Paritas are owned by root and the `users`
+group, writable by it.
+
+### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME>`
+
+The users who may use the shares over SMB. Each is a system account
+without a home folder or login shell (they cannot log in to the server),
+in the `users` group, marked `Paritas user` in its comment field, with a
+Samba password. Only accounts so marked are listed, changed or removed.
+Linux only; needs Samba installed. Goes through `paritas serve` if it is
+running, and otherwise changes the system directly.
+
+- **`list`** shows the users.
+- **`add <NAME>`** adds one, asking for the password twice (or reading one
+  line from standard input with `--stdin`). The name is a lower-case letter,
+  then up to 31 lower-case letters, digits, `_` or `-`, and must not already
+  be an account on the system.
+- **`password <NAME>`** changes their password the same way.
+- **`remove <NAME>`** removes the account and its Samba password, and takes
+  them off every share's lists (their files stay, owned by their old user
+  number).
 
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 

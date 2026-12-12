@@ -16,6 +16,7 @@ pub mod array;
 pub mod control;
 pub mod device;
 pub mod error;
+pub mod exports;
 pub mod fs;
 pub mod gpt;
 pub mod hotplug;
@@ -26,6 +27,7 @@ pub mod scan;
 #[cfg(target_os = "linux")]
 pub mod serve;
 pub mod shares;
+pub mod users;
 
 mod aligned;
 mod chunkio;

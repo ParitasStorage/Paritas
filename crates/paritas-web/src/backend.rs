@@ -32,6 +32,14 @@ pub trait Backend: Send + Sync {
     fn save_share(&self, config: ShareConfig) -> Result<String, String>;
     /// Removes an empty share.
     fn remove_share(&self, name: &str) -> Result<String, String>;
+    /// The users who may use the shares.
+    fn users(&self) -> Result<Vec<String>, String>;
+    /// Adds a user.
+    fn add_user(&self, name: &str, password: &str) -> Result<String, String>;
+    /// Changes a user's password.
+    fn set_password(&self, name: &str, password: &str) -> Result<String, String>;
+    /// Removes a user.
+    fn remove_user(&self, name: &str) -> Result<String, String>;
 }
 
 /// The control socket of `paritas serve`.
@@ -139,6 +147,33 @@ mod socket {
         fn remove_share(&self, name: &str) -> Result<String, String> {
             self.done(&Request::RemoveShare { name: name.into() })
         }
+
+        fn users(&self) -> Result<Vec<String>, String> {
+            match self.ask(&Request::Users)? {
+                Some(Response::Users(u)) => Ok(u),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn add_user(&self, name: &str, password: &str) -> Result<String, String> {
+            self.done(&Request::AddUser {
+                name: name.into(),
+                password: password.into(),
+            })
+        }
+
+        fn set_password(&self, name: &str, password: &str) -> Result<String, String> {
+            self.done(&Request::SetPassword {
+                name: name.into(),
+                password: password.into(),
+            })
+        }
+
+        fn remove_user(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveUser { name: name.into() })
+        }
     }
 }
 
@@ -182,6 +217,22 @@ impl Backend for SocketBackend {
     }
 
     fn remove_share(&self, _: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn users(&self) -> Result<Vec<String>, String> {
+        Err("needs Linux".into())
+    }
+
+    fn add_user(&self, _: &str, _: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn set_password(&self, _: &str, _: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn remove_user(&self, _: &str) -> Result<String, String> {
         Err("needs Linux".into())
     }
 }

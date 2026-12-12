@@ -4,7 +4,9 @@
 #
 # Each device's filesystem is mounted at /mnt/disk1, /mnt/disk2, … once
 # the devices are up (make one with `paritas format disk1`), and each share
-# at /mnt/user/<share> (`paritas share`; needs mergerfs), and all are
+# at /mnt/user/<share> (`paritas share`; needs mergerfs), shared over SMB
+# and NFS as set (needs samba and nfs-kernel-server, and smb.conf to
+# include /etc/samba/paritas-shares.conf), and all are withdrawn and
 # unmounted when the array stops: stopping is refused while one is in use. No fstab
 # entries are needed. To mount them yourself instead, add --no-mount to
 # ExecStart, and use fstab entries such as
