@@ -1,11 +1,13 @@
 #!/bin/sh
 # Drives a running `paritas serve` through its control socket and the web
-# interface: live status, refusing a second start, refusing to stop while a
-# filesystem is mounted, logging in to the web interface, listing disks and
-# replacing a disk that failed under the server from it (rebuilt in the
-# background), and stopping. Then
-# runs the same array and web interface under their systemd units, installed
-# in /run only (gone at reboot) and removed at the end.
+# interface: live status, refusing a second start, formatting disks from the
+# shell and the web (mounted at /mnt/disk<N>), refusing to stop while a
+# filesystem is mounted elsewhere or in use, logging in to the web
+# interface, listing disks and replacing a disk that failed under the server
+# from it (rebuilt in the background, its files intact), and stopping (which
+# unmounts the disks). Then runs the same array and web interface under
+# their systemd units (mounting the disks at start), installed in /run only
+# (gone at reboot) and removed at the end.
 # Run as root after setup-dm-array.sh.
 set -e
 here=$(dirname "$0")
@@ -76,7 +78,22 @@ expect_ok "the session is live" '"logged_in":true' api /api/session
 expect_refused "starting the array again is refused" "stop it first" paritas run $DEVS
 expect_refused "a second server is refused" "stop it first" paritas serve $DEVS
 
-mkfs.ext4 -q -F /dev/ublkb0
+# Filesystems: disk 1 formatted from the shell, disk 2 from the web.
+expect_refused "formatting needs --yes without a terminal" "pass --yes" \
+  paritas format disk1 < /dev/null
+expect_ok "format disk 1 (ext4) from the shell" "mounted on /mnt/disk1" \
+  paritas format disk1 --filesystem ext4 --yes
+expect_ok "format disk 2 (xfs) from the web" "mounted on /mnt/disk2" \
+  api /api/format '{"member":"disk2","filesystem":"xfs"}'
+expect_ok "a disk with a filesystem is not formatted again" "already holds\|is mounted" \
+  api /api/format '{"member":"disk2","filesystem":"xfs"}'
+expect_ok "status shows the filesystems" "xfs on /mnt/disk2" paritas status
+expect_ok "the web shows the space" '"mount_point":"/mnt/disk2","name":"disk 2","path":"/dev/ublkb1","space":{"bytes"' web 18080
+[ "$(findmnt -no FSTYPE /mnt/disk2)" = xfs ] && pass "disk 2 is mounted for everyone" || fail "mount"
+head -c 50M /dev/urandom > /mnt/disk2/blob
+sync
+sum2=$(sha256sum < /mnt/disk2/blob)
+# A mount Paritas did not make blocks stopping.
 mkdir -p /mnt/ft0
 mount /dev/ublkb0 /mnt/ft0
 head -c 50M /dev/urandom > /mnt/ft0/blob
@@ -84,6 +101,8 @@ sync
 sum=$(sha256sum < /mnt/ft0/blob)
 expect_refused "stop is refused while mounted" "mounted on /mnt/ft0" paritas stop
 expect_ok "stop from the web is refused while mounted" "mounted on /mnt/ft0" api /api/stop '{}'
+[ "$(findmnt -no FSTYPE /mnt/disk1)" = ext4 ] && pass "a refused stop leaves the disks mounted" \
+  || fail "disk 1 unmounted"
 
 # Disk 2 fails under the server; replace it while serving.
 sh "$here/fail-disk.sh" ftd2 > /dev/null
@@ -143,8 +162,20 @@ done
 grep -q "can survive 2 more" $out && pass "the rebuild finished in the background" || fail "rebuild"
 echo 3 > /proc/sys/vm/drop_caches
 [ "$(sha256sum < /mnt/ft0/blob)" = "$sum" ] && pass "the file verifies" || fail "file"
+[ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the file on the rebuilt disk verifies" \
+  || fail "file on disk 2"
 umount /mnt/ft0
+(cd /mnt/disk2 && exec sleep 60) &
+busy=$!
+sleep 1
+expect_refused "stop is refused while a filesystem is in use" "in use by sleep" paritas stop
+kill $busy
+wait $busy 2> /dev/null || true
+sleep 1
+[ "$(findmnt -no FSTYPE /mnt/disk1)" = ext4 ] && pass "disk 1 is mounted again" || fail "remount"
 expect_ok "stop" "^stopped$" paritas stop
+findmnt /mnt/disk1 > /dev/null || findmnt /mnt/disk2 > /dev/null \
+  && fail "still mounted after stopping" || pass "stopping unmounted the disks"
 expect_ok "the web interface shows the array stopped" '"running":false' web 18080
 kill $webpid
 pgrep -f '^paritas serve' > /dev/null && fail "the server is still running"
@@ -164,6 +195,9 @@ systemctl daemon-reload
 systemctl start paritas
 wait_devices
 expect_ok "status from the service" "served by process" paritas status
+sleep 1
+[ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the service mounted the disks at start" \
+  || fail "not mounted by the service"
 systemctl start paritas-web
 sleep 1
 expect_ok "the sandboxed web service shows the array" '"running":true' web 18081
@@ -188,6 +222,8 @@ expect_ok "plain HTTP is sent to HTTPS" "308" \
 systemctl stop paritas-web
 systemctl stop paritas
 [ "$(systemctl is-active paritas)" = inactive ] && pass "the service stopped" || fail "service"
+findmnt /mnt/disk2 > /dev/null && fail "the service left disk 2 mounted" \
+  || pass "the service unmounted the disks"
 expect_ok "the service stopped the array cleanly" "stopped    cleanly" paritas status $NEW
 rm -rf /run/systemd/system/paritas.service /run/systemd/system/paritas.service.d \
   /run/systemd/system/paritas-web.service /run/systemd/system/paritas-web.service.d

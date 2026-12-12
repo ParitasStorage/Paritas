@@ -70,8 +70,10 @@ it.
 While `paritas serve` runs, shows its live state: every member with its
 state, disk, size, rebuild progress and corrected read errors; the number of
 dirty regions; health; and each array device, marked if it is emulated from
-parity. `--array` and `DEVICES` are then ignored, unless `--array` names
-another array.
+parity, with its filesystem: where it is mounted and the space free, or
+why it is not mounted, or that it has none yet (`paritas format`).
+`--array` and `DEVICES` are then ignored, unless `--array` names another
+array.
 
 Otherwise, shows an array as recorded on its disks, without starting it: every
 member with its state (active, missing, rebuilding and how far, folding in
@@ -92,13 +94,19 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [DEVICES]...`
+### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
-device, `/dev/ublkb<slot>` (disk 1 is `/dev/ublkb0`). Mount filesystems from
-these devices, never from the member disks: every write goes through the
-parity engine, and a missing disk's device is emulated from parity.
+device, `/dev/ublkb<slot>` (disk 1 is `/dev/ublkb0`). Every write to these
+devices goes through the parity engine, and a missing disk's device is
+emulated from parity. Never write to the member disks themselves.
+
+Once the devices are up, each one holding an XFS, Btrfs or ext4 filesystem
+is mounted at `/mnt/disk1`, `/mnt/disk2`, … (`noatime`), for every program
+on the system to see; one without a filesystem is left alone until
+`paritas format` makes one. A device holding something else (another
+filesystem type, a partition table) is not mounted, and `status` says why.
 
 While serving, pending operations (parity builds, rebuilds) run in the
 background, one region at a time, and progress is shown. If a member disk
@@ -110,18 +118,29 @@ is reported on stderr.
 | `--write-mode rmw` (default) | Read-modify-write: a write reads the old data and parity, then writes the new. Touches only the target and parity disks. |
 | `--write-mode reconstruct` | Reconstruct-write: a write reads the other data disks and computes parity from scratch. Never reads the target or parity disks; faster for large writes when every disk is spinning. |
 | `--queues <N>` | Queues per device, each with its own thread and 16 workers. Default: the number of CPUs, at most 4. |
+| `--mount-root <DIR>` | Mount the filesystems at `<DIR>/disk1`, `<DIR>/disk2`, … instead of under `/mnt`. |
+| `--no-mount` | Mount nothing: mount the devices yourself (and unmount them before stopping). |
 | `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
 
-It answers requests from `paritas status`, `replace` and `stop` on its
-control socket (see General). Only one server runs at a time.
+It answers requests from `paritas status`, `replace`, `format` and `stop`
+on its control socket (see General). Only one server runs at a time.
 
-Ctrl-C, SIGTERM or `paritas stop` stops serving, but only when no array
-device is mounted or held by another block device; otherwise it says which,
-and keeps serving. Unmount, then press Ctrl-C again or rerun `paritas stop`.
-The array is then stopped cleanly.
+Ctrl-C, SIGTERM or `paritas stop` stops serving: the filesystems it mounted
+are unmounted, and the array is stopped cleanly. This is refused, with the
+reason, and serving goes on, while:
 
-To serve at boot, install the systemd unit in `contrib/systemd/` (its
-comments say how to mount filesystems from the array devices).
+- one of its filesystems is in use (it names the programs with a file or
+  directory open in it, such as a shell whose current directory is there);
+- an array device is mounted anywhere else (such as a second mount made by
+  hand) or held by another block device (such as device-mapper);
+- a device is still held after unmounting: mounted in another mount
+  namespace, or open exclusively by a program;
+- a disk is being formatted.
+
+Fix that, then press Ctrl-C again or rerun `paritas stop`. Filesystems
+already unmounted when one turns out to be in use are mounted again.
+
+To serve at boot, install the systemd unit in `contrib/systemd/`.
 
 If the server is killed instead, the devices disappear (mounted filesystems
 get I/O errors) and the array is left unclean; the next start resyncs the
@@ -191,8 +210,12 @@ Logged in (with the password set by `paritas web-password`), it can also:
   (by its own array metadata, or because it cannot be read), to spin down
   and detach, as `paritas detach` does. Pull it out, put the new disk in,
   and press *Look for new disks* (as `paritas rescan` does) to find it.
-- **Stop the array**, as `paritas stop` does (refused while an array device
-  is mounted). It cannot start it again yet: use `systemctl start paritas`.
+- **Format a disk** with no filesystem, as `paritas format` does: a
+  *Format…* button next to it asks for the filesystem (XFS, Btrfs or ext4)
+  and for the disk's name to confirm.
+- **Stop the array**, as `paritas stop` does (unmounting its filesystems,
+  and refused while one is in use). It cannot start it again yet: use
+  `systemctl start paritas`.
 
 Logging in is possible over HTTPS, or on localhost (reached directly or
 through an SSH tunnel, `ssh -L 8080:localhost:8080 <nas>`), so the password
@@ -263,9 +286,27 @@ Linux only.
 ### `paritas stop`
 
 Asks `paritas serve` to stop, and waits until it has exited and the array
-is stopped cleanly. Refused, with the reason, while an array device is
-mounted or held by another block device; the server keeps serving. Fails if
-no server is running.
+is stopped cleanly. The filesystems it mounted are unmounted first.
+Refused, with the reason, while one of them is in use, an array device is
+mounted elsewhere or held by another block device, or a disk is being
+formatted (see `serve`); the server keeps serving. Fails if no server is
+running.
+
+### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--yes]`
+
+Makes a filesystem on a data disk's array device (`disk2` is
+`/dev/ublkb1`), labelled with the disk's name (`disk2`), and mounts it at
+`/mnt/disk2` (or under `serve --mount-root`). Needs `paritas serve`
+running. The default filesystem is XFS, as on Unraid; Btrfs and ext4 can be
+chosen. XFS needs at least 300 MiB.
+
+Only a device on which nothing is found (no filesystem or partition table,
+as `blkid` sees it) can be formatted: one holding something must be erased
+by hand first (`wipefs -a /dev/ublkb1`), and a mounted one is refused.
+Since data without a recognisable format would not be found, it asks to
+type the disk's name to confirm; `--yes` skips that, and is needed without
+a terminal. Nothing is discarded (TRIM): parity covers every block. A
+missing disk's device can be formatted too, through parity. Linux only.
 
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 

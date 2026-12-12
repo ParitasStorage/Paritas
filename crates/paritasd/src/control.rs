@@ -53,6 +53,14 @@ pub enum Request {
     },
     /// Look for disks put in since (see [`crate::hotplug::rescan`]).
     Rescan,
+    /// Make a filesystem on a data disk's array device, which must have
+    /// none, and mount it.
+    Format {
+        /// The data disk, by name: `disk2`.
+        member: String,
+        /// `xfs` (the default), `btrfs` or `ext4`.
+        filesystem: Option<String>,
+    },
 }
 
 /// The server's answer.
@@ -121,6 +129,19 @@ pub struct DeviceStatus {
     pub bytes: u64,
     /// Whether its disk is missing, so it is emulated from parity.
     pub emulated: bool,
+    /// What is on it: a filesystem type such as `xfs`, or `partitioned
+    /// (gpt)`; `None` if nothing was found (it needs formatting).
+    #[serde(default)]
+    pub filesystem: Option<String>,
+    /// Where it is mounted, if it is.
+    #[serde(default)]
+    pub mount_point: Option<PathBuf>,
+    /// Space on its filesystem, if mounted.
+    #[serde(default)]
+    pub space: Option<crate::fs::Space>,
+    /// Why it is not mounted, if mounting it failed.
+    #[serde(default)]
+    pub mount_error: Option<String>,
 }
 
 /// A disk that is not in use by the array.
@@ -203,6 +224,10 @@ impl ArrayStatus {
                     path: path.clone(),
                     bytes: info.bytes,
                     emulated: !info.present,
+                    filesystem: None,
+                    mount_point: None,
+                    space: None,
+                    mount_error: None,
                 })
             })
             .collect();

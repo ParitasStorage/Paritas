@@ -22,6 +22,9 @@ pub trait Backend: Send + Sync {
     fn detach(&self, disk: &Path) -> Result<String, String>;
     /// Looks for disks put in since.
     fn rescan(&self) -> Result<String, String>;
+    /// Makes a filesystem on a data disk's device, which must have none,
+    /// and mounts it.
+    fn format(&self, member: &str, filesystem: &str) -> Result<String, String>;
 }
 
 /// The control socket of `paritas serve`.
@@ -105,6 +108,13 @@ mod socket {
         fn rescan(&self) -> Result<String, String> {
             self.done(&Request::Rescan)
         }
+
+        fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
+            self.done(&Request::Format {
+                member: member.into(),
+                filesystem: Some(filesystem.into()),
+            })
+        }
     }
 }
 
@@ -132,6 +142,10 @@ impl Backend for SocketBackend {
     }
 
     fn rescan(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn format(&self, _: &str, _: &str) -> Result<String, String> {
         Err("needs Linux".into())
     }
 }

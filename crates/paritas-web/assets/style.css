@@ -189,6 +189,14 @@ tbody th { font-weight: 600; }
 .num { text-align: right; }
 .muted { color: var(--muted); }
 .warn-text { color: var(--warn); font-weight: 650; }
+.crit-text { color: var(--crit); font-size: 0.85rem; }
+.small-text { font-size: 0.8rem; font-family: var(--mono); }
+td.fs { min-width: 230px; }
+td.fs .bar { margin-top: 0.3rem; font-size: 0.85rem; }
+progress.usage::-webkit-progress-value { background: var(--ok); }
+progress.usage::-moz-progress-bar { background: var(--ok); }
+progress.usage.full::-webkit-progress-value { background: var(--warn); }
+progress.usage.full::-moz-progress-bar { background: var(--warn); }
 .row-crit th { color: var(--crit); }
 
 .badge {
@@ -328,7 +336,8 @@ dialog::backdrop { background: rgb(15 20 28 / 0.45); }
 dialog h2 { margin: 0 0 0.6rem; font-size: 1.15rem; }
 dialog p { margin: 0 0 0.75rem; }
 dialog label[for] { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.3rem; }
-dialog input[type="password"] {
+dialog input[type="password"], dialog input[type="text"], dialog select {
+  margin-bottom: 0.75rem;
   width: 100%;
   font: inherit;
   padding: 0.5rem 0.65rem;

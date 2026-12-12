@@ -103,6 +103,9 @@ fn status_api() {
         fn rescan(&self) -> Result<String, String> {
             unimplemented!()
         }
+        fn format(&self, _: &str, _: &str) -> Result<String, String> {
+            unimplemented!()
+        }
     }
     let off = Fixed(Ok(None));
     assert_eq!(
@@ -252,6 +255,14 @@ fn actions_need_session_csrf_origin_and_json() {
         401
     );
     assert_eq!(app.respond(&post("/api/rescan", "")).status, 401);
+    assert_eq!(
+        app.respond(&post(
+            "/api/format",
+            r#"{"member":"disk4","filesystem":"xfs"}"#
+        ))
+        .status,
+        401
+    );
     assert_eq!(app.respond(&get("/api/disks")).status, 401);
     let (cookie, csrf) = login(&app);
     let authed = |r: HttpRequest<'static>| -> Reply {
@@ -313,6 +324,27 @@ fn actions_need_session_csrf_origin_and_json() {
         "an array disk"
     );
     assert_eq!(authed(with_csrf(post("/api/rescan", ""))).status, 200);
+    // Format the disk without a filesystem; others are refused.
+    assert_eq!(
+        authed(with_csrf(post("/api/format", r#"{"member":"disk4"}"#))).status,
+        400
+    );
+    let refused = authed(with_csrf(post(
+        "/api/format",
+        r#"{"member":"disk1","filesystem":"xfs"}"#,
+    )));
+    assert_eq!(refused.status, 409, "{:?}", json(&refused));
+    let formatted = authed(with_csrf(post(
+        "/api/format",
+        r#"{"member":"disk4","filesystem":"xfs"}"#,
+    )));
+    assert_eq!(formatted.status, 200, "{:?}", json(&formatted));
+    assert_eq!(
+        demo.status().unwrap().unwrap().devices[3]
+            .filesystem
+            .as_deref(),
+        Some("xfs")
+    );
     let disks = json(&authed(get("/api/disks")));
     assert!(
         disks.to_string().contains("/dev/sdk"),

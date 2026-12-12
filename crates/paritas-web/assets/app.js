@@ -79,6 +79,37 @@ function progressCell(m) {
   return el('td', {}, el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}%`)));
 }
 
+// A data disk's filesystem: type, mount point and space, or a way to make one.
+function fsCell(device) {
+  if (!device) return el('td', { className: 'muted' }, '—');
+  const cell = el('td', { className: 'fs' });
+  if (device.space && device.mount_point) {
+    const { bytes, used, free } = device.space;
+    const pct = bytes ? Math.min(100, (100 * used) / bytes) : 0;
+    const bar = el('progress', { max: 100, value: pct, className: pct >= 90 ? 'usage full' : 'usage' });
+    bar.setAttribute('aria-label', `${capitalise(device.name)} space used`);
+    cell.append(
+      el('div', {}, el('span', { className: 'mono' }, device.mount_point), ` · ${device.filesystem || ''}`),
+      el('div', { className: 'bar' }, bar, el('span', {}, `${human(free)} free of ${human(bytes)}`)),
+    );
+    return cell;
+  }
+  if (device.filesystem) {
+    cell.append(el('span', {}, device.filesystem), el('span', { className: 'muted' }, ', not mounted'));
+  } else {
+    cell.append(el('span', { className: 'muted' }, 'No filesystem'));
+    if (session.logged_in) {
+      const button = el('button', { type: 'button', className: 'button small' }, 'Format…');
+      button.dataset.format = device.name;
+      cell.append(' ', button);
+    } else {
+      cell.append(el('div', { className: 'muted small-text' }, `paritas format ${cliName(device.name)}`));
+    }
+  }
+  if (device.mount_error) cell.append(el('div', { className: 'crit-text' }, device.mount_error));
+  return cell;
+}
+
 function errorsCell(m) {
   if (!m.read_errors) return el('td', { className: 'num muted' }, '0');
   return el('td', { className: 'num warn-text' }, String(m.read_errors));
@@ -110,6 +141,7 @@ function memberRow(m, device) {
     progressCell(m),
     errorsCell(m),
   );
+  if (device !== undefined) cells.push(fsCell(device));
   return el('tr', { className: STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' }, ...cells);
 }
 
@@ -190,8 +222,12 @@ function render(body) {
 
   const capacity = s.devices.reduce((sum, d) => sum + d.bytes, 0);
   const emulated = s.devices.filter((d) => d.emulated).length;
+  const mounted = s.devices.filter((d) => d.space);
+  const free = mounted.reduce((sum, d) => sum + d.space.free, 0);
   $('t-capacity').textContent = human(capacity);
-  $('t-capacity-note').textContent = `across ${plural(s.devices.length, 'array device', 'array devices')}`;
+  $('t-capacity-note').textContent = mounted.length
+    ? `${human(free)} free on ${plural(mounted.length, 'mounted disk', 'mounted disks')}`
+    : `across ${plural(s.devices.length, 'array device', 'array devices')}`;
 
   const r = s.spare_redundancy;
   $('t-protection').textContent = r === null || r === undefined ? 'Lost' : plural(r, 'disk', 'disks');
@@ -538,6 +574,45 @@ async function submitReplace(event) {
   refresh();
 }
 
+let formatting = null;
+
+function openFormat(name) {
+  const device = lastStatus?.status?.devices.find((d) => d.name === name);
+  if (!device) return;
+  formatting = name;
+  const word = cliName(name);
+  $('format-title').textContent = `Format ${name}`;
+  $('format-intro').textContent =
+    `No filesystem was found on ${name} (${device.path}, ${human(device.bytes)}). ` +
+    `Formatting makes one and mounts it on /mnt/${word}. Anything else on the disk is erased.`;
+  $('format-word-label').textContent = `Type ${word} to confirm`;
+  $('format-word').value = '';
+  $('format-fs').value = 'xfs';
+  $('format-error').textContent = '';
+  $('format-dialog').showModal();
+  $('format-word').focus();
+}
+
+async function submitFormat(event) {
+  event.preventDefault();
+  if ($('format-word').value.trim() !== cliName(formatting)) {
+    $('format-error').textContent = `Type ${cliName(formatting)} to confirm.`;
+    return;
+  }
+  $('format-submit').disabled = true;
+  $('format-submit').textContent = 'Formatting…';
+  const [ok, body] = await post('/api/format', { member: cliName(formatting), filesystem: $('format-fs').value });
+  $('format-submit').textContent = 'Format';
+  $('format-submit').disabled = false;
+  if (!ok) {
+    $('format-error').textContent = body.error || 'The disk could not be formatted.';
+    return;
+  }
+  $('format-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  refresh();
+}
+
 async function submitStop(event) {
   event.preventDefault();
   $('stop-submit').disabled = true;
@@ -559,6 +634,7 @@ document.addEventListener('click', (event) => {
   if (!target) return;
   if (target.dataset.close !== undefined) target.closest('dialog').close();
   else if (target.dataset.member) openReplace(target.dataset.member);
+  else if (target.dataset.format) openFormat(target.dataset.format);
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
@@ -575,6 +651,7 @@ $('hotswap').addEventListener('change', () => {
 $('login-form').addEventListener('submit', submitLogin);
 $('replace-form').addEventListener('submit', submitReplace);
 $('stop-form').addEventListener('submit', submitStop);
+$('format-form').addEventListener('submit', submitFormat);
 
 function renderError(title, detail) {
   document.body.classList.add('stale');

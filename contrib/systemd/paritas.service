@@ -2,13 +2,13 @@
 # resyncs after an unclean stop, and serves each data disk as
 # /dev/ublkb<slot>, with pending rebuilds running in the background.
 #
-# Mount filesystems from the array devices with fstab entries such as
+# Each device's filesystem is mounted at /mnt/disk1, /mnt/disk2, … once
+# the devices are up (make one with `paritas format disk1`), and unmounted
+# when the array stops: stopping is refused while one is in use. No fstab
+# entries are needed. To mount them yourself instead, add --no-mount to
+# ExecStart, and use fstab entries such as
 #
-#   /dev/ublkb0  /mnt/disk1  xfs  nofail,x-systemd.requires=paritas.service,x-systemd.device-timeout=10min  0 0
-#
-# x-systemd.requires orders the mount after the array starts, and its
-# unmount before the array stops (which is refused while a device is in
-# use). nofail keeps a slow or failed array start from holding up the boot.
+#   /dev/ublkb0  /srv/disk1  xfs  nofail,x-systemd.requires=paritas.service,x-systemd.device-timeout=10min  0 0
 #
 # Install: copy to /etc/systemd/system/, then `systemctl enable --now paritas`.
 # If disks of more than one array are attached, add `--array <UUID>` to

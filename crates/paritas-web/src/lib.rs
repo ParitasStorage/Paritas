@@ -35,6 +35,7 @@
 //! | `POST /api/stop` | Stops the array. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
 //! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
+//! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
 //!
@@ -250,7 +251,7 @@ impl<'a> App<'a> {
                 },
             },
             "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach"
-            | "/api/rescan" => Reply::error(405, "use POST"),
+            | "/api/rescan" | "/api/format" => Reply::error(405, "use POST"),
             _ => Reply::error(404, "not found"),
         }
     }
@@ -310,7 +311,12 @@ impl<'a> App<'a> {
         }
         if !matches!(
             path,
-            "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach" | "/api/rescan"
+            "/api/logout"
+                | "/api/replace"
+                | "/api/stop"
+                | "/api/detach"
+                | "/api/rescan"
+                | "/api/format"
         ) {
             return Reply::error(404, "not found");
         }
@@ -348,6 +354,15 @@ impl<'a> App<'a> {
                 Reply::done(self.backend.detach(Path::new(disk)))
             }
             "/api/rescan" => Reply::done(self.backend.rescan()),
+            "/api/format" => {
+                let (Some(member), Some(fs)) =
+                    (body["member"].as_str(), body["filesystem"].as_str())
+                else {
+                    return Reply::error(400, "give member and filesystem");
+                };
+                log(req, &format!("format {member} as {fs}"));
+                Reply::done(self.backend.format(member, fs))
+            }
             _ => unreachable!("checked above"),
         }
     }

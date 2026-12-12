@@ -81,16 +81,18 @@ it is done (the commit that does it should say so).
   (parity stays consistent: the dirty bitmap covers it). ublk's user
   recovery (`UBLK_F_USER_RECOVERY`) would let a restarted daemon take over
   the devices with I/O queued meanwhile.
-- **Stop checks only mounts and holders.** A process that has an array
-  device open without mounting it (`dd`, a VM) is not detected, and its I/O
-  fails when the devices stop. Check open handles too.
+- **Stop checks only mounts, holders and exclusive opens.** A process that
+  has an array device open without `O_EXCL` (`dd`, a VM's disk image) is not
+  detected, and its I/O fails when the devices stop. Check open handles
+  too, as is done for programs using a mounted filesystem.
 - **Shutdown can be killed while refused.** If a filesystem on an array
-  device is still mounted when systemd stops the service (one mounted by
-  hand, without `x-systemd.requires`), the stop is refused until
-  `TimeoutStopSec` (5 minutes) runs out, and systemd then kills the server,
-  leaving the array unclean. The unit could order itself against
-  `local-fs.target` and every mount of an array device automatically, for
-  example with a generator.
+  device is still in use when systemd stops the service (a program with a
+  file open in `/mnt/disk1`, or a mount made by hand), the stop is refused
+  until `TimeoutStopSec` (5 minutes) runs out, and systemd then kills the
+  server, leaving the array unclean. Services that use the disks (shares,
+  later) must be ordered after `paritas.service` so that they stop first;
+  at shutdown, the server could also wait and retry, or end the programs
+  holding a disk, as Unraid offers.
 - **`--wait` waits for disks that will never come.** At boot, the unit waits
   up to two minutes for every member, so a disk that has died delays the
   boot that long. The wait could end early once the missing disks were
@@ -115,6 +117,32 @@ it is done (the commit that does it should say so).
   which also loses the disks' unflushed write caches.
 
 ## Usability
+
+- **Filesystems are found by `blkid`.** A device whose contents `blkid`
+  does not recognise counts as empty and can be formatted, which is why
+  formatting asks to type the disk's name. Checking for data beyond
+  signatures (non-zero blocks at the start and end) would catch more.
+- **No erasing, checking or repairing from Paritas.** A device holding a
+  filesystem must be erased with `wipefs` before formatting, and a
+  filesystem that fails to mount must be checked by hand (`xfs_repair`,
+  `btrfs check`, `e2fsck`) with the array served. The web page could offer
+  both, with the array in a maintenance mode where nothing is mounted.
+- **A failed mount is tried once.** A filesystem that fails to mount at
+  start (or after formatting) stays unmounted, with the error in status,
+  until the server restarts.
+- **Fixed mount points and options.** Disks are mounted at
+  `<root>/disk<N>` with `noatime` only. Per-disk options, and encrypted
+  disks (LUKS under the filesystem, as Unraid offers), are not supported.
+- **Formatting holds a control request.** `format` answers when `mkfs`
+  finishes, and a client gives up after 120 seconds. XFS, Btrfs and ext4
+  (with lazy initialisation) format large disks in seconds, but a slow disk
+  or an emulated device could take longer; the format would then go on
+  without the client hearing the result.
+- **Finding the programs that hold a disk scans `/proc`.** Saying who keeps
+  a filesystem busy reads every process's open files; slow with very many
+  processes, and memory mappings are not looked at.
+- **No warning when a disk is nearly full.** The page colours a disk's bar
+  at 90% used, but nothing alerts.
 
 - **The control API is root only and unauthenticated.** Access is decided
   by the socket's permissions alone, so `paritas web` runs as root (though

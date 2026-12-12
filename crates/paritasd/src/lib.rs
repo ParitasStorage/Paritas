@@ -16,6 +16,7 @@ pub mod array;
 pub mod control;
 pub mod device;
 pub mod error;
+pub mod fs;
 pub mod gpt;
 pub mod hotplug;
 pub mod member;

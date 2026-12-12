@@ -11,11 +11,15 @@
 //! io_uring. Range locks inside the array keep requests that touch the same
 //! parity apart; others proceed in parallel.
 //!
+//! Once the devices are up, each one holding a filesystem is mounted at
+//! `/mnt/disk<N>` ([`crate::fs`]); one with nothing on it can be formatted
+//! through the control API.
+//!
 //! While the devices are served, a maintenance thread runs pending
 //! operations one region at a time and clears the dirty bits of idle
-//! regions. Stopping refuses while any device is mounted or held open by
-//! another device (such as device-mapper), since stopping would fail its
-//! I/O.
+//! regions. Stopping unmounts the filesystems it mounted, and refuses while
+//! one is busy, or a device is mounted elsewhere or held open by another
+//! device (such as device-mapper), since stopping would fail its I/O.
 //!
 //! The control socket ([`crate::control`]) answers requests from the
 //! `paritas` command meanwhile: status, replacing a disk, and stopping.
@@ -29,6 +33,8 @@ use crate::{Error, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
 use libublk::{BufDesc, UblkFlags, UblkIORes};
+use paritas_core::recovery::Member;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -61,6 +67,9 @@ pub struct ServeOptions {
     pub queues: u16,
     /// Where to answer control requests, if anywhere.
     pub socket: Option<PathBuf>,
+    /// Where to mount the devices' filesystems (as `disk1`, `disk2`, … in
+    /// it), if anywhere.
+    pub mount_root: Option<PathBuf>,
 }
 
 impl Default for ServeOptions {
@@ -68,6 +77,7 @@ impl Default for ServeOptions {
         ServeOptions {
             queues: thread::available_parallelism().map_or(2, |n| n.get().min(4) as u16),
             socket: Some(crate::control::DEFAULT_SOCKET.into()),
+            mount_root: Some(crate::fs::DEFAULT_MOUNT_ROOT.into()),
         }
     }
 }
@@ -83,14 +93,36 @@ struct Shared<'a> {
     finished: AtomicBool,
     /// Each served slot's device.
     devices: Vec<(usize, PathBuf)>,
+    /// Where filesystems are mounted, if they are.
+    mount_root: Option<PathBuf>,
+    /// What was found on each slot's device, and why mounting it failed.
+    filesystems: Mutex<BTreeMap<usize, FsState>>,
+    /// The slot being formatted, if any: stopping waits for it.
+    formatting: Mutex<Option<usize>>,
+}
+
+/// What is known about the filesystem on a device.
+#[derive(Clone, Debug, Default)]
+struct FsState {
+    /// What is on it, for display; `None` if nothing.
+    contents: Option<String>,
+    /// Its filesystem type, if it can be mounted.
+    mountable: Option<String>,
+    /// Why mounting it failed.
+    error: Option<String>,
+}
+
+fn device_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl Shared<'_> {
     fn handle(&self, req: Request) -> Response {
         let result = match req {
-            Request::Status => {
-                return Response::Status(ArrayStatus::of(self.array, &self.devices));
-            }
+            Request::Status => return Response::Status(self.status()),
+            Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
             Request::Replace {
                 member,
                 disk,
@@ -114,6 +146,184 @@ impl Shared<'_> {
             Ok(message) => Response::Done(message),
             Err(why) => Response::Error(why),
         }
+    }
+
+    fn status(&self) -> ArrayStatus {
+        let mut status = ArrayStatus::of(self.array, &self.devices);
+        let filesystems = self.filesystems.lock().unwrap().clone();
+        for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
+            let state = filesystems.get(slot).cloned().unwrap_or_default();
+            device.filesystem = state.contents;
+            device.mount_error = state.error;
+            device.mount_point = crate::fs::mount_points(&device_name(&device.path))
+                .into_iter()
+                .next();
+            device.space = device.mount_point.as_deref().and_then(crate::fs::space);
+        }
+        status
+    }
+
+    /// Looks at what is on `slot`'s device, and mounts it if it holds a
+    /// filesystem and is not mounted yet. Returns where it was mounted.
+    fn probe_and_mount(
+        &self,
+        slot: usize,
+        path: &Path,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        use crate::fs::{Contents, FILESYSTEMS};
+        let mut state = FsState::default();
+        let found = crate::fs::probe(path);
+        match &found {
+            Ok(Contents::Nothing) => {}
+            Ok(Contents::Filesystem(t)) => {
+                state.contents = Some(t.clone());
+                state.mountable = FILESYSTEMS.contains(&t.as_str()).then(|| t.clone());
+            }
+            Ok(Contents::Partitioned(t)) => state.contents = Some(format!("partitioned ({t})")),
+            Err(e) => state.error = Some(e.clone()),
+        }
+        let mut result = Ok(None);
+        if let (Some(root), Some(fs)) = (&self.mount_root, &state.mountable) {
+            if crate::fs::mount_points(&device_name(path)).is_empty() {
+                let point = crate::fs::mount_point(root, slot);
+                match crate::fs::mount(path, &point, fs) {
+                    Ok(()) => result = Ok(Some(point)),
+                    Err(e) => {
+                        state.error = Some(e.clone());
+                        result = Err(e);
+                    }
+                }
+            }
+        } else if let Some(t) = state
+            .contents
+            .as_ref()
+            .filter(|_| state.mountable.is_none())
+        {
+            if self.mount_root.is_some() {
+                state.error = Some(format!("{t} is not a filesystem Paritas mounts"));
+            }
+        }
+        if let Err(e) = found {
+            result = Err(e);
+        }
+        self.filesystems.lock().unwrap().insert(slot, state);
+        result
+    }
+
+    /// Mounts every device holding a filesystem.
+    fn mount_all(&self, events: &mut impl FnMut(Event)) {
+        for (slot, path) in &self.devices {
+            match self.probe_and_mount(*slot, path) {
+                Ok(Some(point)) => events(Event::Mounted { slot: *slot, point }),
+                Ok(None) => {}
+                Err(e) => events(Event::Error(format!(
+                    "{}: not mounted: {e}",
+                    member_name(Member::Data(*slot))
+                ))),
+            }
+        }
+    }
+
+    fn format(&self, member: &str, fs: Option<&str>) -> std::result::Result<String, String> {
+        use crate::fs::{Contents, DEFAULT_FILESYSTEM, FILESYSTEMS};
+        let fs = fs.unwrap_or(DEFAULT_FILESYSTEM);
+        if !FILESYSTEMS.contains(&fs) {
+            return Err(format!(
+                "cannot make a {fs} filesystem: use xfs, btrfs or ext4"
+            ));
+        }
+        let Member::Data(slot) = parse_member(member)? else {
+            return Err("only data disks hold filesystems".into());
+        };
+        let name = member_name(Member::Data(slot));
+        let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
+            return Err(format!("{name} is not served"));
+        };
+        {
+            let mut formatting = self.formatting.lock().unwrap();
+            if formatting.is_some() {
+                return Err("another disk is being formatted; try again when it is done".into());
+            }
+            if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+                return Err("the array is stopping".into());
+            }
+            *formatting = Some(slot);
+        }
+        let result = (|| {
+            if let Some(point) = crate::fs::mount_points(&device_name(path)).first() {
+                return Err(format!("{name} is mounted on {}", point.display()));
+            }
+            match crate::fs::probe(path)? {
+                Contents::Nothing => {}
+                Contents::Filesystem(t) => {
+                    return Err(format!(
+                        "{name} ({}) already holds a {t} filesystem; to format it anyway, \
+                         erase it first (wipefs -a {})",
+                        path.display(),
+                        path.display()
+                    ));
+                }
+                Contents::Partitioned(t) => {
+                    return Err(format!(
+                        "{name} ({}) holds a {t} partition table; to format it anyway, \
+                         erase it first (wipefs -a {})",
+                        path.display(),
+                        path.display()
+                    ));
+                }
+            }
+            eprintln!(
+                "paritasd: making a {fs} filesystem on {name} ({})",
+                path.display()
+            );
+            crate::fs::make(path, fs, &format!("disk{}", slot + 1))?;
+            Ok(match self.probe_and_mount(slot, path) {
+                Ok(Some(point)) => {
+                    format!("{name} formatted ({fs}) and mounted on {}", point.display())
+                }
+                Ok(None) => format!("{name} formatted ({fs})"),
+                Err(e) => format!("{name} formatted ({fs}), but not mounted: {e}"),
+            })
+        })();
+        *self.formatting.lock().unwrap() = None;
+        if let Ok(message) = &result {
+            eprintln!("paritasd: {message}");
+        }
+        result
+    }
+
+    /// Unmounts the filesystems mounted under the mount root, before
+    /// stopping. If one is busy, mounts again those already unmounted and
+    /// says why.
+    fn unmount_all(&self) -> std::result::Result<(), String> {
+        let Some(root) = &self.mount_root else {
+            return Ok(());
+        };
+        let mut done: Vec<(usize, &PathBuf)> = Vec::new();
+        for (slot, path) in &self.devices {
+            let point = crate::fs::mount_point(root, *slot);
+            if !crate::fs::mount_points(&device_name(path)).contains(&point) {
+                continue;
+            }
+            if let Err(e) = crate::fs::unmount(&point) {
+                let users = crate::fs::users_of(&point);
+                let why = if users.is_empty() {
+                    format!("{} cannot be unmounted: {e}", point.display())
+                } else {
+                    format!(
+                        "{} is in use by {}; close what uses it",
+                        point.display(),
+                        users.join(", ")
+                    )
+                };
+                for (slot, path) in done {
+                    let _ = self.probe_and_mount(slot, path);
+                }
+                return Err(why);
+            }
+            done.push((*slot, path));
+        }
+        Ok(())
     }
 
     fn replace(
@@ -163,7 +373,7 @@ impl Shared<'_> {
                 return Ok("stopping: the array devices are being removed".into());
             }
             if let Some(why) = self.refused.lock().unwrap().take() {
-                return Err(format!("{why}; unmount it and try again"));
+                return Err(why);
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -174,6 +384,13 @@ impl Shared<'_> {
 /// Something that happened while serving, for the caller to show.
 #[derive(Debug)]
 pub enum Event {
+    /// A device's filesystem was mounted.
+    Mounted {
+        /// The data slot.
+        slot: usize,
+        /// Where.
+        point: PathBuf,
+    },
     /// A device is ready.
     Started {
         /// The data slot.
@@ -455,29 +672,36 @@ fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sende
     let _ = ctrl.del_dev();
 }
 
-/// Whether the device numbered `dev` ("major:minor") is in use: mounted in
-/// the initial mount namespace, or held by another block device.
-fn in_use(name: &str) -> Option<String> {
-    let dev = std::fs::read_to_string(format!("/sys/block/{name}/dev")).ok()?;
-    let dev = dev.trim();
-    if let Ok(mounts) = std::fs::read_to_string("/proc/1/mountinfo") {
-        for line in mounts.lines() {
-            let mut fields = line.split(' ');
-            let point = fields.nth(4);
-            if line.split(' ').nth(2) == Some(dev) {
-                return Some(format!(
-                    "/dev/{name} is mounted on {}",
-                    point.unwrap_or("?")
-                ));
-            }
-        }
+/// Whether the device `/dev/<name>` is in use other than by its own mount
+/// at `ours`: mounted elsewhere in the system's mount namespace, or held by
+/// another block device.
+fn in_use(name: &str, ours: Option<&Path>) -> Option<String> {
+    if let Some(point) = crate::fs::mount_points(name)
+        .into_iter()
+        .find(|p| Some(p.as_path()) != ours)
+    {
+        return Some(format!(
+            "/dev/{name} is mounted on {}; unmount it",
+            point.display()
+        ));
     }
     let holders = std::fs::read_dir(format!("/sys/block/{name}/holders")).ok()?;
     let held: Vec<String> = holders
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    (!held.is_empty()).then(|| format!("/dev/{name} is held by {}", held.join(", ")))
+    (!held.is_empty()).then(|| format!("/dev/{name} is held by {}; remove it", held.join(", ")))
+}
+
+/// Whether something (a mounted filesystem, device-mapper, a program) holds
+/// `path` exclusively, so that it cannot be opened with `O_EXCL`.
+fn held_exclusively(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
+        .open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY))
 }
 
 /// Moves this process into its own mount namespace, so that the array
@@ -545,7 +769,7 @@ pub fn serve(
         );
     }
     drop(ready_tx);
-    let mut started = Vec::new();
+    let mut started: Vec<u32> = Vec::new();
     let mut failure = None;
     for _ in &slots {
         match ready_rx.recv() {
@@ -556,6 +780,7 @@ pub fn serve(
             Err(_) => break,
         }
     }
+    started.sort_unstable();
     for info in &slots {
         if started.contains(&(info.slot as u32)) {
             events(Event::Started {
@@ -577,12 +802,16 @@ pub fn serve(
                 .iter()
                 .map(|&id| (id as usize, format!("/dev/ublkb{id}").into()))
                 .collect(),
+            mount_root: options.mount_root.clone(),
+            filesystems: Mutex::new(BTreeMap::new()),
+            formatting: Mutex::new(None),
         };
         thread::scope(|s| {
             if let Some(server) = &server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
             }
-            maintain(&shared, &started, &mut events);
+            shared.mount_all(&mut events);
+            maintain(&shared, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
     }
@@ -608,18 +837,57 @@ pub fn serve(
 }
 
 /// Runs operations and cleaning until a stop is asked for and allowed.
-fn maintain(shared: &Shared<'_>, devices: &[u32], events: &mut impl FnMut(Event)) {
+fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let (array, stop) = (shared.array, shared.stop);
     let mut last_clean = Instant::now();
     let mut refused = None::<String>;
     loop {
         if stop.load(Ordering::Relaxed) {
-            let busy: Vec<String> = devices
-                .iter()
-                .filter_map(|id| in_use(&format!("ublkb{id}")))
+            let mut busy: Vec<String> = shared
+                .formatting
+                .lock()
+                .unwrap()
+                .map(|slot| format!("{} is being formatted", member_name(Member::Data(slot))))
+                .into_iter()
                 .collect();
             if busy.is_empty() {
-                return;
+                busy = shared
+                    .devices
+                    .iter()
+                    .filter_map(|(slot, path)| {
+                        let ours = shared
+                            .mount_root
+                            .as_deref()
+                            .map(|root| crate::fs::mount_point(root, *slot));
+                        in_use(&device_name(path), ours.as_deref())
+                    })
+                    .collect();
+            }
+            if busy.is_empty() {
+                match shared.unmount_all() {
+                    Ok(()) => {
+                        // Last check: nothing may hold a device, whatever
+                        // the mount table said.
+                        let held: Vec<String> = shared
+                            .devices
+                            .iter()
+                            .filter(|(_, path)| held_exclusively(path))
+                            .map(|(slot, path)| {
+                                format!(
+                                    "{} ({}) is still mounted (perhaps in another mount namespace) or held open",
+                                    member_name(Member::Data(*slot)),
+                                    path.display()
+                                )
+                            })
+                            .collect();
+                        if held.is_empty() {
+                            return;
+                        }
+                        shared.mount_all(events);
+                        busy = held;
+                    }
+                    Err(why) => busy.push(why),
+                }
             }
             let why = busy.join("; ");
             *shared.refused.lock().unwrap() = Some(format!("not stopping: {why}"));

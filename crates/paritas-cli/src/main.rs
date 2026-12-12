@@ -120,11 +120,30 @@ enum Command {
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
+        /// Where to mount the devices' filesystems: <DIR>/disk1, <DIR>/disk2, …
+        #[arg(long, value_name = "DIR", default_value = paritasd::fs::DEFAULT_MOUNT_ROOT)]
+        mount_root: PathBuf,
+        /// Mount nothing (filesystems are then mounted by hand).
+        #[arg(long, conflicts_with = "mount_root")]
+        no_mount: bool,
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
-    /// Stop `paritas serve` cleanly, once no array device is in use.
+    /// Stop `paritas serve` cleanly: unmounts the filesystems it mounted,
+    /// and refuses while one is in use or a device is mounted elsewhere.
     Stop,
+    /// Make a filesystem on a data disk's array device, which must have
+    /// none, and mount it. Needs `paritas serve` running. Asks to confirm.
+    Format {
+        /// The data disk, such as disk2.
+        disk: String,
+        /// The filesystem: xfs, btrfs or ext4.
+        #[arg(long, value_parser = paritasd::fs::FILESYSTEMS, default_value = paritasd::fs::DEFAULT_FILESYSTEM)]
+        filesystem: String,
+        /// Do not ask to confirm.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
     /// the running array, or under another device). SCSI and SATA disks
@@ -190,6 +209,11 @@ fn main() -> ExitCode {
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
         Command::Stop => stop_cmd(),
+        Command::Format {
+            disk,
+            filesystem,
+            yes,
+        } => format_cmd(&disk, &filesystem, yes),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -225,12 +249,15 @@ fn main() -> ExitCode {
             queues,
             wait,
             array,
+            mount_root,
+            no_mount,
             devices,
         } => serve(
             &write_mode,
             queues,
             Duration::from_secs(wait),
             array,
+            (!no_mount).then_some(mount_root),
             devices,
         ),
         Command::Check {
@@ -684,6 +711,7 @@ fn serve(
     queues: Option<u16>,
     wait: Duration,
     array: Option<String>,
+    mount_root: Option<PathBuf>,
     devices: Vec<PathBuf>,
 ) -> CmdResult {
     use paritasd::serve::{Event, ServeOptions, serve};
@@ -696,6 +724,7 @@ fn serve(
     report_health(&started);
     let mut options = ServeOptions {
         socket: SOCKET.get().cloned(),
+        mount_root,
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -736,8 +765,15 @@ fn serve(
                 meter = None;
             }
         }
+        Event::Mounted { slot, point } => {
+            println!(
+                "{}: mounted on {}",
+                member_name(Member::Data(slot)),
+                point.display()
+            )
+        }
         Event::StopRefused(why) => {
-            eprintln!("{why}; unmount it, then press Ctrl-C again (or run `paritas stop`)")
+            eprintln!("{why}; then press Ctrl-C again (or run `paritas stop`)")
         }
         Event::Error(e) => eprintln!("error: {e}"),
     })?;
@@ -747,7 +783,14 @@ fn serve(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serve(_: &str, _: Option<u16>, _: Duration, _: Option<String>, _: Vec<PathBuf>) -> CmdResult {
+fn serve(
+    _: &str,
+    _: Option<u16>,
+    _: Duration,
+    _: Option<String>,
+    _: Option<PathBuf>,
+    _: Vec<PathBuf>,
+) -> CmdResult {
     Err("serving the array devices needs Linux (ublk)".into())
 }
 
@@ -841,6 +884,54 @@ fn detach(disk: &Path) -> CmdResult {
     }
     println!("{}", paritasd::hotplug::spin_down_and_detach(&disk)?);
     Ok(())
+}
+
+fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
+    let member = match paritasd::names::parse_member(disk)? {
+        Member::Data(slot) => member_name(Member::Data(slot)),
+        _ => return Err("only data disks hold filesystems".into()),
+    };
+    let Some(status) = server_status()? else {
+        return Err("formatting needs the array served: start `paritas serve` first".into());
+    };
+    let Some(device) = status.devices.iter().find(|d| d.name == member) else {
+        return Err(format!("{member} is not served").into());
+    };
+    if let Some(fs) = &device.filesystem {
+        return Err(format!(
+            "{member} ({}) already holds {fs}; to format it anyway, erase it first (wipefs -a {})",
+            device.path.display(),
+            device.path.display()
+        )
+        .into());
+    }
+    if !yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Err("not asking without a terminal: pass --yes to format".into());
+        }
+        let word = member.replace(' ', "");
+        print!(
+            "No filesystem was found on {member} ({}, {}). Formatting erases anything \
+             else on it.\nType {word} to format it as {filesystem}: ",
+            device.path.display(),
+            human(device.bytes)
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if answer.trim() != word {
+            return Err("not formatted".into());
+        }
+    }
+    let req = Request::Format {
+        member,
+        filesystem: Some(filesystem.to_owned()),
+    };
+    match ask_server(&req)? {
+        Some(response) => done(response),
+        None => Err("paritas serve stopped".into()),
+    }
 }
 
 fn rescan() -> CmdResult {
@@ -1014,13 +1105,29 @@ fn print_live(s: &ArrayStatus) {
     print_health(s.spare_redundancy, &s.rebuilding);
     println!();
     for d in &s.devices {
+        let fs = match (&d.filesystem, &d.mount_point, &d.space) {
+            (_, Some(point), Some(space)) => format!(
+                "{} on {}, {} free of {}",
+                d.filesystem.as_deref().unwrap_or("mounted"),
+                point.display(),
+                human(space.free),
+                human(space.bytes)
+            ),
+            (_, Some(point), None) => format!("mounted on {}", point.display()),
+            (Some(fs), None, _) => format!("{fs}, not mounted"),
+            (None, None, _) => "no filesystem (paritas format)".into(),
+        };
+        let error = d
+            .mount_error
+            .as_ref()
+            .map_or_else(String::new, |e| format!(": {e}"));
         println!(
-            "  {:<9} {:<18} {:>10}{}",
+            "  {:<9} {:<18} {:>10}  {fs}{error}{}",
             d.name,
             d.path.display(),
             human(d.bytes),
             if d.emulated {
-                "  emulated from parity"
+                "  (emulated from parity)"
             } else {
                 ""
             }

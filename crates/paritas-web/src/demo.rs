@@ -1,6 +1,7 @@
 //! A made-up array for trying the interface without one: two parity disks
 //! and four data disks, disk 3 missing and emulated from parity, disk 4
-//! with corrected read errors, and a few spare disks. Disk 3's failed disk,
+//! with corrected read errors and no filesystem yet (formatting it works),
+//! and a few spare disks. Disk 3's failed disk,
 //! `/dev/sde`, is still attached: detaching it and then rescanning finds a
 //! new disk, `/dev/sdk`, in its place, as hot-swapping would. Replacing disk
 //! 3 starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
@@ -30,6 +31,8 @@ struct State {
     detached: Vec<PathBuf>,
     /// Whether a rescan after a detach found the new disk.
     inserted: bool,
+    /// The filesystem made on disk 4, if any.
+    formatted: Option<String>,
 }
 
 /// The demo array.
@@ -149,11 +152,31 @@ impl Backend for Demo {
         let devices = [8, 8, 4, 4]
             .into_iter()
             .enumerate()
-            .map(|(slot, tb)| DeviceStatus {
-                name: format!("disk {}", slot + 1),
-                path: format!("/dev/ublkb{slot}").into(),
-                bytes: tb * TB,
-                emulated: slot == 2 && emulated,
+            .map(|(slot, tb)| {
+                let filesystem = match slot {
+                    3 => state.formatted.clone(),
+                    1 => Some("btrfs".into()),
+                    _ => Some("xfs".into()),
+                };
+                let bytes = tb * TB;
+                // Used: 71%, 38%, 92% of disks 1 to 3; a new filesystem's own.
+                let used = [71, 38, 92, 0][slot] * bytes / 100 + 7_000_000_000;
+                DeviceStatus {
+                    name: format!("disk {}", slot + 1),
+                    path: format!("/dev/ublkb{slot}").into(),
+                    bytes,
+                    emulated: slot == 2 && emulated,
+                    mount_point: filesystem
+                        .as_ref()
+                        .map(|_| format!("/mnt/disk{}", slot + 1).into()),
+                    space: filesystem.as_ref().map(|_| paritasd::fs::Space {
+                        bytes: bytes - bytes / 200,
+                        used,
+                        free: bytes - bytes / 200 - used,
+                    }),
+                    filesystem,
+                    mount_error: None,
+                }
             })
             .collect();
         Ok(Some(ArrayStatus {
@@ -247,11 +270,57 @@ impl Backend for Demo {
         }
         Ok("asked 2 disk controller(s) to look for new disks".into())
     }
+
+    fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        if !paritasd::fs::FILESYSTEMS.contains(&filesystem) {
+            return Err(format!(
+                "cannot make a {filesystem} filesystem: use xfs, btrfs or ext4"
+            ));
+        }
+        let name = paritasd::names::member_name(paritasd::names::parse_member(member)?);
+        let held = match name.as_str() {
+            "disk 4" => state.formatted.clone(),
+            "disk 2" => Some("btrfs".into()),
+            "disk 1" | "disk 3" => Some("xfs".into()),
+            _ => return Err(format!("{name} is not served")),
+        };
+        if let Some(fs) = held {
+            return Err(format!(
+                "{name} already holds a {fs} filesystem; to format it anyway, erase it first"
+            ));
+        }
+        state.formatted = Some(filesystem.into());
+        Ok(format!(
+            "{name} formatted ({filesystem}) and mounted on /mnt/disk4"
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format() {
+        let demo = Demo::new();
+        let disk4 = |d: &Demo| d.status().unwrap().unwrap().devices[3].clone();
+        assert_eq!(disk4(&demo).filesystem, None);
+        assert!(
+            demo.format("disk1", "xfs")
+                .unwrap_err()
+                .contains("already holds")
+        );
+        assert!(demo.format("disk4", "ntfs").is_err());
+        assert!(demo.format("disk4", "ext4").unwrap().contains("/mnt/disk4"));
+        let d = disk4(&demo);
+        assert_eq!(d.filesystem.as_deref(), Some("ext4"));
+        assert!(d.space.unwrap().free > 0);
+        assert!(demo.format("disk4", "xfs").is_err(), "only once");
+    }
 
     #[test]
     fn replace_and_stop() {

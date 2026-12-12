@@ -98,13 +98,15 @@
               <th scope="col">State</th>
               <th scope="col">Progress</th>
               <th scope="col" class="num">Read errors</th>
+              <th scope="col">Filesystem</th>
             </tr>
           </thead>
           <tbody id="data"></tbody>
         </table>
       </div>
-      <p class="note">Mount filesystems from the array devices, never from
-        the disks themselves: writes to a disk directly bypass parity.</p>
+      <p class="note">Each array device’s filesystem is mounted at
+        <code>/mnt/disk1</code>, <code>/mnt/disk2</code>, … Never write to the
+        disks themselves: that bypasses parity.</p>
     </section>
   </div>
 </main>
@@ -159,11 +161,33 @@
   </form>
 </dialog>
 
+<dialog id="format-dialog" aria-labelledby="format-title">
+  <form id="format-form">
+    <h2 id="format-title">Format a disk</h2>
+    <p id="format-intro"></p>
+    <label for="format-fs">Filesystem</label>
+    <select id="format-fs">
+      <option value="xfs" selected>XFS (recommended)</option>
+      <option value="btrfs">Btrfs</option>
+      <option value="ext4">ext4</option>
+    </select>
+    <label for="format-word" id="format-word-label"></label>
+    <input type="text" id="format-word" autocomplete="off" spellcheck="false" required>
+    <p class="form-error" id="format-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="format-submit">Format</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="stop-dialog" aria-labelledby="stop-title">
   <form id="stop-form">
     <h2 id="stop-title">Stop the array?</h2>
-    <p>The array devices are removed and the array is marked clean. This is
-      refused while any array device is mounted: unmount its filesystems first.</p>
+    <p>The disks’ filesystems are unmounted, the array devices removed, and
+      the array marked clean. This is refused while a filesystem is in use
+      (a program has a file open on it, or a shell is in it), or while an
+      array device is mounted anywhere else.</p>
     <p>To start it again, run <code>systemctl start paritas</code>; the web
       interface cannot start it yet.</p>
     <p class="form-error" id="stop-error" role="alert"></p>
