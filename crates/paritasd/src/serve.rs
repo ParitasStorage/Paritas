@@ -23,9 +23,15 @@
 //!
 //! The control socket ([`crate::control`]) answers requests from the
 //! `paritas` command meanwhile: status, replacing a disk, and stopping.
+//!
+//! [`daemon`] runs the whole server: it keeps the control socket open while
+//! the array is stopped, reporting the array as found on the disks, and
+//! starts it again when asked.
 
 use crate::array::check_replacement_disk;
-use crate::control::{ArrayStatus, Request, Response, Server};
+use crate::control::{
+    ARRAY_STOPPED, ArrayStatus, MemberStatus, Request, Response, Server, StoppedStatus,
+};
 use crate::device::BlockDevice;
 use crate::names::{member_name, parse_member};
 use crate::runtime::{Array, SlotInfo};
@@ -97,6 +103,9 @@ struct Shared<'a> {
     array: &'a Array,
     /// Set to ask for a stop; cleared by the maintenance loop if refused.
     stop: &'a AtomicBool,
+    /// Set to ask for a stop and for the server to end (Ctrl-C, SIGTERM,
+    /// `paritas stop --exit`); cleared like `stop` if refused.
+    exit: &'a AtomicBool,
     /// Why the last stop was refused.
     refused: Mutex<Option<String>>,
     /// Set once the maintenance loop has ended: the devices are stopping.
@@ -164,7 +173,8 @@ impl Shared<'_> {
                 disk,
                 force,
             } => self.replace(&member, &disk, force),
-            Request::Stop => self.request_stop(),
+            Request::Stop { exit } => self.request_stop(exit),
+            Request::Start { .. } => Err("the array is already running".into()),
             Request::Detach { disk } => self.detach(&disk),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
@@ -502,17 +512,7 @@ impl Shared<'_> {
 
     fn remove_user(&self, name: &str) -> std::result::Result<String, String> {
         crate::users::remove(name)?;
-        let mut file = SharesFile::load(&self.shares_file)?;
-        let mut changed = false;
-        for share in &mut file.shares {
-            for list in [&mut share.smb.read, &mut share.smb.write] {
-                let before = list.len();
-                list.retain(|u| u != name);
-                changed |= list.len() != before;
-            }
-        }
-        if changed {
-            file.save(&self.shares_file)?;
+        if drop_user_from_shares(&self.shares_file, name)? {
             self.apply_exports(true)?;
         }
         Ok(format!("user {name} removed"))
@@ -795,8 +795,11 @@ impl Shared<'_> {
         Ok(message)
     }
 
-    fn request_stop(&self) -> std::result::Result<String, String> {
+    fn request_stop(&self, exit: bool) -> std::result::Result<String, String> {
         *self.refused.lock().unwrap() = None;
+        if exit {
+            self.exit.store(true, Ordering::SeqCst);
+        }
         self.stop.store(true, Ordering::SeqCst);
         let asked = Instant::now();
         while asked.elapsed() < STOP_WAIT {
@@ -846,6 +849,8 @@ pub enum Event {
     StopRefused(String),
     /// A background task failed; serving continues.
     Error(String),
+    /// The array is stopped; the server waits for a start.
+    Waiting,
 }
 
 fn errno(e: &Error) -> i32 {
@@ -1187,23 +1192,19 @@ fn private_mounts() -> Result<()> {
     Ok(())
 }
 
-/// Serves every data slot until `stop` is set and no device is in use,
-/// running pending operations in the background. Returns the array, with
-/// no I/O in progress, for the caller to stop.
+/// Serves every data slot until a stop is asked for (through `server`, or
+/// by setting `exit`) and no device is in use, running pending operations
+/// in the background. Answers requests on `server` meanwhile. Returns the
+/// array, with no I/O in progress, for the caller to stop. Expects to run
+/// in its own mount namespace (see [`daemon`]).
 pub fn serve(
     array: Array,
     options: &ServeOptions,
-    stop: &AtomicBool,
+    server: Option<&Server>,
+    exit: &AtomicBool,
     mut events: impl FnMut(Event),
 ) -> Result<Array> {
-    let server = match options.socket.as_deref().map(Server::bind).transpose() {
-        Ok(s) => s,
-        Err(e) => {
-            array.stop()?;
-            return Err(e);
-        }
-    };
-    private_mounts()?;
+    let stop = &AtomicBool::new(false);
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
     let slots = array.data_slots();
@@ -1250,6 +1251,7 @@ pub fn serve(
         let shared = Shared {
             array: &array,
             stop,
+            exit,
             refused: Mutex::new(None),
             finished: AtomicBool::new(false),
             devices: started
@@ -1266,7 +1268,7 @@ pub fn serve(
             smb_shares: Mutex::new(Vec::new()),
         };
         thread::scope(|s| {
-            if let Some(server) = &server {
+            if let Some(server) = server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
             }
             shared.mount_all(&mut events);
@@ -1296,13 +1298,315 @@ pub fn serve(
     }
 }
 
+/// Where the daemon finds the array.
+#[derive(Clone, Debug, Default)]
+pub struct Find {
+    /// Which array, if disks from several are present.
+    pub array: Option<paritas_core::format::Uuid>,
+    /// The disks to look at; every disk if empty.
+    pub devices: Vec<PathBuf>,
+}
+
+impl Find {
+    /// The array as found on the disks now, while stopped.
+    pub fn stopped_status(&self) -> StoppedStatus {
+        let mut status = StoppedStatus {
+            pid: std::process::id(),
+            ..StoppedStatus::default()
+        };
+        let devices = if self.devices.is_empty() {
+            match crate::scan::candidates() {
+                Ok(d) => d,
+                Err(e) => {
+                    status.problem = Some(e.to_string());
+                    return status;
+                }
+            }
+        } else {
+            self.devices.clone()
+        };
+        let (inspection, _) = crate::array::inspect(crate::scan::probe_all(&devices), self.array);
+        let inspection = match inspection {
+            Ok(i) => i,
+            Err(e) => {
+                status.problem = Some(e.to_string());
+                return status;
+            }
+        };
+        let a = &inspection.assembly;
+        let sb = &a.superblock;
+        status.array_uuid = Some(sb.array_uuid.to_string());
+        status.generation = sb.generation;
+        status.clean = sb.clean;
+        let mut entries = sb.members.clone();
+        entries.sort_by_key(|e| e.member);
+        status.members = entries
+            .iter()
+            .map(|e| MemberStatus {
+                name: member_name(e.member),
+                state: crate::names::state_name(e.state),
+                disk: a
+                    .present
+                    .get(&e.member)
+                    .or_else(|| a.stale.get(&e.member))
+                    .cloned(),
+                bytes: e.data_region_bytes,
+                checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
+                read_errors: 0,
+            })
+            .collect();
+        status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
+        status.spare_redundancy = a.health().spare_redundancy;
+        if status.spare_redundancy.is_none() {
+            status.problem = Some(
+                "more disks are unavailable than parity can cover: find the missing disks".into(),
+            );
+        }
+        status
+    }
+
+    /// The disks the array was found on.
+    fn array_disks(&self) -> (Option<paritas_core::format::Uuid>, Vec<PathBuf>) {
+        let devices = if self.devices.is_empty() {
+            crate::scan::candidates().unwrap_or_default()
+        } else {
+            self.devices.clone()
+        };
+        match crate::array::inspect(crate::scan::probe_all(&devices), self.array).0 {
+            Ok(i) => {
+                let a = i.assembly;
+                let uuid = a.superblock.array_uuid;
+                (
+                    Some(uuid),
+                    a.present
+                        .into_values()
+                        .chain(a.stale.into_values())
+                        .collect(),
+                )
+            }
+            Err(_) => (None, Vec::new()),
+        }
+    }
+}
+
+/// The server while the array is stopped.
+struct Idle<'a> {
+    /// Where the array is looked for: grows with the disks it last used,
+    /// when given as a list.
+    find: Mutex<Find>,
+    options: &'a ServeOptions,
+    exit: &'a AtomicBool,
+    /// A start asked for, and whether forced.
+    wanted: Mutex<Option<bool>>,
+    /// Why the last start failed, or serving ended.
+    last_error: Mutex<Option<String>>,
+    /// Set to end the idle phase.
+    finished: AtomicBool,
+}
+
+impl Idle<'_> {
+    fn handle(&self, req: Request) -> Response {
+        let result = match req {
+            Request::Status => {
+                let find = self.find.lock().unwrap().clone();
+                let mut status = find.stopped_status();
+                status.last_error = self.last_error.lock().unwrap().clone();
+                return Response::Stopped(status);
+            }
+            Request::Start { force } => self.start(force),
+            Request::Stop { exit: true } => {
+                self.exit.store(true, Ordering::SeqCst);
+                Ok("the array is stopped; the server is ending".into())
+            }
+            Request::Stop { exit: false } => Err("the array is already stopped".into()),
+            Request::Disks => {
+                let find = self.find.lock().unwrap().clone();
+                let (uuid, in_use) = find.array_disks();
+                return match crate::scan::inventory(uuid.unwrap_or_default(), &in_use) {
+                    Ok(disks) => Response::Disks(disks),
+                    Err(e) => Response::Error(e.to_string()),
+                };
+            }
+            Request::Rescan => crate::hotplug::rescan()
+                .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
+                .map_err(|e| e.to_string()),
+            Request::Detach { disk } => self.detach(&disk),
+            Request::Users => {
+                return match crate::users::list() {
+                    Ok(u) => Response::Users(u),
+                    Err(e) => Response::Error(e),
+                };
+            }
+            Request::AddUser { name, password } => {
+                crate::users::add(&name, &password).map(|()| format!("user {name} added"))
+            }
+            Request::SetPassword { name, password } => crate::users::set_password(&name, &password)
+                .map(|()| format!("password of {name} changed")),
+            Request::RemoveUser { name } => crate::users::remove(&name).and_then(|()| {
+                drop_user_from_shares(&self.options.shares_file, &name)?;
+                Ok(format!("user {name} removed"))
+            }),
+            Request::Replace { .. }
+            | Request::Format { .. }
+            | Request::Shares
+            | Request::SaveShare { .. }
+            | Request::RemoveShare { .. } => Err(ARRAY_STOPPED.into()),
+        };
+        match result {
+            Ok(message) => Response::Done(message),
+            Err(why) => Response::Error(why),
+        }
+    }
+
+    fn start(&self, force: bool) -> std::result::Result<String, String> {
+        let find = self.find.lock().unwrap().clone();
+        let status = find.stopped_status();
+        if let Some(problem) = status.problem {
+            return Err(format!("cannot start: {problem}"));
+        }
+        if !status.not_found.is_empty() && !force {
+            return Err(format!(
+                "{} not found: starting marks {} missing, emulated from parity until rebuilt. \
+                 Put {} back, or start anyway (paritas start --force)",
+                status.not_found.join(" and "),
+                if status.not_found.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+                if status.not_found.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+            ));
+        }
+        let mut wanted = self.wanted.lock().unwrap();
+        if wanted.is_some() {
+            return Err("the array is already starting".into());
+        }
+        *self.last_error.lock().unwrap() = None;
+        *wanted = Some(force);
+        Ok("starting the array".into())
+    }
+
+    fn detach(&self, disk: &Path) -> std::result::Result<String, String> {
+        let real = std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
+        let find = self.find.lock().unwrap().clone();
+        let (_, members) = find.array_disks();
+        if members
+            .iter()
+            .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == real))
+        {
+            return Err(format!(
+                "{} is a disk of the array; it cannot be detached",
+                disk.display()
+            ));
+        }
+        let message = crate::hotplug::spin_down_and_detach(disk).map_err(|e| e.to_string())?;
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+}
+
+/// Takes user `name` off every share's lists in `shares_file`.
+fn drop_user_from_shares(shares_file: &Path, name: &str) -> std::result::Result<bool, String> {
+    let mut file = SharesFile::load(shares_file)?;
+    let mut changed = false;
+    for share in &mut file.shares {
+        for list in [&mut share.smb.read, &mut share.smb.write] {
+            let before = list.len();
+            list.retain(|u| u != name);
+            changed |= list.len() != before;
+        }
+    }
+    if changed {
+        file.save(shares_file)?;
+    }
+    Ok(changed)
+}
+
+/// Runs the server: answers on the control socket until `exit` is set,
+/// starting the array at once if `autostart`, and again whenever asked
+/// after a stop. `start` starts the array found on the disks given (every
+/// disk if none), `true` at the first start, which may wait for disks;
+/// `stopped` stops it cleanly once served.
+#[allow(clippy::too_many_arguments)]
+pub fn daemon(
+    find: &Find,
+    options: &ServeOptions,
+    exit: &AtomicBool,
+    autostart: bool,
+    mut start: impl FnMut(bool, &[PathBuf]) -> std::result::Result<Array, String>,
+    mut stopped: impl FnMut(Array) -> std::result::Result<(), String>,
+    mut events: impl FnMut(Event),
+) -> Result<()> {
+    let server = options.socket.as_deref().map(Server::bind).transpose()?;
+    private_mounts()?;
+    let idle = Idle {
+        find: Mutex::new(find.clone()),
+        options,
+        exit,
+        wanted: Mutex::new(autostart.then_some(true)),
+        last_error: Mutex::new(None),
+        finished: AtomicBool::new(false),
+    };
+    let mut first = true;
+    loop {
+        // Wait, answering requests, until a start is asked for.
+        let wanted = idle.wanted.lock().unwrap().is_some();
+        if !wanted {
+            events(Event::Waiting);
+            idle.finished.store(false, Ordering::SeqCst);
+            thread::scope(|s| {
+                if let Some(server) = &server {
+                    s.spawn(|| server.run(&idle.finished, |req| idle.handle(req)));
+                }
+                while !exit.load(Ordering::SeqCst) && idle.wanted.lock().unwrap().is_none() {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                idle.finished.store(true, Ordering::SeqCst);
+            });
+        }
+        if exit.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let devices = idle.find.lock().unwrap().devices.clone();
+        let outcome = start(first, &devices).and_then(|array| {
+            let served = serve(array, options, server.as_ref(), exit, &mut events)
+                .map_err(|e| e.to_string())?;
+            // A disk given by name that the array stopped using stays
+            // listed; one it started using (a replacement) is added.
+            let mut find = idle.find.lock().unwrap();
+            if !find.devices.is_empty() {
+                for (_, path) in served.devices() {
+                    if !find.devices.contains(&path) {
+                        find.devices.push(path);
+                    }
+                }
+            }
+            drop(find);
+            stopped(served)
+        });
+        first = false;
+        *idle.wanted.lock().unwrap() = None;
+        if let Err(e) = outcome {
+            events(Event::Error(e.clone()));
+            *idle.last_error.lock().unwrap() = Some(e);
+        }
+        if exit.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+    }
+}
+
 /// Runs operations and cleaning until a stop is asked for and allowed.
 fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
-    let (array, stop) = (shared.array, shared.stop);
+    let (array, stop, exit) = (shared.array, shared.stop, shared.exit);
     let mut last_clean = Instant::now();
     let mut refused = None::<String>;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || exit.load(Ordering::Relaxed) {
             let mut busy: Vec<String> = shared
                 .formatting
                 .lock()
@@ -1359,6 +1663,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 refused = Some(why);
             }
             stop.store(false, Ordering::Relaxed);
+            exit.store(false, Ordering::Relaxed);
         }
         let mut worked = false;
         match array.step() {

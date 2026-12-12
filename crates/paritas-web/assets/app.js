@@ -145,6 +145,93 @@ function memberRow(m, device) {
   return el('tr', { className: STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' }, ...cells);
 }
 
+// The array while paritas serve runs with it stopped (`stopped`), or no
+// server at all (`null`).
+function renderStopped(stopped) {
+  $('start-array').hidden = true;
+  $('stopped-problems').replaceChildren();
+  if (!stopped) {
+    $('meta').textContent = '';
+    setBanner('off', 'Not running', 'paritas serve is not running.');
+    $('stopped-title').textContent = 'The array is not running';
+    $('stopped-text').replaceChildren(
+      'Start it with ',
+      el('code', {}, 'systemctl start paritas'),
+      ', or ',
+      el('code', {}, 'paritas serve'),
+      ' from a shell. This page will show it as soon as it is up.',
+    );
+    $('stopped-table').hidden = true;
+    return;
+  }
+  $('meta').textContent = stopped.array_uuid
+    ? `Array ${stopped.array_uuid} · generation ${stopped.generation}`
+    : '';
+  setBanner(
+    stopped.problem ? 'crit' : 'off',
+    'Stopped',
+    stopped.problem ? 'The array cannot be started.' : 'The array is stopped: its disks, shares and network sharing are offline.',
+  );
+  $('stopped-title').textContent = 'The array is stopped';
+  const notes = [];
+  if (stopped.problem) notes.push(['crit', stopped.problem]);
+  if (stopped.last_error) notes.push(['crit', `The last start failed, or the array stopped with an error: ${stopped.last_error}`]);
+  if (stopped.not_found.length) {
+    notes.push([
+      'warn',
+      `${stopped.not_found.join(' and ')} not found. Put ${stopped.not_found.length === 1 ? 'it' : 'them'} back ` +
+        'before starting; starting without marks it missing, emulated from parity until rebuilt.',
+    ]);
+  }
+  $('stopped-problems').replaceChildren(
+    ...notes.map(([tone, text]) => el('p', { className: tone === 'crit' ? 'crit-text' : 'warn-text' }, text)),
+  );
+  if (stopped.problem) {
+    $('stopped-text').textContent = '';
+  } else if (session.logged_in) {
+    $('stopped-text').textContent = stopped.clean
+      ? 'It was stopped cleanly.'
+      : 'It was not stopped cleanly: parity is checked over the regions being written when it starts.';
+    $('start-array').hidden = false;
+  } else {
+    $('stopped-text').replaceChildren('Log in to start it, or run ', el('code', {}, 'paritas start'), '.');
+  }
+  $('stopped-table').hidden = !stopped.members.length;
+  $('stopped-members').replaceChildren(
+    ...stopped.members.map((m) => {
+      const found = stopped.not_found.includes(m.name);
+      return el(
+        'tr',
+        { className: found || STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' },
+        el('th', { scope: 'row' }, capitalise(m.name)),
+        m.disk ? el('td', { className: 'mono' }, m.disk) : el('td', { className: 'muted' }, 'not found'),
+        el('td', { className: 'num' }, human(m.bytes)),
+        el('td', {}, found ? badge('missing') : badge(m.state)),
+      );
+    }),
+  );
+}
+
+async function startArray() {
+  const stopped = lastStatus && lastStatus.stopped;
+  if (!stopped) return;
+  let force = false;
+  if (stopped.not_found.length) {
+    const which = stopped.not_found.join(' and ');
+    if (!window.confirm(`Start without ${which}? It is marked missing and emulated from parity, and must be rebuilt.`)) {
+      return;
+    }
+    force = true;
+  }
+  $('start-array').disabled = true;
+  $('start-array').textContent = 'Starting…';
+  const [ok, body] = await post('/api/start', { force });
+  $('start-array').disabled = false;
+  $('start-array').textContent = 'Start array';
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The array could not be started.'));
+  refresh();
+}
+
 function setBanner(tone, title, detail) {
   $('banner').className = `banner ${tone}`;
   $('banner-title').textContent = title;
@@ -202,8 +289,7 @@ function render(body) {
   if (!body.running) {
     $('array').hidden = true;
     $('stopped').hidden = false;
-    $('meta').textContent = '';
-    setBanner('off', 'Not running', 'No array is being served.');
+    renderStopped(body.stopped || null);
     return;
   }
   const s = body.status;
@@ -979,6 +1065,7 @@ document.addEventListener('click', (event) => {
   else if (target.id === 'login-open') openLogin();
   else if (target.id === 'logout') logout();
   else if (target.id === 'notice-close') $('notice').hidden = true;
+  else if (target.id === 'start-array') startArray();
   else if (target.id === 'stop-open') {
     $('stop-error').textContent = '';
     $('stop-dialog').showModal();

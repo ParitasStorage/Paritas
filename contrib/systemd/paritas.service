@@ -28,7 +28,7 @@ After=systemd-udev-settle.service systemd-modules-load.service
 Type=simple
 ExecStartPre=-/sbin/modprobe ublk_drv
 ExecStart=/usr/local/sbin/paritas serve --wait 120
-ExecStop=/usr/local/sbin/paritas stop
+ExecStop=/usr/local/sbin/paritas stop --exit
 # Stopping waits for the array to be marked clean. If it is still refused
 # (a device in use) after this long, systemd kills the server: the array is
 # then left unclean, and resynced at the next start.

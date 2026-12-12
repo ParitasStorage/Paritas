@@ -26,7 +26,7 @@ pub const REBUILD: Duration = Duration::from_secs(90);
 
 const TB: u64 = 1_000_000_000_000;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct State {
     stopped: bool,
     /// The disk that replaced disk 3, and when.
@@ -285,7 +285,50 @@ impl Backend for Demo {
             return Err("the array is not running".into());
         }
         state.stopped = true;
-        Ok("stopping: the array devices are being removed (demo: restart paritas web --demo to start over)".into())
+        Ok("stopping: the array devices are being removed".into())
+    }
+
+    fn stopped(&self) -> Result<Option<paritasd::control::StoppedStatus>, String> {
+        let state = self.state.lock().unwrap().clone();
+        if !state.stopped {
+            return Ok(None);
+        }
+        // The array as it would start: the live view, without the run's
+        // read errors.
+        let live = Demo {
+            state: Mutex::new(State {
+                stopped: false,
+                ..state
+            }),
+        };
+        let s = live.status()?.expect("not stopped");
+        Ok(Some(paritasd::control::StoppedStatus {
+            pid: s.pid,
+            array_uuid: Some(s.array_uuid),
+            generation: s.generation,
+            clean: true,
+            members: s
+                .members
+                .into_iter()
+                .map(|m| MemberStatus {
+                    read_errors: 0,
+                    ..m
+                })
+                .collect(),
+            not_found: Vec::new(),
+            spare_redundancy: s.spare_redundancy,
+            problem: None,
+            last_error: None,
+        }))
+    }
+
+    fn start(&self, _force: bool) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.stopped {
+            return Err("the array is already running".into());
+        }
+        state.stopped = false;
+        Ok("starting the array".into())
     }
 
     fn detach(&self, disk: &Path) -> Result<String, String> {
@@ -664,6 +707,11 @@ mod tests {
         demo.stop().unwrap();
         assert_eq!(demo.status().unwrap(), None);
         assert!(demo.stop().is_err());
+        let stopped = demo.stopped().unwrap().unwrap();
+        assert_eq!(stopped.members[2].state, "rebuilding", "as it would start");
+        demo.start(false).unwrap();
+        assert!(demo.stopped().unwrap().is_none());
+        assert!(demo.start(false).is_err(), "already running");
     }
 
     #[test]

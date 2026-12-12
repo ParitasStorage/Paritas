@@ -36,10 +36,25 @@
   </section>
 
   <section class="stopped" id="stopped" hidden>
-    <h2>The array is not running</h2>
-    <p>Start it with <code>systemctl start paritas</code>, or
-      <code>paritas serve</code> from a shell. This page will show it as soon
-      as it is up.</p>
+    <div class="panel-head">
+      <h2 id="stopped-title">The array is not running</h2>
+      <button type="button" class="button primary" id="start-array" hidden>Start array</button>
+    </div>
+    <p id="stopped-text"></p>
+    <div id="stopped-problems"></div>
+    <div class="table-wrap" id="stopped-table" hidden>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Disk</th>
+            <th scope="col">Found on</th>
+            <th scope="col" class="num">Size</th>
+            <th scope="col">State</th>
+          </tr>
+        </thead>
+        <tbody id="stopped-members"></tbody>
+      </table>
+    </div>
   </section>
 
   <div id="array" hidden>
@@ -302,8 +317,8 @@
       the array marked clean. This is refused while a filesystem is in use
       (a program has a file open on it, or a shell is in it), or while an
       array device is mounted anywhere else.</p>
-    <p>To start it again, run <code>systemctl start paritas</code>; the web
-      interface cannot start it yet.</p>
+    <p>Network sharing ends first. Start it again from this page, or with
+      <code>paritas start</code>.</p>
     <p class="form-error" id="stop-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>

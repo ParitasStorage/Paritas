@@ -1,7 +1,7 @@
 //! Where the web interface gets the array's state and sends its requests:
 //! the control socket of `paritas serve`, or the demo.
 
-use paritasd::control::{ArrayStatus, DiskInfo};
+use paritasd::control::{ArrayStatus, DiskInfo, StoppedStatus};
 use paritasd::shares::{ShareConfig, ShareStatus};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,16 @@ pub trait Backend: Send + Sync {
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
     /// Stops the array.
     fn stop(&self) -> Result<String, String>;
+    /// The array as found on the disks, if the server runs with it
+    /// stopped; `None` otherwise.
+    fn stopped(&self) -> Result<Option<StoppedStatus>, String> {
+        Ok(None)
+    }
+    /// Starts the stopped array; `force` starts it even with members not
+    /// found.
+    fn start(&self, _force: bool) -> Result<String, String> {
+        Err("starting is not possible here".into())
+    }
     /// Spins a disk not in the array down and detaches it, for hot-swapping.
     fn detach(&self, disk: &Path) -> Result<String, String>;
     /// Looks for disks put in since.
@@ -89,10 +99,23 @@ mod socket {
         fn status(&self) -> StatusResult {
             match self.ask(&Request::Status)? {
                 Some(Response::Status(s)) => Ok(Some(s)),
+                Some(Response::Stopped(_)) => Ok(None),
                 Some(Response::Error(why)) => Err(why),
                 Some(other) => Err(unexpected(&other)),
                 None => Ok(None),
             }
+        }
+
+        fn stopped(&self) -> Result<Option<StoppedStatus>, String> {
+            match self.ask(&Request::Status)? {
+                Some(Response::Stopped(s)) => Ok(Some(s)),
+                Some(Response::Error(why)) => Err(why),
+                _ => Ok(None),
+            }
+        }
+
+        fn start(&self, force: bool) -> Result<String, String> {
+            self.done(&Request::Start { force })
         }
 
         fn disks(&self) -> Result<Vec<DiskInfo>, String> {
@@ -113,7 +136,7 @@ mod socket {
         }
 
         fn stop(&self) -> Result<String, String> {
-            self.done(&Request::Stop)
+            self.done(&Request::Stop { exit: false })
         }
 
         fn detach(&self, disk: &Path) -> Result<String, String> {
@@ -134,6 +157,7 @@ mod socket {
         fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String> {
             match self.ask(&Request::Shares)? {
                 Some(Response::Shares(s)) => Ok(Some(s)),
+                Some(Response::Error(why)) if why == paritasd::control::ARRAY_STOPPED => Ok(None),
                 Some(Response::Error(why)) => Err(why),
                 Some(other) => Err(unexpected(&other)),
                 None => Ok(None),

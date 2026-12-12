@@ -25,11 +25,13 @@ the built-in help.
   of 1024), e.g. `64M`.
 - **Member names.** Parity disks are shown as P, Q, then by row number;
   data disks by their slot.
-- **The running server.** While `paritas serve` runs, `status`, `replace`
-  and `stop` talk to it through its control socket, `--socket <PATH>`
-  (default `/run/paritas/control.sock`, root only). Commands that start the
-  array themselves (`run`, `check`, `replace` when no server runs, and a
-  second `serve`) refuse while it runs: stop it first with `paritas stop`.
+- **The running server.** While `paritas serve` runs, `status`, `replace`,
+  `start` and `stop` talk to it through its control socket, `--socket <PATH>`
+  (default `/run/paritas/control.sock`, root only). It keeps running while
+  the array is stopped. Commands that start the array themselves (`run`,
+  `check`, `replace` when no server runs, and a second `serve`) refuse while
+  it runs, even with the array stopped: end it first with
+  `paritas stop --exit`.
 - **System tools.** `serve` and `format` use `blkid`, `mount` and
   `umount` (util-linux), `mkfs.xfs` (xfsprogs), `mkfs.btrfs` (btrfs-progs)
   or `mkfs.ext4` (e2fsprogs), shares use `mergerfs`, sharing them over the
@@ -99,7 +101,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
+### `paritas serve [--no-start] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -121,8 +123,18 @@ background, one region at a time, and progress is shown. If a member disk
 fails, it is marked missing and serving continues without it; the failure
 is reported on stderr.
 
+It keeps running when the array is stopped (`paritas stop`, or *Stop
+array* on the web page), showing the array as found on the disks, and
+starts it again on `paritas start` (or *Start array*). Ctrl-C, SIGTERM or
+`paritas stop --exit` ends it. A start after a stop looks at the same
+disks (with `DEVICES` given: those and the disks the array last used, such
+as a replacement), and is refused while a member is not found, unless
+forced: see `paritas start`. If starting fails, the server stays up with
+the array stopped and reports why.
+
 | Option | Meaning |
 | --- | --- |
+| `--no-start` | Do not start the array: wait for `paritas start`. |
 | `--write-mode rmw` (default) | Read-modify-write: a write reads the old data and parity, then writes the new. Touches only the target and parity disks. |
 | `--write-mode reconstruct` | Reconstruct-write: a write reads the other data disks and computes parity from scratch. Never reads the target or parity disks; faster for large writes when every disk is spinning. |
 | `--queues <N>` | Queues per device, each with its own thread and 16 workers. Default: the number of CPUs, at most 4. |
@@ -133,11 +145,13 @@ is reported on stderr.
 | `--exports <PATH>` | Where the NFS exports are written. Default `/etc/exports.d/paritas.exports`. |
 | `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
 
-It answers requests from `paritas status`, `replace`, `format` and `stop`
-on its control socket (see General). Only one server runs at a time.
+It answers requests from `paritas status`, `replace`, `format`, `share`,
+`user`, `start` and `stop` on its control socket (see General). Only one
+server runs at a time.
 
-Ctrl-C, SIGTERM or `paritas stop` stops serving: the shares and the
-filesystems it mounted are unmounted, and the array is stopped cleanly.
+Ctrl-C, SIGTERM or `paritas stop` stops serving: network sharing ends,
+the shares and the filesystems it mounted are unmounted, and the array is
+stopped cleanly (then Ctrl-C and SIGTERM end the server).
 This is refused, with the reason, and serving goes on, while:
 
 - one of its shares or filesystems is in use (it names the programs with a
@@ -203,8 +217,10 @@ updated every 2 seconds. It shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress and corrected read
 errors, and each data disk's array device, marked if it is emulated from
-parity. While `paritas serve` is not running, it says so, and picks the
-array up once it starts. Needs root, to reach the control socket (see
+parity. While `paritas serve` runs with the array stopped, it shows the
+array as found on the disks: each member's disk, those not found, and why
+it cannot start or why the last start failed. While no server runs, it
+says so, and picks the array up once it starts. Needs root, to reach the control socket (see
 `--socket` under General).
 
 Logged in (with the password set by `paritas web-password`), it can also:
@@ -232,9 +248,11 @@ Logged in (with the password set by `paritas web-password`), it can also:
   them, including who may use them over SMB and NFS.
 - **Manage users** (logged in): add users, change their passwords and remove
   them, and see the shares each may use over SMB.
-- **Stop the array**, as `paritas stop` does (unmounting its shares and filesystems,
-  and refused while one is in use). It cannot start it again yet: use
-  `systemctl start paritas`.
+- **Stop the array**, as `paritas stop` does (ending network sharing,
+  unmounting its shares and filesystems, and refused while one is in use).
+- **Start the array** again, as `paritas start` does. With a member not
+  found, it asks to confirm starting without it (it is then marked missing,
+  to be rebuilt).
 
 Logging in is possible over HTTPS, or on localhost (reached directly or
 through an SSH tunnel, `ssh -L 8080:localhost:8080 <nas>`), so the password
@@ -302,14 +320,32 @@ controllers notice a hot-plugged disk by themselves; this is for those that
 do not, and after `detach`. Goes through `paritas serve` while it runs.
 Linux only.
 
-### `paritas stop`
+### `paritas stop [--exit]`
 
-Asks `paritas serve` to stop, and waits until it has exited and the array
-is stopped cleanly. The shares and filesystems it mounted are unmounted
-first. Refused, with the reason, while one of them is in use, an array device is
-mounted elsewhere or held by another block device, or a disk is being
-formatted (see `serve`); the server keeps serving. Fails if no server is
-running.
+Asks `paritas serve` to stop the array, and waits until it is stopped
+cleanly. Network sharing ends and the shares and filesystems it mounted
+are unmounted first. Refused, with the reason, while one of them is in
+use, an array device is mounted elsewhere or held by another block device,
+or a disk is being formatted (see `serve`); the server keeps serving.
+Fails if no server is running, or the array is already stopped.
+
+The server keeps running, ready to start the array again. With `--exit`,
+it ends too (after stopping the array, if it was running); the systemd
+unit stops this way.
+
+### `paritas start [--force]`
+
+Asks `paritas serve`, running with the array stopped, to start it, and
+waits until it is served. The array is found on the disks as at the
+server's start. Refused while a member is not found, naming it: put the
+disk back, or pass `--force` to start without it, which marks it missing
+(emulated from parity, and to be rebuilt). Refused if more disks are
+missing than parity covers. If starting fails, says why; the server stays
+up.
+
+| Option | Meaning |
+| --- | --- |
+| `--force` | Start even with members not found. |
 
 ### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--yes]`
 

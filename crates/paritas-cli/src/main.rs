@@ -181,9 +181,14 @@ enum Command {
         devices: Vec<PathBuf>,
     },
     /// Start the array and serve each data disk as a block device
-    /// (/dev/ublkb<slot>) until Ctrl-C, running pending rebuilds in the
-    /// background. Linux only.
+    /// (/dev/ublkb<slot>), running pending rebuilds in the background.
+    /// Keeps running while the array is stopped (`paritas stop`), ready to
+    /// start it again (`paritas start`), until Ctrl-C or `paritas stop
+    /// --exit`. Linux only.
     Serve {
+        /// Do not start the array: wait for `paritas start`.
+        #[arg(long)]
+        no_start: bool,
         /// How writes update parity: rmw (read-modify-write: reads the old
         /// data and parity, touching only the target and parity disks) or
         /// reconstruct (reads every other data disk instead; no reads from
@@ -220,9 +225,22 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
-    /// Stop `paritas serve` cleanly: unmounts the filesystems it mounted,
-    /// and refuses while one is in use or a device is mounted elsewhere.
-    Stop,
+    /// Stop the array served by `paritas serve` cleanly: ends network
+    /// sharing, unmounts the shares and filesystems it mounted, and refuses
+    /// while one is in use or a device is mounted elsewhere. The server
+    /// keeps running, ready to start the array again.
+    Stop {
+        /// End `paritas serve` too.
+        #[arg(long)]
+        exit: bool,
+    },
+    /// Start the array again under a running `paritas serve`, after a stop.
+    Start {
+        /// Start even if members are not found: they are marked missing,
+        /// emulated from parity, and must be rebuilt.
+        #[arg(long)]
+        force: bool,
+    },
     /// Make a filesystem on a data disk's array device, which must have
     /// none, and mount it. Needs `paritas serve` running. Asks to confirm.
     Format {
@@ -311,7 +329,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
-        Command::Stop => stop_cmd(),
+        Command::Stop { exit } => stop_cmd(exit),
+        Command::Start { force } => start_cmd(force),
         Command::Format {
             disk,
             filesystem,
@@ -350,6 +369,7 @@ fn main() -> ExitCode {
             devices,
         } => replace(&member, disk, force, array, devices),
         Command::Serve {
+            no_start,
             write_mode,
             queues,
             wait,
@@ -364,10 +384,10 @@ fn main() -> ExitCode {
             &write_mode,
             queues,
             Duration::from_secs(wait),
-            array,
+            no_start,
             (!no_mount).then_some(mount_root),
             (shares_file, smb_conf, exports),
-            devices,
+            (array, devices),
         ),
         Command::Check {
             policy,
@@ -414,18 +434,38 @@ fn done(response: Response) -> CmdResult {
             Ok(())
         }
         Response::Error(why) => Err(why.into()),
-        Response::Status(_) | Response::Disks(_) | Response::Shares(_) | Response::Users(_) => {
-            Err("unexpected answer from paritas serve".into())
-        }
+        Response::Status(_)
+        | Response::Stopped(_)
+        | Response::Disks(_)
+        | Response::Shares(_)
+        | Response::Users(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
 
-/// The live status, if `paritas serve` runs.
+/// The live status, if `paritas serve` runs with the array started.
 fn server_status() -> Result<Option<ArrayStatus>, Box<dyn std::error::Error>> {
+    Ok(match server_state()? {
+        ServerState::Running(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// What `paritas serve` is doing.
+enum ServerState {
+    /// It is not running.
+    Absent,
+    /// It serves the array.
+    Running(ArrayStatus),
+    /// It runs with the array stopped.
+    Stopped(paritasd::control::StoppedStatus),
+}
+
+fn server_state() -> Result<ServerState, Box<dyn std::error::Error>> {
     match ask_server(&Request::Status)? {
-        None => Ok(None),
-        Some(Response::Status(s)) => Ok(Some(s)),
-        Some(other) => done(other).map(|()| None),
+        None => Ok(ServerState::Absent),
+        Some(Response::Status(s)) => Ok(ServerState::Running(s)),
+        Some(Response::Stopped(s)) => Ok(ServerState::Stopped(s)),
+        Some(other) => done(other).map(|()| ServerState::Absent),
     }
 }
 
@@ -634,18 +674,37 @@ fn start_array_with(
     write_mode: WriteMode,
     wait: Duration,
 ) -> Result<Array, Box<dyn std::error::Error>> {
-    if let Some(s) = server_status()? {
-        return Err(format!(
-            "array {} is being served by `paritas serve` (process {}); \
-             stop it first with `paritas stop`",
-            s.array_uuid, s.pid
-        )
-        .into());
+    match server_state()? {
+        ServerState::Absent => {}
+        ServerState::Running(s) => {
+            return Err(format!(
+                "array {} is being served by `paritas serve` (process {}); \
+                 stop it first with `paritas stop --exit`",
+                s.array_uuid, s.pid
+            )
+            .into());
+        }
+        ServerState::Stopped(s) => {
+            return Err(format!(
+                "`paritas serve` (process {}) runs with the array stopped: start it with \
+                 `paritas start`, or end the server first with `paritas stop --exit`",
+                s.pid
+            )
+            .into());
+        }
     }
-    let options = StartOptions {
-        array: parse_array(array)?,
-        write_mode,
-    };
+    start_found(parse_array(array)?, devices, write_mode, wait)
+}
+
+/// Starts the array found on `devices` (every disk if empty), waiting up to
+/// `wait` for its members, and reports what happened.
+fn start_found(
+    array: Option<Uuid>,
+    devices: Vec<PathBuf>,
+    write_mode: WriteMode,
+    wait: Duration,
+) -> Result<Array, Box<dyn std::error::Error>> {
+    let options = StartOptions { array, write_mode };
     if !wait.is_zero() {
         wait_for_members(options.array, &devices, wait)?;
     }
@@ -819,19 +878,30 @@ fn serve(
     write_mode: &str,
     queues: Option<u16>,
     wait: Duration,
-    array: Option<String>,
+    no_start: bool,
     mount_root: Option<PathBuf>,
     (shares_file, smb_conf, exports): (PathBuf, PathBuf, PathBuf),
-    devices: Vec<PathBuf>,
+    (array, devices): (Option<String>, Vec<PathBuf>),
 ) -> CmdResult {
-    use paritasd::serve::{Event, ServeOptions, serve};
+    use paritasd::serve::{Event, Find, ServeOptions, daemon};
     let mode = match write_mode {
         "reconstruct" => WriteMode::ReconstructWrite,
         _ => WriteMode::ReadModifyWrite,
     };
-    let stop = interrupt_flag()?;
-    let started = start_array_with(array, devices, mode, wait)?;
-    report_health(&started);
+    match server_state()? {
+        ServerState::Absent => {}
+        ServerState::Running(ArrayStatus { pid, .. })
+        | ServerState::Stopped(paritasd::control::StoppedStatus { pid, .. }) => {
+            return Err(format!(
+                "paritas serve is already running (process {pid}): stop it first with \
+                 `paritas stop --exit`"
+            )
+            .into());
+        }
+    }
+    let exit = interrupt_flag()?;
+    let array = parse_array(array)?;
+    let find = Find { array, devices };
     let mut options = ServeOptions {
         socket: SOCKET.get().cloned(),
         mount_root,
@@ -843,59 +913,85 @@ fn serve(
     if let Some(q) = queues {
         options.queues = q;
     }
+    let start = |first: bool, devices: &[PathBuf]| {
+        let started = start_found(
+            array,
+            devices.to_vec(),
+            mode,
+            if first { wait } else { Duration::ZERO },
+        )
+        .map_err(|e| e.to_string())?;
+        report_health(&started);
+        Ok(started)
+    };
+    let stopped = |served: Array| {
+        println!("devices stopped");
+        report_health(&served);
+        stop_array(served).map_err(|e| e.to_string())
+    };
     let mut meter: Option<(Vec<Member>, Meter, u64)> = None;
-    let served = serve(started, &options, &stop, |event| match event {
-        Event::Started {
-            slot,
-            device,
-            bytes,
-            emulated,
-        } => println!(
-            "{}: {} ({}){}",
-            member_name(Member::Data(slot)),
-            device.display(),
-            human(bytes),
-            if emulated {
-                ", emulated from parity"
-            } else {
-                ""
-            }
-        ),
-        Event::Step(step) => {
-            let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
-            let label = format!(
-                "{} {}",
-                names.join(" + "),
-                format!("{:?}", step.state).to_lowercase()
-            );
-            if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
-                meter = Some((step.members.clone(), Meter::new(label.clone()), step.from));
-            }
-            let (_, m, start) = meter.as_mut().unwrap();
-            m.update(step.reached, step.total, *start, true);
-            if step.done {
-                println!("{label}: done");
-                meter = None;
-            }
-        }
-        Event::ShareMounted { name, point } => {
-            println!("share {name}: mounted on {}", point.display())
-        }
-        Event::Mounted { slot, point } => {
-            println!(
-                "{}: mounted on {}",
+    daemon(
+        &find,
+        &options,
+        &exit,
+        !no_start,
+        start,
+        stopped,
+        |event| match event {
+            Event::Started {
+                slot,
+                device,
+                bytes,
+                emulated,
+            } => println!(
+                "{}: {} ({}){}",
                 member_name(Member::Data(slot)),
-                point.display()
-            )
-        }
-        Event::StopRefused(why) => {
-            eprintln!("{why}; then press Ctrl-C again (or run `paritas stop`)")
-        }
-        Event::Error(e) => eprintln!("error: {e}"),
-    })?;
-    println!("devices stopped");
-    report_health(&served);
-    stop_array(served)
+                device.display(),
+                human(bytes),
+                if emulated {
+                    ", emulated from parity"
+                } else {
+                    ""
+                }
+            ),
+            Event::Step(step) => {
+                let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
+                let label = format!(
+                    "{} {}",
+                    names.join(" + "),
+                    format!("{:?}", step.state).to_lowercase()
+                );
+                if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
+                    meter = Some((step.members.clone(), Meter::new(label.clone()), step.from));
+                }
+                let (_, m, start) = meter.as_mut().unwrap();
+                m.update(step.reached, step.total, *start, true);
+                if step.done {
+                    println!("{label}: done");
+                    meter = None;
+                }
+            }
+            Event::ShareMounted { name, point } => {
+                println!("share {name}: mounted on {}", point.display())
+            }
+            Event::Mounted { slot, point } => {
+                println!(
+                    "{}: mounted on {}",
+                    member_name(Member::Data(slot)),
+                    point.display()
+                )
+            }
+            Event::StopRefused(why) => {
+                eprintln!("{why}; then press Ctrl-C again (or run `paritas stop`)")
+            }
+            Event::Error(e) => eprintln!("error: {e}"),
+            Event::Waiting => {
+                println!("the array is stopped: `paritas start` starts it, Ctrl-C ends the server")
+            }
+        },
+    )?;
+    println!("server ended");
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -903,10 +999,10 @@ fn serve(
     _: &str,
     _: Option<u16>,
     _: Duration,
-    _: Option<String>,
+    _: bool,
     _: Option<PathBuf>,
     _: (PathBuf, PathBuf, PathBuf),
-    _: Vec<PathBuf>,
+    _: (Option<String>, Vec<PathBuf>),
 ) -> CmdResult {
     Err("serving the array devices needs Linux (ublk)".into())
 }
@@ -973,25 +1069,80 @@ fn alive(pid: u32) -> bool {
     })
 }
 
-fn stop_cmd() -> CmdResult {
-    let Some(status) = server_status()? else {
-        return Err("paritas serve is not running".into());
-    };
-    done(ask_server(&Request::Stop)?.ok_or("paritas serve stopped meanwhile")?)?;
-    // The array is stopped cleanly when the server exits.
-    let asked = Instant::now();
-    while alive(status.pid) {
-        if asked.elapsed() > Duration::from_secs(300) {
+fn stop_cmd(exit: bool) -> CmdResult {
+    let pid = match server_state()? {
+        ServerState::Absent => return Err("paritas serve is not running".into()),
+        ServerState::Stopped(s) if !exit => {
             return Err(format!(
-                "paritas serve (process {}) has not exited after 5 minutes",
-                status.pid
+                "the array is already stopped (paritas serve, process {}, waits to start it \
+                 again: `paritas stop --exit` ends it)",
+                s.pid
             )
             .into());
+        }
+        ServerState::Stopped(s) => s.pid,
+        ServerState::Running(s) => s.pid,
+    };
+    done(ask_server(&Request::Stop { exit })?.ok_or("paritas serve stopped meanwhile")?)?;
+    let asked = Instant::now();
+    loop {
+        if exit {
+            // The array is stopped cleanly when the server exits.
+            if !alive(pid) {
+                break;
+            }
+        } else {
+            match server_state()? {
+                ServerState::Stopped(s) => match s.last_error {
+                    Some(e) => return Err(format!("the array stopped with an error: {e}").into()),
+                    None => break,
+                },
+                ServerState::Running(_) => {}
+                ServerState::Absent => return Err("paritas serve ended meanwhile".into()),
+            }
+        }
+        if asked.elapsed() > Duration::from_secs(300) {
+            return Err(
+                format!("paritas serve (process {pid}) has not stopped after 5 minutes").into(),
+            );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("stopped");
     Ok(())
+}
+
+fn start_cmd(force: bool) -> CmdResult {
+    match server_state()? {
+        ServerState::Absent => {
+            return Err("paritas serve is not running: start it (systemctl start paritas)".into());
+        }
+        ServerState::Running(s) => {
+            return Err(format!("array {} is already running", s.array_uuid).into());
+        }
+        ServerState::Stopped(_) => {}
+    }
+    done(ask_server(&Request::Start { force })?.ok_or("paritas serve ended meanwhile")?)?;
+    let asked = Instant::now();
+    loop {
+        match server_state()? {
+            ServerState::Running(s) => {
+                println!("started array {}", s.array_uuid);
+                print_health(s.spare_redundancy, &s.rebuilding);
+                return Ok(());
+            }
+            ServerState::Stopped(s) => {
+                if let Some(e) = s.last_error {
+                    return Err(format!("the array did not start: {e}").into());
+                }
+            }
+            ServerState::Absent => return Err("paritas serve ended meanwhile".into()),
+        }
+        if asked.elapsed() > Duration::from_secs(600) {
+            return Err("the array has not started after 10 minutes".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn detach(disk: &Path) -> CmdResult {
@@ -1525,11 +1676,22 @@ fn print_live(s: &ArrayStatus) {
 
 fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     let array = parse_array(array)?;
-    if let Some(live) = server_status()? {
-        if array.is_none_or(|a| a.to_string() == live.array_uuid) {
+    match server_state()? {
+        ServerState::Running(live) if array.is_none_or(|a| a.to_string() == live.array_uuid) => {
             print_live(&live);
             return Ok(());
         }
+        ServerState::Stopped(s) => {
+            println!(
+                "server     paritas serve (process {}) runs with the array stopped: \
+                 `paritas start` starts it",
+                s.pid
+            );
+            if let Some(e) = &s.last_error {
+                println!("last error {e}");
+            }
+        }
+        _ => {}
     }
     let (inspection, unusable) = inspect(probe_all(&devices_or_scan(devices)?), array);
     for (path, e) in &unusable {

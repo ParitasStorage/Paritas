@@ -118,6 +118,25 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
+- **Starting the array blocks the control socket.** While the array starts
+  (including a resync after an unclean stop, which can take hours), the
+  server answers no requests: `paritas start` and the web page wait, and
+  give up after their timeouts. Starting in the background, with progress,
+  would fix that.
+- **The boot start does not ask about missing disks.** At boot,
+  `serve --wait` starts the array even if a member is still not found after
+  the wait, marking it missing. Unraid refuses to start then until
+  confirmed; a `--start-complete-only` (or the reverse) choice would allow
+  that, with the web page then offering the forced start.
+- **Nothing but replacing needs the array stopped yet.** A stopped server
+  could take requests that need the array offline (a parity check with the
+  array stopped, replacing a disk before the start so that the rebuild
+  starts at once, changing the array's members); they still need the
+  server ended (`paritas stop --exit`).
+- **Without a server, the web page cannot start one.** It is sandboxed, so
+  it shows how to start `paritas serve` instead. With the systemd unit the
+  server always runs, so this only matters when it was ended by hand.
+
 - **No high-water allocation.** Unraid's default fills disks in halving
   steps (to half, then three quarters, …), keeping disks spun down longer
   than most-free does. mergerfs has no such policy; least-used is the

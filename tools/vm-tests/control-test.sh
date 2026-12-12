@@ -271,10 +271,40 @@ if [ -n "$smbconf" ] && command -v smbd > /dev/null; then
   grep -q '^\[' $smbconf && fail "SMB shares left after stopping" || pass "stopping ends SMB sharing"
   exportfs | grep -q /mnt/user && fail "NFS exports left after stopping" || pass "stopping ends NFS sharing"
 fi
-expect_ok "the web interface shows the array stopped" '"running":false' web 18080
-kill $webpid
-pgrep -f '^paritas serve' > /dev/null && fail "the server is still running"
+# The server keeps running with the array stopped, and starts it again.
+expect_ok "the server waits with the array stopped" "paritas start. starts it" paritas status $NEW
 expect_ok "stopped cleanly" "stopped    cleanly" paritas status $NEW
+expect_ok "the web interface shows the array stopped" '"running":false,"stopped":{' web 18080
+expect_ok "and that it finds every disk, the new disk 2 too" '"not_found":\[\],' web 18080
+expect_refused "stopping again says so" "already stopped" paritas stop
+expect_refused "commands that start the array refuse meanwhile" "paritas stop --exit" \
+  paritas check $NEW
+expect_ok "shares are refused while stopped" "start it first" api /api/share '{"name":"x"}'
+expect_ok "start from the web" "starting the array" api /api/start '{}'
+for i in $(seq 1 60); do web 18080 | grep -q '"running":true' && break; sleep 1; done
+wait_devices
+sleep 1
+[ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "starting mounted the disks again" \
+  || fail "not mounted after starting"
+(cd /mnt/user && sha256sum --quiet -c /tmp/ft-share.sha256) \
+  && pass "and the shares" || fail "shares not mounted after starting"
+if [ -n "$smbconf" ] && command -v smbd > /dev/null; then
+  expect_ok "and shared them over SMB again" "file 1" smbclient -N //127.0.0.1/media -c ls
+fi
+expect_refused "starting a running array is refused" "already running" paritas start
+expect_ok "stop from the shell" "^stopped$" paritas stop
+# Disk 3 vanishes while stopped: a start is refused until it is back.
+table3=$(dmsetup table ftd3)
+dmsetup remove ftd3
+expect_refused "a start with a disk not found is refused" "disk 3 not found" paritas start
+expect_ok "the web shows it not found" '"not_found":\["disk 3"\]' web 18080
+echo "$table3" | dmsetup create ftd3
+udevadm settle
+expect_ok "start from the shell once it is back" "started array" paritas start
+expect_ok "stop and end the server" "^stopped$" paritas stop --exit
+pgrep -f '^paritas serve' > /dev/null && fail "the server is still running" \
+  || pass "the server ended"
+kill $webpid
 expect_ok "parity is consistent" " 0 mismatched" paritas check $NEW
 
 # The systemd unit, for this array only.

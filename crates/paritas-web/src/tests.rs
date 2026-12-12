@@ -131,7 +131,7 @@ fn status_api() {
     let off = Fixed(Ok(None));
     assert_eq!(
         json(&app(&off, true).respond(&get("/api/status"))),
-        json!({ "running": false })
+        json!({ "running": false, "stopped": null })
     );
     let broken = Fixed(Err("permission denied".into()));
     let r = app(&broken, true).respond(&get("/api/status"));
@@ -418,6 +418,21 @@ fn actions_need_session_csrf_origin_and_json() {
     };
     assert_eq!(authed(stop).status, 200);
     assert_eq!(demo.status().unwrap(), None);
+    // Stopped: the array as found, and a start.
+    let stopped = json(&app.respond(&get("/api/status")));
+    assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["stopped"]["members"][2]["name"], "disk 3");
+    assert_eq!(
+        app.respond(&post("/api/start", "{}")).status,
+        401,
+        "needs a login"
+    );
+    let start = HttpRequest {
+        csrf: Some(csrf),
+        ..post("/api/start", r#"{"force":false}"#)
+    };
+    assert_eq!(authed(start).status, 200);
+    assert_eq!(json(&app.respond(&get("/api/status")))["running"], true);
 }
 
 fn raw(addr: SocketAddr, request: &str) -> String {

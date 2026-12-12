@@ -257,7 +257,10 @@ progress::-moz-progress-bar { background: var(--busy); border-radius: 999px; }
   border-radius: var(--radius);
   padding: 1.5rem;
 }
-.stopped h2 { margin: 0 0 0.4rem; font-size: 1.1rem; }
+.stopped h2 { margin: 0; font-size: 1.1rem; }
+.stopped .panel-head { margin-bottom: 0.4rem; }
+.stopped p { margin: 0.4rem 0; }
+.stopped .table-wrap { margin-top: 0.75rem; }
 
 /* Data shown is out of date. */
 body.stale #array { opacity: 0.55; filter: grayscale(0.6); transition: opacity 0.3s; }

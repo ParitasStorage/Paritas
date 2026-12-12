@@ -40,8 +40,20 @@ pub enum Request {
         force: bool,
     },
     /// Stop serving and stop the array cleanly. Refused while an array
-    /// device is in use.
-    Stop,
+    /// device is in use. The server keeps running, ready to start the
+    /// array again, unless `exit` is set.
+    Stop {
+        /// End the server too (once the array is stopped).
+        #[serde(default)]
+        exit: bool,
+    },
+    /// Start the stopped array and serve it.
+    Start {
+        /// Start even though members were not found: they are marked
+        /// missing, emulated from parity, and must be rebuilt.
+        #[serde(default)]
+        force: bool,
+    },
     /// The disks that are not in use by the array, and what is on them:
     /// candidates for replacing a member.
     Disks,
@@ -108,6 +120,9 @@ pub enum Response {
     Shares(Vec<crate::shares::ShareStatus>),
     /// The answer to [`Request::Users`].
     Users(Vec<String>),
+    /// The answer to [`Request::Status`] while the server runs with the
+    /// array stopped.
+    Stopped(StoppedStatus),
     /// The request was carried out; a message for the user.
     Done(String),
     /// The request failed; why.
@@ -137,6 +152,34 @@ pub struct ArrayStatus {
     /// Regions marked dirty (being written, or not yet resynchronised).
     pub dirty_regions: u64,
 }
+
+/// The array as found on the disks while the server runs with it stopped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedStatus {
+    /// The server process.
+    pub pid: u32,
+    /// The array found, if any.
+    pub array_uuid: Option<String>,
+    /// Its superblock generation.
+    pub generation: u64,
+    /// Whether it was stopped cleanly.
+    pub clean: bool,
+    /// Every member, in order, with the disk it was found on.
+    pub members: Vec<MemberStatus>,
+    /// Members expected but not found: starting marks them missing.
+    pub not_found: Vec<String>,
+    /// How many more disk failures the array survives once started; `None`
+    /// if data is lost.
+    pub spare_redundancy: Option<usize>,
+    /// Why it cannot be started, if it cannot.
+    pub problem: Option<String>,
+    /// Why the last start failed, or serving ended, if it did.
+    pub last_error: Option<String>,
+}
+
+/// The error a server with the array stopped answers requests that need it
+/// running with.
+pub const ARRAY_STOPPED: &str = "the array is stopped: start it first (paritas start)";
 
 /// One member's state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,12 +515,12 @@ mod unix {
             thread::scope(|s| {
                 s.spawn(|| {
                     server.run(&done, |req| match req {
-                        Request::Stop => Response::Done("stopping".into()),
+                        Request::Stop { .. } => Response::Done("stopping".into()),
                         other => Response::Error(format!("{other:?}")),
                     })
                 });
                 assert_eq!(
-                    request(&path, &Request::Stop).unwrap(),
+                    request(&path, &Request::Stop { exit: false }).unwrap(),
                     Response::Done("stopping".into())
                 );
                 let replace = Request::Replace {

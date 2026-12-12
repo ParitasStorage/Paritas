@@ -26,13 +26,14 @@
 //! | Route | Answer |
 //! | --- | --- |
 //! | `GET /`, `/app.js`, `/style.css`, `/icon.svg` | The page and its assets, built into the binary. |
-//! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]) or `{"running":false}`. |
+//! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]), or `{"running":false,"stopped":{…}}` (a [`StoppedStatus`](paritasd::control::StoppedStatus), `null` if no server runs). |
 //! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}` |
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
 //! | `POST /api/logout` | Ends the session. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
-//! | `POST /api/stop` | Stops the array. Logged in. |
+//! | `POST /api/stop` | Stops the array (the server keeps running). Logged in. |
+//! | `POST /api/start` | `{"force":false}`: starts the stopped array; `force` starts it with members not found. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
 //! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
 //! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). |
@@ -247,7 +248,12 @@ impl<'a> App<'a> {
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
             "/api/status" => match self.backend.status() {
                 Ok(Some(s)) => Reply::json(200, json!({ "running": true, "status": s })),
-                Ok(None) => Reply::json(200, json!({ "running": false })),
+                Ok(None) => match self.backend.stopped() {
+                    Ok(stopped) => {
+                        Reply::json(200, json!({ "running": false, "stopped": stopped }))
+                    }
+                    Err(why) => Reply::error(502, &why),
+                },
                 Err(why) => Reply::error(502, &why),
             },
             "/api/session" => self.session_info(req),
@@ -270,9 +276,9 @@ impl<'a> App<'a> {
                 Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),
                 Err(why) => Reply::error(502, &why),
             },
-            "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach"
-            | "/api/rescan" | "/api/format" | "/api/share" | "/api/share/remove"
-            | "/api/user/add" | "/api/user/password" | "/api/user/remove" => {
+            "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/start"
+            | "/api/detach" | "/api/rescan" | "/api/format" | "/api/share"
+            | "/api/share/remove" | "/api/user/add" | "/api/user/password" | "/api/user/remove" => {
                 Reply::error(405, "use POST")
             }
             _ => Reply::error(404, "not found"),
@@ -337,6 +343,7 @@ impl<'a> App<'a> {
             "/api/logout"
                 | "/api/replace"
                 | "/api/stop"
+                | "/api/start"
                 | "/api/detach"
                 | "/api/rescan"
                 | "/api/format"
@@ -373,6 +380,18 @@ impl<'a> App<'a> {
             "/api/stop" => {
                 log(req, "stop the array");
                 Reply::done(self.backend.stop())
+            }
+            "/api/start" => {
+                let force = body["force"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    if force {
+                        "start the array, forced"
+                    } else {
+                        "start the array"
+                    },
+                );
+                Reply::done(self.backend.start(force))
             }
             "/api/detach" => {
                 let Some(disk) = body["disk"].as_str() else {
