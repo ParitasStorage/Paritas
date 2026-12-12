@@ -7,6 +7,7 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 ## Goals
 
 - **Mixed-drive parity array**: combine disks of different sizes and add them one at a time, protected by one or two parity drives.
+- **Disk health monitoring**: watch every disk continuously where possible (and periodically otherwise) for signs of failure: SMART attributes and self-tests where the disk supports them, I/O errors and timeouts seen by the array, and slow responses, with alerts before a disk fails outright.
 - **Power-loss safety**: abrupt power loss should be avoided (a UPS is recommended), but when it happens the system recovers as cleanly as possible, without losing data: on-disk metadata is never left half-written, writes are tracked so only the affected parts of the array need their parity repaired, and interrupted operations resume where they left off.
 - **Cache pools**: fast SSD/NVMe pools in front of the array.
 - **Shares**: user shares spanning disks, exported over SMB and NFS.
@@ -15,12 +16,18 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 - **Web UI**: a built-in, mobile-friendly administration page for managing everything from the browser.
 - **Chassis layout view**: arrange drive bays in a front or top-down view of the server in the web UI, matching the physical chassis, so admins can see exactly where each drive is (for example, which bay holds a failed disk).
 - **Phased disk spin-up**: an option in the web UI to start disks in stages, so many drives don't draw peak power at once.
+- **Minimal, appliance-style OS**: a Debian base stripped to the essentials (no compilers, desktop or unneeded services), for less attack surface, a small USB image and fast boot, with a read-only system image and configuration kept separately on the USB stick.
 - **USB boot media tool**: a media creation tool that writes Paritas (a stripped-down Debian) to a USB stick, which the server boots from.
 - **Plugins**: extend the system without forking it.
 
 ## Status
 
-Early planning. Nothing usable yet.
+Early development; not for real data yet. The parity engine works end to
+end: `paritas` can create an array, build its parity, and serve each data
+disk as a block device (`/dev/ublkb0`, …) through ublk, surviving disk
+failures and crashes. There is no daemon service, replace command or web UI
+yet. See the [command-line reference](docs/cli.md) and the
+[design](docs/design/parity-array.md).
 
 ## License
 

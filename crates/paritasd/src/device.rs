@@ -148,7 +148,8 @@ impl BlockDevice {
     }
 
     /// Asks the kernel to re-read the partition table, so partition devices
-    /// appear. Does nothing for plain files or outside Linux.
+    /// appear. Does nothing for plain files, devices that cannot have
+    /// partitions, or outside Linux.
     pub fn reread_partitions(&self) -> Result<()> {
         if self.is_block_device {
             sys::reread_partitions(&self.file).map_err(Error::io(&self.path, "re-read partitions"))
@@ -207,7 +208,13 @@ mod sys {
         // SAFETY: BLKRRPART takes no argument.
         let r = unsafe { libc::ioctl(file.as_raw_fd(), BLKRRPART) };
         if r < 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            // EINVAL: the device cannot have partitions (device-mapper, or a
+            // loop device without partition scanning), so there is nothing
+            // to re-read.
+            if e.raw_os_error() != Some(libc::EINVAL) {
+                return Err(e);
+            }
         }
         Ok(())
     }

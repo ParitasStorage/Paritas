@@ -21,6 +21,21 @@ it is done (the commit that does it should say so).
   the current one would keep the disks busy.
 - **Allocation per chunk.** The core's step functions allocate fresh buffers
   for every segment. Reusable buffers would cut allocator traffic.
+- **Member I/O within a request is sequential.** A read-modify-write reads
+  old data, P and Q one after another, then writes them one after another:
+  six serial I/Os for a 4 KiB write. Issuing the reads together, then the
+  writes together, would cut latency by about a factor of three. On the dev
+  VM, 4 KiB random writes through the array reach about 58 IOPS (a raw
+  virtual disk manages 40), so it is not yet the bottleneck there.
+- **Automatic write mode.** The planned default (reconstruct-write when all
+  data disks are spinning, read-modify-write otherwise) needs disk spin state;
+  until then, writes always use read-modify-write unless `--write-mode
+  reconstruct` is given.
+- **Flushes go to every member.** A flush or FUA write flushes every member
+  disk, not just the ones written since the last flush.
+- **Thread count.** Each queue has its own pool of 16 worker threads, so five
+  data slots with four queues each run 320 workers. One shared pool, sized
+  to the disks, would do.
 - **Flushes per checkpoint.** Every checkpoint costs several rounds of flushes
   on every disk (bitmap, data, superblock copy A, superblock copy B). Flushes
   are now issued in parallel and checkpoints are every 512 MiB, but the cost
@@ -48,13 +63,46 @@ it is done (the commit that does it should say so).
   behind always runs first; if it cannot proceed (too many members lost),
   every step fails and other operations make no progress. Skip it, and
   report it, instead.
+- **The first I/O error fails a member.** There is no retry, and no
+  read-error correction: a single unreadable sector fails the whole disk.
+  Like md, a read error should be answered by reconstructing the sector from
+  parity and rewriting it, and only repeated or write errors should fail the
+  disk. Timeouts need a policy too.
+- **The daemon's death takes the devices with it.** If `paritas serve` is
+  killed, its ublk devices disappear and mounted filesystems get I/O errors
+  (parity stays consistent: the dirty bitmap covers it). ublk's user
+  recovery (`UBLK_F_USER_RECOVERY`) would let a restarted daemon take over
+  the devices with I/O queued meanwhile.
+- **Stop checks only mounts and holders.** A process that has an array
+  device open without mounting it (`dd`, a VM) is not detected, and its I/O
+  fails when the devices stop. Check open handles too, and integrate with
+  the shutdown order (design doc §10).
+- **Block size can change.** The devices report the largest member logical
+  block size; adding or replacing a disk with 4 KiB logical blocks to an
+  array of 512-byte disks changes it, which some filesystems will not mount.
+  Refuse such a disk, or decide on a fixed size per array at creation.
+- **ublk device numbers are the slot numbers.** Another ublk user holding
+  `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
+  stable name (for example a udev symlink per slot).
 - **Real power-loss testing.** Crash recovery has been tested with `SIGKILL`
   and simulated crashes, but not with an abrupt VM power-off or hard reset,
   which also loses the disks' unflushed write caches.
 
 ## Usability
 
-- **Stopping takes up to one step.** Ctrl-C stops after the current step,
+- **`check` ignores Ctrl-C.** Interrupting it kills the process, leaving
+  the array marked unclean (harmless for `--policy report`, which writes
+  nothing, but the next start must look at the bitmap). It should stop
+  cleanly between regions, as `run` does between steps.
+- **A server started right after a killed one can fail.** The killed
+  server's ublk devices take a moment to be removed, and creating devices
+  with the same ids meanwhile fails with an unhelpful "io_uring IO failure".
+  Wait and retry, and say what is happening.
+- **Stopping `serve` needs a second Ctrl-C after unmounting.** A refused stop
+  is forgotten; it could instead wait for the devices to be unmounted. The
+  first Ctrl-C also prints a message meant for `run` ("stopping after the
+  current step").
+- **Stopping takes up to one step.** In `run`, Ctrl-C stops after the current step,
   which covers 512 MiB; on slow disks that can take a minute. Steps could
   check for a stop request between chunks.
 - **Resync cannot be interrupted.** After an unclean stop with a lost bitmap,
@@ -68,7 +116,10 @@ it is done (the commit that does it should say so).
 
 ## Code
 
-- **The independent parity checker** (`tools/verify-parity.py`) is run by
-  hand. Make it part of an automated test run on the VM.
+- **The independent parity checker** (`tools/verify-parity.py`) and the
+  ublk failure tests (`tools/vm-tests/`) are run by hand. Make them part of
+  an automated test run on the VM.
+- **`serve.rs` has no unit tests.** It needs root and the ublk driver, so it
+  is tested on the VM only.
 - **UUID parsing** lives in the CLI; it belongs in `paritas-core` as
   `FromStr` for `Uuid`.

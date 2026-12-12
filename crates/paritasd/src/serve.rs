@@ -1,0 +1,489 @@
+//! Serving the array's data slots as block devices, through ublk.
+//!
+//! Each data slot becomes `/dev/ublkb<N>` (device id = slot), whose reads
+//! and writes go through [`Array::read`] and [`Array::write`], so parity is
+//! kept up to date and a missing disk is emulated from parity.
+//!
+//! Each device has several queues, each served by its own thread. The
+//! parity engine does blocking I/O to the member disks, so a queue thread
+//! hands each request to a pool of worker threads, and completes it when a
+//! worker signals the result through an eventfd read queued on the queue's
+//! io_uring. Range locks inside the array keep requests that touch the same
+//! parity apart; others proceed in parallel.
+//!
+//! While the devices are served, a maintenance thread runs pending
+//! operations one region at a time and clears the dirty bits of idle
+//! regions. Stopping refuses while any device is mounted or held open by
+//! another device (such as device-mapper), since stopping would fail its
+//! I/O.
+
+use crate::runtime::{Array, SlotInfo};
+use crate::{Error, Result};
+use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
+use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
+use libublk::{BufDesc, UblkFlags, UblkIORes};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Largest request the kernel sends, in bytes.
+const IO_BUF_BYTES: u32 = 512 << 10;
+
+/// Requests in flight per queue.
+const QUEUE_DEPTH: u16 = 64;
+
+/// Worker threads per queue: requests each queue runs at once.
+const WORKERS: usize = 16;
+
+/// How often idle regions are cleaned.
+const CLEAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How to serve.
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    /// Queues per device (each with its own thread).
+    pub queues: u16,
+}
+
+impl Default for ServeOptions {
+    fn default() -> ServeOptions {
+        ServeOptions {
+            queues: thread::available_parallelism().map_or(2, |n| n.get().min(4) as u16),
+        }
+    }
+}
+
+/// Something that happened while serving, for the caller to show.
+#[derive(Debug)]
+pub enum Event {
+    /// A device is ready.
+    Started {
+        /// The data slot.
+        slot: usize,
+        /// Its block device.
+        device: PathBuf,
+        /// Its size in bytes.
+        bytes: u64,
+        /// Whether its disk is missing, so it is emulated from parity.
+        emulated: bool,
+    },
+    /// An operation made progress.
+    Step(crate::runtime::StepReport),
+    /// Stopping was asked for but refused.
+    StopRefused(String),
+    /// A background task failed; serving continues.
+    Error(String),
+}
+
+fn errno(e: &Error) -> i32 {
+    match e {
+        Error::Invalid(_) => -libc::EINVAL,
+        _ => -libc::EIO,
+    }
+}
+
+/// One request, as handed to a worker.
+struct Job {
+    tag: u16,
+    op: u32,
+    fua: bool,
+    offset: u64,
+    bytes: usize,
+    /// The tag's I/O buffer. Between fetching a request and committing its
+    /// result, it belongs to whoever handles the request.
+    buf: *mut u8,
+    buf_len: usize,
+}
+
+// SAFETY: `buf` is used by one thread at a time (see `Job::buf`).
+unsafe impl Send for Job {}
+
+/// Runs one request. Returns the byte count or a negative errno.
+fn handle(array: &Array, slot: usize, job: &Job) -> i32 {
+    if job.bytes > job.buf_len {
+        return -libc::EINVAL;
+    }
+    // SAFETY: see `Job::buf`.
+    let buf = unsafe { std::slice::from_raw_parts_mut(job.buf, job.bytes) };
+    let result = match job.op {
+        libublk::sys::UBLK_IO_OP_READ => array.read(slot, job.offset, buf),
+        libublk::sys::UBLK_IO_OP_WRITE => array.write(slot, job.offset, buf, job.fua),
+        libublk::sys::UBLK_IO_OP_FLUSH => array.flush(),
+        _ => return -libc::EOPNOTSUPP,
+    };
+    match result {
+        Ok(()) => job.bytes as i32,
+        Err(e) => {
+            eprintln!(
+                "paritasd: slot {slot}: {} of {} bytes at {} failed: {e}",
+                match job.op {
+                    libublk::sys::UBLK_IO_OP_READ => "read",
+                    libublk::sys::UBLK_IO_OP_WRITE => "write",
+                    _ => "flush",
+                },
+                job.bytes,
+                job.offset
+            );
+            errno(&e)
+        }
+    }
+}
+
+/// Marks a target completion of the queue's eventfd read.
+const WAKE_TAG: u16 = u16::MAX;
+
+/// An eventfd that workers signal when results are ready.
+struct EventFd(std::os::fd::OwnedFd);
+
+impl EventFd {
+    fn new() -> Result<EventFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain system call; the result is checked.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::State(format!(
+                "cannot create an eventfd: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: a new descriptor owned by nothing else.
+        Ok(EventFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn signal(&self) {
+        use std::os::fd::AsRawFd;
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: writes 8 bytes from a valid buffer.
+        unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), 8) };
+    }
+}
+
+/// Queues a read of the eventfd on the queue's ring; it completes (as a
+/// target I/O with tag [`WAKE_TAG`]) when a worker signals.
+/// `counter` must stay valid until the queue's ring is gone.
+fn arm(q: &UblkQueue, efd: &EventFd, counter: *mut u8) {
+    use io_uring::{opcode, types};
+    use std::os::fd::AsRawFd;
+    let sqe = opcode::Read::new(types::Fd(efd.0.as_raw_fd()), counter, 8)
+        .build()
+        .user_data(UblkIOCtx::build_user_data(WAKE_TAG, 0, 0, true));
+    if let Err(e) = q.ublk_submit_sqe_sync(sqe) {
+        eprintln!("paritasd: cannot wait for request completions: {e}");
+    }
+}
+
+/// Runs one queue of one device until the device stops. Requests are run by
+/// worker threads, since the parity engine blocks on member I/O; results
+/// come back through a channel and an eventfd that wakes the queue's ring.
+fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: usize) {
+    let efd = match EventFd::new() {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            eprintln!("paritasd: slot {slot}: {e}");
+            return;
+        }
+    };
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
+    let (done_tx, done_rx) = mpsc::channel::<(u16, i32)>();
+    let pool: Vec<_> = (0..workers)
+        .map(|_| {
+            let (array, job_rx, done_tx, efd) =
+                (array.clone(), job_rx.clone(), done_tx.clone(), efd.clone());
+            thread::spawn(move || {
+                loop {
+                    let job = job_rx.lock().unwrap().recv();
+                    let Ok(job) = job else { break };
+                    let res = handle(&array, slot, &job);
+                    if done_tx.send((job.tag, res)).is_err() {
+                        break;
+                    }
+                    efd.signal();
+                }
+            })
+        })
+        .collect();
+    drop(done_tx);
+
+    // Where the eventfd reads land. Declared before the queue, so it
+    // outlives the queue's ring and any read still pending in it.
+    let mut counter = Box::new([0u8; 8]);
+    let counter_ptr = counter.as_mut_ptr();
+    let bufs = Rc::new(dev.alloc_queue_io_bufs());
+    let handler_bufs = bufs.clone();
+    let handler_efd = efd.clone();
+    let handler = move |q: &UblkQueue, tag: u16, ctx: &UblkIOCtx| {
+        if ctx.is_tgt_io() {
+            if tag == WAKE_TAG {
+                for (tag, res) in done_rx.try_iter() {
+                    let buf = BufDesc::Slice(handler_bufs[tag as usize].as_slice());
+                    if let Err(e) = q.complete_io_cmd_unified(tag, buf, Ok(UblkIORes::Result(res)))
+                    {
+                        eprintln!("paritasd: slot {slot}: completing a request failed: {e}");
+                    }
+                }
+                arm(q, &handler_efd, counter_ptr);
+            }
+            return;
+        }
+        let iod = q.get_iod(tag);
+        let io_buf = &handler_bufs[tag as usize];
+        let job = Job {
+            tag,
+            op: iod.op_flags & 0xff,
+            fua: iod.op_flags & libublk::sys::UBLK_IO_F_FUA != 0,
+            offset: iod.start_sector << 9,
+            bytes: (iod.nr_sectors << 9) as usize,
+            buf: io_buf.as_mut_ptr(),
+            buf_len: io_buf.len(),
+        };
+        if job_tx.send(job).is_err() {
+            let buf = BufDesc::Slice(io_buf.as_slice());
+            let _ = q.complete_io_cmd_unified(tag, buf, Ok(UblkIORes::Result(-libc::EIO)));
+        }
+    };
+    match UblkQueue::new(qid, dev)
+        .and_then(|q| q.submit_fetch_commands_unified(BufDescList::Slices(Some(&bufs))))
+    {
+        Ok(queue) => {
+            arm(&queue, &efd, counter_ptr);
+            queue.wait_and_handle_io(handler);
+        }
+        Err(e) => eprintln!("paritasd: slot {slot}: queue {qid} failed to start: {e}"),
+    }
+    // The handler (and with it the job sender) is gone: workers finish
+    // their current request and exit.
+    for w in pool {
+        let _ = w.join();
+    }
+    drop(counter);
+}
+
+/// Serves one slot: creates its device and runs it until it is stopped.
+fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sender<Result<u32>>) {
+    let fail = |what: &str, e: libublk::UblkError| {
+        Error::State(format!("slot {}: {what}: {e}", info.slot))
+    };
+    let ctrl = match UblkCtrlBuilder::default()
+        .name("paritas")
+        .id(info.slot as i32)
+        .nr_queues(queues)
+        .depth(QUEUE_DEPTH)
+        .io_buf_bytes(IO_BUF_BYTES)
+        .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready.send(Err(fail(
+                "cannot create the ublk device (is the ublk_drv module loaded?)",
+                e,
+            )));
+            return;
+        }
+    };
+    let block_shift = array.logical_block_size().trailing_zeros() as u8;
+    let bytes = info.bytes;
+    let tgt_init = move |dev: &mut UblkDev| {
+        dev.set_default_params(bytes);
+        let basic = &mut dev.tgt.params.basic;
+        basic.attrs = libublk::sys::UBLK_ATTR_VOLATILE_CACHE | libublk::sys::UBLK_ATTR_FUA;
+        basic.logical_bs_shift = block_shift;
+        basic.physical_bs_shift = block_shift.max(12);
+        basic.io_min_shift = block_shift.max(12);
+        basic.io_opt_shift = block_shift.max(12);
+        Ok(())
+    };
+    let slot = info.slot;
+    let q_array = array.clone();
+    let q_fn = move |qid: u16, dev: &UblkDev| run_queue(&q_array, slot, qid, dev, WORKERS);
+    let started = ready.clone();
+    let result = ctrl.run_target(tgt_init, q_fn, move |ctrl: &UblkCtrl| {
+        let _ = started.send(Ok(ctrl.dev_info().dev_id));
+    });
+    if let Err(e) = result {
+        let _ = ready.send(Err(fail("cannot start the device", e)));
+    }
+    let _ = ctrl.del_dev();
+}
+
+/// Whether the device numbered `dev` ("major:minor") is in use: mounted in
+/// the initial mount namespace, or held by another block device.
+fn in_use(name: &str) -> Option<String> {
+    let dev = std::fs::read_to_string(format!("/sys/block/{name}/dev")).ok()?;
+    let dev = dev.trim();
+    if let Ok(mounts) = std::fs::read_to_string("/proc/1/mountinfo") {
+        for line in mounts.lines() {
+            let mut fields = line.split(' ');
+            let point = fields.nth(4);
+            if line.split(' ').nth(2) == Some(dev) {
+                return Some(format!(
+                    "/dev/{name} is mounted on {}",
+                    point.unwrap_or("?")
+                ));
+            }
+        }
+    }
+    let holders = std::fs::read_dir(format!("/sys/block/{name}/holders")).ok()?;
+    let held: Vec<String> = holders
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    (!held.is_empty()).then(|| format!("/dev/{name} is held by {}", held.join(", ")))
+}
+
+/// Moves this process into its own mount namespace, so that the array
+/// devices being mounted elsewhere does not pin them in the daemon.
+fn private_mounts() -> Result<()> {
+    // SAFETY: plain system calls with valid arguments.
+    unsafe {
+        if libc::unshare(libc::CLONE_NEWNS) != 0 {
+            return Err(Error::State(format!(
+                "cannot create a mount namespace: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let root = c"/";
+        if libc::mount(
+            std::ptr::null(),
+            root.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(Error::State(format!(
+                "cannot make mounts private: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Serves every data slot until `stop` is set and no device is in use,
+/// running pending operations in the background. Returns the array, with
+/// no I/O in progress, for the caller to stop.
+pub fn serve(
+    array: Array,
+    options: &ServeOptions,
+    stop: &AtomicBool,
+    mut events: impl FnMut(Event),
+) -> Result<Array> {
+    private_mounts()?;
+    array.set_step_bytes(0); // one region per step while serving
+    let array = Arc::new(array);
+    let slots = array.data_slots();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let mut threads = Vec::new();
+    for info in &slots {
+        let array = array.clone();
+        let ready = ready_tx.clone();
+        let info = *info;
+        let queues = options.queues.max(1);
+        threads.push(
+            thread::Builder::new()
+                .name(format!("ublk-slot{}", info.slot))
+                .spawn(move || serve_slot(array, info, queues, ready))
+                .map_err(|e| Error::State(format!("cannot start a thread: {e}")))?,
+        );
+    }
+    drop(ready_tx);
+    let mut started = Vec::new();
+    let mut failure = None;
+    for _ in &slots {
+        match ready_rx.recv() {
+            Ok(Ok(id)) => started.push(id),
+            Ok(Err(e)) => {
+                failure.get_or_insert(e);
+            }
+            Err(_) => break,
+        }
+    }
+    for info in &slots {
+        if started.contains(&(info.slot as u32)) {
+            events(Event::Started {
+                slot: info.slot,
+                device: format!("/dev/ublkb{}", info.slot).into(),
+                bytes: info.bytes,
+                emulated: !info.present,
+            });
+        }
+    }
+
+    if failure.is_none() {
+        maintain(&array, stop, &started, &mut events);
+    }
+
+    for &id in &started {
+        if let Ok(ctrl) = UblkCtrl::new_simple(id as i32) {
+            let _ = ctrl.kill_dev();
+        }
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    let array = Arc::into_inner(array)
+        .ok_or_else(|| Error::State("array still in use after the devices stopped".into()))?;
+    match failure {
+        Some(e) => {
+            // Stop cleanly anyway; report why serving failed.
+            array.stop()?;
+            Err(e)
+        }
+        None => Ok(array),
+    }
+}
+
+/// Runs operations and cleaning until a stop is asked for and allowed.
+fn maintain(array: &Array, stop: &AtomicBool, devices: &[u32], events: &mut impl FnMut(Event)) {
+    let mut last_clean = Instant::now();
+    let mut refused = None::<String>;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let busy: Vec<String> = devices
+                .iter()
+                .filter_map(|id| in_use(&format!("ublkb{id}")))
+                .collect();
+            if busy.is_empty() {
+                return;
+            }
+            let why = busy.join("; ");
+            if refused.as_ref() != Some(&why) {
+                events(Event::StopRefused(format!(
+                    "not stopping while the array is in use: {why}"
+                )));
+                refused = Some(why);
+            }
+            stop.store(false, Ordering::Relaxed);
+        }
+        let mut worked = false;
+        match array.step() {
+            Ok(Some(report)) => {
+                worked = report.reached > report.from;
+                events(Event::Step(report));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                events(Event::Error(format!("operation step failed: {e}")));
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
+        if last_clean.elapsed() >= CLEAN_INTERVAL {
+            if let Err(e) = array.clean_idle() {
+                events(Event::Error(format!(
+                    "cleaning the dirty bitmap failed: {e}"
+                )));
+            }
+            last_clean = Instant::now();
+        }
+        if !worked {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! A started array: start-up, crash resync, member operations, and stop.
+//! A started array: start-up, I/O, crash resync, member operations, and stop.
 //!
 //! # Start-up (design doc §2, §5)
 //!
@@ -16,13 +16,36 @@
 //!    region does. The bitmap is then written to both slots of every parity
 //!    disk, so they all agree.
 //!
-//! # Steps and crash safety
+//! # Concurrency
 //!
-//! Resync, operations and checks work region by region. A region is marked
-//! dirty, and the bitmap persisted, before anything in it is written; after
-//! the region's writes are flushed (and, for an operation, the new
-//! checkpoint persisted), the bit is cleared in memory and reaches the disks
-//! with the next bitmap write.
+//! An [`Array`] is shared between threads: the I/O handlers of the array
+//! devices, a background operation, and the bitmap cleaner. Three locks,
+//! always taken in this order:
+//!
+//! 1. **Range locks** on parity offsets. Parity at offset X depends on every
+//!    data disk at X, so writes, degraded reads, operation steps and checks
+//!    that overlap must not interleave, even on different data disks.
+//!    Requests lock just their bytes; steps, checks and the bitmap cleaner
+//!    lock whole regions, so they exclude every request in them.
+//! 2. **The tracker**: the dirty bitmap and when each region was last written.
+//! 3. **The state**: superblock, view and open disks. Read-locked for I/O;
+//!    write-locked to change the superblock (an operation's checkpoint, a
+//!    member failing).
+//!
+//! # Crash safety
+//!
+//! Before anything in a region is written, the region is marked dirty and
+//! the bitmap persisted. Bits are cleared lazily by [`Array::clean_idle`]:
+//! a region that has had no writes for a whole cleaning interval is locked,
+//! the disks flushed, and its bit cleared.
+//!
+//! # Member failure
+//!
+//! An I/O error on a member fails it: the member is marked missing in a
+//! persisted superblock, its disk closed, and the request retried without
+//! it. A write that failed after some of its writes were issued is retried
+//! as a reconstruct-write, which recomputes parity from the data rather than
+//! from old (possibly already overwritten) contents.
 
 use crate::array::{inspect, write_superblocks};
 use crate::chunkio::ChunkIo;
@@ -31,10 +54,13 @@ use crate::scan::Probe;
 use crate::{Error, Result};
 use paritas_core::engine::ArrayView;
 use paritas_core::engine::assembly::{Health, health_of};
+use paritas_core::engine::exec::{ExecError, MemberIo, execute_read, execute_write};
+use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
     CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
     rebuild_step,
 };
+use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
 use paritas_core::format::bitmap::DirtyBitmap;
 use paritas_core::format::superblock::{MemberState, Superblock};
@@ -42,15 +68,26 @@ use paritas_core::recovery::Member;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Largest single read or write a step issues to one member.
 const CHUNK: u64 = 4 << 20;
+
+/// Default amount of an operation done between checkpoints.
+const DEFAULT_STEP_BYTES: u64 = 512 << 20;
+
+/// How many times a request is retried after members fail under it.
+const MAX_RETRIES: usize = 3;
 
 /// How to start an array.
 #[derive(Clone, Debug, Default)]
 pub struct StartOptions {
     /// Which array, if disks from several are present.
     pub array: Option<Uuid>,
+    /// How writes update parity. [`WriteMode::Auto`] (the default) means
+    /// read-modify-write, which touches only the target and parity disks.
+    pub write_mode: WriteMode,
 }
 
 /// What happened at start-up.
@@ -92,16 +129,250 @@ pub struct StepReport {
     pub done: bool,
 }
 
-/// Default amount of an operation done between checkpoints.
-const DEFAULT_STEP_BYTES: u64 = 512 << 20;
+/// A data slot served as a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotInfo {
+    /// The data slot.
+    pub slot: usize,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// Whether its disk is present (otherwise it is emulated from parity).
+    pub present: bool,
+}
 
-/// A started array.
+/// Superblock, view and open disks.
 #[derive(Debug)]
-pub struct Array {
+struct State {
     sb: Superblock,
+    view: ArrayView,
     disks: BTreeMap<Member, MemberDisk>,
+    /// Simulated disk failures, for tests.
+    faults: Mutex<BTreeMap<Member, Fault>>,
+}
+
+impl State {
+    /// Fails like a dead disk if a fault was injected into `member`.
+    fn injected(&self, member: Member, write: bool) -> Result<()> {
+        let fault = self.faults.lock().unwrap().get(&member).copied();
+        if fault == Some(Fault::All) || (write && fault == Some(Fault::Writes)) {
+            let path = self
+                .disks
+                .get(&member)
+                .map_or_else(|| format!("{member}").into(), |d| d.path().to_path_buf());
+            return Err(Error::Io {
+                path,
+                action: "injected fault",
+                source: std::io::Error::other("injected fault"),
+            });
+        }
+        Ok(())
+    }
+
+    fn injected_any(&self, members: impl Iterator<Item = Member>) -> Result<()> {
+        members.into_iter().try_for_each(|m| self.injected(m, true))
+    }
+
+    /// The present member an I/O error came from, if any.
+    fn member_of(&self, e: &Error) -> Option<Member> {
+        let Error::Io { path, .. } = e else {
+            return None;
+        };
+        self.disks
+            .iter()
+            .find(|(_, d)| d.path() == path.as_path())
+            .map(|(m, _)| *m)
+    }
+
+    /// Marks a present member failed and closes its disk, in memory only.
+    /// Returns false if it was not present.
+    fn mark_failed(&mut self, member: Member, why: &Error) -> bool {
+        if self.disks.remove(&member).is_none() {
+            return false;
+        }
+        eprintln!("paritasd: {member} failed ({why}); continuing without it");
+        let entry = self
+            .sb
+            .members
+            .iter_mut()
+            .find(|e| e.member == member)
+            .expect("present member is in the table");
+        entry.state = entry.state.on_failure();
+        if !entry.state.has_checkpoint() {
+            entry.checkpoint = 0;
+        }
+        self.view = ArrayView::new(&self.sb);
+        true
+    }
+
+    /// [`State::commit`], failing any member whose superblock cannot be
+    /// written, and committing again without it.
+    fn commit_dropping_failed(&mut self) -> Result<()> {
+        loop {
+            let e = match self.commit() {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            match self.member_of(&e) {
+                Some(m) => {
+                    self.mark_failed(m, &e);
+                }
+                None => return Err(e),
+            }
+        }
+    }
+
+    /// Writes the current superblock (generation unchanged) to every present member.
+    fn write_superblock(&self) -> Result<()> {
+        self.injected_any(self.disks.keys().copied())?;
+        let targets: Vec<(&MemberDisk, Uuid)> = self
+            .disks
+            .iter()
+            .filter_map(|(m, d)| {
+                let e = self.sb.members.iter().find(|e| e.member == *m)?;
+                Some((d, e.uuid))
+            })
+            .collect();
+        write_superblocks(&targets, &self.sb)
+    }
+
+    /// Records a change to the superblock: next generation, written everywhere.
+    fn commit(&mut self) -> Result<()> {
+        self.sb.generation += 1;
+        self.view = ArrayView::new(&self.sb);
+        self.write_superblock()
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        self.injected_any(self.disks.keys().copied())?;
+        flush_parallel(self.disks.values())
+    }
+
+    /// Writes an encoded bitmap to every present parity disk, durably.
+    fn write_bitmap(&self, slot: usize, bytes: &[u8]) -> Result<()> {
+        self.injected_any(
+            self.disks
+                .keys()
+                .copied()
+                .filter(|m| matches!(m, Member::Parity(_))),
+        )?;
+        let parity: Vec<&MemberDisk> = self
+            .disks
+            .iter()
+            .filter(|(m, _)| matches!(m, Member::Parity(_)))
+            .map(|(_, d)| d)
+            .collect();
+        for d in &parity {
+            d.write_bitmap(slot, bytes)?;
+        }
+        flush_parallel(parity)
+    }
+}
+
+/// The dirty bitmap, and the cleaning interval in which each dirty region
+/// was last written.
+#[derive(Debug)]
+struct Tracker {
     bitmap: DirtyBitmap,
-    step_bytes: u64,
+    epoch: u64,
+    last_write: BTreeMap<u64, u64>,
+}
+
+/// Range locks that callers wait for.
+#[derive(Debug, Default)]
+struct LockTable {
+    held: Mutex<RangeLocks>,
+    released: Condvar,
+}
+
+struct RangeGuard<'a> {
+    table: &'a LockTable,
+    range: Range<u64>,
+}
+
+impl LockTable {
+    fn lock(&self, range: Range<u64>) -> RangeGuard<'_> {
+        let mut held = self.held.lock().unwrap();
+        while !held.try_lock(range.clone()) {
+            held = self.released.wait(held).unwrap();
+        }
+        RangeGuard { table: self, range }
+    }
+
+    fn try_lock(&self, range: Range<u64>) -> Option<RangeGuard<'_>> {
+        // Not `then_some`: that would build (and so drop, unlocking) a guard
+        // even when the range was not taken.
+        let taken = self.held.lock().unwrap().try_lock(range.clone());
+        if taken {
+            Some(RangeGuard { table: self, range })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for RangeGuard<'_> {
+    fn drop(&mut self) {
+        self.table.held.lock().unwrap().unlock(self.range.clone());
+        self.table.released.notify_all();
+    }
+}
+
+/// A simulated disk failure, for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Every request fails.
+    All,
+    /// Writes fail; reads succeed.
+    Writes,
+}
+
+/// Member I/O for array requests: direct, sequential, and remembering which
+/// member an error came from and whether anything was written.
+struct RequestIo<'a> {
+    state: &'a State,
+    disks: &'a BTreeMap<Member, MemberDisk>,
+    failed: Option<Member>,
+    wrote: bool,
+}
+
+impl<'a> RequestIo<'a> {
+    fn new(state: &'a State) -> RequestIo<'a> {
+        RequestIo {
+            state,
+            disks: &state.disks,
+            failed: None,
+            wrote: false,
+        }
+    }
+
+    fn disk(&mut self, member: Member, write: bool) -> Result<&'a MemberDisk> {
+        if let Err(e) = self.state.injected(member, write) {
+            self.failed = Some(member);
+            return Err(e);
+        }
+        self.disks
+            .get(&member)
+            .ok_or_else(|| Error::State(format!("{member} is not present")))
+    }
+}
+
+impl MemberIo for RequestIo<'_> {
+    type Error = Error;
+    fn read(&mut self, member: Member, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let r = self.disk(member, false)?.read_data(buf, offset);
+        if matches!(r, Err(Error::Io { .. })) {
+            self.failed = Some(member);
+        }
+        r
+    }
+    fn write(&mut self, member: Member, offset: u64, data: &[u8]) -> Result<()> {
+        self.wrote = true;
+        let r = self.disk(member, true)?.write_data(data, offset);
+        if matches!(r, Err(Error::Io { .. })) {
+            self.failed = Some(member);
+        }
+        r
+    }
 }
 
 fn step_error(e: StepError<Error>) -> Error {
@@ -112,6 +383,16 @@ fn step_error(e: StepError<Error>) -> Error {
             r.start, r.end
         )),
         StepError::WrongState(m) => Error::State(format!("{m} is not in a state for this step")),
+    }
+}
+
+fn exec_error(e: ExecError<Error>) -> Error {
+    match e {
+        ExecError::Io(e) => e,
+        ExecError::Unavailable(r) => Error::State(format!(
+            "bytes {}..{} cannot be reconstructed: too many members are unavailable",
+            r.start, r.end
+        )),
     }
 }
 
@@ -130,6 +411,18 @@ fn covered_bytes(sb: &Superblock) -> u64 {
         .map(|m| m.data_region_bytes)
         .max()
         .unwrap_or(0)
+}
+
+/// A started array, shareable between threads.
+#[derive(Debug)]
+pub struct Array {
+    state: RwLock<State>,
+    tracker: Mutex<Tracker>,
+    locks: LockTable,
+    step_bytes: AtomicU64,
+    write_mode: WriteMode,
+    region_size: u64,
+    covered: u64,
 }
 
 impl Array {
@@ -211,104 +504,354 @@ impl Array {
             }
         };
 
-        let mut array = Array {
+        let state = State {
+            view: ArrayView::new(&next),
             sb: next,
             disks,
-            bitmap,
-            step_bytes: 0,
+            faults: Mutex::new(BTreeMap::new()),
+        };
+        state.write_superblock()?;
+        let array = Array {
+            state: RwLock::new(state),
+            tracker: Mutex::new(Tracker {
+                bitmap,
+                epoch: 0,
+                last_write: BTreeMap::new(),
+            }),
+            locks: LockTable::default(),
+            step_bytes: AtomicU64::new(0),
+            write_mode: match options.write_mode {
+                WriteMode::Auto => WriteMode::ReadModifyWrite,
+                m => m,
+            },
+            region_size,
+            covered,
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
-        array.write_superblock()?;
-        array.persist_bitmap()?;
-        array.persist_bitmap()?;
+        {
+            let mut t = array.tracker();
+            let state = array.state();
+            array.persist(&mut t, &state)?;
+            array.persist(&mut t, &state)?;
+        }
 
         let report = StartReport {
             was_clean,
             bitmap_lost,
-            dirty_regions: array.bitmap.dirty_count(),
+            dirty_regions: array.dirty_regions(),
             newly_missing,
             stale: assembly.stale.into_iter().collect(),
             repaired,
             unusable,
-            health: health_of(&array.sb),
+            health: array.health(),
         };
         Ok((array, report))
     }
 
-    /// The current superblock.
-    pub fn superblock(&self) -> &Superblock {
-        &self.sb
+    fn state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap()
+    }
+
+    fn tracker(&self) -> MutexGuard<'_, Tracker> {
+        self.tracker.lock().unwrap()
+    }
+
+    /// Writes the bitmap to its next slot on every present parity disk.
+    fn persist(&self, t: &mut Tracker, state: &State) -> Result<()> {
+        let (slot, bytes) = t.bitmap.encode_next();
+        state.write_bitmap(slot, &bytes)
+    }
+
+    /// Runs `op`; if it fails with an I/O error from a member, fails that
+    /// member and runs `op` again without it.
+    fn tolerant<T>(&self, mut op: impl FnMut(&State) -> Result<T>) -> Result<T> {
+        loop {
+            let state = self.state();
+            let e = match op(&state) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let member = state.member_of(&e);
+            drop(state);
+            match member {
+                Some(m) => self.fail_member(m, &e)?,
+                None => return Err(e),
+            }
+        }
+    }
+
+    /// A copy of the current superblock.
+    pub fn superblock(&self) -> Superblock {
+        self.state().sb.clone()
     }
 
     /// Where each present member is.
-    pub fn devices(&self) -> impl Iterator<Item = (Member, &std::path::Path)> {
-        self.disks.iter().map(|(&m, d)| (m, d.path()))
+    pub fn devices(&self) -> Vec<(Member, PathBuf)> {
+        self.state()
+            .disks
+            .iter()
+            .map(|(&m, d)| (m, d.path().to_path_buf()))
+            .collect()
     }
 
-    /// Regions still to resynchronise.
+    /// The data slots, with their sizes.
+    pub fn data_slots(&self) -> Vec<SlotInfo> {
+        let state = self.state();
+        state
+            .sb
+            .members
+            .iter()
+            .filter_map(|e| match e.member {
+                Member::Data(slot) => Some(SlotInfo {
+                    slot,
+                    bytes: e.data_region_bytes,
+                    present: state.disks.contains_key(&e.member),
+                }),
+                Member::Parity(_) => None,
+            })
+            .collect()
+    }
+
+    /// The largest logical block size of any member: the array devices' block size.
+    pub fn logical_block_size(&self) -> u32 {
+        self.state()
+            .disks
+            .values()
+            .map(|d| d.device().logical_block_size())
+            .max()
+            .unwrap_or(512)
+    }
+
+    /// Regions currently marked dirty.
     pub fn dirty_regions(&self) -> u64 {
-        self.bitmap.dirty_count()
+        self.tracker().bitmap.dirty_count()
     }
 
     /// Current protection.
     pub fn health(&self) -> Health {
-        health_of(&self.sb)
-    }
-
-    /// Writes the current superblock (its generation unchanged) to every present member.
-    fn write_superblock(&self) -> Result<()> {
-        let targets: Vec<(&MemberDisk, Uuid)> = self
-            .disks
-            .iter()
-            .filter_map(|(m, d)| {
-                let e = self.sb.members.iter().find(|e| e.member == *m)?;
-                Some((d, e.uuid))
-            })
-            .collect();
-        write_superblocks(&targets, &self.sb)
-    }
-
-    /// Records a change to the superblock: next generation, written everywhere.
-    fn commit_superblock(&mut self) -> Result<()> {
-        self.sb.generation += 1;
-        self.write_superblock()
-    }
-
-    /// Writes the bitmap to the next slot of every present parity disk, durably.
-    fn persist_bitmap(&mut self) -> Result<()> {
-        let (slot, bytes) = self.bitmap.encode_next();
-        let parity: Vec<&MemberDisk> = self
-            .disks
-            .iter()
-            .filter(|(m, _)| matches!(m, Member::Parity(_)))
-            .map(|(_, d)| d)
-            .collect();
-        for d in &parity {
-            d.write_bitmap(slot, &bytes)?;
-        }
-        flush_parallel(parity)
-    }
-
-    fn flush_all(&self) -> Result<()> {
-        flush_parallel(self.disks.values())
+        health_of(&self.state().sb)
     }
 
     fn region_range(&self, region: u64) -> Range<u64> {
-        let rs = self.sb.region_size;
-        region * rs..((region + 1) * rs).min(covered_bytes(&self.sb))
+        let rs = self.region_size;
+        region * rs..((region + 1) * rs).min(self.covered)
     }
 
-    /// Marks a range dirty, persisting the bitmap if that changed it.
-    fn mark(&mut self, range: &Range<u64>) -> Result<()> {
-        if self.bitmap.mark(range.start, range.end - range.start) {
-            self.persist_bitmap()?;
+    /// `range` widened to whole regions (clipped to what the bitmap covers).
+    fn whole_regions(&self, range: &Range<u64>) -> Range<u64> {
+        let rs = self.region_size;
+        range.start / rs * rs..range.end.div_ceil(rs).saturating_mul(rs).min(self.covered)
+    }
+
+    /// Marks a range dirty and records the write, persisting the bitmap if
+    /// that changed it. The caller holds a range lock covering `range`.
+    fn mark(&self, range: &Range<u64>) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut t = self.tracker();
+        let epoch = t.epoch;
+        let rs = self.region_size;
+        for region in range.start / rs..range.end.div_ceil(rs) {
+            t.last_write.insert(region, epoch);
+        }
+        if t.bitmap.mark(range.start, range.end - range.start) {
+            self.tolerant(|state| self.persist(&mut t, state))?;
         }
         Ok(())
     }
 
+    /// Clears the bits of regions entirely covered by `range`, which the
+    /// caller holds locked and has flushed. Not persisted until the next
+    /// bitmap write.
+    fn clear_covered(&self, range: &Range<u64>) {
+        let rs = self.region_size;
+        let mut t = self.tracker();
+        let mut region = range.start.div_ceil(rs);
+        while region * rs < range.end {
+            if self.region_range(region).end <= range.end {
+                t.bitmap.clear(region);
+                t.last_write.remove(&region);
+            }
+            region += 1;
+        }
+    }
+
+    /// Sets how much an operation step covers before its checkpoint is
+    /// persisted. Rounded to whole regions; at least one region. While the
+    /// array devices are served, use one region, since a step locks its
+    /// whole range against writes.
+    pub fn set_step_bytes(&self, bytes: u64) {
+        let rs = self.region_size;
+        self.step_bytes
+            .store((bytes / rs).max(1) * rs, Ordering::Relaxed);
+    }
+
+    /// How much an operation step covers before its checkpoint is persisted.
+    pub fn step_bytes(&self) -> u64 {
+        self.step_bytes.load(Ordering::Relaxed)
+    }
+
+    // ----- I/O -----
+
+    /// Reads `buf.len()` bytes of data slot `slot` at `offset`, reconstructing
+    /// from parity where its disk is missing.
+    pub fn read(&self, slot: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let range = offset..offset + buf.len() as u64;
+        for _ in 0..=MAX_RETRIES {
+            let state = self.state();
+            let plan = state
+                .view
+                .plan_read(slot, range.clone())
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let direct = plan.iter().all(|s| matches!(s.source, ReadSource::Direct));
+            let (result, failed) = if direct {
+                let mut io = RequestIo::new(&state);
+                let r = execute_read(&mut io, slot, &plan, offset, buf);
+                let failed = io.failed;
+                // Failing a member takes the state lock for writing.
+                drop(state);
+                (r, failed)
+            } else {
+                // Reconstruction reads other members, which must not change underneath.
+                drop(state);
+                let _lock = self.locks.lock(range.clone());
+                let state = self.state();
+                let plan = state
+                    .view
+                    .plan_read(slot, range.clone())
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                let mut io = RequestIo::new(&state);
+                let r = execute_read(&mut io, slot, &plan, offset, buf);
+                (r, io.failed)
+            };
+            match (result, failed) {
+                (Ok(()), _) => return Ok(()),
+                (Err(e), Some(member)) => self.fail_member(member, &exec_error(e))?,
+                (Err(e), None) => return Err(exec_error(e)),
+            }
+        }
+        Err(Error::State("too many members failed during a read".into()))
+    }
+
+    /// Writes `data` to data slot `slot` at `offset`, updating parity. With
+    /// `fua`, the write is durable when this returns.
+    pub fn write(&self, slot: usize, offset: u64, data: &[u8], fua: bool) -> Result<()> {
+        let range = offset..offset + data.len() as u64;
+        if range.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.locks.lock(range.clone());
+        self.mark(&range)?;
+        let mut mode = self.write_mode;
+        for _ in 0..=MAX_RETRIES {
+            let state = self.state();
+            let plan = state
+                .view
+                .plan_write(slot, range.clone(), mode, |_| true)
+                .map_err(|e| Error::State(e.to_string()))?;
+            let mut io = RequestIo::new(&state);
+            match execute_write(&mut io, slot, &plan, offset, data) {
+                Ok(()) => {
+                    drop(state);
+                    if fua {
+                        self.flush()?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let Some(member) = io.failed else {
+                        return Err(exec_error(e));
+                    };
+                    if io.wrote {
+                        // Old contents may already be overwritten: recompute
+                        // parity from the data instead.
+                        mode = WriteMode::ReconstructWrite;
+                    }
+                    drop(state);
+                    self.fail_member(member, &exec_error(e))?;
+                }
+            }
+        }
+        Err(Error::State(
+            "too many members failed during a write".into(),
+        ))
+    }
+
+    /// Makes every completed write durable.
+    pub fn flush(&self) -> Result<()> {
+        self.tolerant(|state| state.flush_all())
+    }
+
+    /// Fails a member: marks it missing in a persisted superblock and closes
+    /// its disk. Does nothing if it is already gone.
+    pub fn fail_member(&self, member: Member, why: &Error) -> Result<()> {
+        let mut state = self.state.write().unwrap();
+        if !state.mark_failed(member, why) {
+            return Ok(());
+        }
+        state.commit_dropping_failed()
+    }
+
+    /// Makes every request to `member` fail, as if its disk had failed. For tests.
+    #[doc(hidden)]
+    pub fn inject_fault(&self, member: Member) {
+        self.state()
+            .faults
+            .lock()
+            .unwrap()
+            .insert(member, Fault::All);
+    }
+
+    /// Makes every write to `member` fail, while reads succeed. For tests.
+    #[doc(hidden)]
+    pub fn inject_write_fault(&self, member: Member) {
+        self.state()
+            .faults
+            .lock()
+            .unwrap()
+            .insert(member, Fault::Writes);
+    }
+
+    /// Clears the bits of dirty regions that have not been written during
+    /// the previous cleaning interval, after flushing. Call periodically
+    /// (every few seconds); each call starts a new interval. Returns how
+    /// many regions were cleared.
+    pub fn clean_idle(&self) -> Result<usize> {
+        let candidates: Vec<u64> = {
+            let mut t = self.tracker();
+            t.epoch += 1;
+            let epoch = t.epoch;
+            t.bitmap
+                .dirty_regions()
+                .filter(|r| t.last_write.get(r).is_none_or(|&w| w + 1 < epoch))
+                .collect()
+        };
+        let held: Vec<(u64, RangeGuard<'_>)> = candidates
+            .into_iter()
+            .filter_map(|r| Some((r, self.locks.try_lock(self.region_range(r))?)))
+            .collect();
+        if held.is_empty() {
+            return Ok(0);
+        }
+        // Lock order: tracker, then state.
+        let mut t = self.tracker();
+        for (region, _) in &held {
+            t.bitmap.clear(*region);
+            t.last_write.remove(region);
+        }
+        self.tolerant(|state| {
+            state.flush_all()?;
+            self.persist(&mut t, state)
+        })?;
+        Ok(held.len())
+    }
+
+    // ----- Resync, checks, operations -----
+
     /// Members a check (or resync) reads at `offset`: data disks in parity
     /// there, and valid parity rows.
-    fn check_sources(&self, view: &ArrayView, offset: u64) -> Vec<Member> {
+    fn check_sources(view: &ArrayView, offset: u64) -> Vec<Member> {
         view.data_slots()
             .filter(|&s| view.in_parity(s, offset) && view.readable(Member::Data(s), offset))
             .map(Member::Data)
@@ -320,97 +863,109 @@ impl Array {
             .collect()
     }
 
-    /// Checks one region chunk by chunk, with parallel reads and writes.
-    fn check_region(
-        &self,
-        view: &ArrayView,
+    /// Checks one region (locked by the caller), with parallel reads and
+    /// writes. Members that fail are failed, and the region checked again.
+    fn check_region(&self, range: Range<u64>, policy: CheckPolicy) -> Result<CheckReport> {
+        self.tolerant(|state| Self::check_region_once(state, range.clone(), policy))
+    }
+
+    fn check_region_once(
+        state: &State,
         range: Range<u64>,
         policy: CheckPolicy,
     ) -> Result<CheckReport> {
         let mut report = CheckReport::default();
         for chunk in chunks(range) {
-            let mut io = ChunkIo::new(&self.disks);
-            io.prefetch(self.check_sources(view, chunk.start), &chunk)?;
-            report.merge(check_step(&mut io, view, chunk, policy).map_err(step_error)?);
+            let mut io = ChunkIo::new(&state.disks);
+            io.prefetch(Self::check_sources(&state.view, chunk.start), &chunk)?;
+            report.merge(check_step(&mut io, &state.view, chunk, policy).map_err(step_error)?);
             io.flush_writes()?;
+        }
+        if policy != CheckPolicy::Report {
+            state.flush_all()?;
         }
         Ok(report)
     }
 
     /// Recomputes parity in every dirty region, from the data. `progress` is
     /// called with (regions done, regions in total).
-    pub fn resync(&mut self, mut progress: impl FnMut(u64, u64)) -> Result<CheckReport> {
-        let regions: Vec<u64> = self.bitmap.dirty_regions().collect();
+    pub fn resync(&self, mut progress: impl FnMut(u64, u64)) -> Result<CheckReport> {
+        let regions: Vec<u64> = self.tracker().bitmap.dirty_regions().collect();
         let total = regions.len() as u64;
         let mut report = CheckReport::default();
-        let view = ArrayView::new(&self.sb);
         for (done, &region) in regions.iter().enumerate() {
-            report.merge(self.check_region(
-                &view,
-                self.region_range(region),
-                CheckPolicy::RewriteParity,
-            )?);
-            self.flush_all()?;
-            self.bitmap.clear(region);
+            let range = self.region_range(region);
+            let _lock = self.locks.lock(range.clone());
+            report.merge(self.check_region(range.clone(), CheckPolicy::RewriteParity)?);
+            self.clear_covered(&range);
             progress(done as u64 + 1, total);
         }
         if total > 0 {
-            self.persist_bitmap()?;
+            let mut t = self.tracker();
+            self.tolerant(|state| self.persist(&mut t, state))?;
         }
         Ok(report)
     }
 
-    /// Whether any operation (rebuild, fold-in, fold-out) can make progress.
-    pub fn has_operations(&self) -> bool {
-        !self.pending().is_empty()
+    /// Checks parity over the whole array. Unless `policy` only reports,
+    /// each region is marked dirty before it may be written. `progress` is
+    /// called with (bytes done, bytes in total).
+    pub fn check(
+        &self,
+        policy: CheckPolicy,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<CheckReport> {
+        let regions = self.covered.div_ceil(self.region_size);
+        let mut report = CheckReport::default();
+        for region in 0..regions {
+            let range = self.region_range(region);
+            let _lock = self.locks.lock(range.clone());
+            if policy != CheckPolicy::Report {
+                self.mark(&range)?;
+            }
+            report.merge(self.check_region(range.clone(), policy)?);
+            if policy != CheckPolicy::Report {
+                self.clear_covered(&range);
+            }
+            progress(range.end, self.covered);
+        }
+        if policy != CheckPolicy::Report {
+            let mut t = self.tracker();
+            self.tolerant(|state| self.persist(&mut t, state))?;
+        }
+        Ok(report)
     }
 
     /// Present members with an operation in progress, and their next region.
-    fn pending(&self) -> Vec<(Member, Range<u64>)> {
-        let view = ArrayView::new(&self.sb);
-        self.sb
+    fn pending(state: &State) -> Vec<(Member, Range<u64>)> {
+        state
+            .sb
             .members
             .iter()
             .map(|e| e.member)
-            .filter(|m| self.disks.contains_key(m))
-            .filter_map(|m| Some((m, next_step(&view, m, self.sb.region_size)?)))
+            .filter(|m| state.disks.contains_key(m))
+            .filter_map(|m| Some((m, next_step(&state.view, m, state.sb.region_size)?)))
             .collect()
     }
 
-    /// How much an operation step covers before its checkpoint is persisted.
-    pub fn step_bytes(&self) -> u64 {
-        self.step_bytes
+    /// Whether any operation (rebuild, fold-in, fold-out) can make progress.
+    pub fn has_operations(&self) -> bool {
+        !Self::pending(&self.state()).is_empty()
     }
 
-    /// Sets how much an operation step covers before its checkpoint is
-    /// persisted. Rounded to whole regions; at least one region.
-    pub fn set_step_bytes(&mut self, bytes: u64) {
-        let rs = self.sb.region_size;
-        self.step_bytes = (bytes / rs).max(1) * rs;
-    }
-
-    /// Runs the next step of the pending operations and persists the new
-    /// checkpoint. Members rebuilding from the same checkpoint with the
-    /// same size (such as the parity disks of a new array) are rebuilt
-    /// together, reading the other members once. Returns `None` if no
-    /// operation can make progress.
-    pub fn step(&mut self) -> Result<Option<StepReport>> {
-        let pending = self.pending();
+    /// The next step to run: its members, operation, range and data region size.
+    fn plan_step(&self, state: &State) -> Option<(Vec<Member>, MemberState, Range<u64>, u64)> {
+        let pending = Self::pending(state);
         // The operation furthest behind goes first, so members rebuilding at
         // different checkpoints catch up and are then rebuilt together.
-        let Some((first, first_range)) = pending.iter().min_by_key(|(_, r)| r.start).cloned()
-        else {
-            return Ok(None);
-        };
-        let view = ArrayView::new(&self.sb);
-        let entry = *view.entry(first).unwrap();
-        let state = entry.state;
+        let (first, first_range) = pending.iter().min_by_key(|(_, r)| r.start).cloned()?;
+        let entry = *state.view.entry(first).unwrap();
         let total = entry.data_region_bytes;
-        let members: Vec<Member> = if state == MemberState::Rebuilding {
+        let members: Vec<Member> = if entry.state == MemberState::Rebuilding {
             pending
                 .iter()
                 .filter(|(m, r)| {
-                    let e = view.entry(*m).unwrap();
+                    let e = state.view.entry(*m).unwrap();
                     *r == first_range
                         && e.state == MemberState::Rebuilding
                         && e.data_region_bytes == total
@@ -427,58 +982,68 @@ impl Array {
             .filter(|&c| c > first_range.start)
             .min()
             .unwrap_or(u64::MAX);
-        let range = first_range.start..(first_range.start + self.step_bytes).min(total).min(meet);
+        let end = (first_range.start + self.step_bytes()).min(total).min(meet);
+        Some((members, entry.state, first_range.start..end, total))
+    }
 
+    /// Runs the next step of the pending operations and persists the new
+    /// checkpoint. Members rebuilding from the same checkpoint with the
+    /// same size (such as the parity disks of a new array) are rebuilt
+    /// together, reading the other members once. Returns `None` if no
+    /// operation can make progress.
+    pub fn step(&self) -> Result<Option<StepReport>> {
+        let Some((members, state_kind, range, total)) = self.plan_step(&self.state()) else {
+            return Ok(None);
+        };
+        let locked = self.whole_regions(&range);
+        let _lock = self.locks.lock(locked.clone());
+        let no_progress = StepReport {
+            members: members.clone(),
+            state: state_kind,
+            from: range.start,
+            reached: range.start,
+            total,
+            done: false,
+        };
         self.mark(&range)?;
-        for chunk in chunks(range.clone()) {
-            let mut io = ChunkIo::new(&self.disks);
-            match (state, first) {
-                (MemberState::Rebuilding, _) => {
-                    let mut sources = Vec::new();
-                    for seg in view.segments(chunk.clone()) {
-                        if let Some(plan) = view.reconstruction_of_all(&members, seg.start) {
-                            sources.extend_from_slice(plan.sources());
-                        }
-                    }
-                    sources.sort_unstable();
-                    sources.dedup();
-                    io.prefetch(sources, &chunk)?;
-                    rebuild_step(&mut io, &view, &members, chunk)
-                }
-                (MemberState::FoldingIn | MemberState::FoldingOut, Member::Data(slot)) => {
-                    let parity = view
-                        .parity_rows()
-                        .map(Member::Parity)
-                        .filter(|&m| view.readable(m, chunk.start));
-                    io.prefetch(std::iter::once(first).chain(parity), &chunk)?;
-                    fold_step(&mut io, &view, slot, chunk)
-                }
-                _ => Err(StepError::WrongState(first)),
+        {
+            let state = self.state();
+            // Members may have failed while waiting for the lock.
+            if self.plan_step(&state).map(|p| (p.0, p.2)) != Some((members.clone(), range.clone()))
+            {
+                return Ok(Some(no_progress));
             }
-            .map_err(step_error)?;
-            io.flush_writes()?;
+            if let Err(e) = Self::step_io(&state, &members, state_kind, &range) {
+                // A member failed: fail it, and plan again next time.
+                let Some(m) = state.member_of(&e) else {
+                    return Err(e);
+                };
+                drop(state);
+                self.fail_member(m, &e)?;
+                return Ok(Some(no_progress));
+            }
         }
-        self.flush_all()?;
         let mut done = false;
-        for &m in &members {
-            done = advance(&mut self.sb, m, range.end).map_err(|e| Error::State(e.to_string()))?
-                == Progress::Done;
-        }
-        self.commit_superblock()?;
-        for &m in &members {
-            if !self.sb.members.iter().any(|e| e.member == m) {
-                // Folded out: no longer a member.
-                self.disks.remove(&m);
+        {
+            let mut state = self.state.write().unwrap();
+            for &m in &members {
+                done = advance(&mut state.sb, m, range.end)
+                    .map_err(|e| Error::State(e.to_string()))?
+                    == Progress::Done;
             }
+            state.commit_dropping_failed()?;
+            for &m in &members {
+                if !state.sb.members.iter().any(|e| e.member == m) {
+                    // Folded out: no longer a member.
+                    state.disks.remove(&m);
+                }
+            }
+            state.view = ArrayView::new(&state.sb);
         }
-        // Nothing else writes to the array yet, so these regions are clean now.
-        let rs = self.sb.region_size;
-        for region in range.start / rs..range.end.div_ceil(rs) {
-            self.bitmap.clear(region);
-        }
+        self.clear_covered(&locked);
         Ok(Some(StepReport {
             members,
-            state,
+            state: state_kind,
             from: range.start,
             reached: range.end,
             total,
@@ -486,45 +1051,67 @@ impl Array {
         }))
     }
 
-    /// Checks parity over the whole array. Unless `policy` only reports,
-    /// each region is marked dirty before it may be written. `progress` is
-    /// called with (bytes done, bytes in total).
-    pub fn check(
-        &mut self,
-        policy: CheckPolicy,
-        mut progress: impl FnMut(u64, u64),
-    ) -> Result<CheckReport> {
-        let total = covered_bytes(&self.sb);
-        let regions = total.div_ceil(self.sb.region_size);
-        let mut report = CheckReport::default();
-        for region in 0..regions {
-            let range = self.region_range(region);
-            if policy != CheckPolicy::Report {
-                self.mark(&range)?;
+    /// The reads and writes of one step, flushed.
+    fn step_io(
+        state: &State,
+        members: &[Member],
+        state_kind: MemberState,
+        range: &Range<u64>,
+    ) -> Result<()> {
+        {
+            let view = &state.view;
+            for chunk in chunks(range.clone()) {
+                let mut io = ChunkIo::new(&state.disks);
+                match (state_kind, members[0]) {
+                    (MemberState::Rebuilding, _) => {
+                        let mut sources = Vec::new();
+                        for seg in view.segments(chunk.clone()) {
+                            if let Some(plan) = view.reconstruction_of_all(members, seg.start) {
+                                sources.extend_from_slice(plan.sources());
+                            }
+                        }
+                        sources.sort_unstable();
+                        sources.dedup();
+                        io.prefetch(sources, &chunk)?;
+                        rebuild_step(&mut io, view, members, chunk)
+                    }
+                    (MemberState::FoldingIn | MemberState::FoldingOut, Member::Data(slot)) => {
+                        let parity = view
+                            .parity_rows()
+                            .map(Member::Parity)
+                            .filter(|&m| view.readable(m, chunk.start));
+                        io.prefetch(std::iter::once(members[0]).chain(parity), &chunk)?;
+                        fold_step(&mut io, view, slot, chunk)
+                    }
+                    _ => Err(StepError::WrongState(members[0])),
+                }
+                .map_err(step_error)?;
+                io.flush_writes()?;
             }
-            let view = ArrayView::new(&self.sb);
-            report.merge(self.check_region(&view, range.clone(), policy)?);
-            if policy != CheckPolicy::Report {
-                self.flush_all()?;
-                self.bitmap.clear(region);
-            }
-            progress(range.end, total);
+            state.flush_all()
         }
-        if policy != CheckPolicy::Report {
-            self.persist_bitmap()?;
-        }
-        Ok(report)
     }
 
     /// Stops the array cleanly: flushes every member, clears the bitmap, and
-    /// writes a clean superblock.
-    pub fn stop(mut self) -> Result<Superblock> {
-        self.flush_all()?;
-        self.bitmap.clear_all();
-        self.persist_bitmap()?;
-        self.sb.clean = true;
-        self.commit_superblock()?;
-        Ok(self.sb)
+    /// writes a clean superblock. No I/O may be in progress.
+    pub fn stop(self) -> Result<Superblock> {
+        let mut state = self.state.into_inner().unwrap();
+        let mut t = self.tracker.into_inner().unwrap();
+        t.bitmap.clear_all();
+        loop {
+            let r = state.flush_all().and_then(|()| {
+                let (slot, bytes) = t.bitmap.encode_next();
+                state.write_bitmap(slot, &bytes)
+            });
+            let Err(e) = r else { break };
+            let Some(m) = state.member_of(&e) else {
+                return Err(e);
+            };
+            state.mark_failed(m, &e);
+        }
+        state.sb.clean = true;
+        state.commit_dropping_failed()?;
+        Ok(state.sb)
     }
 }
 
@@ -637,7 +1224,7 @@ mod tests {
         }
     }
 
-    fn run_to_completion(array: &mut Array) {
+    fn run_to_completion(array: &Array) {
         while array.step().unwrap().is_some() {}
         assert!(!array.has_operations());
     }
@@ -645,7 +1232,7 @@ mod tests {
     #[test]
     fn build_parity_then_clean_restart() {
         let rig = Rig::new();
-        let (mut array, report) = rig.start(&[]);
+        let (array, report) = rig.start(&[]);
         assert!(report.was_clean && !report.bitmap_lost);
         assert_eq!(report.dirty_regions, 0);
         assert_eq!(report.health.spare_redundancy, Some(0));
@@ -656,12 +1243,12 @@ mod tests {
             (first.reached, first.total, first.done),
             (5 * MIB, 22 * MIB, false)
         );
-        run_to_completion(&mut array);
+        run_to_completion(&array);
         assert_eq!(array.health().spare_redundancy, Some(2));
         let generation = array.stop().unwrap().generation;
         rig.assert_parity();
 
-        let (mut array, report) = rig.start(&[]);
+        let (array, report) = rig.start(&[]);
         assert!(report.was_clean);
         assert_eq!(array.superblock().generation, generation + 1);
         assert!(!array.has_operations());
@@ -674,21 +1261,18 @@ mod tests {
     #[test]
     fn lagging_rebuild_catches_up_then_joins() {
         let rig = Rig::new();
-        let (mut array, _) = rig.start(&[]);
+        let (array, _) = rig.start(&[]);
         array.set_step_bytes(3 * MIB);
         // Parity P alone gets ahead (as after a crash with an older version).
-        let sb = &mut array.sb;
-        sb.members
-            .iter_mut()
-            .find(|e| e.member == Member::Parity(0))
-            .unwrap()
-            .checkpoint = 0;
-        let view = ArrayView::new(&array.sb);
-        let mut io = ChunkIo::new(&array.disks);
-        rebuild_step(&mut io, &view, &[Member::Parity(0)], 0..2 * MIB).unwrap();
-        io.flush_writes().unwrap();
-        advance(&mut array.sb, Member::Parity(0), 2 * MIB).unwrap();
-
+        {
+            let mut state = array.state.write().unwrap();
+            let view = state.view.clone();
+            let mut io = ChunkIo::new(&state.disks);
+            rebuild_step(&mut io, &view, &[Member::Parity(0)], 0..2 * MIB).unwrap();
+            io.flush_writes().unwrap();
+            advance(&mut state.sb, Member::Parity(0), 2 * MIB).unwrap();
+            state.view = ArrayView::new(&state.sb);
+        }
         let s = array.step().unwrap().unwrap();
         assert_eq!(
             (s.members.clone(), s.from, s.reached),
@@ -697,7 +1281,7 @@ mod tests {
         let s = array.step().unwrap().unwrap();
         assert_eq!(s.members, vec![Member::Parity(0), Member::Parity(1)]);
         assert_eq!((s.from, s.reached), (2 * MIB, 5 * MIB));
-        run_to_completion(&mut array);
+        run_to_completion(&array);
         array.stop().unwrap();
         rig.assert_parity();
     }
@@ -705,8 +1289,8 @@ mod tests {
     #[test]
     fn unclean_stop_resyncs_dirty_regions() {
         let rig = Rig::new();
-        let (mut array, _) = rig.start(&[]);
-        run_to_completion(&mut array);
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
         // A write was in flight in region 5 at power loss: marked dirty,
         // parity half-updated.
         array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
@@ -714,7 +1298,7 @@ mod tests {
         rig.corrupt_parity(0, 5 * MIB + 8192);
         rig.corrupt_parity(1, 5 * MIB);
 
-        let (mut array, report) = rig.start(&[]);
+        let (array, report) = rig.start(&[]);
         assert!(!report.was_clean && !report.bitmap_lost);
         assert_eq!(report.dirty_regions, 1);
         let fixed = array.resync(|_, _| {}).unwrap();
@@ -727,8 +1311,8 @@ mod tests {
     #[test]
     fn lost_bitmap_resyncs_everything() {
         let rig = Rig::new();
-        let (mut array, _) = rig.start(&[]);
-        run_to_completion(&mut array);
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
         drop(array);
         rig.corrupt_parity(0, 20 * MIB);
         for i in [0, 1] {
@@ -739,7 +1323,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let (mut array, report) = rig.start(&[]);
+        let (array, report) = rig.start(&[]);
         assert!(!report.was_clean && report.bitmap_lost);
         assert_eq!(report.dirty_regions, 22);
         let fixed = array.resync(|_, _| {}).unwrap();
@@ -751,7 +1335,7 @@ mod tests {
     #[test]
     fn crash_during_rebuild_resumes() {
         let rig = Rig::new();
-        let (mut array, _) = rig.start(&[]);
+        let (array, _) = rig.start(&[]);
         array.set_step_bytes(MIB);
         for _ in 0..7 {
             array.step().unwrap();
@@ -761,11 +1345,11 @@ mod tests {
         drop(array);
         rig.corrupt_parity(0, 7 * MIB);
 
-        let (mut array, report) = rig.start(&[]);
+        let (array, report) = rig.start(&[]);
         assert!(!report.was_clean);
+        let sb = array.superblock();
         for row in [0, 1] {
-            let p = array
-                .superblock()
+            let p = sb
                 .members
                 .iter()
                 .find(|e| e.member == Member::Parity(row))
@@ -773,7 +1357,7 @@ mod tests {
             assert_eq!((p.state, p.checkpoint), (MemberState::Rebuilding, 7 * MIB));
         }
         array.resync(|_, _| {}).unwrap();
-        run_to_completion(&mut array);
+        run_to_completion(&array);
         array.stop().unwrap();
         rig.assert_parity();
     }
@@ -781,8 +1365,8 @@ mod tests {
     #[test]
     fn missing_disk_is_marked_then_stale() {
         let rig = Rig::new();
-        let (mut array, _) = rig.start(&[]);
-        run_to_completion(&mut array);
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
         array.stop().unwrap();
 
         // Data disk 3 (slot 1) absent at start.
@@ -833,5 +1417,250 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Writes and reads data slots from several threads while parity is
+    /// being built and the cleaner runs. Each thread owns one slot and keeps
+    /// a model of its contents.
+    #[test]
+    fn concurrent_io_during_parity_build() {
+        use std::sync::Arc;
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        array.set_step_bytes(MIB);
+        let array = Arc::new(array);
+        let writers: Vec<_> = (0..3)
+            .map(|slot| {
+                let array = array.clone();
+                let mut model = rig.read(2 + slot);
+                std::thread::spawn(move || {
+                    let mut x = 0x9E37_79B9u32 ^ slot as u32;
+                    let mut next = move || {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x as u64
+                    };
+                    let size = model.len() as u64;
+                    for i in 0..150u64 {
+                        let len = 512 * (1 + next() % 300);
+                        let offset = (next() % (size - len)) / 512 * 512;
+                        let data: Vec<u8> = (0..len)
+                            .map(|k| (k as u8) ^ (i as u8) ^ (slot as u8 * 77))
+                            .collect();
+                        array.write(slot, offset, &data, i % 7 == 0).unwrap();
+                        model[offset as usize..(offset + len) as usize].copy_from_slice(&data);
+                        let mut back = vec![0u8; len as usize];
+                        array.read(slot, offset, &mut back).unwrap();
+                        assert_eq!(back, data);
+                    }
+                    model
+                })
+            })
+            .collect();
+        while array.step().unwrap().is_some() {
+            array.clean_idle().unwrap();
+        }
+        let models: Vec<Vec<u8>> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        array.clean_idle().unwrap();
+        array.clean_idle().unwrap();
+        assert_eq!(array.dirty_regions(), 0);
+        let array = Arc::into_inner(array).unwrap();
+        array.stop().unwrap();
+        rig.assert_parity();
+        for (slot, model) in models.iter().enumerate() {
+            assert!(rig.read(2 + slot) == *model, "slot {slot} contents");
+        }
+    }
+
+    #[test]
+    fn range_try_lock_on_a_busy_range() {
+        let table = LockTable::default();
+        let held = table.lock(0..10);
+        assert!(table.try_lock(5..15).is_none());
+        assert!(table.try_lock(10..20).is_some());
+        drop(held);
+        assert!(table.try_lock(0..10).is_some());
+    }
+
+    #[test]
+    fn degraded_reads_and_writes() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let original = rig.read(3); // slot 1
+
+        let (array, _) = rig.start(&[3]);
+        let mut back = vec![0u8; original.len()];
+        array.read(1, 0, &mut back).unwrap();
+        assert!(back == original, "emulated read");
+        // Write to the emulated disk, and to a present one at the same offset.
+        array.write(1, 5 * MIB + 512, &[0x5A; 8192], false).unwrap();
+        array.write(0, 5 * MIB, &[0xC3; 4096], false).unwrap();
+        let mut got = vec![0u8; 8192];
+        array.read(1, 5 * MIB + 512, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x5A));
+        array.stop().unwrap();
+
+        // Still emulated after a restart, from parity alone.
+        let (array, _) = rig.start(&[3]);
+        array.read(1, 5 * MIB + 512, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x5A));
+        let mut before = vec![0u8; 512];
+        array.read(1, 5 * MIB, &mut before).unwrap();
+        assert!(before == original[5 * MIB as usize..5 * MIB as usize + 512]);
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn member_failing_mid_write_is_marked_missing() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        // Data disk for slot 0 fails: the write proceeds emulated.
+        array.inject_fault(Member::Data(0));
+        array.write(0, 3 * MIB, &[0x11; 4096], false).unwrap();
+        let state = |m| {
+            array
+                .superblock()
+                .members
+                .iter()
+                .find(|e| e.member == m)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(Member::Data(0)), MemberState::Missing);
+        let mut got = vec![0u8; 4096];
+        array.read(0, 3 * MIB, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x11));
+        // Then parity Q fails during a write to another slot.
+        array.inject_fault(Member::Parity(1));
+        array.write(2, MIB, &[0x22; 4096], false).unwrap();
+        assert_eq!(state(Member::Parity(1)), MemberState::Missing);
+        assert_eq!(array.health().spare_redundancy, Some(0));
+        array.read(0, 3 * MIB, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x11));
+        array.stop().unwrap();
+
+        // The failures were persisted: slot 0's disk is stale at the next start.
+        let (array, report) = rig.start(&[]);
+        assert_eq!(report.stale.len(), 2);
+        array.read(0, 3 * MIB, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x11));
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn failures_during_reads_and_partial_writes() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let original0 = rig.read(2);
+        let (array, _) = rig.start(&[]);
+
+        // A read is the first to hit a failed disk: it fails the member and
+        // is served from parity.
+        array.inject_fault(Member::Data(0));
+        let mut got = vec![0u8; 8192];
+        array.read(0, 4 * MIB, &mut got).unwrap();
+        assert!(got == original0[4 * MIB as usize..4 * MIB as usize + 8192]);
+        // The failure is on disk already, not just in memory.
+        let (on_disk, _) = MemberDisk::open(&rig.disks[0].path, false)
+            .unwrap()
+            .read_superblock()
+            .unwrap();
+        let e = on_disk
+            .members
+            .iter()
+            .find(|e| e.member == Member::Data(0))
+            .unwrap();
+        assert_eq!(e.state, MemberState::Missing);
+
+        // A write that fails part-way, after other members were written.
+        array.inject_write_fault(Member::Data(1));
+        let data: Vec<u8> = (0..65536u32).map(|i| (i * 7) as u8).collect();
+        array.write(1, 6 * MIB, &data, false).unwrap();
+        let mut back = vec![0u8; data.len()];
+        array.read(1, 6 * MIB, &mut back).unwrap();
+        assert!(back == data, "write survives its disk failing part-way");
+        array.read(0, 6 * MIB, &mut back).unwrap();
+        assert!(back == original0[6 * MIB as usize..6 * MIB as usize + 65536]);
+        array.stop().unwrap();
+
+        // From parity alone after a restart.
+        let (array, report) = rig.start(&[]);
+        assert_eq!(report.stale.len(), 2);
+        array.read(1, 6 * MIB, &mut back).unwrap();
+        assert!(back == data);
+        array.stop().unwrap();
+    }
+
+    /// Parity Q fails after P was updated (parity is written before data):
+    /// retrying as a read-modify-write would apply the change to P twice,
+    /// cancelling it.
+    #[test]
+    fn parity_failing_after_other_parity_was_written() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.inject_write_fault(Member::Parity(1));
+        let data: Vec<u8> = (0..32768u32).map(|i| (i * 13 + 5) as u8).collect();
+        array.write(1, 2 * MIB, &data, false).unwrap();
+        // Now only P protects slot 1: lose its disk and read it back from P.
+        array.inject_fault(Member::Data(1));
+        let mut back = vec![0u8; data.len()];
+        array.read(1, 2 * MIB, &mut back).unwrap();
+        assert!(back == data, "P is right after the retried write");
+        array.stop().unwrap();
+    }
+
+    /// Members failing during metadata writes and flushes (not data I/O)
+    /// are failed too, and the request still succeeds.
+    #[test]
+    fn failures_during_bitmap_writes_flushes_and_stop() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.clean_idle().unwrap();
+        array.clean_idle().unwrap();
+        assert_eq!(array.dirty_regions(), 0);
+        let state = |array: &Array, m| {
+            array
+                .superblock()
+                .members
+                .iter()
+                .find(|e| e.member == m)
+                .unwrap()
+                .state
+        };
+
+        // Q fails: the first write marks its region dirty, and persisting the
+        // bitmap is the first thing to touch Q.
+        array.inject_write_fault(Member::Parity(1));
+        array.write(0, 9 * MIB, &[0x77; 4096], false).unwrap();
+        assert_eq!(state(&array, Member::Parity(1)), MemberState::Missing);
+
+        // A data disk fails on a flush.
+        array.inject_fault(Member::Data(2));
+        array.flush().unwrap();
+        assert_eq!(state(&array, Member::Data(2)), MemberState::Missing);
+        array.write(0, 9 * MIB + 4096, &[0x78; 4096], true).unwrap();
+
+        // P fails while stopping: the stop still completes.
+        array.inject_write_fault(Member::Parity(0));
+        let sb = array.stop().unwrap();
+        assert!(sb.clean);
+        let missing: Vec<Member> = sb
+            .members
+            .iter()
+            .filter(|e| e.state.is_missing())
+            .map(|e| e.member)
+            .collect();
+        assert_eq!(
+            missing,
+            [Member::Data(2), Member::Parity(0), Member::Parity(1)]
+        );
     }
 }

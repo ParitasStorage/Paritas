@@ -13,3 +13,5 @@ getrandom = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+libublk = "0.4.9"
+io-uring = "0.7"

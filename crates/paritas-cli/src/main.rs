@@ -5,6 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
+use paritas_core::engine::plan::WriteMode;
 use paritas_core::format::Uuid;
 use paritas_core::format::superblock::CopyStatus;
 use paritas_core::recovery::Member;
@@ -72,6 +73,25 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
+    /// Start the array and serve each data disk as a block device
+    /// (/dev/ublkb<slot>) until Ctrl-C, running pending rebuilds in the
+    /// background. Linux only.
+    Serve {
+        /// How writes update parity: rmw (read-modify-write: reads the old
+        /// data and parity, touching only the target and parity disks) or
+        /// reconstruct (reads every other data disk instead; no reads from
+        /// the target disk, but every disk spins).
+        #[arg(long, value_parser = ["rmw", "reconstruct"], default_value = "rmw")]
+        write_mode: String,
+        /// Queues (and threads) per device. Defaults to the number of CPUs, at most 4.
+        #[arg(long)]
+        queues: Option<u16>,
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        devices: Vec<PathBuf>,
+    },
     /// Show an array's members and health, as recorded on its disks.
     Status {
         /// Which array, if disks from several are present.
@@ -94,6 +114,12 @@ fn main() -> ExitCode {
         } => create_cmd(parity, data, region_size, force),
         Command::Status { array, devices } => status(array, devices),
         Command::Run { array, devices } => run(array, devices),
+        Command::Serve {
+            write_mode,
+            queues,
+            array,
+            devices,
+        } => serve(&write_mode, queues, array, devices),
         Command::Check {
             policy,
             array,
@@ -300,10 +326,19 @@ fn start_array(
     array: Option<String>,
     devices: Vec<PathBuf>,
 ) -> Result<Array, Box<dyn std::error::Error>> {
+    start_array_with(array, devices, WriteMode::Auto)
+}
+
+fn start_array_with(
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+    write_mode: WriteMode,
+) -> Result<Array, Box<dyn std::error::Error>> {
     let options = StartOptions {
         array: parse_array(array)?,
+        write_mode,
     };
-    let (mut started, report) = Array::start(probe_all(&devices_or_scan(devices)?), &options)?;
+    let (started, report) = Array::start(probe_all(&devices_or_scan(devices)?), &options)?;
     let sb = started.superblock();
     println!(
         "started array {} (generation {})",
@@ -375,7 +410,7 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>, Box<dyn std::error::Error>> {
 
 fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     let stop = interrupt_flag()?;
-    let mut started = start_array(array, devices)?;
+    let started = start_array(array, devices)?;
     let mut meter: Option<(Vec<Member>, Meter, u64)> = None;
     while !stop.load(Ordering::SeqCst) {
         let step_started = Instant::now();
@@ -404,6 +439,73 @@ fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     stop_array(started)
 }
 
+#[cfg(target_os = "linux")]
+fn serve(
+    write_mode: &str,
+    queues: Option<u16>,
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> CmdResult {
+    use paritasd::serve::{Event, ServeOptions, serve};
+    let mode = match write_mode {
+        "reconstruct" => WriteMode::ReconstructWrite,
+        _ => WriteMode::ReadModifyWrite,
+    };
+    let stop = interrupt_flag()?;
+    let started = start_array_with(array, devices, mode)?;
+    report_health(&started);
+    let mut options = ServeOptions::default();
+    if let Some(q) = queues {
+        options.queues = q;
+    }
+    let mut meter: Option<(Vec<Member>, Meter, u64)> = None;
+    let served = serve(started, &options, &stop, |event| match event {
+        Event::Started {
+            slot,
+            device,
+            bytes,
+            emulated,
+        } => println!(
+            "{}: {} ({}){}",
+            member_name(Member::Data(slot)),
+            device.display(),
+            human(bytes),
+            if emulated {
+                ", emulated from parity"
+            } else {
+                ""
+            }
+        ),
+        Event::Step(step) => {
+            let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
+            let label = format!(
+                "{} {}",
+                names.join(" + "),
+                format!("{:?}", step.state).to_lowercase()
+            );
+            if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
+                meter = Some((step.members.clone(), Meter::new(label.clone()), step.from));
+            }
+            let (_, m, start) = meter.as_mut().unwrap();
+            m.update(step.reached, step.total, *start, true);
+            if step.done {
+                println!("{label}: done");
+                meter = None;
+            }
+        }
+        Event::StopRefused(why) => eprintln!("{why}; unmount it, then press Ctrl-C again"),
+        Event::Error(e) => eprintln!("error: {e}"),
+    })?;
+    println!("devices stopped");
+    report_health(&served);
+    stop_array(served)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serve(_: &str, _: Option<u16>, _: Option<String>, _: Vec<PathBuf>) -> CmdResult {
+    Err("serving the array devices needs Linux (ublk)".into())
+}
+
 fn report_health(array: &Array) {
     let h = array.health();
     match h.spare_redundancy {
@@ -419,7 +521,7 @@ fn check(policy: &str, array: Option<String>, devices: Vec<PathBuf>) -> CmdResul
         "rewrite" => CheckPolicy::RewriteParity,
         _ => CheckPolicy::Repair,
     };
-    let mut started = start_array(array, devices)?;
+    let started = start_array(array, devices)?;
     let mut meter = Meter::new("check");
     let report = started.check(policy, |done, total| meter.update(done, total, 0, true))?;
     if report.checked == 0 {

@@ -19,6 +19,8 @@ pub mod gpt;
 pub mod member;
 pub mod runtime;
 pub mod scan;
+#[cfg(target_os = "linux")]
+pub mod serve;
 
 mod aligned;
 mod chunkio;

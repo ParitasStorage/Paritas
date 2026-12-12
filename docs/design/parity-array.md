@@ -101,12 +101,12 @@ Computation uses ISA-L's SIMD routines where available, with a pure-Rust impleme
 
 A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
 
-1. **Lock** the affected stripes.
+1. **Lock** the affected parity offsets [*X*, *X+L*): parity there depends on every data disk, so overlapping writes to different array devices must not interleave. Operation steps, checks and the bitmap cleaner lock whole regions.
 2. **Mark dirty:** if any affected region is not already marked in the bitmap, set it and persist it to all parity disks before continuing (§5).
 3. **Choose an update method** for each stripe:
    - **Read-modify-write (RMW):** read old *Dᵢ*, old P and old Q. Compute Δ = *Dᵢ* ⊕ *Dᵢ′*, then P′ = P ⊕ Δ and Q′ = Q ⊕ gⁱ·Δ. Touches only disk *i* and the parity disks, so other disks can stay asleep.
    - **Reconstruct-write (RCW):** read the other data disks at the same offsets and compute P′ and Q′ from scratch. Fewer total reads for large writes, but wakes every disk.
-   - **Automatic mode (default):** use RCW when every other data disk in parity is readable and already spinning, and RMW otherwise. RCW reads more disks, but the parity disks, which every write must touch, are then only written, never read. That avoids a read-then-write on the busiest disks and makes large writes much faster (Unraid calls this "turbo write"). RMW never wakes a sleeping disk. Users can force either method.
+   - **Automatic mode (default; not yet implemented, RMW is used until disk spin state is tracked):** use RCW when every other data disk in parity is readable and already spinning, and RMW otherwise. RCW reads more disks, but the parity disks, which every write must touch, are then only written, never read. That avoids a read-then-write on the busiest disks and makes large writes much faster (Unraid calls this "turbo write"). RMW never wakes a sleeping disk. Users can force either method.
    - **Data only:** where the target is not in parity (being folded in or out) or no parity is valid, only the target is written.
    - **Missing target:** where the target is missing or not yet rebuilt, it is not written. Its old contents are reconstructed for RMW, or skipped by RCW, and parity alone records the new data.
 
@@ -114,9 +114,11 @@ A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
 4. **Write** *Dᵢ′*, P′ and Q′.
 5. **Unlock** and complete the I/O.
 
-**Flush and FUA:** a flush on an array device flushes the underlying data disk and all parity disks. A FUA write completes only after the data and parity writes are durable.
+**Flush and FUA:** a flush on an array device flushes the underlying data disk and all parity disks (for now, every member disk). A FUA write completes only after the data and parity writes are durable.
 
-**Alignment:** I/O is handled in 4 KiB units. Array devices report a 4 KiB logical block size.
+**Alignment:** array devices report the largest logical block size of any member (512 bytes or 4 KiB) and a physical block size of at least 4 KiB. (Always reporting 4 KiB was the plan, but filesystems made on 512-byte disks, as when a disk with data is added, may need 512-byte sectors.)
+
+**Serving:** each data slot is served as `/dev/ublkb<slot>`. Each device has several queues (one per CPU, up to 4), and each queue a pool of worker threads that run requests through the parity engine; a worker signals a finished request through an eventfd read queued on the queue's io_uring, and the queue thread completes it. The daemon runs in its own mount namespace, so filesystems mounted from the array devices do not pin them inside the daemon. It refuses to stop while any array device is mounted or held by another block device. The code is `crates/paritasd/src/serve.rs`.
 
 **Discard (TRIM):** not advertised on array devices in the first version. A discarded block may read back as anything, which would silently break parity. Supporting it later means translating discards into "write zeros" with a parity update.
 
@@ -125,7 +127,7 @@ A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
 If power is lost mid-write, a data disk and its parity can disagree (the **write hole**).
 
 - At start, `paritasd` clears the `clean` flag. At clean stop, it sets it again and clears the bitmap.
-- A region's dirty bit is cleared lazily, once the region has had no writes for a while (default 5 s) and its writes have been flushed. Hot regions stay dirty without extra metadata writes.
+- A region's dirty bit is cleared lazily, once the region has had no writes for a whole cleaning interval (2 s, so 2–4 s after its last write): the region is locked, every disk flushed, and the bit cleared and persisted. Hot regions stay dirty without extra metadata writes.
 - **Recovery:** if the array starts unclean, `paritasd` recomputes parity from the data disks for each dirty region only, not the whole array. The array is usable during this resync.
 - **Start-up order:** assemble; open every present member exclusively; repair damaged primary GPTs; write the next superblock generation (not clean, absent members marked missing) to every present member, which also repairs damaged or out-of-date superblock copies; then load the bitmap from the parity disks (cleared after a clean stop; all regions dirty after an unclean stop with no usable bitmap) and write it to both slots of every parity disk so they agree. Only then are dirty regions resynchronised. The code is `crates/paritasd/src/runtime.rs`.
 - **Remaining risk:** if a disk fails before the resync finishes, rebuilt data in dirty regions may be wrong. Those regions are reported to the user by file, where the filesystem allows mapping offsets to files.
@@ -133,7 +135,7 @@ If power is lost mid-write, a data disk and its parity can disagree (the **write
 
 ## 6. Failures and degraded operation
 
-When a member fails (I/O errors beyond the retry policy, or the disk disappears), it is marked `missing`, the generation is bumped, and the array keeps running.
+When a member fails (I/O errors beyond the retry policy, or the disk disappears), it is marked `missing`, the generation is bumped, and the array keeps running. The request that hit the error is retried without the member; a write that had already written some members is retried as a reconstruct-write, since old contents may be gone. Errors in metadata writes and flushes (bitmap, superblock) fail the member the same way. For now, the first I/O error fails a member: there is no retry policy yet.
 
 | Situation | Reads | Writes |
 |---|---|---|
@@ -218,8 +220,8 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 |---|---|
 | `paritasd` | Daemon: assembles the array from superblocks, serves ublk devices, runs the write path and member operations. |
 | `paritas-core` (Rust crate) | Pure logic: on-disk format, parity maths, region and stripe state machines. No I/O, so it can be tested exhaustively. |
-| `paritasd` (Rust crate) | Library and, later, the daemon: direct I/O on member disks, GPT, superblock and bitmap persistence, disk scanning, array creation and assembly. |
-| `paritas` CLI (`paritas-cli` crate) | Start/stop the array, add/remove/replace members, run checks, show status. For now it works on the disks directly (`scan`, `create`, `status`). |
+| `paritasd` (Rust crate) | Library and, later, the daemon: direct I/O on member disks, GPT, superblock and bitmap persistence, disk scanning, array creation and assembly, the concurrent array runtime (`runtime.rs`), and serving array devices through ublk (`serve.rs`). |
+| `paritas` CLI (`paritas-cli` crate) | Start/stop the array, add/remove/replace members, run checks, show status. For now it works on the disks directly; `paritas serve` runs the array devices in the foreground. Reference: [`docs/cli.md`](../cli.md). |
 | Control API | Local socket API used by the CLI and, later, the web UI. |
 
 **Start-up order:** `paritasd` assembles the array and serves the array devices, then mounts the filesystems and starts shares, containers and VMs. Shutdown reverses this, and the array is marked clean only after every array device is closed.
