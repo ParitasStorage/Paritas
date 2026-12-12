@@ -102,6 +102,38 @@ If the server is killed instead, the devices disappear (mounted filesystems
 get I/O errors) and the array is left unclean; the next start resyncs the
 regions that were being written.
 
+### `paritas replace <MEMBER> <DISK> [--force] [--array <UUID>] [DEVICES]...`
+
+Replaces a missing member with a new disk, rebuilds it, and stops the array
+cleanly. **Destroys everything on `DISK`.** The array must not be running
+(stop `serve` first).
+
+`MEMBER` is a name as `status` shows it: `disk1`, `disk2`, …, `P`, `Q`, or
+`parity3` and up (case and spaces are ignored, so `"parity Q"` works too).
+It must be missing: either recorded as missing, or not found among the
+disks probed. `DISK` must not be in the `DEVICES` list.
+
+1. Before starting the array, checks that the member is missing and that
+   `DISK` is blank. A disk that is not blank is refused unless `--force` is
+   given, except the member's own stale disk, which can be re-added without
+   it (for example after a loose cable made it drop out).
+2. Starts the array (resyncing after an unclean stop, as `run` does).
+3. Partitions `DISK` with a data region of the member's recorded size. A
+   larger disk's extra space is left unused for now. Refused if the disk
+   is too small, or has larger logical blocks than the array's disks
+   (4 KiB on an array of 512-byte disks).
+4. Rebuilds the member from the other disks and parity, showing progress,
+   and stops the array cleanly.
+
+Until the rebuild passes an offset, the member's data there is still
+emulated from parity, and the array counts it as unavailable. Ctrl-C (or
+SIGTERM) stops cleanly after the current step; `run` or `serve` resumes
+the rebuild from its checkpoint.
+
+| Option | Meaning |
+| --- | --- |
+| `--force` | Allow a disk that is not blank, including a disk of another array. |
+
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 
 Starts the array, compares every data region against its parity, reports

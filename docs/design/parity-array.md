@@ -159,6 +159,14 @@ Each operation is a loop of region-sized **steps**: take the stripe lock, **mark
 
 Rebuilding a **parity** disk works the same way, recomputing parity from the data disks.
 
+**Replacing** (`Array::replace` in `runtime.rs`; `paritas replace` in the CLI):
+
+- Only a `missing` member can be replaced. Its entry keeps its slot or row, takes the new disk's UUID, and moves to `rebuilding` at checkpoint 0. The change is committed to every member's superblock, the new disk included, under the state lock, so no request sees it half-made. This works while the array is in use.
+- The new disk's data region is made exactly the member's recorded size, even on a larger disk: every member's partition must match its table entry (§2), and parity's size sets the bitmap's size (§2.2). Using the extra space is §7.4 and §7.5.
+- A disk with larger logical blocks than the array's devices is refused, since filesystems on them may not mount on the larger size (§4, Alignment).
+- A stale disk (§2.1) is re-added the same way, by replacing its member with it, and is rebuilt in full.
+- If the new disk fails during the rebuild, it is marked `missing` again and the checkpoint is lost; a further replacement starts over.
+
 **Running operations.** Members rebuilding from the same checkpoint, with the same size, are rebuilt together in one pass that reads every source once; this is how a new array computes P and Q. A member that is behind goes first, and its step stops at the next member's checkpoint, so they meet and continue together. Each step covers several regions (512 MiB by default): all its regions are marked dirty in one bitmap write, and the checkpoint is persisted once at the end, so a crash repeats at most one step. Within a step, the members to be read are read in parallel, one thread per disk, and writes are issued in parallel.
 
 ### 7.2 Add a data disk (fold-in)

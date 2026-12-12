@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
 use paritas_core::engine::plan::WriteMode;
 use paritas_core::format::Uuid;
-use paritas_core::format::superblock::CopyStatus;
+use paritas_core::format::superblock::{CopyStatus, MemberState};
 use paritas_core::recovery::Member;
 use paritasd::array::{CreateSpec, create, inspect};
 use paritasd::device::BlockDevice;
@@ -39,7 +39,7 @@ enum Command {
     },
     /// Create a new array. Destroys everything on the named disks.
     Create {
-        /// A parity disk, in row order (P, then Q, …). Repeat for more.
+        /// A parity disk, in row order (P, then Q, â€¦). Repeat for more.
         #[arg(long = "parity", required = true)]
         parity: Vec<PathBuf>,
         /// A data disk, in slot order. Repeat for more.
@@ -55,6 +55,24 @@ enum Command {
     /// Start the array, repair parity after an unclean stop, run any pending
     /// rebuilds, and stop it cleanly. Ctrl-C stops cleanly after the current step.
     Run {
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        devices: Vec<PathBuf>,
+    },
+    /// Replace a missing member with a new disk (destroying its contents),
+    /// rebuild onto it, and stop the array cleanly. Ctrl-C stops cleanly
+    /// after the current step; `run` or `serve` resumes the rebuild.
+    Replace {
+        /// The member to replace, as `status` names it: disk1, disk2, â€¦, P,
+        /// Q, or parity3 and up.
+        member: String,
+        /// The new disk. It may be the member's own stale disk, to re-add it.
+        disk: PathBuf,
+        /// Allow a disk that is not blank (has a partition table or other data).
+        #[arg(long)]
+        force: bool,
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
@@ -114,6 +132,13 @@ fn main() -> ExitCode {
         } => create_cmd(parity, data, region_size, force),
         Command::Status { array, devices } => status(array, devices),
         Command::Run { array, devices } => run(array, devices),
+        Command::Replace {
+            member,
+            disk,
+            force,
+            array,
+            devices,
+        } => replace(&member, disk, force, array, devices),
         Command::Serve {
             write_mode,
             queues,
@@ -411,6 +436,100 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>, Box<dyn std::error::Error>> {
 fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     let stop = interrupt_flag()?;
     let started = start_array(array, devices)?;
+    run_operations(&started, &stop)?;
+    report_health(&started);
+    stop_array(started)
+}
+
+/// Parses a member name as `status` prints it: disk1â€¦, P, Q, parity3â€¦.
+fn parse_member(s: &str) -> Result<Member, String> {
+    let lower = s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+    let number = |rest: &str| rest.parse::<usize>().ok().filter(|&n| n >= 1);
+    let member = match lower.as_str() {
+        "p" | "parityp" => Some(Member::Parity(0)),
+        "q" | "parityq" => Some(Member::Parity(1)),
+        _ => {
+            if let Some(rest) = lower.strip_prefix("disk") {
+                number(rest).map(|n| Member::Data(n - 1))
+            } else if let Some(rest) = lower.strip_prefix("parity") {
+                number(rest).map(|n| Member::Parity(n - 1))
+            } else {
+                None
+            }
+        }
+    };
+    member.ok_or_else(|| {
+        format!("bad member '{s}': use a name as `paritas status` shows it, such as disk2, P or Q")
+    })
+}
+
+fn replace(
+    member: &str,
+    disk: PathBuf,
+    force: bool,
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> CmdResult {
+    let member = parse_member(member)?;
+    // Check everything that can be checked before starting the array, which
+    // writes to its disks.
+    let devices = devices_or_scan(devices)?;
+    let (inspection, _) = inspect(probe_all(&devices), parse_array(array.clone())?);
+    let next = inspection?.assembly.next_superblock();
+    let Some(entry) = next.members.iter().find(|e| e.member == member) else {
+        return Err(format!("the array has no {}", member_name(member)).into());
+    };
+    if entry.state != MemberState::Missing {
+        return Err(format!(
+            "{} is {}; only a missing member can be replaced",
+            member_name(member),
+            format!("{:?}", entry.state).to_lowercase()
+        )
+        .into());
+    }
+    if !force && !is_blank(&disk)? {
+        // Its own stale disk, being re-added, needs no --force.
+        let what = match probe(&disk) {
+            Probe::Member { superblock, .. }
+                if superblock.array_uuid == next.array_uuid
+                    && superblock.this_member().member == member =>
+            {
+                None
+            }
+            Probe::Member { superblock, .. } => Some(format!(
+                "{} of array {}",
+                member_name(superblock.this_member().member),
+                superblock.array_uuid
+            )),
+            _ => Some("not blank (it has a partition table or other data)".into()),
+        };
+        if let Some(what) = what {
+            return Err(format!(
+                "{} is {what}; pass --force to destroy its contents",
+                disk.display()
+            )
+            .into());
+        }
+    }
+    let stop = interrupt_flag()?;
+    let started = start_array(array, devices)?;
+    let dev = BlockDevice::open(&disk, true)?;
+    if let Err(e) = started.replace(member, dev) {
+        stop_array(started)?;
+        return Err(e.into());
+    }
+    println!(
+        "{} replaced by {}; rebuilding",
+        member_name(member),
+        disk.display()
+    );
+    run_operations(&started, &stop)?;
+    report_health(&started);
+    stop_array(started)
+}
+
+/// Runs pending operations with progress until they finish or `stop` is set.
+fn run_operations(started: &Array, stop: &AtomicBool) -> CmdResult {
     let mut meter: Option<(Vec<Member>, Meter, u64)> = None;
     while !stop.load(Ordering::SeqCst) {
         let step_started = Instant::now();
@@ -435,8 +554,10 @@ fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
             meter = None;
         }
     }
-    report_health(&started);
-    stop_array(started)
+    if stop.load(Ordering::SeqCst) && started.has_operations() {
+        println!("stopped part-way; `paritas run` or `paritas serve` resumes from here");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -662,6 +783,29 @@ mod tests {
         assert!(parse_size("99999999999G").is_err());
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(DEFAULT_REGION_SIZE), "64.0 MiB");
+    }
+
+    #[test]
+    fn members() {
+        assert_eq!(parse_member("disk1"), Ok(Member::Data(0)));
+        assert_eq!(parse_member("Disk 12"), Ok(Member::Data(11)));
+        assert_eq!(parse_member("P"), Ok(Member::Parity(0)));
+        assert_eq!(parse_member("q"), Ok(Member::Parity(1)));
+        assert_eq!(parse_member("parity Q"), Ok(Member::Parity(1)));
+        assert_eq!(parse_member("parity3"), Ok(Member::Parity(2)));
+        for bad in ["disk0", "disk", "3", "R", "parity0", "diskx"] {
+            assert!(parse_member(bad).is_err(), "{bad}");
+        }
+        // Every name the CLI prints parses back.
+        for m in [
+            Member::Data(0),
+            Member::Data(250),
+            Member::Parity(0),
+            Member::Parity(1),
+            Member::Parity(5),
+        ] {
+            assert_eq!(parse_member(&member_name(m)), Ok(m));
+        }
     }
 
     #[test]

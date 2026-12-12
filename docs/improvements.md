@@ -78,9 +78,17 @@ it is done (the commit that does it should say so).
   fails when the devices stop. Check open handles too, and integrate with
   the shutdown order (design doc §10).
 - **Block size can change.** The devices report the largest member logical
-  block size; adding or replacing a disk with 4 KiB logical blocks to an
-  array of 512-byte disks changes it, which some filesystems will not mount.
-  Refuse such a disk, or decide on a fixed size per array at creation.
+  block size at start. `replace` refuses a disk with larger blocks, but
+  nothing records the size: an array created from mixed disks, or whose
+  only 4 KiB-sector disk is missing at start, gets a different size, which
+  some filesystems will not mount. Record a fixed size per array at creation.
+- **Re-adding a stale disk rebuilds all of it.** A disk that dropped out
+  briefly (a loose cable) is rebuilt in full, although only the regions
+  written while it was out differ. A per-member record of those regions, as
+  md's write-intent bitmap keeps, would let it catch up in seconds.
+- **A replacement disk's extra space is unused.** A larger disk gets a data
+  region of the old size (design doc §7.1). Growing a data disk (§7.4) and
+  swapping in a larger parity disk (§7.5) are not implemented yet.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -90,6 +98,10 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
+- **Replacing needs the array stopped.** `paritas replace` starts the array
+  itself, so it cannot run while `paritas serve` does: replacing a disk means
+  unmounting and stopping first. `Array::replace` works on a running array;
+  it needs the control API to be reachable from the CLI and web UI.
 - **`check` ignores Ctrl-C.** Interrupting it kills the process, leaving
   the array marked unclean (harmless for `--policy report`, which writes
   nothing, but the next start must look at the bitmap). It should stop
@@ -119,6 +131,10 @@ it is done (the commit that does it should say so).
 - **The independent parity checker** (`tools/verify-parity.py`) and the
   ublk failure tests (`tools/vm-tests/`) are run by hand. Make them part of
   an automated test run on the VM.
+- **Test binary location on the VM.** The VM tests run whichever `paritas`
+  is first in root's `PATH` (`/usr/local/sbin` there); a copy installed
+  elsewhere is silently ignored. The scripts should take the binary as an
+  argument, or check its version.
 - **`serve.rs` has no unit tests.** It needs root and the ublk driver, so it
   is tested on the VM only.
 - **UUID parsing** lives in the CLI; it belongs in `paritas-core` as

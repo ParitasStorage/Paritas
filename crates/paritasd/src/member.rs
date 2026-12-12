@@ -189,8 +189,34 @@ impl MemberDisk {
     /// start and end of the disk (old partition tables and filesystem
     /// signatures), zeroes the metadata partition, and writes the GPT.
     pub fn initialise(dev: BlockDevice, role: Role) -> Result<MemberDisk> {
-        let layout = Layout::plan(dev.size(), dev.logical_block_size(), role)
+        MemberDisk::initialise_sized(dev, role, None)
+    }
+
+    /// [`initialise`](Self::initialise), with a data region of exactly
+    /// `data_bytes` if given (the rest of the disk is left unpartitioned), as
+    /// when a disk replaces a member of that size.
+    pub fn initialise_sized(
+        dev: BlockDevice,
+        role: Role,
+        data_bytes: Option<u64>,
+    ) -> Result<MemberDisk> {
+        let mut layout = Layout::plan(dev.size(), dev.logical_block_size(), role)
             .ok_or_else(|| Error::Invalid(format!("{}: disk too small", dev.path().display())))?;
+        if let Some(want) = data_bytes {
+            if want > layout.data_bytes {
+                return Err(Error::Invalid(format!(
+                    "{}: disk too small: its data region would be {} bytes, {want} are needed",
+                    dev.path().display(),
+                    layout.data_bytes
+                )));
+            }
+            if want % DATA_PARTITION_ALIGN != 0 {
+                return Err(Error::Invalid(format!(
+                    "data region size {want} is not a multiple of {DATA_PARTITION_ALIGN}"
+                )));
+            }
+            layout.data_bytes = want;
+        }
         let tail = 1 << 20;
         dev.zero(0, layout.data_offset + (1 << 20))?;
         let end = dev.size() / tail * tail;
@@ -468,6 +494,21 @@ mod tests {
             assert_eq!(m.read_bitmap(sb.array_uuid).unwrap(), bm);
             m.flush().unwrap();
         }
+    }
+
+    #[test]
+    fn initialise_sized() {
+        let disk = TempDisk::new(100 * MIB);
+        let m = MemberDisk::initialise_sized(disk.open(true), Role::Data, Some(40 * MIB)).unwrap();
+        assert_eq!(m.layout().data_bytes, 40 * MIB);
+        drop(m);
+        let m = MemberDisk::open(&disk.path, false).unwrap();
+        assert_eq!(m.layout().data_bytes, 40 * MIB);
+        assert!(MemberDisk::initialise_sized(disk.open(true), Role::Data, Some(83 * MIB)).is_err());
+        assert!(
+            MemberDisk::initialise_sized(disk.open(true), Role::Data, Some(40 * MIB + 512))
+                .is_err()
+        );
     }
 
     #[test]

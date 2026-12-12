@@ -1,6 +1,6 @@
 //! A started array: start-up, I/O, crash resync, member operations, and stop.
 //!
-//! # Start-up (design doc §2, §5)
+//! # Start-up (design doc Â§2, Â§5)
 //!
 //! 1. Assemble from the disks found, and open every present member
 //!    exclusively, checking it is still the disk that was probed.
@@ -49,7 +49,9 @@
 
 use crate::array::{inspect, write_superblocks};
 use crate::chunkio::ChunkIo;
-use crate::member::{MemberDisk, flush_parallel};
+use crate::device::BlockDevice;
+use crate::member::{MemberDisk, Role, flush_parallel};
+use crate::random::uuid_v4;
 use crate::scan::Probe;
 use crate::{Error, Result};
 use paritas_core::engine::ArrayView;
@@ -58,7 +60,7 @@ use paritas_core::engine::exec::{ExecError, MemberIo, execute_read, execute_writ
 use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
     CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
-    rebuild_step,
+    rebuild_step, start_rebuild,
 };
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
@@ -423,6 +425,7 @@ pub struct Array {
     write_mode: WriteMode,
     region_size: u64,
     covered: u64,
+    block_size: u32,
 }
 
 impl Array {
@@ -504,6 +507,11 @@ impl Array {
             }
         };
 
+        let block_size = disks
+            .values()
+            .map(|d| d.device().logical_block_size())
+            .max()
+            .unwrap_or(512);
         let state = State {
             view: ArrayView::new(&next),
             sb: next,
@@ -526,6 +534,7 @@ impl Array {
             },
             region_size,
             covered,
+            block_size,
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
         {
@@ -612,14 +621,11 @@ impl Array {
             .collect()
     }
 
-    /// The largest logical block size of any member: the array devices' block size.
+    /// The array devices' block size: the largest logical block size of any
+    /// member present at start. It does not change while the array runs;
+    /// [`replace`](Self::replace) refuses disks with larger blocks.
     pub fn logical_block_size(&self) -> u32 {
-        self.state()
-            .disks
-            .values()
-            .map(|d| d.device().logical_block_size())
-            .max()
-            .unwrap_or(512)
+        self.block_size
     }
 
     /// Regions currently marked dirty.
@@ -791,6 +797,86 @@ impl Array {
             return Ok(());
         }
         state.commit_dropping_failed()
+    }
+
+    /// Replaces a missing member with a new disk, **destroying the disk's
+    /// contents**, and starts rebuilding onto it (design doc Â§7.1). The disk
+    /// may be the member's own stale disk, being re-added.
+    ///
+    /// The disk is partitioned with a data region of the member's recorded
+    /// size; any space beyond it is left unpartitioned (growing is a
+    /// separate operation). Its logical block size must not exceed the
+    /// array's. The rebuild itself runs in [`step`](Self::step); until it
+    /// passes an offset, the member is emulated there, as while missing.
+    ///
+    /// Safe while the array is in use: the change is committed to every
+    /// member's superblock under the state lock, so no request sees it
+    /// half-made.
+    pub fn replace(&self, member: Member, dev: BlockDevice) -> Result<()> {
+        let path = dev.path().to_path_buf();
+        let bytes = {
+            let state = self.state();
+            let Some(entry) = state.sb.members.iter().find(|e| e.member == member) else {
+                return Err(Error::State(format!("{member} is not in the array")));
+            };
+            if entry.state != MemberState::Missing {
+                return Err(Error::State(format!(
+                    "{member} is {:?}; only a missing member can be replaced",
+                    entry.state
+                )));
+            }
+            let canonical = path.canonicalize().ok();
+            for (m, d) in &state.disks {
+                let same_number = d
+                    .device()
+                    .device_number()
+                    .is_some_and(|n| dev.device_number() == Some(n));
+                let same_path = canonical.is_some() && d.path().canonicalize().ok() == canonical;
+                if same_number || same_path {
+                    return Err(Error::State(format!(
+                        "{} is {m} of this array",
+                        path.display()
+                    )));
+                }
+            }
+            entry.data_region_bytes
+        };
+        if dev.logical_block_size() > self.block_size {
+            return Err(Error::Invalid(format!(
+                "{} has {}-byte logical blocks, but the array uses {}-byte blocks; \
+                 its filesystems might not mount on the larger size",
+                path.display(),
+                dev.logical_block_size(),
+                self.block_size
+            )));
+        }
+        let disk = MemberDisk::initialise_sized(dev, Role::of(member), Some(bytes))?;
+
+        // Lock order: tracker, then state. Holding the tracker keeps writes
+        // from persisting the bitmap until the new parity disk has it too.
+        let mut t = self.tracker();
+        {
+            let mut state = self.state.write().unwrap();
+            start_rebuild(&mut state.sb, member, uuid_v4(), bytes)
+                .map_err(|e| Error::State(e.to_string()))?;
+            state.faults.lock().unwrap().remove(&member);
+            state.disks.insert(member, disk);
+            state.commit_dropping_failed()?;
+        }
+        // Both bitmap slots, so the new disk agrees with the others.
+        self.tolerant(|state| {
+            self.persist(&mut t, state)?;
+            self.persist(&mut t, state)
+        })?;
+        drop(t);
+        // The replacement is committed; a stale partition list only matters
+        // to other tools, so this is not worth failing over.
+        if let Some(d) = self.state().disks.get(&member) {
+            if let Err(e) = d.device().reread_partitions() {
+                eprintln!("paritasd: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// Makes every request to `member` fail, as if its disk had failed. For tests.
@@ -1124,7 +1210,7 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    /// GF(2⁸) multiply, bit by bit (independent of `paritas_core::gf`).
+    /// GF(2â¸) multiply, bit by bit (independent of `paritas_core::gf`).
     fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         let mut p = 0u8;
         while b != 0 {
@@ -1195,7 +1281,7 @@ mod tests {
             buf
         }
 
-        /// Checks P = ⊕ Dᵢ and Q = ⊕ 2ⁱ·Dᵢ everywhere, independently of the engine.
+        /// Checks P = âŠ• Dáµ¢ and Q = âŠ• 2â±Â·Dáµ¢ everywhere, independently of the engine.
         fn assert_parity(&self) {
             let p = self.read(0);
             let q = self.read(1);
@@ -1419,20 +1505,18 @@ mod tests {
         }
     }
 
-    /// Writes and reads data slots from several threads while parity is
-    /// being built and the cleaner runs. Each thread owns one slot and keeps
-    /// a model of its contents.
-    #[test]
-    fn concurrent_io_during_parity_build() {
-        use std::sync::Arc;
-        let rig = Rig::new();
-        let (array, _) = rig.start(&[]);
-        array.set_step_bytes(MIB);
-        let array = Arc::new(array);
-        let writers: Vec<_> = (0..3)
-            .map(|slot| {
+    /// Starts one thread per data slot that writes and reads back random
+    /// ranges, keeping a model of the slot's contents, which it returns.
+    /// `models` holds each slot's contents at the start.
+    fn spawn_writers(
+        array: &std::sync::Arc<Array>,
+        models: Vec<Vec<u8>>,
+    ) -> Vec<std::thread::JoinHandle<Vec<u8>>> {
+        models
+            .into_iter()
+            .enumerate()
+            .map(|(slot, mut model)| {
                 let array = array.clone();
-                let mut model = rig.read(2 + slot);
                 std::thread::spawn(move || {
                     let mut x = 0x9E37_79B9u32 ^ slot as u32;
                     let mut next = move || {
@@ -1457,7 +1541,20 @@ mod tests {
                     model
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Writes and reads data slots from several threads while parity is
+    /// being built and the cleaner runs. Each thread owns one slot and keeps
+    /// a model of its contents.
+    #[test]
+    fn concurrent_io_during_parity_build() {
+        use std::sync::Arc;
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        array.set_step_bytes(MIB);
+        let array = Arc::new(array);
+        let writers = spawn_writers(&array, (0..3).map(|slot| rig.read(2 + slot)).collect());
         while array.step().unwrap().is_some() {
             array.clean_idle().unwrap();
         }
@@ -1662,5 +1759,228 @@ mod tests {
             missing,
             [Member::Data(2), Member::Parity(0), Member::Parity(1)]
         );
+    }
+
+    fn member_state(array: &Array, m: Member) -> MemberState {
+        array
+            .superblock()
+            .members
+            .iter()
+            .find(|e| e.member == m)
+            .unwrap()
+            .state
+    }
+
+    fn read_slot(array: &Array, slot: usize, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        array.read(slot, 0, &mut buf).unwrap();
+        buf
+    }
+
+    /// A data disk is lost, written to while emulated, then replaced by a
+    /// larger disk and rebuilt. Reads are right throughout.
+    #[test]
+    fn replace_missing_data_disk_and_rebuild() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let mut model = rig.read(3); // slot 1
+
+        let (array, _) = rig.start(&[3]);
+        array.write(1, 2 * MIB + 512, &[0x3C; 8192], false).unwrap();
+        model[(2 * MIB + 512) as usize..][..8192].fill(0x3C);
+        let new = TempDisk::new(35 * MIB);
+        array.replace(Member::Data(1), new.open(true)).unwrap();
+        assert_eq!(
+            member_state(&array, Member::Data(1)),
+            MemberState::Rebuilding
+        );
+        assert_eq!(array.health().rebuilding, vec![Member::Data(1)]);
+        assert!(read_slot(&array, 1, model.len()) == model);
+
+        array.set_step_bytes(MIB);
+        for _ in 0..3 {
+            let s = array.step().unwrap().unwrap();
+            assert_eq!(s.members, vec![Member::Data(1)]);
+            assert!(read_slot(&array, 1, model.len()) == model, "mid-rebuild");
+        }
+        // A write that straddles the checkpoint.
+        array
+            .write(1, 3 * MIB - 4096, &[0x5D; 8192], false)
+            .unwrap();
+        model[(3 * MIB - 4096) as usize..][..8192].fill(0x5D);
+        run_to_completion(&array);
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Active);
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+
+        rig.disks[3] = new;
+        assert!(rig.read(3) == model, "rebuilt disk contents");
+        rig.assert_parity();
+        // A full member at the next start, its partition the old size.
+        let (array, report) = rig.start(&[]);
+        assert!(report.was_clean && report.stale.is_empty());
+        assert_eq!(report.health.spare_redundancy, Some(2));
+        let check = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(check.mismatched, 0);
+        array.stop().unwrap();
+    }
+
+    /// Parity Q fails while the array runs; a new disk replaces it, with
+    /// writes going on during the rebuild.
+    #[test]
+    fn replace_failed_parity_disk() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.inject_fault(Member::Parity(1));
+        array.write(0, MIB, &[0x44; 4096], false).unwrap();
+        assert_eq!(
+            member_state(&array, Member::Parity(1)),
+            MemberState::Missing
+        );
+
+        let new = TempDisk::new(40 * MIB);
+        array.replace(Member::Parity(1), new.open(true)).unwrap();
+        array.set_step_bytes(MIB);
+        let mut n = 0u8;
+        while array.step().unwrap().is_some() {
+            n += 1;
+            array.write(2, MIB / 2, &[n; 4096], false).unwrap();
+            array.write(0, 10 * MIB, &[n ^ 0xFF; 4096], false).unwrap();
+        }
+        array.stop().unwrap();
+        rig.disks[1] = new;
+        rig.assert_parity();
+
+        let (array, report) = rig.start(&[]);
+        assert!(report.stale.is_empty() && report.newly_missing.is_empty());
+        assert_eq!(report.health.spare_redundancy, Some(2));
+        array.stop().unwrap();
+    }
+
+    /// A disk that dropped out comes back stale; re-adding it rebuilds it.
+    #[test]
+    fn readd_stale_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.write(1, 0, &[0x99; 65536], false).unwrap();
+        let model = read_slot(&array, 1, rig.read(3).len());
+        array.stop().unwrap();
+
+        let (array, report) = rig.start(&[]);
+        assert_eq!(
+            report.stale,
+            vec![(Member::Data(1), rig.disks[3].path.clone())]
+        );
+        array
+            .replace(Member::Data(1), rig.disks[3].open(true))
+            .unwrap();
+        run_to_completion(&array);
+        array.stop().unwrap();
+        assert!(rig.read(3) == model);
+        rig.assert_parity();
+        let (array, report) = rig.start(&[]);
+        assert!(report.stale.is_empty());
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn replace_refusals() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        let generation = array.superblock().generation;
+        let spare = TempDisk::new(35 * MIB);
+        let refused = |m, dev: BlockDevice, why: &str| {
+            let e = array.replace(m, dev).unwrap_err().to_string();
+            assert!(e.contains(why), "expected '{why}', got '{e}'");
+        };
+        refused(Member::Data(0), spare.open(true), "only a missing member");
+        refused(Member::Data(7), spare.open(true), "not in the array");
+        refused(Member::Data(1), rig.disks[2].open(true), "of this array");
+        refused(
+            Member::Data(1),
+            TempDisk::new(20 * MIB).open(true),
+            "too small",
+        );
+        refused(
+            Member::Data(1),
+            spare.open(true).with_file_block_size(4096),
+            "logical blocks",
+        );
+        // Nothing changed.
+        assert_eq!(array.superblock().generation, generation);
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
+        array.stop().unwrap();
+    }
+
+    /// Writes to every slot from several threads while a replaced data disk
+    /// is rebuilt and the cleaner runs.
+    #[test]
+    fn concurrent_io_during_rebuild() {
+        use std::sync::Arc;
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let models: Vec<Vec<u8>> = (0..3).map(|slot| rig.read(2 + slot)).collect();
+
+        let (array, _) = rig.start(&[3]);
+        let new = TempDisk::new(30 * MIB);
+        array.replace(Member::Data(1), new.open(true)).unwrap();
+        array.set_step_bytes(MIB);
+        let array = Arc::new(array);
+        let writers = spawn_writers(&array, models);
+        while array.step().unwrap().is_some() {
+            array.clean_idle().unwrap();
+        }
+        let models: Vec<Vec<u8>> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        let array = Arc::into_inner(array).unwrap();
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+        rig.disks[3] = new;
+        rig.assert_parity();
+        for (slot, model) in models.iter().enumerate() {
+            assert!(rig.read(2 + slot) == *model, "slot {slot} contents");
+        }
+    }
+
+    /// The replacement fails part-way through its rebuild: it is marked
+    /// missing again, and a second replacement completes.
+    #[test]
+    fn replacement_failing_during_rebuild() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let model = rig.read(3);
+
+        let (array, _) = rig.start(&[3]);
+        let first = TempDisk::new(30 * MIB);
+        array.replace(Member::Data(1), first.open(true)).unwrap();
+        array.set_step_bytes(MIB);
+        for _ in 0..3 {
+            array.step().unwrap();
+        }
+        array.inject_fault(Member::Data(1));
+        let s = array.step().unwrap().unwrap();
+        assert_eq!(s.from, s.reached, "no progress when the disk fails");
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
+        assert!(read_slot(&array, 1, model.len()) == model, "emulated again");
+
+        let second = TempDisk::new(30 * MIB);
+        array.replace(Member::Data(1), second.open(true)).unwrap();
+        run_to_completion(&array);
+        array.stop().unwrap();
+        rig.disks[3] = second;
+        assert!(rig.read(3) == model);
+        rig.assert_parity();
     }
 }
