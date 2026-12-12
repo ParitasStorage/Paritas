@@ -83,7 +83,17 @@ pub struct ServeOptions {
     pub smb_conf: PathBuf,
     /// Where NFS exports are written.
     pub exports: PathBuf,
+    /// How often the disks' health is read; never if `None`.
+    pub health_interval: Option<Duration>,
+    /// Temperature limits for the health readings.
+    pub limits: crate::health::Limits,
+    /// The last health reading of each member, by name; kept across
+    /// stops and starts.
+    pub health: HealthCache,
 }
+
+/// The last health reading of each member, by name.
+pub type HealthCache = Arc<Mutex<BTreeMap<String, crate::health::DiskHealth>>>;
 
 impl Default for ServeOptions {
     fn default() -> ServeOptions {
@@ -94,7 +104,48 @@ impl Default for ServeOptions {
             shares_file: crate::shares::DEFAULT_CONFIG.into(),
             smb_conf: crate::exports::DEFAULT_SMB_CONF.into(),
             exports: crate::exports::DEFAULT_EXPORTS.into(),
+            health_interval: Some(DEFAULT_HEALTH_INTERVAL),
+            limits: crate::health::Limits::default(),
+            health: HealthCache::default(),
         }
+    }
+}
+
+/// How often the disks' health is read by default.
+pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Reads the health of `disks` (member name, disk) into `cache`, keeping
+/// the last reading of a disk that has spun down, and reports changes for
+/// the worse on stderr.
+fn read_health(disks: &[(Member, PathBuf)], limits: &crate::health::Limits, cache: &HealthCache) {
+    use crate::health::HealthState;
+    for (member, path) in disks {
+        let name = member_name(*member);
+        let new = crate::health::read(path, limits);
+        let mut cache = cache.lock().unwrap();
+        let old = cache.get(&name);
+        let new = match (new.state, old) {
+            // Spun down: keep what was last read, saying so.
+            (HealthState::Standby, Some(old)) if old.state != HealthState::Unavailable => {
+                let mut kept = old.clone();
+                if kept.state == HealthState::Ok {
+                    kept.state = HealthState::Standby;
+                }
+                kept.note = Some("spun down; showing the last reading".into());
+                kept
+            }
+            _ => new,
+        };
+        let worse = new.state >= HealthState::Warning
+            && old.is_none_or(|o| o.state < new.state || o.problems != new.problems);
+        if worse {
+            eprintln!(
+                "paritasd: {name} ({}): health {}",
+                path.display(),
+                new.summary()
+            );
+        }
+        cache.insert(name, new);
     }
 }
 
@@ -127,6 +178,10 @@ struct Shared<'a> {
     smb_conf: PathBuf,
     /// Where NFS exports are written.
     exports: PathBuf,
+    /// The last health readings.
+    health: HealthCache,
+    /// Temperature limits.
+    limits: crate::health::Limits,
     /// The shares exported over SMB, as last written.
     smb_shares: Mutex<Vec<String>>,
 }
@@ -175,6 +230,10 @@ impl Shared<'_> {
             } => self.replace(&member, &disk, force),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
+            Request::CheckHealth => {
+                read_health(&self.array.devices(), &self.limits, &self.health);
+                return Response::Status(self.status());
+            }
             Request::Detach { disk } => self.detach(&disk),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
@@ -196,6 +255,10 @@ impl Shared<'_> {
 
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
+        let health = self.health.lock().unwrap().clone();
+        for m in &mut status.members {
+            m.health = health.get(&m.name).cloned();
+        }
         let filesystems = self.filesystems.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
             let state = filesystems.get(slot).cloned().unwrap_or_default();
@@ -1265,11 +1328,25 @@ pub fn serve(
             share_errors: Mutex::new(BTreeMap::new()),
             smb_conf: options.smb_conf.clone(),
             exports: options.exports.clone(),
+            health: options.health.clone(),
+            limits: options.limits,
             smb_shares: Mutex::new(Vec::new()),
         };
         thread::scope(|s| {
             if let Some(server) = server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
+            }
+            if let Some(interval) = options.health_interval {
+                let shared = &shared;
+                s.spawn(move || {
+                    while !shared.finished.load(Ordering::SeqCst) {
+                        read_health(&shared.array.devices(), &shared.limits, &shared.health);
+                        let read = Instant::now();
+                        while read.elapsed() < interval && !shared.finished.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                });
             }
             shared.mount_all(&mut events);
             shared.sync_shares(&mut events);
@@ -1353,6 +1430,7 @@ impl Find {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: 0,
+                health: None,
             })
             .collect();
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
@@ -1363,6 +1441,19 @@ impl Find {
             );
         }
         status
+    }
+
+    /// The array's members found on the disks, with their disks.
+    pub fn array_members(&self) -> Vec<(Member, PathBuf)> {
+        let devices = if self.devices.is_empty() {
+            crate::scan::candidates().unwrap_or_default()
+        } else {
+            self.devices.clone()
+        };
+        match crate::array::inspect(crate::scan::probe_all(&devices), self.array).0 {
+            Ok(i) => i.assembly.present.into_iter().collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// The disks the array was found on.
@@ -1411,6 +1502,7 @@ impl Idle<'_> {
                 let find = self.find.lock().unwrap().clone();
                 let mut status = find.stopped_status();
                 status.last_error = self.last_error.lock().unwrap().clone();
+                with_health(&mut status, &self.options.health);
                 return Response::Stopped(status);
             }
             Request::Start { force } => self.start(force),
@@ -1431,6 +1523,18 @@ impl Idle<'_> {
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
+            Request::CheckHealth => {
+                let find = self.find.lock().unwrap().clone();
+                read_health(
+                    &find.array_members(),
+                    &self.options.limits,
+                    &self.options.health,
+                );
+                let mut status = find.stopped_status();
+                status.last_error = self.last_error.lock().unwrap().clone();
+                with_health(&mut status, &self.options.health);
+                return Response::Stopped(status);
+            }
             Request::Users => {
                 return match crate::users::list() {
                     Ok(u) => Response::Users(u),
@@ -1506,6 +1610,14 @@ impl Idle<'_> {
         let message = crate::hotplug::spin_down_and_detach(disk).map_err(|e| e.to_string())?;
         eprintln!("paritasd: {message}");
         Ok(message)
+    }
+}
+
+/// Fills in the last health reading of each member.
+fn with_health(status: &mut StoppedStatus, cache: &HealthCache) {
+    let health = cache.lock().unwrap().clone();
+    for m in &mut status.members {
+        m.health = health.get(&m.name).cloned();
     }
 }
 

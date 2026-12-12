@@ -65,6 +65,9 @@ pub enum Request {
     },
     /// Look for disks put in since (see [`crate::hotplug::rescan`]).
     Rescan,
+    /// Read the health of the array's disks now (see [`crate::health`]),
+    /// and answer with the status.
+    CheckHealth,
     /// Make a filesystem on a data disk's array device, which must have
     /// none, and mount it.
     Format {
@@ -196,6 +199,9 @@ pub struct MemberStatus {
     pub checkpoint: Option<u64>,
     /// Read errors corrected since start.
     pub read_errors: u64,
+    /// Its disk's health, as last read; `None` if not read yet.
+    #[serde(default)]
+    pub health: Option<crate::health::DiskHealth>,
 }
 
 /// One array device.
@@ -292,6 +298,7 @@ impl ArrayStatus {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: read_errors.get(&e.member).copied().unwrap_or(0),
+                health: None,
             })
             .collect();
         let slots = array.data_slots();

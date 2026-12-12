@@ -58,6 +58,14 @@ wait_devices() {
 setsid nohup paritas serve --wait 5 --shares-file $shares $DEVS > $log 2>&1 < /dev/null &
 wait_devices
 expect_ok "status is live" "served by process" paritas status
+# Disk health: these device-mapper disks have no SMART, which is no fault.
+if command -v smartctl > /dev/null; then
+  sleep 2
+  expect_ok "health is read at start" "health unavailable" paritas status
+  expect_ok "paritas health reads it now" "disk 1 (/dev/mapper/ftd1): unavailable" paritas health
+  expect_ok "and says why" "Unable to detect device type" paritas health
+  expect_ok "a disk given by name is read directly" "unavailable" paritas health /dev/mapper/ftd2
+fi
 pwfile=/tmp/ft-web-password
 rm -f $pwfile $jar
 expect_refused "a short web password is refused" "at least 8" \
@@ -70,6 +78,7 @@ setsid nohup paritas web --listen 127.0.0.1:18080 --password-file $pwfile \
 webpid=$!
 sleep 1
 expect_ok "the web interface shows the array" '"running":true' web 18080
+expect_ok "the web interface shows disk health" '"health":{"' web 18080
 expect_ok "the web interface serves the page" "app.js" curl -sf -H 'Host: localhost' http://127.0.0.1:18080/
 expect_refused "the web interface refuses other host names" "403" \
   curl -sf -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:18080/api/status

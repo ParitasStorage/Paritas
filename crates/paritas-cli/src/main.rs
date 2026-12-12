@@ -189,6 +189,15 @@ enum Command {
         /// Do not start the array: wait for `paritas start`.
         #[arg(long)]
         no_start: bool,
+        /// Read the disks' health (SMART) every this many minutes; 0 never.
+        #[arg(long, value_name = "MINUTES", default_value_t = 30)]
+        health_interval: u64,
+        /// Hard disk temperature warning and critical limits, in °C.
+        #[arg(long, value_name = "WARN,CRIT", default_value = "45,55", value_parser = parse_limits)]
+        hdd_temp: (i64, i64),
+        /// SSD and NVMe temperature warning and critical limits, in °C.
+        #[arg(long, value_name = "WARN,CRIT", default_value = "60,70", value_parser = parse_limits)]
+        ssd_temp: (i64, i64),
         /// How writes update parity: rmw (read-modify-write: reads the old
         /// data and parity, touching only the target and parity disks) or
         /// reconstruct (reads every other data disk instead; no reads from
@@ -233,6 +242,16 @@ enum Command {
         /// End `paritas serve` too.
         #[arg(long)]
         exit: bool,
+    },
+    /// Read and show the health (SMART data, temperature) of the array's
+    /// disks, or of the disks given. Reads through `paritas serve` if it
+    /// runs. Linux only; needs smartmontools.
+    Health {
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Disks to read instead of the array's.
+        disks: Vec<PathBuf>,
     },
     /// Start the array again under a running `paritas serve`, after a stop.
     Start {
@@ -331,6 +350,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Stop { exit } => stop_cmd(exit),
         Command::Start { force } => start_cmd(force),
+        Command::Health { array, disks } => health_cmd(array, disks),
         Command::Format {
             disk,
             filesystem,
@@ -370,6 +390,9 @@ fn main() -> ExitCode {
         } => replace(&member, disk, force, array, devices),
         Command::Serve {
             no_start,
+            health_interval,
+            hdd_temp,
+            ssd_temp,
             write_mode,
             queues,
             wait,
@@ -383,11 +406,19 @@ fn main() -> ExitCode {
         } => serve(
             &write_mode,
             queues,
-            Duration::from_secs(wait),
-            no_start,
+            (Duration::from_secs(wait), no_start),
             (!no_mount).then_some(mount_root),
             (shares_file, smb_conf, exports),
             (array, devices),
+            (
+                (health_interval > 0).then(|| Duration::from_secs(health_interval * 60)),
+                paritasd::health::Limits {
+                    hdd_warn: hdd_temp.0,
+                    hdd_crit: hdd_temp.1,
+                    ssd_warn: ssd_temp.0,
+                    ssd_crit: ssd_temp.1,
+                },
+            ),
         ),
         Command::Check {
             policy,
@@ -467,6 +498,123 @@ fn server_state() -> Result<ServerState, Box<dyn std::error::Error>> {
         Some(Response::Stopped(s)) => Ok(ServerState::Stopped(s)),
         Some(other) => done(other).map(|()| ServerState::Absent),
     }
+}
+
+fn parse_limits(s: &str) -> Result<(i64, i64), String> {
+    let (w, c) = s
+        .split_once(',')
+        .ok_or_else(|| format!("give two temperatures, such as 45,55, not '{s}'"))?;
+    let w: i64 = w
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad temperature '{w}'"))?;
+    let c: i64 = c
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad temperature '{c}'"))?;
+    if w >= c {
+        return Err("the warning limit must be below the critical one".into());
+    }
+    Ok((w, c))
+}
+
+fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::health::DiskHealth) {
+    println!(
+        "{name}{}: {}",
+        disk.map(|d| format!(" ({})", d.display()))
+            .unwrap_or_default(),
+        h.state.name()
+    );
+    let mut facts = Vec::new();
+    if let Some(m) = &h.model {
+        facts.push(format!(
+            "model {m}{}",
+            h.serial
+                .as_ref()
+                .map(|s| format!(", serial {s}"))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(t) = h.temperature {
+        facts.push(format!("{t} °C"));
+    }
+    if let Some(hours) = h.power_on_hours {
+        facts.push(format!("{hours} hours powered on"));
+    }
+    if let Some(p) = h.percentage_used {
+        facts.push(format!("{p}% of endurance used"));
+    }
+    for (label, value) in [
+        ("reallocated", h.reallocated),
+        ("pending", h.pending),
+        ("uncorrectable", h.uncorrectable),
+        ("link CRC errors", h.crc_errors),
+        ("media errors", h.media_errors),
+    ] {
+        if let Some(v) = value {
+            facts.push(format!("{label} {v}"));
+        }
+    }
+    if !facts.is_empty() {
+        println!("  {}", facts.join(", "));
+    }
+    for p in &h.problems {
+        println!("  problem: {p}");
+    }
+    if let Some(n) = &h.note {
+        println!("  note: {n}");
+    }
+}
+
+fn health_cmd(array: Option<String>, disks: Vec<PathBuf>) -> CmdResult {
+    if disks.is_empty() {
+        let members = match ask_server(&Request::CheckHealth)? {
+            Some(Response::Status(s)) => Some(s.members),
+            Some(Response::Stopped(s)) => Some(s.members),
+            Some(other) => return done(other),
+            None => None,
+        };
+        if let Some(members) = members {
+            for m in &members {
+                match &m.health {
+                    Some(h) => print_disk_health(&m.name, m.disk.as_deref(), h),
+                    None => println!("{}: not present", m.name),
+                }
+            }
+            return Ok(());
+        }
+    }
+    health_local(array, disks)
+}
+
+#[cfg(target_os = "linux")]
+fn health_local(array: Option<String>, disks: Vec<PathBuf>) -> CmdResult {
+    let limits = paritasd::health::Limits::default();
+    if !disks.is_empty() {
+        for d in &disks {
+            let h = paritasd::health::read(d, &limits);
+            print_disk_health(&d.display().to_string(), None, &h);
+        }
+        return Ok(());
+    }
+    let find = paritasd::serve::Find {
+        array: parse_array(array)?,
+        devices: Vec::new(),
+    };
+    let members = find.array_members();
+    if members.is_empty() {
+        return Err("no array disks found: name the disks to read".into());
+    }
+    for (member, path) in members {
+        let h = paritasd::health::read(&path, &limits);
+        print_disk_health(&member_name(member), Some(&path), &h);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn health_local(_: Option<String>, _: Vec<PathBuf>) -> CmdResult {
+    Err("reading disk health needs Linux".into())
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -877,11 +1025,11 @@ fn run_operations(started: &Array, stop: &AtomicBool) -> CmdResult {
 fn serve(
     write_mode: &str,
     queues: Option<u16>,
-    wait: Duration,
-    no_start: bool,
+    (wait, no_start): (Duration, bool),
     mount_root: Option<PathBuf>,
     (shares_file, smb_conf, exports): (PathBuf, PathBuf, PathBuf),
     (array, devices): (Option<String>, Vec<PathBuf>),
+    (health_interval, limits): (Option<Duration>, paritasd::health::Limits),
 ) -> CmdResult {
     use paritasd::serve::{Event, Find, ServeOptions, daemon};
     let mode = match write_mode {
@@ -908,6 +1056,8 @@ fn serve(
         shares_file,
         smb_conf,
         exports,
+        health_interval,
+        limits,
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -998,11 +1148,11 @@ fn serve(
 fn serve(
     _: &str,
     _: Option<u16>,
-    _: Duration,
-    _: bool,
+    _: (Duration, bool),
     _: Option<PathBuf>,
     _: (PathBuf, PathBuf, PathBuf),
     _: (Option<String>, Vec<PathBuf>),
+    _: (Option<Duration>, paritasd::health::Limits),
 ) -> CmdResult {
     Err("serving the array devices needs Linux (ublk)".into())
 }
@@ -1626,18 +1776,21 @@ fn print_live(s: &ArrayStatus) {
             .disk
             .as_ref()
             .map_or_else(|| "not present".into(), |p| p.display().to_string());
-        let errors = if m.read_errors > 0 {
-            format!("  {} read error(s) corrected", m.read_errors)
-        } else {
-            String::new()
-        };
+        let mut notes = Vec::new();
+        if let Some(h) = &m.health {
+            notes.push(format!("health {}", h.summary()));
+        }
+        if m.read_errors > 0 {
+            notes.push(format!("{} read error(s) corrected", m.read_errors));
+        }
         println!(
-            "  {:<9} {:<18} {:>10}  {:<12} {:<6}{errors}",
+            "  {:<9} {:<18} {:>10}  {:<12} {:<6}  {}",
             m.name,
             disk,
             human(m.bytes),
             m.state,
-            progress(m.checkpoint, m.bytes)
+            progress(m.checkpoint, m.bytes),
+            notes.join("; ")
         );
     }
     println!();

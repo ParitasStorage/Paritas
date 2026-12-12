@@ -13,6 +13,7 @@
 use crate::backend::{Backend, StatusResult};
 use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, MemberStatus};
 use paritasd::exports::{NfsExport, SmbExport, SmbSecurity};
+use paritasd::health::{DiskHealth, HealthState};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,6 +42,15 @@ struct State {
     shares: Option<Vec<(ShareConfig, bool)>>,
     /// The users; `None` until first changed.
     users: Option<Vec<String>>,
+}
+
+/// A disk in a USB enclosure whose bridge hides SMART.
+fn usb_disk() -> Option<DiskHealth> {
+    Some(DiskHealth {
+        note: Some("/dev/sdg: Unknown USB bridge [0x152d:0x0578 (0x214)]".into()),
+        checked_at: 1_797_000_000,
+        ..DiskHealth::default()
+    })
 }
 
 /// Shares with files that have no settings: found on disk 1.
@@ -156,6 +166,23 @@ impl Backend for Demo {
             bytes: tb * TB,
             checkpoint: None,
             read_errors: 0,
+            health: None,
+        };
+        let healthy = |temp: i64, hours: u64, model: &str| {
+            Some(DiskHealth {
+                state: HealthState::Ok,
+                checked_at: 1_797_000_000,
+                model: Some(model.into()),
+                rotational: Some(true),
+                smart_passed: Some(true),
+                temperature: Some(temp),
+                power_on_hours: Some(hours),
+                reallocated: Some(0),
+                pending: Some(0),
+                uncorrectable: Some(0),
+                crc_errors: Some(0),
+                ..DiskHealth::default()
+            })
         };
         let (disk3, emulated, spare, rebuilding) = match &state.replaced {
             None => (
@@ -174,6 +201,7 @@ impl Backend for Demo {
                     MemberStatus {
                         state: "rebuilding".into(),
                         checkpoint: Some((done * (4 * TB) as f64) as u64 / 4096 * 4096),
+                        health: usb_disk(),
                         ..member("disk 3", &path.to_string_lossy(), 4)
                     },
                     false,
@@ -182,22 +210,51 @@ impl Backend for Demo {
                 )
             }
             Some((path, _)) => (
-                member("disk 3", &path.to_string_lossy(), 4),
+                MemberStatus {
+                    health: usb_disk(),
+                    ..member("disk 3", &path.to_string_lossy(), 4)
+                },
                 false,
                 Some(2),
                 vec![],
             ),
         };
         let members = vec![
-            member("disk 1", "/dev/sdc", 8),
-            member("disk 2", "/dev/sdd", 8),
+            MemberStatus {
+                health: healthy(34, 21_380, "WDC WD80EFZZ"),
+                ..member("disk 1", "/dev/sdc", 8)
+            },
+            MemberStatus {
+                health: healthy(36, 21_377, "WDC WD80EFZZ"),
+                ..member("disk 2", "/dev/sdd", 8)
+            },
             disk3,
             MemberStatus {
                 read_errors: 3,
+                health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
+                    state: HealthState::Warning,
+                    problems: vec![
+                        "8 sectors pending reallocation".into(),
+                        "3 reallocated sectors".into(),
+                    ],
+                    pending: Some(8),
+                    reallocated: Some(3),
+                    ..h
+                }),
                 ..member("disk 4", "/dev/sdf", 4)
             },
-            member("parity P", "/dev/sda", 8),
-            member("parity Q", "/dev/sdb", 8),
+            MemberStatus {
+                health: healthy(38, 9_840, "ST8000VN004"),
+                ..member("parity P", "/dev/sda", 8)
+            },
+            MemberStatus {
+                health: healthy(35, 9_838, "ST8000VN004").map(|h| DiskHealth {
+                    state: HealthState::Standby,
+                    note: Some("spun down; showing the last reading".into()),
+                    ..h
+                }),
+                ..member("parity Q", "/dev/sdb", 8)
+            },
         ];
         let devices = [8, 8, 4, 4]
             .into_iter()

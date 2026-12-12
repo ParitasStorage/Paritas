@@ -19,6 +19,7 @@ pub mod error;
 pub mod exports;
 pub mod fs;
 pub mod gpt;
+pub mod health;
 pub mod hotplug;
 pub mod member;
 pub mod names;

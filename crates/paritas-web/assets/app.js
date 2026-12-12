@@ -110,9 +110,36 @@ function fsCell(device) {
   return cell;
 }
 
-function errorsCell(m) {
-  if (!m.read_errors) return el('td', { className: 'num muted' }, '0');
-  return el('td', { className: 'num warn-text' }, String(m.read_errors));
+const HEALTH = {
+  ok: { label: 'OK', tone: 'ok' },
+  warning: { label: 'Warning', tone: 'warn' },
+  failing: { label: 'Failing', tone: 'crit' },
+  standby: { label: 'Spun down', tone: 'off' },
+  unavailable: { label: 'No SMART', tone: 'off' },
+};
+
+function healthCell(m) {
+  const h = m.health;
+  const errors = m.read_errors
+    ? el('div', { className: 'problem warn-text' }, `${plural(m.read_errors, 'read error', 'read errors')} corrected from parity`)
+    : null;
+  if (!h) return el('td', { className: errors ? 'health' : 'health muted' }, errors || '—');
+  const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
+  const cell = el('td', { className: 'health' }, el('span', { className: `badge ${info.tone}` }, info.label));
+  if (h.temperature !== null && h.temperature !== undefined && h.state !== 'unavailable') {
+    cell.append(' ', el('span', { className: h.state === 'standby' ? 'muted' : '' }, `${h.temperature} °C`));
+  }
+  for (const p of h.problems || []) {
+    cell.append(el('div', { className: `problem ${info.tone === 'crit' ? 'crit-text' : 'warn-text'}` }, p));
+  }
+  if (errors) cell.append(errors);
+  const details = [];
+  if (h.model) details.push(h.serial ? `${h.model}, serial ${h.serial}` : h.model);
+  if (h.power_on_hours != null) details.push(`${h.power_on_hours.toLocaleString()} hours powered on`);
+  if (h.note) details.push(h.note);
+  if (h.checked_at) details.push(`read ${new Date(h.checked_at * 1000).toLocaleString()}`);
+  cell.title = details.join('\n');
+  return cell;
 }
 
 function diskCell(m) {
@@ -139,7 +166,7 @@ function memberRow(m, device) {
     el('td', { className: 'num' }, human(m.bytes)),
     stateCell(m),
     progressCell(m),
-    errorsCell(m),
+    healthCell(m),
   );
   if (device !== undefined) cells.push(fsCell(device));
   return el('tr', { className: STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' }, ...cells);
@@ -207,6 +234,7 @@ function renderStopped(stopped) {
         m.disk ? el('td', { className: 'mono' }, m.disk) : el('td', { className: 'muted' }, 'not found'),
         el('td', { className: 'num' }, human(m.bytes)),
         el('td', {}, found ? badge('missing') : badge(m.state)),
+        healthCell(m),
       );
     }),
   );
@@ -274,6 +302,19 @@ function health(s) {
   return ['ok', `Protected: can survive ${failures}`, ''];
 }
 
+// Adds disks whose health needs attention to the banner.
+function withDiskHealth([tone, title, detail], members) {
+  const sick = members.filter((m) => m.health && ['warning', 'failing'].includes(m.health.state));
+  if (!sick.length) return [tone, title, detail];
+  const failing = sick.some((m) => m.health.state === 'failing');
+  const rank = { ok: 0, busy: 1, warn: 2, crit: 3 };
+  const wanted = failing ? 'crit' : 'warn';
+  const note = sick
+    .map((m) => `${capitalise(m.name)} ${m.health.state === 'failing' ? 'is failing' : 'needs attention'}: ${m.health.problems[0]}.`)
+    .join(' ');
+  return [(rank[tone] ?? 0) >= rank[wanted] ? tone : wanted, title, `${detail} ${note}`.trim()];
+}
+
 let lastStatus = null;
 let lastRendered = '';
 
@@ -298,7 +339,7 @@ function render(body) {
   $('meta').textContent =
     `Array ${s.array_uuid} · generation ${s.generation} · ` +
     `${plural(s.dirty_regions, 'dirty region', 'dirty regions')}`;
-  setBanner(...health(s));
+  setBanner(...withDiskHealth(health(s), s.members));
 
   const parity = s.members.filter((m) => m.name.startsWith('parity'));
   const data = s.members.filter((m) => !m.name.startsWith('parity'));

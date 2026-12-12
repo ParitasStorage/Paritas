@@ -118,6 +118,25 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
+- **Disk health has no history or alerts.** Readings are judged one at a
+  time: a count that grows (pending sectors going from 8 to 40) is not
+  flagged as growing, nothing is kept across restarts, and nothing is sent
+  anywhere (e-mail, push) when a disk gets worse; it is only logged and
+  shown. Unraid notifies, and lets a known count be acknowledged.
+- **No SMART self-tests.** Short and extended self-tests cannot be started
+  or their results shown, and there is no schedule for them.
+- **Health limits are global.** Temperature limits are per kind of disk
+  (hard disk, SSD), not per disk, and the attributes watched are fixed.
+- **Disks outside the array are not watched.** Spares, unassigned disks and
+  the boot drive are only read by `paritas health <disk>`; the web page's
+  disk list does not show their health.
+- **USB bridges vary.** Disks behind USB are tried as `sat`; bridges that
+  need another type (`-d usbjmicron`, `usbcypress`, …) show as
+  unavailable. A per-disk override, or trying the known types, would help.
+- **Health is read even while a rebuild runs.** smartctl's queries are
+  small, but reading every disk every 30 minutes during heavy I/O is not
+  free on slow USB links; worth measuring on the hardware rig.
+
 - **Starting the array blocks the control socket.** While the array starts
   (including a resync after an unclean stop, which can take hours), the
   server answers no requests: `paritas start` and the web page wait, and

@@ -36,7 +36,8 @@ the built-in help.
   `umount` (util-linux), `mkfs.xfs` (xfsprogs), `mkfs.btrfs` (btrfs-progs)
   or `mkfs.ext4` (e2fsprogs), shares use `mergerfs`, sharing them over the
   network uses Samba (`samba`) and the NFS server (`nfs-kernel-server`),
-  and users need `useradd` and `smbpasswd`, all Debian packages.
+  users need `useradd` and `smbpasswd`, and disk health needs `smartctl`
+  (`smartmontools`), all Debian packages.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
 - **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
   `replace`) correct unreadable sectors from parity as they meet them, and
@@ -75,7 +76,8 @@ it.
 ### `paritas status [--array <UUID>] [DEVICES]...`
 
 While `paritas serve` runs, shows its live state: every member with its
-state, disk, size, rebuild progress and corrected read errors; the number of
+state, disk, size, rebuild progress, last health reading (see `paritas
+health`) and corrected read errors; the number of
 dirty regions; health; and each array device, marked if it is emulated from
 parity, with its filesystem: where it is mounted and the space free, or
 why it is not mounted, or that it has none yet (`paritas format`).
@@ -101,7 +103,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--no-start] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
+### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -135,6 +137,9 @@ the array stopped and reports why.
 | Option | Meaning |
 | --- | --- |
 | `--no-start` | Do not start the array: wait for `paritas start`. |
+| `--health-interval <MINUTES>` | Read the member disks' health (see `paritas health`) at start and then every this many minutes. Default 30; 0 never. A disk that gets worse is reported on stderr. |
+| `--hdd-temp <WARN,CRIT>` | Hard disk temperature limits in °C: a warning at or above the first, failing at or above the second. Default `45,55`. |
+| `--ssd-temp <WARN,CRIT>` | The same for SSDs and NVMe drives. Default `60,70`. |
 | `--write-mode rmw` (default) | Read-modify-write: a write reads the old data and parity, then writes the new. Touches only the target and parity disks. |
 | `--write-mode reconstruct` | Reconstruct-write: a write reads the other data disks and computes parity from scratch. Never reads the target or parity disks; faster for large writes when every disk is spinning. |
 | `--queues <N>` | Queues per device, each with its own thread and 16 workers. Default: the number of CPUs, at most 4. |
@@ -215,8 +220,8 @@ the rebuild from its checkpoint.
 Serves the web interface until Ctrl-C: a page showing the running array,
 updated every 2 seconds. It shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
-capacity, every disk with its state, rebuild progress and corrected read
-errors, and each data disk's array device, marked if it is emulated from
+capacity, every disk with its state, rebuild progress, health
+(temperature and SMART, with what is wrong) and corrected read errors, and each data disk's array device, marked if it is emulated from
 parity. While `paritas serve` runs with the array stopped, it shows the
 array as found on the disks: each member's disk, those not found, and why
 it cannot start or why the last start failed. While no server runs, it
@@ -332,6 +337,31 @@ Fails if no server is running, or the array is already stopped.
 The server keeps running, ready to start the array again. With `--exit`,
 it ends too (after stopping the array, if it was running); the systemd
 unit stops this way.
+
+### `paritas health [--array <UUID>] [DISKS]...`
+
+Reads and shows the health of the array's disks: SMART's own verdict,
+temperature, hours powered on, and the counts that foretell failure
+(reallocated, pending and uncorrectable sectors, link CRC errors, NVMe
+media errors and endurance used), with what is wrong. Through `paritas
+serve` if it runs (which then keeps the readings), otherwise directly;
+with `DISKS`, reads those disks instead, array or not. Linux only; needs
+`smartctl` (`smartmontools`).
+
+Each disk is judged:
+
+| Health | Meaning |
+| --- | --- |
+| ok | Nothing wrong found. |
+| warning | Sectors reallocated or waiting to be, link CRC errors (usually a cable, or a USB link), an SSD past 90% of its endurance, or warm. |
+| failing | SMART says the disk is failing or an attribute is past its threshold, uncorrectable sectors or NVMe media errors, an NVMe critical warning, or too hot. Replace it soon. |
+| standby | Spun down: not read, so as not to wake it; the last reading is kept. |
+| unavailable | No SMART data: a virtual disk, a USB flash drive, or a USB enclosure that hides it (not a fault). |
+
+Disks in USB enclosures that `smartctl` does not recognise are tried as
+SATA behind a SAT bridge, which most are. `paritas status` shows each
+disk's last reading; the web page shows it in a Health column, and names
+disks needing attention in its banner.
 
 ### `paritas start [--force]`
 

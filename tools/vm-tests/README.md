@@ -16,6 +16,11 @@ work on a throwaway array of RAM-backed loop devices (about 1.8 GB of
 | `fail-disk.sh` | Fails one of the throwaway disks (device-mapper `error` target). |
 | `teardown-dm-array.sh` | Removes the throwaway array, unmounting its disks (`/mnt/ft<N>`, and `/mnt/disk<N>` where they hold array devices) and stopping its server and web interface. |
 
+`control-test.sh` also checks disk health reporting if `smartctl` is
+installed: the throwaway device-mapper disks have no SMART, so it checks
+that they are reported as unavailable (with smartctl's reason) by
+`status`, `paritas health` and the web interface.
+
 Run as root, with `paritas` installed in the `PATH`:
 
     sh tools/vm-tests/setup-dm-array.sh
