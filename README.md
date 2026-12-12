@@ -9,7 +9,8 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 - **Mixed-drive parity array**: combine disks of different sizes and add them one at a time, protected by one or two parity drives.
 - **Disk health monitoring**: watch every disk continuously where possible (and periodically otherwise) for signs of failure: SMART attributes and self-tests where the disk supports them, I/O errors and timeouts seen by the array, and slow responses, with alerts before a disk fails outright.
 - **Power-loss safety**: abrupt power loss should be avoided (a UPS is recommended), but when it happens the system recovers as cleanly as possible, without losing data: on-disk metadata is never left half-written, writes are tracked so only the affected parts of the array need their parity repaired, and interrupted operations resume where they left off.
-- **Cache pools**: fast SSD/NVMe pools in front of the array.
+- **Cache pools**: SSDs (and NVMe drives) act as a cache in front of the array, as in Unraid. A pool can hold more than one cache disk.
+- **Storage tiers**: group disks into tiers by speed, for example a RAM disk as tier 1 (fastest), SSDs as tier 2 (fast) and HDDs as tier 3 (standard). By default there are two tiers: the HDD parity array, plus an optional SSD cache in front of it.
 - **Shares**: user shares spanning disks, exported over SMB and NFS.
 - **Containers**: first-class Docker/OCI app management from the web UI.
 - **Virtual machines**: KVM/QEMU with hardware passthrough, managed from the web UI.
