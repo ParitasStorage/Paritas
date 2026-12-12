@@ -1,0 +1,13 @@
+[package]
+name = "paritas-web"
+version = "0.1.0"
+description = "The Paritas web interface"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+paritasd = { path = "../paritasd" }
+serde_json = "1"
+tiny_http = "0.12"

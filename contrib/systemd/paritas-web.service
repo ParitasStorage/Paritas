@@ -1,0 +1,54 @@
+# Serves the Paritas web interface, a read-only view of the array, on
+# http://localhost:8080/. It shows the array as "not running" while
+# paritas.service is stopped.
+#
+# There is no login yet, so it listens on localhost only. Reach it through
+# an SSH tunnel (ssh -L 8080:localhost:8080 <nas>), or, on a trusted
+# network, listen there instead with a drop-in (`systemctl edit paritas-web`):
+#
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/sbin/paritas web --listen 0.0.0.0:8080
+#
+# It runs as root only to reach the control socket, and is sandboxed: no
+# capabilities, no devices, a read-only file system.
+#
+# Install: copy to /etc/systemd/system/, then
+# `systemctl enable --now paritas-web`.
+
+[Unit]
+Description=Paritas web interface
+After=network.target paritas.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/paritas web
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

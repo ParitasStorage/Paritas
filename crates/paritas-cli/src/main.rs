@@ -125,6 +125,18 @@ enum Command {
     },
     /// Stop `paritas serve` cleanly, once no array device is in use.
     Stop,
+    /// Serve the web interface: a read-only view of the running array,
+    /// updated every 2 seconds, until Ctrl-C.
+    Web {
+        /// Address and port to listen on. The default is reachable from this
+        /// machine only. There is no login yet: anyone who can reach the
+        /// address sees the array's state.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+        /// Show a made-up array instead, to try the interface.
+        #[arg(long)]
+        demo: bool,
+    },
     /// Show an array's members and health: live from `paritas serve` if it
     /// runs, otherwise as recorded on its disks.
     Status {
@@ -141,6 +153,7 @@ fn main() -> ExitCode {
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
         Command::Stop => stop_cmd(),
+        Command::Web { listen, demo } => web(listen, demo),
         Command::Scan { devices } => scan(devices),
         Command::Create {
             parity,
@@ -766,6 +779,38 @@ fn stop_cmd() -> CmdResult {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("stopped");
+    Ok(())
+}
+
+fn web(listen: std::net::SocketAddr, demo: bool) -> CmdResult {
+    let stop = interrupt_flag()?;
+    let server =
+        paritas_web::Web::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let addr = server.addr();
+    let shown = if addr.ip().is_unspecified() {
+        format!("port {} on every interface", addr.port())
+    } else if addr.ip().is_loopback() {
+        format!("http://localhost:{}/", addr.port())
+    } else {
+        format!("http://{addr}/")
+    };
+    println!(
+        "serving the web interface{} on {shown}; Ctrl-C to stop",
+        if demo { " (demo array)" } else { "" }
+    );
+    if !addr.ip().is_loopback() {
+        println!("warning: there is no login: anyone who can reach it sees the array's state");
+    }
+    let started = Instant::now();
+    let socket = SOCKET.get().expect("set in main").clone();
+    let status = move || {
+        if demo {
+            Ok(Some(paritas_web::demo::status(started.elapsed())))
+        } else {
+            paritas_web::socket_status(&socket)
+        }
+    };
+    server.run(4, &stop, &status);
     Ok(())
 }
 

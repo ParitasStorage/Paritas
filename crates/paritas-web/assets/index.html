@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Paritas</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/icon.svg" alt="" width="28" height="28">
+    <span>Paritas</span>
+  </div>
+  <p class="meta" id="meta"></p>
+</header>
+
+<main>
+  <section class="banner" id="banner" role="status" aria-live="polite">
+    <div class="banner-mark" aria-hidden="true"></div>
+    <div>
+      <p class="banner-title" id="banner-title">Connecting…</p>
+      <p class="banner-detail" id="banner-detail"></p>
+    </div>
+  </section>
+
+  <section class="stopped" id="stopped" hidden>
+    <h2>The array is not running</h2>
+    <p>Start it with <code>systemctl start paritas</code>, or
+      <code>paritas serve</code> from a shell. This page will show it as soon
+      as it is up.</p>
+  </section>
+
+  <div id="array" hidden>
+    <section class="tiles" aria-label="Summary">
+      <div class="tile">
+        <p class="tile-label">Usable capacity</p>
+        <p class="tile-value" id="t-capacity"></p>
+        <p class="tile-note" id="t-capacity-note"></p>
+      </div>
+      <div class="tile">
+        <p class="tile-label">Protection</p>
+        <p class="tile-value" id="t-protection"></p>
+        <p class="tile-note" id="t-protection-note"></p>
+      </div>
+      <div class="tile">
+        <p class="tile-label">Disks</p>
+        <p class="tile-value" id="t-disks"></p>
+        <p class="tile-note" id="t-disks-note"></p>
+      </div>
+      <div class="tile">
+        <p class="tile-label">Corrected read errors</p>
+        <p class="tile-value" id="t-errors"></p>
+        <p class="tile-note" id="t-errors-note"></p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Parity disks</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Disk</th>
+              <th scope="col">Device</th>
+              <th scope="col" class="num">Size</th>
+              <th scope="col">State</th>
+              <th scope="col">Progress</th>
+              <th scope="col" class="num">Read errors</th>
+            </tr>
+          </thead>
+          <tbody id="parity"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Data disks</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Disk</th>
+              <th scope="col">Device</th>
+              <th scope="col">Array device</th>
+              <th scope="col" class="num">Size</th>
+              <th scope="col">State</th>
+              <th scope="col">Progress</th>
+              <th scope="col" class="num">Read errors</th>
+            </tr>
+          </thead>
+          <tbody id="data"></tbody>
+        </table>
+      </div>
+      <p class="note">Mount filesystems from the array devices, never from
+        the disks themselves: writes to a disk directly bypass parity.</p>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <span>Read-only view · updates every 2 seconds</span>
+  <span id="updated"></span>
+</footer>
+</body>
+</html>

@@ -117,8 +117,24 @@ it is done (the commit that does it should say so).
 ## Usability
 
 - **The control API is root only and unauthenticated.** Access is decided
-  by the socket's permissions alone. The web UI will need either a
-  privileged helper or a group with access to a narrower read-only socket.
+  by the socket's permissions alone, so `paritas web` runs as root (though
+  sandboxed by its unit) just to read status. A separate read-only status
+  socket, open to a `paritas` group, would let it run unprivileged.
+- **The web interface has no login, and no actions.** It listens on
+  localhost by default. Before it can replace disks or stop the array it
+  needs authentication (the system's users, or a password set at install),
+  sessions, CSRF protection, and HTTPS (a self-signed certificate at first
+  start).
+- **The web interface polls.** Every open page asks for status every 2
+  seconds, and each request opens a connection to the control socket. Fine
+  for a few viewers; events (server-sent events fed by the control API)
+  would be cheaper and more immediate.
+- **The web interface's script has no tests.** The page is checked by
+  screenshots in a headless browser, by hand; its rendering logic (health
+  wording, grouping) could be unit-tested, or covered by a browser test.
+- **Health wording is in two places.** The CLI and the page each turn
+  `spare_redundancy` and member states into words. The server could send
+  the summary, so they cannot drift apart.
 - **The control API has no events.** A client sees progress only by asking
   for status again; the web UI will want a stream of events (failures,
   progress, rebuild done). Requests that take time (none yet) would also

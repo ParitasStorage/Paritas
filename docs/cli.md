@@ -164,6 +164,25 @@ the rebuild from its checkpoint.
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
 
+### `paritas web [--listen <ADDRESS:PORT>] [--demo]`
+
+Serves the web interface until Ctrl-C: a read-only page showing the running
+array, updated every 2 seconds. It shows the array's health (protected,
+rebuilding, degraded, unprotected or data lost, with what to do), usable
+capacity, every disk with its state, rebuild progress and corrected read
+errors, and each data disk's array device, marked if it is emulated from
+parity. While `paritas serve` is not running, it says so, and picks the
+array up once it starts. Needs root, to reach the control socket (see
+`--socket` under General).
+
+| Option | Meaning |
+| --- | --- |
+| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only (use an SSH tunnel: `ssh -L 8080:localhost:8080 <nas>`). There is no login yet: anyone who can reach the address sees the array's state. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
+| `--demo` | Show a made-up array, with a rebuild in progress, instead of the real one. Works without root and on any OS. |
+
+To serve it at boot, install `contrib/systemd/paritas-web.service`, which
+runs it sandboxed.
+
 ### `paritas stop`
 
 Asks `paritas serve` to stop, and waits until it has exited and the array
