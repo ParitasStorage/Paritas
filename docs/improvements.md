@@ -83,8 +83,18 @@ it is done (the commit that does it should say so).
   the devices with I/O queued meanwhile.
 - **Stop checks only mounts and holders.** A process that has an array
   device open without mounting it (`dd`, a VM) is not detected, and its I/O
-  fails when the devices stop. Check open handles too, and integrate with
-  the shutdown order (design doc §10).
+  fails when the devices stop. Check open handles too.
+- **Shutdown can be killed while refused.** If a filesystem on an array
+  device is still mounted when systemd stops the service (one mounted by
+  hand, without `x-systemd.requires`), the stop is refused until
+  `TimeoutStopSec` (5 minutes) runs out, and systemd then kills the server,
+  leaving the array unclean. The unit could order itself against
+  `local-fs.target` and every mount of an array device automatically, for
+  example with a generator.
+- **`--wait` waits for disks that will never come.** At boot, the unit waits
+  up to two minutes for every member, so a disk that has died delays the
+  boot that long. The wait could end early once the missing disks were
+  already missing at the last clean stop (as recorded in the superblock).
 - **Block size can change.** The devices report the largest member logical
   block size at start. `replace` refuses a disk with larger blocks, but
   nothing records the size: an array created from mixed disks, or whose
@@ -106,22 +116,32 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
-- **Replacing needs the array stopped.** `paritas replace` starts the array
-  itself, so it cannot run while `paritas serve` does: replacing a disk means
-  unmounting and stopping first. `Array::replace` works on a running array;
-  it needs the control API to be reachable from the CLI and web UI.
+- **The control API is root only and unauthenticated.** Access is decided
+  by the socket's permissions alone. The web UI will need either a
+  privileged helper or a group with access to a narrower read-only socket.
+- **The control API has no events.** A client sees progress only by asking
+  for status again; the web UI will want a stream of events (failures,
+  progress, rebuild done). Requests that take time (none yet) would also
+  need to report progress.
+- **Two status views.** `status` shows the live state while `serve` runs
+  and the on-disk state otherwise, in slightly different layouts (the live
+  one lacks the clean-stop line and adds devices and dirty regions).
+- **Stop waits for the server to exit by its process id.** `paritas stop`
+  polls `/proc/<pid>`; a pid reused within the poll interval would make it
+  wait in vain until the timeout.
 - **`check` ignores Ctrl-C.** Interrupting it kills the process, leaving
   the array marked unclean (harmless for `--policy report`, which writes
   nothing, but the next start must look at the bitmap). It should stop
   cleanly between regions, as `run` does between steps.
 - **A server started right after a killed one can fail.** The killed
-  server's ublk devices take a moment to be removed, and creating devices
-  with the same ids meanwhile fails with an unhelpful "io_uring IO failure".
-  Wait and retry, and say what is happening.
-- **Stopping `serve` needs a second Ctrl-C after unmounting.** A refused stop
-  is forgotten; it could instead wait for the devices to be unmounted. The
-  first Ctrl-C also prints a message meant for `run` ("stopping after the
-  current step").
+  server's ublk devices take a moment to be removed. Creating a device now
+  retries for five seconds while its id is taken (`EEXIST`/`EBUSY`), and
+  failures name the system error, but this was seen only once and not
+  reproduced, so whether the retry covers it is unconfirmed.
+- **Stopping `serve` needs a second request after unmounting.** A refused
+  stop (Ctrl-C or `paritas stop`) is forgotten; it could instead wait for
+  the devices to be unmounted. The first Ctrl-C also prints a message meant
+  for `run` ("stopping after the current step").
 - **Stopping takes up to one step.** In `run`, Ctrl-C stops after the current step,
   which covers 512 MiB; on slow disks that can take a minute. Steps could
   check for a stop request between chunks.

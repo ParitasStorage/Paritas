@@ -16,15 +16,24 @@
 //! regions. Stopping refuses while any device is mounted or held open by
 //! another device (such as device-mapper), since stopping would fail its
 //! I/O.
+//!
+//! The control socket ([`crate::control`]) answers requests from the
+//! `paritas` command meanwhile: status, replacing a disk, and stopping.
 
+use crate::array::check_replacement_disk;
+use crate::control::{ArrayStatus, Request, Response, Server};
+use crate::device::BlockDevice;
+use crate::names::{member_name, parse_member};
 use crate::runtime::{Array, SlotInfo};
 use crate::{Error, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
 use libublk::{BufDesc, UblkFlags, UblkIORes};
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -42,18 +51,95 @@ const WORKERS: usize = 16;
 /// How often idle regions are cleaned.
 const CLEAN_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long a stop request waits to hear whether the stop was refused.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
 /// How to serve.
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
     /// Queues per device (each with its own thread).
     pub queues: u16,
+    /// Where to answer control requests, if anywhere.
+    pub socket: Option<PathBuf>,
 }
 
 impl Default for ServeOptions {
     fn default() -> ServeOptions {
         ServeOptions {
             queues: thread::available_parallelism().map_or(2, |n| n.get().min(4) as u16),
+            socket: Some(crate::control::DEFAULT_SOCKET.into()),
         }
+    }
+}
+
+/// What the maintenance loop and the control requests share.
+struct Shared<'a> {
+    array: &'a Array,
+    /// Set to ask for a stop; cleared by the maintenance loop if refused.
+    stop: &'a AtomicBool,
+    /// Why the last stop was refused.
+    refused: Mutex<Option<String>>,
+    /// Set once the maintenance loop has ended: the devices are stopping.
+    finished: AtomicBool,
+    /// Each served slot's device.
+    devices: Vec<(usize, PathBuf)>,
+}
+
+impl Shared<'_> {
+    fn handle(&self, req: Request) -> Response {
+        let result = match req {
+            Request::Status => {
+                return Response::Status(ArrayStatus::of(self.array, &self.devices));
+            }
+            Request::Replace {
+                member,
+                disk,
+                force,
+            } => self.replace(&member, &disk, force),
+            Request::Stop => self.request_stop(),
+        };
+        match result {
+            Ok(message) => Response::Done(message),
+            Err(why) => Response::Error(why),
+        }
+    }
+
+    fn replace(
+        &self,
+        member: &str,
+        disk: &Path,
+        force: bool,
+    ) -> std::result::Result<String, String> {
+        let member = parse_member(member)?;
+        if !force {
+            check_replacement_disk(disk, self.array.superblock().array_uuid, member)
+                .map_err(|e| e.to_string())?;
+        }
+        let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
+        self.array.replace(member, dev).map_err(|e| e.to_string())?;
+        let message = format!(
+            "{} replaced by {}; rebuilding in the background",
+            member_name(member),
+            disk.display()
+        );
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    fn request_stop(&self) -> std::result::Result<String, String> {
+        *self.refused.lock().unwrap() = None;
+        self.stop.store(true, Ordering::SeqCst);
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_WAIT {
+            if self.finished.load(Ordering::SeqCst) {
+                return Ok("stopping: the array devices are being removed".into());
+            }
+            if let Some(why) = self.refused.lock().unwrap().take() {
+                return Err(format!("{why}; unmount it and try again"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok("stop requested".into())
     }
 }
 
@@ -263,27 +349,57 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
     drop(counter);
 }
 
+/// How long to keep trying to create a device whose id is still taken (as
+/// while the devices of a server that just exited are being removed).
+const ADD_RETRY: Duration = Duration::from_secs(5);
+
+/// A ublk error, with the system error behind it (libublk's own message
+/// leaves it out).
+fn ublk_error(e: &libublk::UblkError) -> String {
+    match e {
+        libublk::UblkError::UringIOError(code) => {
+            format!("{} ({e})", std::io::Error::from_raw_os_error(code.abs()))
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Serves one slot: creates its device and runs it until it is stopped.
 fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sender<Result<u32>>) {
     let fail = |what: &str, e: libublk::UblkError| {
-        Error::State(format!("slot {}: {what}: {e}", info.slot))
+        Error::State(format!("slot {}: {what}: {}", info.slot, ublk_error(&e)))
     };
-    let ctrl = match UblkCtrlBuilder::default()
-        .name("paritas")
-        .id(info.slot as i32)
-        .nr_queues(queues)
-        .depth(QUEUE_DEPTH)
-        .io_buf_bytes(IO_BUF_BYTES)
-        .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready.send(Err(fail(
-                "cannot create the ublk device (is the ublk_drv module loaded?)",
-                e,
-            )));
-            return;
+    let build = || {
+        UblkCtrlBuilder::default()
+            .name("paritas")
+            .id(info.slot as i32)
+            .nr_queues(queues)
+            .depth(QUEUE_DEPTH)
+            .io_buf_bytes(IO_BUF_BYTES)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+    };
+    let first = Instant::now();
+    let ctrl = loop {
+        match build() {
+            Ok(c) => break c,
+            Err(libublk::UblkError::UringIOError(code))
+                if (code.abs() == libc::EEXIST || code.abs() == libc::EBUSY)
+                    && first.elapsed() < ADD_RETRY =>
+            {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => {
+                let _ = ready.send(Err(fail(
+                    &format!(
+                        "cannot create /dev/ublkb{} (is the ublk_drv module loaded, \
+                         and is no other ublk device using that number?)",
+                        info.slot
+                    ),
+                    e,
+                )));
+                return;
+            }
         }
     };
     let block_shift = array.logical_block_size().trailing_zeros() as u8;
@@ -374,6 +490,13 @@ pub fn serve(
     stop: &AtomicBool,
     mut events: impl FnMut(Event),
 ) -> Result<Array> {
+    let server = match options.socket.as_deref().map(Server::bind).transpose() {
+        Ok(s) => s,
+        Err(e) => {
+            array.stop()?;
+            return Err(e);
+        }
+    };
     private_mounts()?;
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
@@ -417,7 +540,23 @@ pub fn serve(
     }
 
     if failure.is_none() {
-        maintain(&array, stop, &started, &mut events);
+        let shared = Shared {
+            array: &array,
+            stop,
+            refused: Mutex::new(None),
+            finished: AtomicBool::new(false),
+            devices: started
+                .iter()
+                .map(|&id| (id as usize, format!("/dev/ublkb{id}").into()))
+                .collect(),
+        };
+        thread::scope(|s| {
+            if let Some(server) = &server {
+                s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
+            }
+            maintain(&shared, &started, &mut events);
+            shared.finished.store(true, Ordering::SeqCst);
+        });
     }
 
     for &id in &started {
@@ -441,7 +580,8 @@ pub fn serve(
 }
 
 /// Runs operations and cleaning until a stop is asked for and allowed.
-fn maintain(array: &Array, stop: &AtomicBool, devices: &[u32], events: &mut impl FnMut(Event)) {
+fn maintain(shared: &Shared<'_>, devices: &[u32], events: &mut impl FnMut(Event)) {
+    let (array, stop) = (shared.array, shared.stop);
     let mut last_clean = Instant::now();
     let mut refused = None::<String>;
     loop {
@@ -454,6 +594,7 @@ fn maintain(array: &Array, stop: &AtomicBool, devices: &[u32], events: &mut impl
                 return;
             }
             let why = busy.join("; ");
+            *shared.refused.lock().unwrap() = Some(format!("not stopping: {why}"));
             if refused.as_ref() != Some(&why) {
                 events(Event::StopRefused(format!(
                     "not stopping while the array is in use: {why}"

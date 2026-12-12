@@ -11,6 +11,7 @@ work on a throwaway array of RAM-backed loop devices (about 1.8 GB of
 | `failure-test.sh` | Serves it, fills ext4 filesystems, fails a data disk then parity Q under load, and verifies every file. |
 | `replace-test.sh` | Run right after `failure-test.sh`: replaces the failed disk 2 and parity Q with new, larger disks, then drops disk 3 out, writes to it while emulated, and re-adds it. Every file must verify and parity checks must find no mismatch. |
 | `bad-sector-test.sh` | Run after `setup-dm-array.sh`: makes a few sectors of disk 2 unreadable inside a file (device-mapper `flakey`, `error_reads`), and checks that every file still reads correctly, no error reaches the filesystems, and the disk is failed because the sectors stay unreadable after being rewritten. |
+| `control-test.sh` | Run after `setup-dm-array.sh`: drives a running server through its control socket (live status, refusing a second start, refusing to stop while mounted, replacing a disk that failed under it while serving, stopping), then runs the array under the systemd unit, installed in `/run` only and removed at the end. |
 | `crash-test.sh` | Kills the server mid-write, restarts, and checks that parity is consistent. |
 | `fail-disk.sh` | Fails one of the throwaway disks (device-mapper `error` target). |
 | `teardown-dm-array.sh` | Removes the throwaway array. |
@@ -21,4 +22,5 @@ Run as root, with `paritas` installed in the `PATH`:
     sh tools/vm-tests/failure-test.sh
     sh tools/vm-tests/replace-test.sh
     sh tools/vm-tests/crash-test.sh
+    sh tools/vm-tests/control-test.sh
     sh tools/vm-tests/teardown-dm-array.sh

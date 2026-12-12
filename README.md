@@ -27,7 +27,9 @@ Early development; not for real data yet. The parity engine works end to
 end: `paritas` can create an array, build its parity, and serve each data
 disk as a block device (`/dev/ublkb0`, …) through ublk, surviving disk
 failures, bad sectors (corrected from parity) and crashes, and
-`paritas replace` rebuilds a failed disk onto a new one. There is no daemon service or web UI yet. See the [command-line reference](docs/cli.md) and the
+`paritas replace` rebuilds a failed disk onto a new one. `paritas serve`
+runs as a systemd service with a local control API (status, replace, stop);
+there is no web UI yet. See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

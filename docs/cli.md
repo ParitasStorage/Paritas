@@ -25,6 +25,11 @@ the built-in help.
   of 1024), e.g. `64M`.
 - **Member names.** Parity disks are shown as P, Q, then by row number;
   data disks by their slot.
+- **The running server.** While `paritas serve` runs, `status`, `replace`
+  and `stop` talk to it through its control socket, `--socket <PATH>`
+  (default `/run/paritas/control.sock`, root only). Commands that start the
+  array themselves (`run`, `check`, `replace` when no server runs, and a
+  second `serve`) refuse while it runs: stop it first with `paritas stop`.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
 - **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
   `replace`) correct unreadable sectors from parity as they meet them, and
@@ -62,7 +67,13 @@ it.
 
 ### `paritas status [--array <UUID>] [DEVICES]...`
 
-Shows an array as recorded on its disks, without starting it: every
+While `paritas serve` runs, shows its live state: every member with its
+state, disk, size, rebuild progress and corrected read errors; the number of
+dirty regions; health; and each array device, marked if it is emulated from
+parity. `--array` and `DEVICES` are then ignored, unless `--array` names
+another array.
+
+Otherwise, shows an array as recorded on its disks, without starting it: every
 member with its state (active, missing, rebuilding and how far, folding in
 or out), size and device, whether the array was stopped cleanly, and its
 health — how many more disk failures it can survive, or which data is
@@ -81,7 +92,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--write-mode <MODE>] [--queues <N>] [--array <UUID>] [DEVICES]...`
+### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -99,11 +110,18 @@ is reported on stderr.
 | `--write-mode rmw` (default) | Read-modify-write: a write reads the old data and parity, then writes the new. Touches only the target and parity disks. |
 | `--write-mode reconstruct` | Reconstruct-write: a write reads the other data disks and computes parity from scratch. Never reads the target or parity disks; faster for large writes when every disk is spinning. |
 | `--queues <N>` | Queues per device, each with its own thread and 16 workers. Default: the number of CPUs, at most 4. |
+| `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
 
-Ctrl-C (or SIGTERM) stops serving, but only when no array device is mounted
-or held by another block device; otherwise it says which, and keeps
-serving. Unmount, then press Ctrl-C again. The array is then stopped
-cleanly.
+It answers requests from `paritas status`, `replace` and `stop` on its
+control socket (see General). Only one server runs at a time.
+
+Ctrl-C, SIGTERM or `paritas stop` stops serving, but only when no array
+device is mounted or held by another block device; otherwise it says which,
+and keeps serving. Unmount, then press Ctrl-C again or rerun `paritas stop`.
+The array is then stopped cleanly.
+
+To serve at boot, install the systemd unit in `contrib/systemd/` (its
+comments say how to mount filesystems from the array devices).
 
 If the server is killed instead, the devices disappear (mounted filesystems
 get I/O errors) and the array is left unclean; the next start resyncs the
@@ -111,9 +129,14 @@ regions that were being written.
 
 ### `paritas replace <MEMBER> <DISK> [--force] [--array <UUID>] [DEVICES]...`
 
-Replaces a missing member with a new disk, rebuilds it, and stops the array
-cleanly. **Destroys everything on `DISK`.** The array must not be running
-(stop `serve` first).
+Replaces a missing member with a new disk and rebuilds it. **Destroys
+everything on `DISK`.**
+
+While `paritas serve` runs, the server does it: it makes the same checks,
+partitions `DISK`, starts the rebuild in the background and returns at once
+(`--array` and `DEVICES` are ignored). Follow the rebuild with
+`paritas status`. Filesystems stay mounted throughout. Otherwise, it works
+as described below, then stops the array cleanly.
 
 `MEMBER` is a name as `status` shows it: `disk1`, `disk2`, …, `P`, `Q`, or
 `parity3` and up (case and spaces are ignored, so `"parity Q"` works too).
@@ -140,6 +163,13 @@ the rebuild from its checkpoint.
 | Option | Meaning |
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
+
+### `paritas stop`
+
+Asks `paritas serve` to stop, and waits until it has exited and the array
+is stopped cleanly. Refused, with the reason, while an array device is
+mounted or held by another block device; the server keeps serving. Fails if
+no server is running.
 
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 

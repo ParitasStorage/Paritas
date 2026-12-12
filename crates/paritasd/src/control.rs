@@ -1,0 +1,412 @@
+//! The control API: how the `paritas` command (and later the web UI) talks
+//! to a running `paritas serve`.
+//!
+//! The server listens on a Unix socket, [`DEFAULT_SOCKET`], in a directory
+//! only root can enter, so only root can connect. Each connection carries
+//! one request: the client sends one line of JSON (a [`Request`]), and the
+//! server answers with one line of JSON (a [`Response`]) and closes.
+//!
+//! ```text
+//! → {"request":"status"}
+//! ← {"status":{"array_uuid":"…","generation":12,…}}
+//! → {"request":"replace","member":"disk2","disk":"/dev/sdf","force":false}
+//! ← {"done":"disk 2 replaced by /dev/sdf; rebuilding in the background"}
+//! ← {"error":"disk 2 is active; only a missing member can be replaced"}
+//! ```
+
+use crate::names::{member_name, state_name};
+use crate::runtime::Array;
+use paritas_core::recovery::Member;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Where `paritas serve` listens by default.
+pub const DEFAULT_SOCKET: &str = "/run/paritas/control.sock";
+
+/// A request to the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case")]
+pub enum Request {
+    /// The array's live state.
+    Status,
+    /// Replace a missing member with a new disk and rebuild it in the
+    /// background (see [`Array::replace`]).
+    Replace {
+        /// The member, by name: `disk2`, `P`, `Q`, `parity3`.
+        member: String,
+        /// The new disk, whose contents are destroyed.
+        disk: PathBuf,
+        /// Allow a disk that is not blank.
+        force: bool,
+    },
+    /// Stop serving and stop the array cleanly. Refused while an array
+    /// device is in use.
+    Stop,
+}
+
+/// The server's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    /// The answer to [`Request::Status`].
+    Status(ArrayStatus),
+    /// The request was carried out; a message for the user.
+    Done(String),
+    /// The request failed; why.
+    Error(String),
+}
+
+/// A running array's state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrayStatus {
+    /// The serving process.
+    pub pid: u32,
+    /// The array's UUID.
+    pub array_uuid: String,
+    /// The current superblock generation.
+    pub generation: u64,
+    /// Region size in bytes.
+    pub region_size: u64,
+    /// Every member, in order: data disks, then parity.
+    pub members: Vec<MemberStatus>,
+    /// The array devices being served.
+    pub devices: Vec<DeviceStatus>,
+    /// How many more disk failures the array survives; `None` if data is
+    /// already lost.
+    pub spare_redundancy: Option<usize>,
+    /// Members being rebuilt, by name.
+    pub rebuilding: Vec<String>,
+    /// Regions marked dirty (being written, or not yet resynchronised).
+    pub dirty_regions: u64,
+}
+
+/// One member's state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberStatus {
+    /// Its name, such as `disk 2` or `parity P`.
+    pub name: String,
+    /// Its state: `active`, `missing`, `rebuilding`, …
+    pub state: String,
+    /// Its disk, if present.
+    pub disk: Option<PathBuf>,
+    /// Size of its data region in bytes.
+    pub bytes: u64,
+    /// Progress of its operation in bytes, if it has one.
+    pub checkpoint: Option<u64>,
+    /// Read errors corrected since start.
+    pub read_errors: u64,
+}
+
+/// One array device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStatus {
+    /// The data disk it serves, such as `disk 2`.
+    pub name: String,
+    /// The block device.
+    pub path: PathBuf,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// Whether its disk is missing, so it is emulated from parity.
+    pub emulated: bool,
+}
+
+impl ArrayStatus {
+    /// The state of `array`, served as `devices` (slot, block device).
+    pub fn of(array: &Array, devices: &[(usize, PathBuf)]) -> ArrayStatus {
+        let sb = array.superblock();
+        let present: Vec<(Member, PathBuf)> = array.devices();
+        let read_errors = array.read_errors();
+        let health = array.health();
+        let mut entries = sb.members.clone();
+        entries.sort_by_key(|e| e.member);
+        let members = entries
+            .iter()
+            .map(|e| MemberStatus {
+                name: member_name(e.member),
+                state: state_name(e.state),
+                disk: present
+                    .iter()
+                    .find(|(m, _)| *m == e.member)
+                    .map(|(_, p)| p.clone()),
+                bytes: e.data_region_bytes,
+                checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
+                read_errors: read_errors.get(&e.member).copied().unwrap_or(0),
+            })
+            .collect();
+        let slots = array.data_slots();
+        let devices = devices
+            .iter()
+            .filter_map(|(slot, path)| {
+                let info = slots.iter().find(|i| i.slot == *slot)?;
+                Some(DeviceStatus {
+                    name: member_name(Member::Data(*slot)),
+                    path: path.clone(),
+                    bytes: info.bytes,
+                    emulated: !info.present,
+                })
+            })
+            .collect();
+        ArrayStatus {
+            pid: std::process::id(),
+            array_uuid: sb.array_uuid.to_string(),
+            generation: sb.generation,
+            region_size: sb.region_size,
+            members,
+            devices,
+            spare_redundancy: health.spare_redundancy,
+            rebuilding: health.rebuilding.into_iter().map(member_name).collect(),
+            dirty_regions: array.dirty_regions(),
+        }
+    }
+}
+
+/// Why a request could not be made.
+#[derive(Debug)]
+pub enum ClientError {
+    /// No server is running (no socket, or nothing listening on it).
+    NotRunning,
+    /// Anything else: permission denied, a broken connection, a bad answer.
+    Failed(String),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::NotRunning => f.write_str("paritas serve is not running"),
+            ClientError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+#[cfg(unix)]
+pub use unix::{Server, request};
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use crate::{Error, Result};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    /// How long a client waits for an answer.
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    /// Largest request accepted, in bytes.
+    const MAX_REQUEST: u64 = 64 << 10;
+
+    /// How long the server waits for a request to arrive.
+    const SERVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Sends one request and returns the answer.
+    pub fn request(path: &Path, req: &Request) -> std::result::Result<Response, ClientError> {
+        let failed = |what: &str, e: std::io::Error| {
+            ClientError::Failed(format!("{}: {what}: {e}", path.display()))
+        };
+        let mut stream = match UnixStream::connect(path) {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                return Err(ClientError::NotRunning);
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(ClientError::Failed(format!(
+                    "{}: permission denied (run as root)",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(failed("connect", e)),
+        };
+        let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+        let mut line = serde_json::to_string(req).expect("requests serialise");
+        line.push('\n');
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| failed("send", e))?;
+        let mut answer = String::new();
+        BufReader::new(stream)
+            .read_line(&mut answer)
+            .map_err(|e| failed("receive", e))?;
+        serde_json::from_str(&answer)
+            .map_err(|e| ClientError::Failed(format!("{}: bad answer: {e}", path.display())))
+    }
+
+    /// A listening control socket. Removed when dropped.
+    #[derive(Debug)]
+    pub struct Server {
+        listener: UnixListener,
+        path: PathBuf,
+    }
+
+    impl Server {
+        /// Creates the socket (and its directory, root only). Refuses if
+        /// another server is answering on it; removes a stale one.
+        pub fn bind(path: &Path) -> Result<Server> {
+            let io = |what| {
+                let path = path.to_path_buf();
+                move |e| Error::Io {
+                    path,
+                    action: what,
+                    source: e,
+                }
+            };
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(io("create the socket directory"))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(io("restrict the socket directory"))?;
+            }
+            if path.exists() {
+                if UnixStream::connect(path).is_ok() {
+                    return Err(Error::State(format!(
+                        "another paritas serve is already running (it answers on {})",
+                        path.display()
+                    )));
+                }
+                std::fs::remove_file(path).map_err(io("remove a stale socket"))?;
+            }
+            let listener = UnixListener::bind(path).map_err(io("listen"))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(io("restrict the socket"))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(io("make the socket non-blocking"))?;
+            Ok(Server {
+                listener,
+                path: path.to_path_buf(),
+            })
+        }
+
+        /// The socket's path.
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Answers requests, each on its own thread, until `done` is set.
+        /// Returns once every request being answered has been.
+        pub fn run(&self, done: &AtomicBool, handle: impl Fn(Request) -> Response + Sync) {
+            let handle = &handle;
+            thread::scope(|s| {
+                while !done.load(Ordering::SeqCst) {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => {
+                            s.spawn(move || answer(stream, handle));
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(e) => {
+                            eprintln!("paritasd: control socket: {e}");
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn answer(stream: UnixStream, handle: &impl Fn(Request) -> Response) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(SERVER_TIMEOUT));
+        let mut line = String::new();
+        let read = BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line);
+        let response = match read {
+            Ok(_) => match serde_json::from_str::<Request>(&line) {
+                Ok(req) => handle(req),
+                Err(e) => Response::Error(format!("bad request: {e}")),
+            },
+            Err(e) => Response::Error(format!("cannot read the request: {e}")),
+        };
+        let mut out = serde_json::to_string(&response).expect("responses serialise");
+        out.push('\n');
+        let _ = (&stream).write_all(out.as_bytes());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn request_and_answer() {
+            let dir = std::env::temp_dir().join(format!("paritas-ctl-{}", std::process::id()));
+            let path = dir.join("control.sock");
+            assert!(matches!(
+                request(&path, &Request::Status),
+                Err(ClientError::NotRunning)
+            ));
+            let server = Server::bind(&path).unwrap();
+            assert!(Server::bind(&path).is_err(), "a second server is refused");
+            let done = AtomicBool::new(false);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    server.run(&done, |req| match req {
+                        Request::Stop => Response::Done("stopping".into()),
+                        other => Response::Error(format!("{other:?}")),
+                    })
+                });
+                assert_eq!(
+                    request(&path, &Request::Stop).unwrap(),
+                    Response::Done("stopping".into())
+                );
+                let replace = Request::Replace {
+                    member: "disk2".into(),
+                    disk: "/dev/x".into(),
+                    force: true,
+                };
+                assert!(matches!(request(&path, &replace), Ok(Response::Error(_))));
+                // A malformed request gets an error, not a hang.
+                let mut raw = UnixStream::connect(&path).unwrap();
+                raw.write_all(b"{nonsense\n").unwrap();
+                let mut answer = String::new();
+                BufReader::new(raw).read_line(&mut answer).unwrap();
+                assert!(answer.contains("bad request"), "{answer}");
+                done.store(true, Ordering::SeqCst);
+            });
+            drop(server);
+            assert!(!path.exists(), "socket removed");
+            // A stale socket file (no server) is replaced.
+            drop(UnixListener::bind(&path).unwrap());
+            assert!(path.exists());
+            drop(Server::bind(&path).unwrap());
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format() {
+        let r = Request::Replace {
+            member: "Q".into(),
+            disk: "/dev/sdf".into(),
+            force: false,
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            json,
+            r#"{"request":"replace","member":"Q","disk":"/dev/sdf","force":false}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), r);
+        assert_eq!(
+            serde_json::to_string(&Request::Status).unwrap(),
+            r#"{"request":"status"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::Done("ok".into())).unwrap(),
+            r#"{"done":"ok"}"#
+        );
+    }
+}

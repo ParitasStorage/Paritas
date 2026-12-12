@@ -1,0 +1,36 @@
+# Serves the Paritas array at boot: assembles it from the disks found,
+# resyncs after an unclean stop, and serves each data disk as
+# /dev/ublkb<slot>, with pending rebuilds running in the background.
+#
+# Mount filesystems from the array devices with fstab entries such as
+#
+#   /dev/ublkb0  /mnt/disk1  xfs  nofail,x-systemd.requires=paritas.service,x-systemd.device-timeout=10min  0 0
+#
+# x-systemd.requires orders the mount after the array starts, and its
+# unmount before the array stops (which is refused while a device is in
+# use). nofail keeps a slow or failed array start from holding up the boot.
+#
+# Install: copy to /etc/systemd/system/, then `systemctl enable --now paritas`.
+# If disks of more than one array are attached, add `--array <UUID>` to
+# ExecStart (in a drop-in: `systemctl edit paritas`).
+
+[Unit]
+Description=Paritas parity array
+# Every member should be visible before the array starts: one that is not
+# is marked missing, and must then be rebuilt. --wait gives slow disks time.
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe ublk_drv
+ExecStart=/usr/local/sbin/paritas serve --wait 120
+ExecStop=/usr/local/sbin/paritas stop
+# Stopping waits for the array to be marked clean. If it is still refused
+# (a device in use) after this long, systemd kills the server: the array is
+# then left unclean, and resynced at the next start.
+TimeoutStopSec=5min
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

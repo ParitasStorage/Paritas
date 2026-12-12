@@ -2,6 +2,7 @@
 
 use crate::device::BlockDevice;
 use crate::member::{Copy, MemberDisk, Role};
+use crate::names::member_name;
 use crate::random::uuid_v4;
 use crate::scan::Probe;
 use crate::{Error, Result};
@@ -12,7 +13,7 @@ use paritas_core::format::superblock::{CopyStatus, MemberEntry, MemberState, Sup
 use paritas_core::format::{Uuid, check_region_size};
 use paritas_core::recovery::Member;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What to create.
 #[derive(Clone, Debug)]
@@ -164,6 +165,48 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
     Ok(sb)
 }
 
+/// Whether a disk's first and last MiB are all zeros: no partition table,
+/// filesystem signature or array metadata.
+pub fn is_blank(path: &Path) -> Result<bool> {
+    let dev = BlockDevice::open(path, false)?;
+    let chunk = (1u64 << 20).min(dev.size() / 2);
+    let chunk = chunk - chunk % 4096;
+    let mut buf = vec![0u8; chunk as usize];
+    let end = dev.size() - dev.size() % 4096;
+    for offset in [0, end - chunk] {
+        dev.read_at(&mut buf, offset)?;
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Checks that `disk` may replace `member` of array `array_uuid` without
+/// being forced: it must be blank, or that member's own (stale) disk.
+pub fn check_replacement_disk(disk: &Path, array_uuid: Uuid, member: Member) -> Result<()> {
+    if is_blank(disk)? {
+        return Ok(());
+    }
+    let what = match crate::scan::probe(disk) {
+        Probe::Member { superblock, .. }
+            if superblock.array_uuid == array_uuid && superblock.this_member().member == member =>
+        {
+            return Ok(());
+        }
+        Probe::Member { superblock, .. } => format!(
+            "{} of array {}",
+            member_name(superblock.this_member().member),
+            superblock.array_uuid
+        ),
+        _ => "not blank (it has a partition table or other data)".into(),
+    };
+    Err(Error::State(format!(
+        "{} is {what}; pass --force to destroy its contents",
+        disk.display()
+    )))
+}
+
 /// An array as found on the disks, without changing anything.
 #[derive(Debug)]
 pub struct Inspection {
@@ -283,6 +326,27 @@ mod tests {
             inspection.needs_repair,
             vec![(d[1].path.clone(), "superblock copy A".into())]
         );
+    }
+
+    #[test]
+    fn replacement_disks() {
+        let d = disks(&[100, 100, 60, 60]);
+        let sb = create(&CreateSpec {
+            parity: vec![d[0].path.clone()],
+            data: vec![d[1].path.clone(), d[2].path.clone()],
+            region_size: MIB,
+        })
+        .unwrap();
+        let ok = |i: usize, m| check_replacement_disk(&d[i].path, sb.array_uuid, m);
+        assert!(ok(3, Member::Data(1)).is_ok(), "blank");
+        assert!(ok(2, Member::Data(1)).is_ok(), "its own disk");
+        let e = ok(1, Member::Data(1)).unwrap_err().to_string();
+        assert!(e.contains("disk 1 of array"), "{e}");
+        let e = check_replacement_disk(&d[2].path, Uuid([1; 16]), Member::Data(1)).unwrap_err();
+        assert!(e.to_string().contains("of array"), "{e}");
+        d[3].open(true).write_at(&[1; 512], 0).unwrap();
+        let e = ok(3, Member::Data(1)).unwrap_err().to_string();
+        assert!(e.contains("not blank"), "{e}");
     }
 
     #[test]

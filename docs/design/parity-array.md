@@ -239,9 +239,10 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 |---|---|
 | `paritasd` | Daemon: assembles the array from superblocks, serves ublk devices, runs the write path and member operations. |
 | `paritas-core` (Rust crate) | Pure logic: on-disk format, parity maths, region and stripe state machines. No I/O, so it can be tested exhaustively. |
-| `paritasd` (Rust crate) | Library and, later, the daemon: direct I/O on member disks, GPT, superblock and bitmap persistence, disk scanning, array creation and assembly, the concurrent array runtime (`runtime.rs`), and serving array devices through ublk (`serve.rs`). |
-| `paritas` CLI (`paritas-cli` crate) | Start/stop the array, add/remove/replace members, run checks, show status. For now it works on the disks directly; `paritas serve` runs the array devices in the foreground. Reference: [`docs/cli.md`](../cli.md). |
-| Control API | Local socket API used by the CLI and, later, the web UI. |
+| `paritasd` (Rust crate) | Library and daemon: direct I/O on member disks, GPT, superblock and bitmap persistence, disk scanning, array creation and assembly, the concurrent array runtime (`runtime.rs`), serving array devices through ublk (`serve.rs`), and the control API (`control.rs`). |
+| `paritas` CLI (`paritas-cli` crate) | Start/stop the array, add/remove/replace members, run checks, show status. `paritas serve` is the daemon; while it runs, `status`, `replace` and `stop` go through its control socket, and commands that would start the array themselves are refused. Reference: [`docs/cli.md`](../cli.md). |
+| Control API | A Unix socket, `/run/paritas/control.sock`, in a directory only root can enter. Each connection carries one request and one answer, each a line of JSON: `{"request":"status"}`, `{"request":"replace","member":"disk2","disk":"/dev/sdf","force":false}` or `{"request":"stop"}`, answered by `{"status":{…}}`, `{"done":"<message>"}` or `{"error":"<why>"}`. Requests are answered on their own threads, alongside the maintenance loop; a stop request waits to hear whether the stop was refused. Used by the CLI and, later, the web UI. |
+| systemd unit | `contrib/systemd/paritas.service` runs `paritas serve --wait 120` after udev settles, and `paritas stop` on shutdown. Filesystems on the array devices are mounted with `x-systemd.requires=paritas.service`, which orders their unmounting before the array stops. |
 
 **Start-up order:** `paritasd` assembles the array and serves the array devices, then mounts the filesystems and starts shares, containers and VMs. Shutdown reverses this, and the array is marked clean only after every array device is closed.
 

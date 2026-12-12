@@ -13,10 +13,12 @@
 #![warn(missing_docs)]
 
 pub mod array;
+pub mod control;
 pub mod device;
 pub mod error;
 pub mod gpt;
 pub mod member;
+pub mod names;
 pub mod runtime;
 pub mod scan;
 #[cfg(target_os = "linux")]
