@@ -29,8 +29,9 @@ disk as a block device (`/dev/ublkb0`, …) through ublk, surviving disk
 failures, bad sectors (corrected from parity) and crashes, and
 `paritas replace` rebuilds a failed disk onto a new one. `paritas serve`
 runs as a systemd service with a local control API (status, replace, stop),
-and `paritas web` serves a read-only status page; management from the web
-UI comes next. See the [command-line reference](docs/cli.md) and the
+and `paritas web` serves a web page showing the array, from which a logged-in
+administrator can replace a failed disk or stop the array (for now over
+localhost or an SSH tunnel only). See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

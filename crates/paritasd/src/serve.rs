@@ -97,6 +97,14 @@ impl Shared<'_> {
                 force,
             } => self.replace(&member, &disk, force),
             Request::Stop => self.request_stop(),
+            Request::Disks => {
+                let in_use: Vec<PathBuf> =
+                    self.array.devices().into_iter().map(|(_, p)| p).collect();
+                return match crate::scan::inventory(self.array.superblock().array_uuid, &in_use) {
+                    Ok(disks) => Response::Disks(disks),
+                    Err(e) => Response::Error(e.to_string()),
+                };
+            }
         };
         match result {
             Ok(message) => Response::Done(message),

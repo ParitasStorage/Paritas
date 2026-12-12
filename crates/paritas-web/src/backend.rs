@@ -1,0 +1,117 @@
+//! Where the web interface gets the array's state and sends its requests:
+//! the control socket of `paritas serve`, or the demo.
+
+use paritasd::control::{ArrayStatus, DiskInfo};
+use std::path::{Path, PathBuf};
+
+/// The array's state: `None` if it is not being served.
+pub type StatusResult = Result<Option<ArrayStatus>, String>;
+
+/// What the web interface can ask of the array.
+pub trait Backend: Sync {
+    /// The array's state.
+    fn status(&self) -> StatusResult;
+    /// The disks not in use by the array.
+    fn disks(&self) -> Result<Vec<DiskInfo>, String>;
+    /// Replaces a missing member with a disk, which must be blank or that
+    /// member's own disk (never forced from the web).
+    fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
+    /// Stops the array.
+    fn stop(&self) -> Result<String, String>;
+}
+
+/// The control socket of `paritas serve`.
+#[derive(Clone, Debug)]
+pub struct SocketBackend {
+    path: PathBuf,
+}
+
+impl SocketBackend {
+    /// The socket at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> SocketBackend {
+        SocketBackend { path: path.into() }
+    }
+}
+
+#[cfg(unix)]
+mod socket {
+    use super::*;
+    use paritasd::control::{ClientError, Request, Response, request};
+
+    const NOT_RUNNING: &str = "the array is not running";
+
+    impl SocketBackend {
+        fn ask(&self, req: &Request) -> Result<Option<Response>, String> {
+            match request(&self.path, req) {
+                Ok(r) => Ok(Some(r)),
+                Err(ClientError::NotRunning) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+
+        fn done(&self, req: &Request) -> Result<String, String> {
+            match self.ask(req)? {
+                Some(Response::Done(message)) => Ok(message),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+    }
+
+    fn unexpected(r: &Response) -> String {
+        format!("unexpected answer from paritas serve: {r:?}")
+    }
+
+    impl Backend for SocketBackend {
+        fn status(&self) -> StatusResult {
+            match self.ask(&Request::Status)? {
+                Some(Response::Status(s)) => Ok(Some(s)),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Ok(None),
+            }
+        }
+
+        fn disks(&self) -> Result<Vec<DiskInfo>, String> {
+            match self.ask(&Request::Disks)? {
+                Some(Response::Disks(d)) => Ok(d),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
+            self.done(&Request::Replace {
+                member: member.into(),
+                disk: disk.into(),
+                force: false,
+            })
+        }
+
+        fn stop(&self) -> Result<String, String> {
+            self.done(&Request::Stop)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Backend for SocketBackend {
+    fn status(&self) -> StatusResult {
+        let _ = &self.path;
+        Err("reading the array's state needs Linux; try --demo".into())
+    }
+
+    fn disks(&self) -> Result<Vec<DiskInfo>, String> {
+        Err("needs Linux".into())
+    }
+
+    fn replace(&self, _: &str, _: &Path) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn stop(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+}

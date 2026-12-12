@@ -1,9 +1,10 @@
-# Serves the Paritas web interface, a read-only view of the array, on
-# http://localhost:8080/. It shows the array as "not running" while
-# paritas.service is stopped.
+# Serves the Paritas web interface on http://localhost:8080/. It shows the
+# array as "not running" while paritas.service is stopped. Set its password
+# with `paritas web-password` to replace disks and stop the array from it.
 #
-# There is no login yet, so it listens on localhost only. Reach it through
-# an SSH tunnel (ssh -L 8080:localhost:8080 <nas>), or, on a trusted
+# Logging in is possible only on localhost until HTTPS is supported, so it
+# listens there. Reach it through an SSH tunnel
+# (ssh -L 8080:localhost:8080 <nas>). For a read-only view from the
 # network, listen there instead with a drop-in (`systemctl edit paritas-web`):
 #
 #   [Service]

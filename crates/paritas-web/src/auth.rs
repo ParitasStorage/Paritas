@@ -1,0 +1,337 @@
+//! Logging in to the web interface: one administrator password, stored as
+//! an argon2id hash, and sessions kept in memory (restarting `paritas web`
+//! logs everyone out).
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Where `paritas web-password` stores the password's hash by default.
+pub const DEFAULT_PASSWORD_FILE: &str = "/etc/paritas/web-password";
+
+/// The shortest password accepted.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// A session ends after this long without a request.
+const IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// A session ends this long after logging in, however active.
+const LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// At most this many sessions; logging in beyond it ends the oldest.
+const MAX_SESSIONS: usize = 64;
+
+/// After this many failed logins within [`FAILURE_WINDOW`], further
+/// attempts are refused until the window has passed.
+const MAX_FAILURES: usize = 5;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Where the password comes from.
+#[derive(Clone, Debug)]
+pub enum PasswordSource {
+    /// A file holding the hash, read at each login, so that a new password
+    /// takes effect at once.
+    File(PathBuf),
+    /// A fixed hash (the demo).
+    Fixed(String),
+}
+
+/// Hashes a password for storage.
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| format!("no randomness: {e}"))?;
+    let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// Whether `password` matches `hash`.
+pub fn verify_password(hash: &str, password: &str) -> Result<bool, String> {
+    let parsed = PasswordHash::new(hash).map_err(|e| format!("bad password hash: {e}"))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
+/// Checks a new password against the rules.
+pub fn check_new_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!(
+            "the password must have at least {MIN_PASSWORD_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Stores `hash` in `path`, readable by its owner only, replacing any
+/// password there.
+pub fn write_password_file(path: &Path, hash: &str) -> Result<(), String> {
+    let fail = |what: &str, e: std::io::Error| format!("{}: {what}: {e}", path.display());
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| fail("create its directory", e))?;
+    }
+    let tmp = path.with_extension("new");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&tmp).map_err(|e| fail("create", e))?;
+        writeln!(file, "{hash}").map_err(|e| fail("write", e))?;
+        file.sync_all().map_err(|e| fail("write", e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| fail("replace", e))
+}
+
+/// A random token, as 64 hex digits.
+fn token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the system has randomness");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compares two strings in time independent of where they differ.
+pub fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+#[derive(Debug)]
+struct Session {
+    csrf: String,
+    created: Instant,
+    last_seen: Instant,
+}
+
+/// The result of a login attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Login {
+    /// Logged in: the session token (for the cookie) and its CSRF token.
+    Ok { session: String, csrf: String },
+    /// Wrong password.
+    Wrong,
+    /// Too many recent failures.
+    TooMany,
+    /// No password has been set.
+    NoPassword,
+}
+
+/// The logins and sessions.
+#[derive(Debug)]
+pub struct Auth {
+    source: PasswordSource,
+    sessions: Mutex<HashMap<String, Session>>,
+    failures: Mutex<VecDeque<Instant>>,
+}
+
+impl Auth {
+    /// Logins checked against `source`.
+    pub fn new(source: PasswordSource) -> Auth {
+        Auth {
+            source,
+            sessions: Mutex::new(HashMap::new()),
+            failures: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn hash(&self) -> Result<Option<String>, String> {
+        match &self.source {
+            PasswordSource::Fixed(h) => Ok(Some(h.clone())),
+            PasswordSource::File(path) => match std::fs::read_to_string(path) {
+                Ok(s) if s.trim().is_empty() => Ok(None),
+                Ok(s) => Ok(Some(s.trim().to_owned())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("{}: {e}", path.display())),
+            },
+        }
+    }
+
+    /// Whether a password has been set.
+    pub fn password_set(&self) -> Result<bool, String> {
+        self.hash().map(|h| h.is_some())
+    }
+
+    /// Tries to log in.
+    pub fn login(&self, password: &str) -> Result<Login, String> {
+        let now = Instant::now();
+        {
+            let mut failures = self.failures.lock().unwrap();
+            while failures
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > FAILURE_WINDOW)
+            {
+                failures.pop_front();
+            }
+            if failures.len() >= MAX_FAILURES {
+                return Ok(Login::TooMany);
+            }
+        }
+        let Some(hash) = self.hash()? else {
+            return Ok(Login::NoPassword);
+        };
+        if !verify_password(&hash, password)? {
+            self.failures.lock().unwrap().push_back(now);
+            return Ok(Login::Wrong);
+        }
+        let (session, csrf) = (token(), token());
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| live(s, now));
+        if sessions.len() >= MAX_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.created)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                sessions.remove(&k);
+            }
+        }
+        sessions.insert(
+            session.clone(),
+            Session {
+                csrf: csrf.clone(),
+                created: now,
+                last_seen: now,
+            },
+        );
+        Ok(Login::Ok { session, csrf })
+    }
+
+    /// The CSRF token of a live session, which this request keeps alive.
+    pub fn session(&self, session: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get_mut(session) {
+            Some(s) if live(s, now) => {
+                s.last_seen = now;
+                Some(s.csrf.clone())
+            }
+            Some(_) => {
+                sessions.remove(session);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Ends a session.
+    pub fn logout(&self, session: &str) {
+        self.sessions.lock().unwrap().remove(session);
+    }
+
+    /// Ages a session, for tests.
+    #[cfg(test)]
+    fn age(&self, session: &str, idle: Duration, since_login: Duration) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(session).unwrap();
+        s.last_seen -= idle;
+        s.created -= since_login;
+    }
+}
+
+fn live(s: &Session, now: Instant) -> bool {
+    now.duration_since(s.last_seen) < IDLE && now.duration_since(s.created) < LIFETIME
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth(password: &str) -> Auth {
+        Auth::new(PasswordSource::Fixed(hash_password(password).unwrap()))
+    }
+
+    #[test]
+    fn hashing() {
+        let h = hash_password("correct horse").unwrap();
+        assert!(h.starts_with("$argon2id$"), "{h}");
+        assert!(verify_password(&h, "correct horse").unwrap());
+        assert!(!verify_password(&h, "correct horsE").unwrap());
+        assert_ne!(h, hash_password("correct horse").unwrap(), "salted");
+        assert!(verify_password("nonsense", "x").is_err());
+        assert!(check_new_password("short").is_err());
+        assert!(check_new_password("long enough").is_ok());
+    }
+
+    #[test]
+    fn sessions() {
+        let a = auth("hunter22");
+        assert_eq!(a.login("wrong").unwrap(), Login::Wrong);
+        let Login::Ok { session, csrf } = a.login("hunter22").unwrap() else {
+            panic!("login failed")
+        };
+        assert_eq!(session.len(), 64);
+        assert_ne!(session, csrf);
+        assert_eq!(a.session(&session), Some(csrf.clone()));
+        assert_eq!(a.session("forged"), None);
+        a.logout(&session);
+        assert_eq!(a.session(&session), None);
+
+        let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
+            panic!()
+        };
+        a.age(&session, IDLE + Duration::from_secs(1), Duration::ZERO);
+        assert_eq!(a.session(&session), None, "idle sessions end");
+        let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
+            panic!()
+        };
+        a.age(&session, Duration::ZERO, LIFETIME);
+        assert_eq!(a.session(&session), None, "old sessions end");
+    }
+
+    #[test]
+    fn failures_are_limited() {
+        let a = auth("hunter22");
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(a.login("nope").unwrap(), Login::Wrong);
+        }
+        assert_eq!(a.login("hunter22").unwrap(), Login::TooMany);
+        // Once the window has passed, logins work again.
+        for t in a.failures.lock().unwrap().iter_mut() {
+            *t -= FAILURE_WINDOW + Duration::from_secs(1);
+        }
+        assert!(matches!(a.login("hunter22").unwrap(), Login::Ok { .. }));
+    }
+
+    #[test]
+    fn password_file() {
+        let dir = std::env::temp_dir().join(format!("paritas-pw-{}", std::process::id()));
+        let path = dir.join("web-password");
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        assert!(!a.password_set().unwrap());
+        assert_eq!(a.login("anything").unwrap(), Login::NoPassword);
+        write_password_file(&path, &hash_password("first pass").unwrap()).unwrap();
+        assert!(a.password_set().unwrap());
+        assert!(matches!(a.login("first pass").unwrap(), Login::Ok { .. }));
+        // A new password takes effect without a restart.
+        write_password_file(&path, &hash_password("second pass").unwrap()).unwrap();
+        assert_eq!(a.login("first pass").unwrap(), Login::Wrong);
+        assert!(matches!(a.login("second pass").unwrap(), Login::Ok { .. }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn constant_time_compare() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abcd"));
+        assert!(!same("", "a"));
+    }
+}

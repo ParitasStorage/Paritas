@@ -42,6 +42,9 @@ pub enum Request {
     /// Stop serving and stop the array cleanly. Refused while an array
     /// device is in use.
     Stop,
+    /// The disks that are not in use by the array, and what is on them:
+    /// candidates for replacing a member.
+    Disks,
 }
 
 /// The server's answer.
@@ -50,6 +53,8 @@ pub enum Request {
 pub enum Response {
     /// The answer to [`Request::Status`].
     Status(ArrayStatus),
+    /// The answer to [`Request::Disks`].
+    Disks(Vec<DiskInfo>),
     /// The request was carried out; a message for the user.
     Done(String),
     /// The request failed; why.
@@ -108,6 +113,53 @@ pub struct DeviceStatus {
     pub bytes: u64,
     /// Whether its disk is missing, so it is emulated from parity.
     pub emulated: bool,
+}
+
+/// A disk that is not in use by the array.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskInfo {
+    /// The block device.
+    pub path: PathBuf,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// Its model, or for a device-mapper device its name, if known.
+    pub model: Option<String>,
+    /// What is on it.
+    pub contents: DiskContents,
+}
+
+/// What is on a disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiskContents {
+    /// Nothing: its first and last MiB are zeros.
+    Blank,
+    /// A member of this array that is not in use, such as a disk that
+    /// dropped out and came back. It can be re-added as that member.
+    ThisArray {
+        /// The member, such as `disk 2`.
+        member: String,
+    },
+    /// A member of another array.
+    OtherArray {
+        /// That array.
+        array_uuid: String,
+        /// The member, such as `disk 2`.
+        member: String,
+    },
+    /// A partition table, filesystem or other data.
+    Data,
+    /// In use by the system: it or one of its partitions is mounted, or
+    /// another device (LVM, device-mapper, RAID) is built on it.
+    InUse {
+        /// By what, as far as is known.
+        why: String,
+    },
+    /// It could not be read, or its array metadata is damaged.
+    Unreadable {
+        /// Why.
+        why: String,
+    },
 }
 
 impl ArrayStatus {

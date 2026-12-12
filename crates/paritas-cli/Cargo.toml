@@ -16,4 +16,5 @@ paritas-core = { path = "../paritas-core" }
 paritasd = { path = "../paritasd" }
 paritas-web = { path = "../paritas-web" }
 clap = { version = "4.6", features = ["derive"] }
+rpassword = "7.5"
 ctrlc = { version = "3.5", features = ["termination"] }

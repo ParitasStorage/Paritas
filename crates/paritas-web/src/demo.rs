@@ -1,63 +1,244 @@
 //! A made-up array for trying the interface without one: two parity disks
-//! and four data disks, one of them being rebuilt (the rebuild advances with
-//! time and starts over every ten minutes) and one with corrected read
-//! errors.
+//! and four data disks, disk 3 missing and emulated from parity, disk 4
+//! with corrected read errors, and a few spare disks. Replacing disk 3
+//! starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
+//! good (restart `paritas web --demo` to start over). The password is
+//! [`PASSWORD`].
 
-use paritasd::control::{ArrayStatus, DeviceStatus, MemberStatus};
-use std::time::Duration;
+use crate::backend::{Backend, StatusResult};
+use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, MemberStatus};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The demo's password.
+pub const PASSWORD: &str = "demo";
+
+/// How long the demo rebuild takes.
+pub const REBUILD: Duration = Duration::from_secs(90);
 
 const TB: u64 = 1_000_000_000_000;
 
-/// How long the demo rebuild takes before it starts over.
-const REBUILD: Duration = Duration::from_secs(600);
+#[derive(Debug, Default)]
+struct State {
+    stopped: bool,
+    /// The disk that replaced disk 3, and when.
+    replaced: Option<(PathBuf, Instant)>,
+}
 
-/// The demo array, `elapsed` after the demo started.
-pub fn status(elapsed: Duration) -> ArrayStatus {
-    let size = |tb: u64| tb * TB;
-    let fraction = (elapsed.as_secs_f64() % REBUILD.as_secs_f64()) / REBUILD.as_secs_f64();
-    let rebuilt = (fraction * size(8) as f64) as u64 / 4096 * 4096;
-    let member = |name: &str, disk: &str, bytes: u64| MemberStatus {
-        name: name.into(),
-        state: "active".into(),
-        disk: Some(disk.into()),
-        bytes,
-        checkpoint: None,
-        read_errors: 0,
-    };
-    let members = vec![
-        member("disk 1", "/dev/sdc", size(8)),
-        MemberStatus {
-            state: "rebuilding".into(),
-            checkpoint: Some(rebuilt),
-            ..member("disk 2", "/dev/sdh", size(8))
-        },
-        MemberStatus {
-            read_errors: 3,
-            ..member("disk 3", "/dev/sde", size(4))
-        },
-        member("disk 4", "/dev/sdf", size(4)),
-        member("parity P", "/dev/sda", size(8)),
-        member("parity Q", "/dev/sdb", size(8)),
-    ];
-    let devices = [size(8), size(8), size(4), size(4)]
-        .into_iter()
-        .enumerate()
-        .map(|(slot, bytes)| DeviceStatus {
-            name: format!("disk {}", slot + 1),
-            path: format!("/dev/ublkb{slot}").into(),
-            bytes,
-            emulated: false,
-        })
-        .collect();
-    ArrayStatus {
-        pid: std::process::id(),
-        array_uuid: "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71".into(),
-        generation: 214,
-        region_size: 64 << 20,
-        members,
-        devices,
-        spare_redundancy: Some(1),
-        rebuilding: vec!["disk 2".into()],
-        dirty_regions: 2,
+/// The demo array.
+#[derive(Debug, Default)]
+pub struct Demo {
+    state: Mutex<State>,
+}
+
+impl Demo {
+    /// A demo array with disk 3 missing.
+    pub fn new() -> Demo {
+        Demo::default()
+    }
+
+    fn spares() -> Vec<DiskInfo> {
+        let disk = |path: &str, tb: u64, model: &str, contents| DiskInfo {
+            path: path.into(),
+            bytes: tb * TB,
+            model: Some(model.into()),
+            contents,
+        };
+        vec![
+            disk("/dev/sdg", 8, "Demo HDD 8TB", DiskContents::Blank),
+            disk("/dev/sdh", 2, "Demo HDD 2TB", DiskContents::Blank),
+            disk("/dev/sdi", 4, "Demo HDD 4TB", DiskContents::Data),
+            disk(
+                "/dev/nvme0n1",
+                1,
+                "Demo SSD 1TB",
+                DiskContents::InUse {
+                    why: "it or a partition on it is mounted or in use".into(),
+                },
+            ),
+            disk(
+                "/dev/sdj",
+                4,
+                "Demo HDD 4TB",
+                DiskContents::OtherArray {
+                    array_uuid: "9a0e4c2d-17b3-4f6a-8d5e-2c41b07f9e13".into(),
+                    member: "disk 1".into(),
+                },
+            ),
+        ]
+    }
+}
+
+impl Backend for Demo {
+    fn status(&self) -> StatusResult {
+        let state = self.state.lock().unwrap();
+        if state.stopped {
+            return Ok(None);
+        }
+        let member = |name: &str, disk: &str, tb: u64| MemberStatus {
+            name: name.into(),
+            state: "active".into(),
+            disk: Some(disk.into()),
+            bytes: tb * TB,
+            checkpoint: None,
+            read_errors: 0,
+        };
+        let (disk3, emulated, spare, rebuilding) = match &state.replaced {
+            None => (
+                MemberStatus {
+                    state: "missing".into(),
+                    disk: None,
+                    ..member("disk 3", "", 4)
+                },
+                true,
+                Some(1),
+                vec![],
+            ),
+            Some((path, at)) if at.elapsed() < REBUILD => {
+                let done = at.elapsed().as_secs_f64() / REBUILD.as_secs_f64();
+                (
+                    MemberStatus {
+                        state: "rebuilding".into(),
+                        checkpoint: Some((done * (4 * TB) as f64) as u64 / 4096 * 4096),
+                        ..member("disk 3", &path.to_string_lossy(), 4)
+                    },
+                    false,
+                    Some(1),
+                    vec!["disk 3".into()],
+                )
+            }
+            Some((path, _)) => (
+                member("disk 3", &path.to_string_lossy(), 4),
+                false,
+                Some(2),
+                vec![],
+            ),
+        };
+        let members = vec![
+            member("disk 1", "/dev/sdc", 8),
+            member("disk 2", "/dev/sdd", 8),
+            disk3,
+            MemberStatus {
+                read_errors: 3,
+                ..member("disk 4", "/dev/sdf", 4)
+            },
+            member("parity P", "/dev/sda", 8),
+            member("parity Q", "/dev/sdb", 8),
+        ];
+        let devices = [8, 8, 4, 4]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, tb)| DeviceStatus {
+                name: format!("disk {}", slot + 1),
+                path: format!("/dev/ublkb{slot}").into(),
+                bytes: tb * TB,
+                emulated: slot == 2 && emulated,
+            })
+            .collect();
+        Ok(Some(ArrayStatus {
+            pid: std::process::id(),
+            array_uuid: "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71".into(),
+            generation: 214,
+            region_size: 64 << 20,
+            members,
+            devices,
+            spare_redundancy: spare,
+            rebuilding,
+            dirty_regions: 2,
+        }))
+    }
+
+    fn disks(&self) -> Result<Vec<DiskInfo>, String> {
+        let state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        let used = state.replaced.as_ref().map(|(p, _)| p.clone());
+        Ok(Demo::spares()
+            .into_iter()
+            .filter(|d| Some(&d.path) != used.as_ref())
+            .collect())
+    }
+
+    fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
+        let spares = self.disks()?;
+        let mut state = self.state.lock().unwrap();
+        let member = paritasd::names::parse_member(member)?;
+        let name = paritasd::names::member_name(member);
+        if name != "disk 3" || state.replaced.is_some() {
+            return Err(format!(
+                "{name} is not missing; only a missing member can be replaced"
+            ));
+        }
+        let Some(spare) = spares.iter().find(|d| d.path == disk) else {
+            return Err(format!("{}: no such disk", disk.display()));
+        };
+        if spare.contents != DiskContents::Blank {
+            return Err(format!(
+                "{} is not blank; pass --force to destroy its contents",
+                disk.display()
+            ));
+        }
+        if spare.bytes < 4 * TB {
+            return Err(format!("{} is too small for disk 3", disk.display()));
+        }
+        state.replaced = Some((disk.to_path_buf(), Instant::now()));
+        Ok(format!(
+            "disk 3 replaced by {}; rebuilding in the background",
+            disk.display()
+        ))
+    }
+
+    fn stop(&self) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        state.stopped = true;
+        Ok("stopping: the array devices are being removed (demo: restart paritas web --demo to start over)".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_and_stop() {
+        let demo = Demo::new();
+        let s = demo.status().unwrap().unwrap();
+        assert_eq!(s.members[2].state, "missing");
+        assert!(s.devices[2].emulated);
+        assert!(
+            demo.replace("disk3", Path::new("/dev/sdi")).is_err(),
+            "not blank"
+        );
+        assert!(
+            demo.replace("disk3", Path::new("/dev/sdh")).is_err(),
+            "too small"
+        );
+        assert!(
+            demo.replace("disk1", Path::new("/dev/sdg")).is_err(),
+            "not missing"
+        );
+        demo.replace("disk3", Path::new("/dev/sdg")).unwrap();
+        let s = demo.status().unwrap().unwrap();
+        assert_eq!(s.members[2].state, "rebuilding");
+        assert_eq!(s.rebuilding, ["disk 3"]);
+        assert!(
+            !demo
+                .disks()
+                .unwrap()
+                .iter()
+                .any(|d| d.path == Path::new("/dev/sdg"))
+        );
+        assert!(
+            demo.replace("disk3", Path::new("/dev/sdg")).is_err(),
+            "only once"
+        );
+        demo.stop().unwrap();
+        assert_eq!(demo.status().unwrap(), None);
+        assert!(demo.stop().is_err());
     }
 }

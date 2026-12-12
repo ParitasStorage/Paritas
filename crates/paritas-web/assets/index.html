@@ -15,7 +15,10 @@
     <img src="/icon.svg" alt="" width="28" height="28">
     <span>Paritas</span>
   </div>
-  <p class="meta" id="meta"></p>
+  <div class="top-right">
+    <p class="meta" id="meta"></p>
+    <div class="account" id="account"></div>
+  </div>
 </header>
 
 <main>
@@ -25,6 +28,11 @@
       <p class="banner-title" id="banner-title">Connecting…</p>
       <p class="banner-detail" id="banner-detail"></p>
     </div>
+  </section>
+
+  <section class="notice" id="notice" role="alert" hidden>
+    <p id="notice-text"></p>
+    <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
 
   <section class="stopped" id="stopped" hidden>
@@ -101,8 +109,60 @@
   </div>
 </main>
 
+<dialog id="login-dialog" aria-labelledby="login-title">
+  <form id="login-form">
+    <h2 id="login-title">Log in</h2>
+    <p class="dialog-note" id="login-demo" hidden>This is the demo: the password is <code>demo</code>.</p>
+    <label for="login-password">Password</label>
+    <input type="password" id="login-password" autocomplete="current-password" required>
+    <p class="form-error" id="login-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary">Log in</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="replace-dialog" aria-labelledby="replace-title">
+  <form id="replace-form">
+    <h2 id="replace-title">Replace a disk</h2>
+    <p id="replace-intro"></p>
+    <fieldset>
+      <legend>Disks not in the array</legend>
+      <div class="disk-list" id="replace-disks"><p class="muted">Looking for disks…</p></div>
+    </fieldset>
+    <p class="dialog-note">Only blank disks, or this member’s own disk, can be chosen
+      here. To use a disk with data on it, wipe it first, or run
+      <code>paritas replace --force</code> from a shell.</p>
+    <label class="confirm">
+      <input type="checkbox" id="replace-confirm" required>
+      <span>Everything on the chosen disk will be erased.</span>
+    </label>
+    <p class="form-error" id="replace-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="replace-submit">Replace and rebuild</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="stop-dialog" aria-labelledby="stop-title">
+  <form id="stop-form">
+    <h2 id="stop-title">Stop the array?</h2>
+    <p>The array devices are removed and the array is marked clean. This is
+      refused while any array device is mounted: unmount its filesystems first.</p>
+    <p>To start it again, run <code>systemctl start paritas</code>; the web
+      interface cannot start it yet.</p>
+    <p class="form-error" id="stop-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="stop-submit">Stop the array</button>
+    </div>
+  </form>
+</dialog>
+
 <footer>
-  <span>Read-only view · updates every 2 seconds</span>
+  <span id="mode">Updates every 2 seconds</span>
   <span id="updated"></span>
 </footer>
 </body>

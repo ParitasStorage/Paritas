@@ -255,3 +255,113 @@ footer {
   main { padding: 1rem; }
   .top { padding: 0.8rem 1rem; }
 }
+
+/* Account area */
+.top-right { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; justify-content: flex-end; }
+.account { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; }
+
+/* Buttons */
+.button {
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  padding: 0.4rem 0.9rem;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  line-height: 1.3;
+}
+.button:disabled { opacity: 0.6; cursor: progress; }
+.button:focus-visible, .icon-button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--busy);
+  outline-offset: 2px;
+}
+.button.primary { background: var(--accent); color: var(--surface); }
+.button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
+.button.secondary:hover { background: var(--off-bg); }
+.button.danger { background: var(--crit); color: #fff; }
+.button.danger-outline { background: transparent; color: var(--crit); border-color: color-mix(in srgb, var(--crit) 45%, transparent); }
+.button.danger-outline:hover { background: var(--crit-bg); }
+.button.small { font-size: 0.78rem; padding: 0.15rem 0.6rem; margin-left: 0.4rem; background: var(--surface); color: var(--text); border-color: var(--border); }
+.button.small:hover { background: var(--off-bg); }
+@media (prefers-color-scheme: dark) {
+  .button.danger { color: #1a0d0b; }
+}
+
+.icon-button {
+  font: inherit;
+  font-size: 1.2rem;
+  line-height: 1;
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0.1rem 0.3rem;
+  border-radius: 4px;
+}
+
+/* Action results */
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.notice.ok { border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.notice.ok p::before { content: "✓ "; color: var(--ok); font-weight: 700; }
+
+/* Dialogs */
+dialog {
+  width: min(560px, calc(100vw - 2rem));
+  padding: 1.4rem 1.5rem 1.2rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.25);
+}
+dialog::backdrop { background: rgb(15 20 28 / 0.45); }
+dialog h2 { margin: 0 0 0.6rem; font-size: 1.15rem; }
+dialog p { margin: 0 0 0.75rem; }
+dialog label[for] { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.3rem; }
+dialog input[type="password"] {
+  width: 100%;
+  font: inherit;
+  padding: 0.5rem 0.65rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+fieldset { border: none; margin: 0 0 0.75rem; padding: 0; }
+legend { font-weight: 600; font-size: 0.9rem; margin-bottom: 0.4rem; padding: 0; }
+.dialog-note { color: var(--muted); font-size: 0.85rem; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 0.4rem; }
+.form-error { color: var(--crit); font-size: 0.9rem; min-height: 0; margin: 0.4rem 0 0.2rem; }
+.form-error:empty { display: none; }
+.confirm { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.9rem; margin: 0.25rem 0 0.5rem; }
+.confirm input { margin-top: 0.25rem; }
+
+.disk-list { display: flex; flex-direction: column; gap: 0.4rem; max-height: 300px; overflow-y: auto; }
+.disk {
+  display: flex;
+  gap: 0.65rem;
+  align-items: flex-start;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.disk:has(input:checked) { border-color: var(--busy); background: var(--busy-bg); }
+.disk.disabled { cursor: not-allowed; opacity: 0.65; }
+.disk input { margin-top: 0.3rem; }
+.disk-text { display: flex; flex-direction: column; font-size: 0.88rem; }
+.disk-path { font-weight: 600; font-size: 0.92rem; }
+.disk-why { color: var(--muted); font-size: 0.82rem; font-style: italic; }
+.other-disks { margin-top: 0.2rem; }
+.other-disks summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; padding: 0.3rem 0; }
+.other-disks[open] { display: flex; flex-direction: column; gap: 0.4rem; }

@@ -120,18 +120,43 @@ it is done (the commit that does it should say so).
   by the socket's permissions alone, so `paritas web` runs as root (though
   sandboxed by its unit) just to read status. A separate read-only status
   socket, open to a `paritas` group, would let it run unprivileged.
-- **The web interface has no login, and no actions.** It listens on
-  localhost by default. Before it can replace disks or stop the array it
-  needs authentication (the system's users, or a password set at install),
-  sessions, CSRF protection, and HTTPS (a self-signed certificate at first
-  start).
+- **The web interface needs HTTPS.** Logging in is possible only on
+  localhost (directly or through an SSH tunnel), so managing the array from
+  another machine needs a tunnel. HTTPS (a self-signed certificate made at
+  first start, or one supplied) would allow logging in over the network,
+  with the cookie marked `Secure`.
+- **One web password, no users.** There is one administrator password, set
+  from a shell. Several users, roles (a read-only user), or the system's
+  own accounts (PAM) may be wanted. Changing the password does not end the
+  sessions already logged in.
+- **Web sessions live in memory.** Restarting `paritas web` logs everyone
+  out; fine for one administrator.
+- **The login rate limit is global.** Five failures a minute, from anyone,
+  block logging in for everyone for that minute. Per-address limits matter
+  once logging in over the network is possible.
+- **The web interface cannot start the array.** It can stop it, but
+  starting needs `systemctl start paritas`; the control API exists only
+  while the server runs. A small privileged helper, or systemd's D-Bus API,
+  could start it.
+- **"In use" is detected by an exclusive open.** The disk list marks a disk
+  in use when the kernel refuses to open it exclusively; it names the
+  devices built on it, but not the mount point of a mounted partition.
+- **The disk list shows every disk.** Loop devices and the like are listed
+  with the rest (as "in use" or "blank"). It could hide devices that cannot
+  be real disks, and show more about each (serial number, SMART health).
+- **Replace sizes are checked approximately in the page.** It disables
+  disks smaller than the member's data region, but the new disk also needs
+  room for the metadata and partition table; a disk only slightly larger
+  can still be refused by the server, with a clear error.
 - **The web interface polls.** Every open page asks for status every 2
   seconds, and each request opens a connection to the control socket. Fine
   for a few viewers; events (server-sent events fed by the control API)
   would be cheaper and more immediate.
-- **The web interface's script has no tests.** The page is checked by
-  screenshots in a headless browser, by hand; its rendering logic (health
-  wording, grouping) could be unit-tested, or covered by a browser test.
+- **The web interface's script has no automated tests.** It was checked
+  by driving headless Edge through the DevTools protocol (log in, replace,
+  stop, log out) with a script kept outside the repository, and by
+  screenshots. A browser test in the repository (with its own dependency
+  on a browser) would keep it checked.
 - **Health wording is in two places.** The CLI and the page each turn
   `spare_redundancy` and member states into words. The server could send
   the summary, so they cannot drift apart.

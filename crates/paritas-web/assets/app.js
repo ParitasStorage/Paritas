@@ -1,5 +1,6 @@
-// The Paritas status page: polls /api/status and renders it. Everything
-// from the server is inserted as text, never as HTML.
+// The Paritas web interface: polls /api/status and renders it, and, once
+// logged in, replaces missing disks and stops the array. Everything from the
+// server is inserted as text, never as HTML.
 'use strict';
 
 const POLL_MS = 2000;
@@ -58,6 +59,16 @@ function badge(state) {
   return el('span', { className: `badge ${s.tone}` }, s.label);
 }
 
+function stateCell(m) {
+  const cell = el('td', {}, badge(m.state));
+  if (session.logged_in && m.state === 'missing') {
+    const button = el('button', { type: 'button', className: 'button small' }, 'Replace…');
+    button.dataset.member = m.name;
+    cell.append(' ', button);
+  }
+  return cell;
+}
+
 function progressCell(m) {
   if (m.checkpoint === null || m.checkpoint === undefined || !m.bytes) {
     return el('td', { className: 'muted' }, '—');
@@ -95,7 +106,7 @@ function memberRow(m, device) {
   }
   cells.push(
     el('td', { className: 'num' }, human(m.bytes)),
-    el('td', {}, badge(m.state)),
+    stateCell(m),
     progressCell(m),
     errorsCell(m),
   );
@@ -135,15 +146,27 @@ function health(s) {
       'warn',
       `Degraded: can survive ${failures}`,
       `${names} ${verb} missing; data disks are emulated from parity. ` +
-        `Replace with: paritas replace ${first} <new disk>`,
+        (session.logged_in
+          ? 'Replace it below.'
+          : `Replace with: paritas replace ${first} <new disk>`),
     ];
   }
   if (rebuilding.length) return ['busy', `Rebuilding: can survive ${failures}`, until];
   return ['ok', `Protected: can survive ${failures}`, ''];
 }
 
+let lastStatus = null;
+let lastRendered = '';
+
 function render(body) {
   document.body.classList.remove('stale');
+  lastStatus = body;
+  // Re-render only on change, so that buttons are not replaced under the
+  // pointer.
+  const key = JSON.stringify([body, session.logged_in]);
+  if (key === lastRendered) return;
+  lastRendered = key;
+  renderAccount();
   if (!body.running) {
     $('array').hidden = true;
     $('stopped').hidden = false;
@@ -189,8 +212,248 @@ function render(body) {
     : 'since the array started';
 }
 
+// --- Session and actions ---
+
+let session = { logged_in: false, csrf: null, password_set: false, login_allowed: false, demo: false };
+
+async function loadSession() {
+  try {
+    const response = await fetch('/api/session', { cache: 'no-store' });
+    if (response.ok) session = await response.json();
+  } catch {
+    // The status poll reports a lost connection.
+  }
+  lastRendered = '';
+  if (lastStatus) render(lastStatus);
+  else renderAccount();
+}
+
+function renderAccount() {
+  const account = $('account');
+  const running = lastStatus && lastStatus.running;
+  if (session.logged_in) {
+    const items = [];
+    if (running) {
+      items.push(el('button', { type: 'button', className: 'button danger-outline', id: 'stop-open' }, 'Stop array'));
+    }
+    items.push(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
+    account.replaceChildren(...items);
+    $('mode').textContent = 'Logged in · updates every 2 seconds';
+  } else if (!session.login_allowed) {
+    account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
+    $('mode').textContent =
+      'Read-only: logging in is possible on localhost only (use an SSH tunnel) · updates every 2 seconds';
+  } else if (!session.password_set) {
+    account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
+    $('mode').textContent =
+      'Read-only: set a password with paritas web-password to log in · updates every 2 seconds';
+  } else {
+    account.replaceChildren(el('button', { type: 'button', className: 'button primary', id: 'login-open' }, 'Log in'));
+    $('mode').textContent = 'Read-only until you log in · updates every 2 seconds';
+  }
+}
+
+// POSTs JSON; returns [ok, body]. A lost session opens the login dialog.
+async function post(path, payload) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Paritas-CSRF': session.csrf || '' },
+      body: JSON.stringify(payload || {}),
+    });
+  } catch {
+    return [false, { error: 'Lost contact with the web server.' }];
+  }
+  let body = {};
+  try {
+    body = await response.json();
+  } catch {
+    body = { error: `The web server answered ${response.status}.` };
+  }
+  if (response.status === 401 && path !== '/api/login') {
+    session.logged_in = false;
+    session.csrf = null;
+    lastRendered = '';
+    if (lastStatus) render(lastStatus);
+    openLogin('Your session has ended; log in again.');
+  }
+  return [response.ok, body];
+}
+
+function showNotice(tone, text) {
+  $('notice').className = `notice ${tone}`;
+  $('notice-text').textContent = text;
+  $('notice').hidden = false;
+}
+
+function openLogin(message) {
+  $('login-error').textContent = message || '';
+  $('login-demo').hidden = !session.demo;
+  $('login-password').value = '';
+  $('login-dialog').showModal();
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  const [ok, body] = await post('/api/login', { password: $('login-password').value });
+  $('login-password').value = '';
+  if (!ok) {
+    $('login-error').textContent = body.error || 'Could not log in.';
+    $('login-password').focus();
+    return;
+  }
+  $('login-dialog').close();
+  await loadSession();
+}
+
+async function logout() {
+  await post('/api/logout');
+  await loadSession();
+}
+
+let replacing = null;
+
+function diskChoice(disk, member) {
+  const c = disk.contents;
+  let why = null;
+  let what;
+  if (c.kind === 'blank') {
+    what = 'blank';
+    if (disk.bytes < member.bytes) why = `too small: ${member.name} needs ${human(member.bytes)}`;
+  } else if (c.kind === 'this_array') {
+    what = `${c.member} of this array`;
+    if (c.member !== member.name) why = `it is ${c.member}, not ${member.name}`;
+  } else if (c.kind === 'other_array') {
+    what = `${c.member} of another array`;
+    why = 'it belongs to another array';
+  } else if (c.kind === 'data') {
+    what = 'has data';
+    why = 'it has data on it';
+  } else if (c.kind === 'in_use') {
+    what = 'in use';
+    why = c.why || 'it is in use';
+  } else {
+    what = 'unreadable';
+    why = c.why || 'it cannot be read';
+  }
+  const input = el('input', { type: 'radio', name: 'disk', value: disk.path, disabled: why !== null, required: true });
+  const label = el(
+    'label',
+    { className: why ? 'disk disabled' : 'disk' },
+    input,
+    el(
+      'span',
+      { className: 'disk-text' },
+      el('span', { className: 'disk-path mono' }, disk.path),
+      el('span', { className: 'muted' }, [disk.model, human(disk.bytes), what].filter(Boolean).join(' · ')),
+      why ? el('span', { className: 'disk-why' }, `Cannot be used: ${why}`) : null,
+    ),
+  );
+  return label;
+}
+
+async function openReplace(name) {
+  const member = lastStatus?.status?.members.find((m) => m.name === name);
+  if (!member) return;
+  replacing = member;
+  $('replace-title').textContent = `Replace ${member.name}`;
+  $('replace-intro').textContent =
+    `${capitalise(member.name)} (${human(member.bytes)}) is rebuilt onto the new disk from parity, ` +
+    'in the background. The array stays in use meanwhile.';
+  $('replace-error').textContent = '';
+  $('replace-confirm').checked = false;
+  $('replace-submit').disabled = false;
+  $('replace-disks').replaceChildren(el('p', { className: 'muted' }, 'Looking for disks…'));
+  $('replace-dialog').showModal();
+  let response;
+  try {
+    response = await fetch('/api/disks', { cache: 'no-store' });
+  } catch {
+    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, 'Lost contact with the web server.'));
+    return;
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, body.error || 'Cannot list the disks.'));
+    return;
+  }
+  const choices = body.disks.map((d) => diskChoice(d, member));
+  const usable = choices.filter((c) => !c.classList.contains('disabled'));
+  const unusable = choices.filter((c) => c.classList.contains('disabled'));
+  const parts = usable.length
+    ? usable
+    : [el('p', { className: 'muted' }, 'No disk can be used. Attach a blank disk at least as large, and try again.')];
+  if (unusable.length) {
+    parts.push(
+      el(
+        'details',
+        { className: 'other-disks' },
+        el('summary', {}, `${plural(unusable.length, 'other disk', 'other disks')} cannot be used`),
+        ...unusable,
+      ),
+    );
+  }
+  $('replace-disks').replaceChildren(...parts);
+}
+
+async function submitReplace(event) {
+  event.preventDefault();
+  const chosen = $('replace-form').querySelector('input[name="disk"]:checked');
+  if (!replacing || !chosen) {
+    $('replace-error').textContent = 'Choose a disk.';
+    return;
+  }
+  $('replace-submit').disabled = true;
+  $('replace-submit').textContent = 'Replacing…';
+  const [ok, body] = await post('/api/replace', { member: cliName(replacing.name), disk: chosen.value });
+  $('replace-submit').textContent = 'Replace and rebuild';
+  $('replace-submit').disabled = false;
+  if (!ok) {
+    $('replace-error').textContent = body.error || 'The disk could not be replaced.';
+    return;
+  }
+  $('replace-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  refresh();
+}
+
+async function submitStop(event) {
+  event.preventDefault();
+  $('stop-submit').disabled = true;
+  $('stop-submit').textContent = 'Stopping…';
+  const [ok, body] = await post('/api/stop');
+  $('stop-submit').textContent = 'Stop the array';
+  $('stop-submit').disabled = false;
+  if (!ok) {
+    $('stop-error').textContent = body.error || 'The array could not be stopped.';
+    return;
+  }
+  $('stop-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  refresh();
+}
+
+document.addEventListener('click', (event) => {
+  const target = event.target.closest('button');
+  if (!target) return;
+  if (target.dataset.close !== undefined) target.closest('dialog').close();
+  else if (target.dataset.member) openReplace(target.dataset.member);
+  else if (target.id === 'login-open') openLogin();
+  else if (target.id === 'logout') logout();
+  else if (target.id === 'notice-close') $('notice').hidden = true;
+  else if (target.id === 'stop-open') {
+    $('stop-error').textContent = '';
+    $('stop-dialog').showModal();
+  }
+});
+$('login-form').addEventListener('submit', submitLogin);
+$('replace-form').addEventListener('submit', submitReplace);
+$('stop-form').addEventListener('submit', submitStop);
+
 function renderError(title, detail) {
   document.body.classList.add('stale');
+  lastRendered = '';
   setBanner('crit', title, detail);
 }
 
@@ -224,4 +487,4 @@ async function refresh() {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh();
 });
-refresh();
+loadSession().then(refresh);

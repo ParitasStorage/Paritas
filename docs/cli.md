@@ -164,10 +164,10 @@ the rebuild from its checkpoint.
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
 
-### `paritas web [--listen <ADDRESS:PORT>] [--demo]`
+### `paritas web [--listen <ADDRESS:PORT>] [--password-file <PATH>] [--demo]`
 
-Serves the web interface until Ctrl-C: a read-only page showing the running
-array, updated every 2 seconds. It shows the array's health (protected,
+Serves the web interface until Ctrl-C: a page showing the running array,
+updated every 2 seconds. It shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress and corrected read
 errors, and each data disk's array device, marked if it is emulated from
@@ -175,13 +175,45 @@ parity. While `paritas serve` is not running, it says so, and picks the
 array up once it starts. Needs root, to reach the control socket (see
 `--socket` under General).
 
+Logged in (with the password set by `paritas web-password`), it can also:
+
+- **Replace a missing disk.** A *Replace…* button next to the missing
+  member lists the disks not in the array, with what is on each. Only a
+  blank disk at least as large as the member, or the member's own disk
+  (re-adding it), can be chosen; disks with data, of another array, or in
+  use by the system (mounted, or under LVM or device-mapper) are listed but
+  cannot. The rebuild then runs in the background, as with `paritas
+  replace` while serving. To use a disk with data on it, wipe it first, or
+  use `paritas replace --force`.
+- **Stop the array**, as `paritas stop` does (refused while an array device
+  is mounted). It cannot start it again yet: use `systemctl start paritas`.
+
+Logging in is possible only while listening on localhost, reached directly
+or through an SSH tunnel (`ssh -L 8080:localhost:8080 <nas>`), until HTTPS
+is supported, so the password never crosses the network in clear.
+Listening elsewhere, the page is read-only. Five wrong passwords within a
+minute block logging in for that minute. A session ends after 30 minutes
+without a request, 12 hours after logging in, or when `paritas web`
+restarts. Logins, failed logins and actions are logged on stderr (the
+journal, under systemd).
+
 | Option | Meaning |
 | --- | --- |
-| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only (use an SSH tunnel: `ssh -L 8080:localhost:8080 <nas>`). There is no login yet: anyone who can reach the address sees the array's state. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
-| `--demo` | Show a made-up array, with a rebuild in progress, instead of the real one. Works without root and on any OS. |
+| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. Elsewhere (such as `0.0.0.0:8080`) the page is read-only, and anyone who can reach the address sees the array's state. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
+| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page is read-only. |
+| `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
 
 To serve it at boot, install `contrib/systemd/paritas-web.service`, which
 runs it sandboxed.
+
+### `paritas web-password [--password-file <PATH>] [--stdin]`
+
+Sets the web interface's password: asks for it twice (without echoing),
+or with `--stdin` reads one line from standard input. It must have at least
+8 characters. Stored as an argon2id hash in `--password-file` (default
+`/etc/paritas/web-password`), readable by root only. Takes effect at once,
+without restarting `paritas web`; sessions already logged in stay logged
+in.
 
 ### `paritas stop`
 

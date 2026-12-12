@@ -16,7 +16,7 @@ use paritasd::device::BlockDevice;
 use paritasd::names::{member_name, parse_member, state_name};
 use paritasd::runtime::{Array, StartOptions};
 use paritasd::scan::{Probe, candidates, probe, probe_all};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -125,17 +125,33 @@ enum Command {
     },
     /// Stop `paritas serve` cleanly, once no array device is in use.
     Stop,
-    /// Serve the web interface: a read-only view of the running array,
-    /// updated every 2 seconds, until Ctrl-C.
+    /// Serve the web interface until Ctrl-C: the running array's state,
+    /// updated every 2 seconds, and, once logged in, replacing a missing
+    /// disk and stopping the array.
     Web {
         /// Address and port to listen on. The default is reachable from this
-        /// machine only. There is no login yet: anyone who can reach the
-        /// address sees the array's state.
+        /// machine only. Logging in is possible only there (until HTTPS is
+        /// supported); elsewhere the page is read-only, and anyone who can
+        /// reach the address sees the array's state.
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
-        /// Show a made-up array instead, to try the interface.
+        /// The file holding the password's hash (see `web-password`).
+        #[arg(long, default_value = paritas_web::auth::DEFAULT_PASSWORD_FILE)]
+        password_file: PathBuf,
+        /// Show a made-up array instead, to try the interface. Its password
+        /// is "demo".
         #[arg(long)]
         demo: bool,
+    },
+    /// Set the web interface's password. Asks for it twice, or reads one
+    /// line from standard input with --stdin. Takes effect at once.
+    WebPassword {
+        /// Where to store the password's hash.
+        #[arg(long, default_value = paritas_web::auth::DEFAULT_PASSWORD_FILE)]
+        password_file: PathBuf,
+        /// Read the password from standard input instead of asking.
+        #[arg(long)]
+        stdin: bool,
     },
     /// Show an array's members and health: live from `paritas serve` if it
     /// runs, otherwise as recorded on its disks.
@@ -153,7 +169,15 @@ fn main() -> ExitCode {
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
         Command::Stop => stop_cmd(),
-        Command::Web { listen, demo } => web(listen, demo),
+        Command::Web {
+            listen,
+            password_file,
+            demo,
+        } => web(listen, password_file, demo),
+        Command::WebPassword {
+            password_file,
+            stdin,
+        } => web_password(&password_file, stdin),
         Command::Scan { devices } => scan(devices),
         Command::Create {
             parity,
@@ -228,7 +252,9 @@ fn done(response: Response) -> CmdResult {
             Ok(())
         }
         Response::Error(why) => Err(why.into()),
-        Response::Status(_) => Err("unexpected answer from paritas serve".into()),
+        Response::Status(_) | Response::Disks(_) => {
+            Err("unexpected answer from paritas serve".into())
+        }
     }
 }
 
@@ -782,14 +808,16 @@ fn stop_cmd() -> CmdResult {
     Ok(())
 }
 
-fn web(listen: std::net::SocketAddr, demo: bool) -> CmdResult {
+fn web(listen: std::net::SocketAddr, password_file: PathBuf, demo: bool) -> CmdResult {
+    use paritas_web::auth::{Auth, PasswordSource, hash_password};
+    use paritas_web::{App, Backend, SocketBackend, Web, demo::Demo};
     let stop = interrupt_flag()?;
-    let server =
-        paritas_web::Web::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let server = Web::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     let addr = server.addr();
+    let local = addr.ip().is_loopback();
     let shown = if addr.ip().is_unspecified() {
         format!("port {} on every interface", addr.port())
-    } else if addr.ip().is_loopback() {
+    } else if local {
         format!("http://localhost:{}/", addr.port())
     } else {
         format!("http://{addr}/")
@@ -798,22 +826,54 @@ fn web(listen: std::net::SocketAddr, demo: bool) -> CmdResult {
         "serving the web interface{} on {shown}; Ctrl-C to stop",
         if demo { " (demo array)" } else { "" }
     );
-    if !addr.ip().is_loopback() {
-        println!("warning: there is no login: anyone who can reach it sees the array's state");
+    if !local {
+        println!(
+            "warning: logging in is only possible on localhost until HTTPS is supported; \
+             here the page is read-only, and anyone who can reach it sees the array's state"
+        );
     }
-    let started = Instant::now();
-    let socket = SOCKET.get().expect("set in main").clone();
-    let status = move || {
-        if demo {
-            Ok(Some(paritas_web::demo::status(started.elapsed())))
-        } else {
-            paritas_web::socket_status(&socket)
-        }
+    let (backend, source): (Box<dyn Backend>, PasswordSource) = if demo {
+        println!("the demo password is \"{}\"", paritas_web::demo::PASSWORD);
+        let hash = hash_password(paritas_web::demo::PASSWORD)?;
+        (Box::new(Demo::new()), PasswordSource::Fixed(hash))
+    } else {
+        let socket = SOCKET.get().expect("set in main").clone();
+        (
+            Box::new(SocketBackend::new(socket)),
+            PasswordSource::File(password_file),
+        )
     };
-    server.run(4, &stop, &status);
+    let auth = Auth::new(source);
+    if local && !demo && !auth.password_set()? {
+        println!(
+            "no password is set, so the page is read-only; set one with `paritas web-password`"
+        );
+    }
+    let app = App::new(backend.as_ref(), auth, local, demo);
+    server.run(4, &stop, &app);
     Ok(())
 }
 
+fn web_password(path: &Path, stdin: bool) -> CmdResult {
+    use paritas_web::auth::{check_new_password, hash_password, write_password_file};
+    let password = if stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    } else {
+        let first = rpassword::prompt_password("New web interface password: ")?;
+        check_new_password(&first)?;
+        let again = rpassword::prompt_password("Again: ")?;
+        if first != again {
+            return Err("the passwords differ".into());
+        }
+        first
+    };
+    check_new_password(&password)?;
+    write_password_file(path, &hash_password(&password)?)?;
+    println!("password set in {}", path.display());
+    Ok(())
+}
 fn print_health(spare_redundancy: Option<usize>, rebuilding: &[String]) {
     match spare_redundancy {
         None => println!("health     DATA LOST: more disks are unavailable than parity can cover"),

@@ -59,6 +59,71 @@ pub fn candidates() -> Result<Vec<PathBuf>> {
     sys::candidates()
 }
 
+/// The disks on this system other than `in_use` (the running array's
+/// disks), with what is on them, for array `array_uuid`.
+pub fn inventory(
+    array_uuid: paritas_core::format::Uuid,
+    in_use: &[PathBuf],
+) -> Result<Vec<crate::control::DiskInfo>> {
+    use crate::control::{DiskContents, DiskInfo};
+    use crate::names::member_name;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let in_use: Vec<PathBuf> = in_use.iter().map(|p| canonical(p)).collect();
+    let mut out = Vec::new();
+    for path in candidates()? {
+        if in_use.contains(&canonical(&path)) {
+            continue;
+        }
+        if let Some(why) = sys::busy(&path) {
+            out.push(DiskInfo {
+                model: sys::model(&path),
+                bytes: crate::device::BlockDevice::open(&path, false).map_or(0, |d| d.size()),
+                path,
+                contents: DiskContents::InUse { why },
+            });
+            continue;
+        }
+        let bytes = match crate::device::BlockDevice::open(&path, false) {
+            Ok(dev) => dev.size(),
+            Err(e) => {
+                out.push(DiskInfo {
+                    model: sys::model(&path),
+                    path,
+                    bytes: 0,
+                    contents: DiskContents::Unreadable { why: e.to_string() },
+                });
+                continue;
+            }
+        };
+        let contents = match probe(&path) {
+            Probe::Member { superblock, .. } => {
+                let member = member_name(superblock.this_member().member);
+                if superblock.array_uuid == array_uuid {
+                    DiskContents::ThisArray { member }
+                } else {
+                    DiskContents::OtherArray {
+                        array_uuid: superblock.array_uuid.to_string(),
+                        member,
+                    }
+                }
+            }
+            Probe::Unusable(e) => DiskContents::Unreadable { why: e.to_string() },
+            Probe::NotMember => match crate::array::is_blank(&path) {
+                Ok(true) => DiskContents::Blank,
+                Ok(false) => DiskContents::Data,
+                Err(e) => DiskContents::Unreadable { why: e.to_string() },
+            },
+        };
+        out.push(DiskInfo {
+            model: sys::model(&path),
+            path,
+            bytes,
+            contents,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     use crate::{Error, Result};
@@ -88,6 +153,48 @@ mod sys {
         out.sort();
         Ok(out)
     }
+
+    /// Why a disk is in use, if it is: the kernel refuses to open it
+    /// exclusively while it or a partition is mounted or held by another
+    /// device.
+    pub(super) fn busy(path: &Path) -> Option<String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
+            .open(path);
+        match open {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
+            _ => return None,
+        }
+        let name = path.file_name()?.to_str()?;
+        let holders: Vec<String> =
+            std::fs::read_dir(Path::new("/sys/class/block").join(name).join("holders"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| {
+                    let holder = e.file_name().to_string_lossy().into_owned();
+                    model(&Path::new("/dev").join(&holder)).unwrap_or(holder)
+                })
+                .collect();
+        Some(if holders.is_empty() {
+            "it or a partition on it is mounted or in use".into()
+        } else {
+            format!("{} is built on it", holders.join(", "))
+        })
+    }
+
+    /// A disk's model, or a device-mapper device's name.
+    pub(super) fn model(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let sys = Path::new("/sys/class/block").join(name);
+        [sys.join("device/model"), sys.join("dm/name")]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -99,5 +206,13 @@ mod sys {
         Err(Error::Invalid(
             "scanning for disks is only supported on Linux; name the devices instead".into(),
         ))
+    }
+
+    pub(super) fn model(_path: &std::path::Path) -> Option<String> {
+        None
+    }
+
+    pub(super) fn busy(_path: &std::path::Path) -> Option<String> {
+        None
     }
 }

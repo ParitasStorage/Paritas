@@ -1,8 +1,9 @@
 #!/bin/sh
-# Drives a running `paritas serve` through its control socket: live status,
-# refusing a second start, refusing to stop while a filesystem is mounted,
-# replacing a disk that failed under it (rebuilt in the background), and
-# stopping, with the web interface's status API followed throughout. Then
+# Drives a running `paritas serve` through its control socket and the web
+# interface: live status, refusing a second start, refusing to stop while a
+# filesystem is mounted, logging in to the web interface, listing disks and
+# replacing a disk that failed under the server from it (rebuilt in the
+# background), and stopping. Then
 # runs the same array and web interface under their systemd units, installed
 # in /run only (gone at reboot) and removed at the end.
 # Run as root after setup-dm-array.sh.
@@ -29,6 +30,18 @@ expect_refused() {
 }
 # web PORT: the web interface's status API (with a local Host header).
 web() { curl -sf -H 'Host: localhost' "http://127.0.0.1:$1/api/status"; }
+# api PATH [JSON]: GET from the web interface, or POST JSON with the session
+# cookie and CSRF token.
+jar=/tmp/ft-web.jar
+api() {
+  if [ $# -eq 1 ]; then
+    curl -s -b $jar -c $jar -H 'Host: localhost' "http://127.0.0.1:18080$1"
+  else
+    curl -s -b $jar -c $jar -H 'Host: localhost' -H 'Origin: http://localhost' \
+      -H 'Content-Type: application/json' -H "X-Paritas-CSRF: ${csrf:-}" \
+      -d "$2" "http://127.0.0.1:18080$1"
+  fi
+}
 wait_devices() {
   for i in $(seq 1 60); do
     [ -b /dev/ublkb0 ] && [ -b /dev/ublkb1 ] && [ -b /dev/ublkb2 ] && break
@@ -40,13 +53,26 @@ wait_devices() {
 setsid nohup paritas serve --wait 5 $DEVS > $log 2>&1 < /dev/null &
 wait_devices
 expect_ok "status is live" "served by process" paritas status
-setsid nohup paritas web --listen 127.0.0.1:18080 > /tmp/ft-web.log 2>&1 < /dev/null &
+pwfile=/tmp/ft-web-password
+rm -f $pwfile $jar
+expect_refused "a short web password is refused" "at least 8" \
+  sh -c "echo short | paritas web-password --stdin --password-file $pwfile"
+expect_ok "set the web password" "password set" \
+  sh -c "echo 'vm test password' | paritas web-password --stdin --password-file $pwfile"
+[ "$(stat -c %a $pwfile)" = 600 ] && pass "the password file is private" || fail "password file mode"
+setsid nohup paritas web --listen 127.0.0.1:18080 --password-file $pwfile \
+  > /tmp/ft-web.log 2>&1 < /dev/null &
 webpid=$!
 sleep 1
 expect_ok "the web interface shows the array" '"running":true' web 18080
 expect_ok "the web interface serves the page" "app.js" curl -sf -H 'Host: localhost' http://127.0.0.1:18080/
 expect_refused "the web interface refuses other host names" "403" \
   curl -sf -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:18080/api/status
+expect_ok "a wrong web password is refused" "wrong password" api /api/login '{"password":"nope"}'
+expect_ok "actions need a login" "log in first" api /api/stop '{}'
+csrf=$(api /api/login '{"password":"vm test password"}' | sed -n 's/.*"csrf":"\([0-9a-f]*\)".*/\1/p')
+[ -n "$csrf" ] && pass "log in to the web interface" || fail "web login"
+expect_ok "the session is live" '"logged_in":true' api /api/session
 expect_refused "starting the array again is refused" "stop it first" paritas run $DEVS
 expect_refused "a second server is refused" "stop it first" paritas serve $DEVS
 
@@ -57,17 +83,37 @@ head -c 50M /dev/urandom > /mnt/ft0/blob
 sync
 sum=$(sha256sum < /mnt/ft0/blob)
 expect_refused "stop is refused while mounted" "mounted on /mnt/ft0" paritas stop
+expect_ok "stop from the web is refused while mounted" "mounted on /mnt/ft0" api /api/stop '{}'
 
 # Disk 2 fails under the server; replace it while serving.
 sh "$here/fail-disk.sh" ftd2 > /dev/null
 dd if=/dev/ublkb1 of=/dev/null bs=1M count=8 iflag=direct 2> /dev/null
 expect_ok "disk 2 is emulated after failing" "emulated from parity" paritas status
 dmsetup remove ftn2 2> /dev/null || true
+rm -f /dev/shm/ft/ftn2
 truncate -s 450M /dev/shm/ft/ftn2
 loop=$(losetup -f --show /dev/shm/ft/ftn2)
 echo "0 $(blockdev --getsz "$loop") linear $loop 0" | dmsetup create ftn2
 expect_refused "a disk with data is refused" "pass --force" paritas replace disk2 /dev/mapper/ftd1
-expect_ok "replace while serving" "rebuilding in the background" paritas replace disk2 /dev/mapper/ftn2
+# disk FIELD NAME: FIELD of the listed disks whose model or path is NAME.
+disk() {
+  python3 -c 'import json, sys
+for d in json.load(open(sys.argv[1]))["disks"]:
+    if sys.argv[3] in (d["model"], d["path"]):
+        print(d["contents"]["kind"] if sys.argv[2] == "kind" else d[sys.argv[2]])' \
+    $out "$1" "$2"
+}
+api /api/disks > $out
+[ "$(disk kind ftn2)" = blank ] && pass "the web lists the new disk as blank" || fail "disk list"
+[ -z "$(disk kind ftd1)" ] && pass "the array's own disks are not listed" || fail "array disk listed"
+[ "$(disk kind /dev/loop2)" = in_use ] && pass "a disk under an array disk is in use" || fail "loop2 not in use"
+root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)
+[ "$(disk kind "/dev/$root")" = in_use ] && pass "the system disk is in use" || fail "system disk not in use"
+new=$(disk path ftn2)
+expect_ok "a disk with data is refused from the web too" "not blank\|of array" \
+  api /api/replace "{\"member\":\"disk2\",\"disk\":\"/dev/mapper/ftd3\"}"
+expect_ok "replace from the web while serving" "rebuilding in the background" \
+  api /api/replace "{\"member\":\"disk2\",\"disk\":\"$new\"}"
 expect_ok "the web interface shows the rebuild" '"state":"rebuilding"' web 18080
 for i in $(seq 1 120); do
   paritas status > $out
