@@ -141,11 +141,21 @@ enum Command {
     /// disk and stopping the array.
     Web {
         /// Address and port to listen on. The default is reachable from this
-        /// machine only. Logging in is possible only there (until HTTPS is
-        /// supported); elsewhere the page is read-only, and anyone who can
-        /// reach the address sees the array's state.
+        /// machine only; use 0.0.0.0:8443 (with HTTPS) for the network.
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
+        /// HTTPS: on, off, or auto (on unless listening on localhost).
+        /// Logging in from the network needs it; without it, the page is
+        /// read-only there.
+        #[arg(long, value_parser = ["auto", "on", "off"], default_value = "auto")]
+        tls: String,
+        /// The HTTPS certificate (PEM). Without --cert and --key, a
+        /// self-signed one is made at first start and kept in /var/lib/paritas.
+        #[arg(long, requires = "key")]
+        cert: Option<PathBuf>,
+        /// The HTTPS certificate's private key (PEM).
+        #[arg(long, requires = "cert")]
+        key: Option<PathBuf>,
         /// The file holding the password's hash (see `web-password`).
         #[arg(long, default_value = paritas_web::auth::DEFAULT_PASSWORD_FILE)]
         password_file: PathBuf,
@@ -184,9 +194,12 @@ fn main() -> ExitCode {
         Command::Rescan => rescan(),
         Command::Web {
             listen,
+            tls,
+            cert,
+            key,
             password_file,
             demo,
-        } => web(listen, password_file, demo),
+        } => web(listen, &tls, cert, key, password_file, demo),
         Command::WebPassword {
             password_file,
             stdin,
@@ -839,28 +852,66 @@ fn rescan() -> CmdResult {
     Ok(())
 }
 
-fn web(listen: std::net::SocketAddr, password_file: PathBuf, demo: bool) -> CmdResult {
+fn web(
+    listen: std::net::SocketAddr,
+    tls: &str,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    password_file: PathBuf,
+    demo: bool,
+) -> CmdResult {
     use paritas_web::auth::{Auth, PasswordSource, hash_password};
     use paritas_web::{App, Backend, SocketBackend, Web, demo::Demo};
     let stop = interrupt_flag()?;
-    let server = Web::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    let addr = server.addr();
-    let local = addr.ip().is_loopback();
-    let shown = if addr.ip().is_unspecified() {
-        format!("port {} on every interface", addr.port())
-    } else if local {
-        format!("http://localhost:{}/", addr.port())
+    let local = listen.ip().is_loopback();
+    let https = match tls {
+        "on" => true,
+        "off" => false,
+        _ => !local,
+    };
+    let config = if https && demo && cert.is_none() {
+        let loaded = paritas_web::tls::in_memory()?;
+        println!("certificate fingerprint (SHA-256): {}", loaded.fingerprint);
+        println!("  (the demo's self-signed certificate is kept in memory only)");
+        Some(loaded.config)
+    } else if https {
+        let create = cert.is_none();
+        let (cert, key) = paritas_web::tls::paths(cert, key);
+        let loaded = paritas_web::tls::load(&cert, &key, create)?;
+        if loaded.created {
+            println!("made a self-signed certificate: {}", cert.display());
+        }
+        println!("certificate fingerprint (SHA-256): {}", loaded.fingerprint);
+        println!(
+            "  browsers warn about a self-signed certificate: check that the fingerprint \
+             they show matches this one before going on"
+        );
+        Some(loaded.config)
     } else {
-        format!("http://{addr}/")
+        None
+    };
+    let server =
+        Web::bind(listen, config).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let addr = server.addr();
+    let scheme = if https { "https" } else { "http" };
+    let shown = if addr.ip().is_unspecified() {
+        format!(
+            "{scheme}://<this machine>:{}/ (every interface)",
+            addr.port()
+        )
+    } else if local {
+        format!("{scheme}://localhost:{}/", addr.port())
+    } else {
+        format!("{scheme}://{addr}/")
     };
     println!(
         "serving the web interface{} on {shown}; Ctrl-C to stop",
         if demo { " (demo array)" } else { "" }
     );
-    if !local {
+    if !local && !https {
         println!(
-            "warning: logging in is only possible on localhost until HTTPS is supported; \
-             here the page is read-only, and anyone who can reach it sees the array's state"
+            "warning: without HTTPS, logging in is only possible on localhost: here the page \
+             is read-only, and anyone who can reach it sees the array's state"
         );
     }
     let (backend, source): (Box<dyn Backend>, PasswordSource) = if demo {
@@ -875,13 +926,15 @@ fn web(listen: std::net::SocketAddr, password_file: PathBuf, demo: bool) -> CmdR
         )
     };
     let auth = Auth::new(source);
-    if local && !demo && !auth.password_set()? {
+    if (local || https) && !demo && !auth.password_set()? {
         println!(
             "no password is set, so the page is read-only; set one with `paritas web-password`"
         );
     }
-    let app = App::new(backend.as_ref(), auth, local, demo);
-    server.run(4, &stop, &app);
+    // The server's threads need the backend for as long as the process runs.
+    let backend: &'static dyn Backend = Box::leak(backend);
+    let app = std::sync::Arc::new(App::new(backend, auth, local, https, demo));
+    server.run(app, &stop)?;
     Ok(())
 }
 

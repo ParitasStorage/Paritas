@@ -33,8 +33,8 @@ failures, bad sectors (corrected from parity) and crashes, and
 `paritas replace` rebuilds a failed disk onto a new one. `paritas serve`
 runs as a systemd service with a local control API (status, replace, stop),
 and `paritas web` serves a web page showing the array, from which a logged-in
-administrator can replace a failed disk or stop the array (for now over
-localhost or an SSH tunnel only). See the [command-line reference](docs/cli.md) and the
+administrator can replace a failed disk or stop the array, over HTTPS from
+the network or on localhost. See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

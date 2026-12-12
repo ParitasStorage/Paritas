@@ -120,11 +120,18 @@ it is done (the commit that does it should say so).
   by the socket's permissions alone, so `paritas web` runs as root (though
   sandboxed by its unit) just to read status. A separate read-only status
   socket, open to a `paritas` group, would let it run unprivileged.
-- **The web interface needs HTTPS.** Logging in is possible only on
-  localhost (directly or through an SSH tunnel), so managing the array from
-  another machine needs a tunnel. HTTPS (a self-signed certificate made at
-  first start, or one supplied) would allow logging in over the network,
-  with the cookie marked `Secure`.
+- **The web certificate is self-signed.** Browsers warn about it, and
+  users must check its fingerprint by hand, which few will. Getting a
+  trusted certificate (ACME for a domain the user owns, or a local CA the
+  user installs once) would avoid that. It is also not renewed or rotated,
+  and changing the host name leaves it naming the old one.
+- **No HSTS.** Over HTTPS the page does not send `Strict-Transport-Security`:
+  with a self-signed certificate, pinning HTTPS in the browser would make a
+  new certificate impossible to accept. Worth adding with trusted
+  certificates.
+- **HTTPS and HTTP share one port.** Plain HTTP to the HTTPS port is
+  redirected, which needs a peek at the first byte; there is no separate
+  port 80 redirect, so `http://nas/` without the port does not find it.
 - **One web password, no users.** There is one administrator password, set
   from a shell. Several users, roles (a read-only user), or the system's
   own accounts (PAM) may be wanted. Changing the password does not end the

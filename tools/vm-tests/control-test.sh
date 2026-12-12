@@ -167,10 +167,29 @@ expect_ok "status from the service" "served by process" paritas status
 systemctl start paritas-web
 sleep 1
 expect_ok "the sandboxed web service shows the array" '"running":true' web 18081
+# Over HTTPS from the network, with the certificate it made for itself.
+cert=/var/lib/paritas/web-cert.pem
+rm -f $cert /var/lib/paritas/web-key.pem
+printf '[Service]\nExecStart=\nExecStart=%s web --listen 0.0.0.0:18443\n' "$(command -v paritas)" \
+  > /run/systemd/system/paritas-web.service.d/test.conf
+systemctl daemon-reload
+systemctl restart paritas-web
+sleep 2
+expect_ok "the web service made a certificate" "BEGIN CERTIFICATE" cat $cert
+fp=$(journalctl -u paritas-web -n 20 --no-pager | sed -n 's/.*fingerprint (SHA-256): //p' | tail -1)
+real=$(openssl x509 -in $cert -noout -fingerprint -sha256 | cut -d= -f2)
+[ -n "$fp" ] && [ "$fp" = "$real" ] && pass "it logs the certificate's fingerprint" \
+  || fail "fingerprint '$fp' is not '$real'"
+expect_ok "HTTPS shows the array, the certificate checking out" '"login_allowed":true' \
+  curl -sS --cacert $cert --resolve "$(hostname):18443:127.0.0.1" \
+  "https://$(hostname):18443/api/session"
+expect_ok "plain HTTP is sent to HTTPS" "308" \
+  curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/
 systemctl stop paritas-web
 systemctl stop paritas
 [ "$(systemctl is-active paritas)" = inactive ] && pass "the service stopped" || fail "service"
 expect_ok "the service stopped the array cleanly" "stopped    cleanly" paritas status $NEW
 rm -rf /run/systemd/system/paritas.service /run/systemd/system/paritas.service.d \
   /run/systemd/system/paritas-web.service /run/systemd/system/paritas-web.service.d
+rm -f $cert /var/lib/paritas/web-key.pem
 systemctl daemon-reload

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub type StatusResult = Result<Option<ArrayStatus>, String>;
 
 /// What the web interface can ask of the array.
-pub trait Backend: Sync {
+pub trait Backend: Send + Sync {
     /// The array's state.
     fn status(&self) -> StatusResult;
     /// The disks not in use by the array.

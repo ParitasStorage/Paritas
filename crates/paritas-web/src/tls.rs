@@ -1,0 +1,191 @@
+//! HTTPS for the web interface: a certificate and key, either supplied or
+//! made (self-signed) at first start and kept for the next.
+
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Where a made certificate is kept by default.
+pub const DEFAULT_CERT: &str = "/var/lib/paritas/web-cert.pem";
+/// Where its key is kept by default.
+pub const DEFAULT_KEY: &str = "/var/lib/paritas/web-key.pem";
+
+/// A loaded certificate, ready to serve.
+pub struct Tls {
+    /// The rustls configuration.
+    pub config: Arc<ServerConfig>,
+    /// The SHA-256 fingerprint of the certificate, as browsers show it
+    /// (colon-separated hex), for checking a self-signed certificate.
+    pub fingerprint: String,
+    /// Whether it was made just now.
+    pub created: bool,
+}
+
+fn fail(path: &Path, what: &str, e: impl std::fmt::Display) -> String {
+    format!("{}: {what}: {e}", path.display())
+}
+
+/// The SHA-256 fingerprint of a certificate.
+pub fn fingerprint(der: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// This machine's host name, if known.
+fn host_name() -> Option<String> {
+    ["/proc/sys/kernel/hostname", "/etc/hostname"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Makes a self-signed certificate for this machine: its host name (and
+/// `<name>.local`), `localhost`, 127.0.0.1 and ::1. Returns the certificate
+/// and key, PEM-encoded.
+pub fn make_certificate() -> Result<(String, String), String> {
+    let mut names = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    if let Some(host) = host_name() {
+        names.insert(0, format!("{host}.local"));
+        names.insert(0, host);
+    }
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let mut params = rcgen::CertificateParams::new(names).map_err(|e| e.to_string())?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Paritas web interface");
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2045, 1, 1);
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Writes `contents` to `path`, readable by its owner only.
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| fail(dir, "create", e))?;
+    }
+    let tmp = path.with_extension("new");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&tmp).map_err(|e| fail(&tmp, "create", e))?;
+        file.write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| fail(&tmp, "write", e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| fail(path, "replace", e))
+}
+
+/// Loads the certificate and key at `cert` and `key`. If neither exists
+/// and `create` is set, makes a self-signed pair there first.
+pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
+    let mut created = false;
+    if create && !cert.exists() && !key.exists() {
+        let (cert_pem, key_pem) = make_certificate()?;
+        write_private(key, &key_pem)?;
+        write_private(cert, &cert_pem)?;
+        created = true;
+    }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| fail(cert, "read", e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| fail(cert, "read", e))?;
+    let Some(first) = certs.first() else {
+        return Err(fail(cert, "read", "no certificate in it"));
+    };
+    let fingerprint = fingerprint(first.as_ref());
+    let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| fail(key, "read", e))?;
+    let config = server_config(certs, key_der)
+        .map_err(|e| format!("{} and {}: {e}", cert.display(), key.display()))?;
+    Ok(Tls {
+        config,
+        fingerprint,
+        created,
+    })
+}
+
+/// A self-signed certificate kept in memory only (for the demo).
+pub fn in_memory() -> Result<Tls, String> {
+    let (cert_pem, key_pem) = make_certificate()?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| e.to_string())?;
+    let fingerprint = fingerprint(certs[0].as_ref());
+    Ok(Tls {
+        config: server_config(certs, key)?,
+        fingerprint,
+        created: true,
+    })
+}
+
+fn server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<ServerConfig>, String> {
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| e.to_string())?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Where the certificate and key are, by default or as given.
+pub fn paths(cert: Option<PathBuf>, key: Option<PathBuf>) -> (PathBuf, PathBuf) {
+    (
+        cert.unwrap_or_else(|| DEFAULT_CERT.into()),
+        key.unwrap_or_else(|| DEFAULT_KEY.into()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn made_and_kept() {
+        let dir = std::env::temp_dir().join(format!("paritas-tls-{}", std::process::id()));
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        assert!(load(&cert, &key, false).is_err(), "nothing to load");
+        let first = load(&cert, &key, true).unwrap();
+        assert!(first.created);
+        assert_eq!(first.fingerprint.len(), 32 * 3 - 1);
+        let again = load(&cert, &key, true).unwrap();
+        assert!(!again.created, "kept for the next start");
+        assert_eq!(again.fingerprint, first.fingerprint);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A key that does not match the certificate is refused.
+        let (_, other_key) = make_certificate().unwrap();
+        std::fs::write(&key, other_key).unwrap();
+        assert!(load(&cert, &key, true).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

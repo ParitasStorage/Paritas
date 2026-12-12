@@ -2,14 +2,17 @@
 # array as "not running" while paritas.service is stopped. Set its password
 # with `paritas web-password` to replace disks and stop the array from it.
 #
-# Logging in is possible only on localhost until HTTPS is supported, so it
-# listens there. Reach it through an SSH tunnel
-# (ssh -L 8080:localhost:8080 <nas>). For a read-only view from the
-# network, listen there instead with a drop-in (`systemctl edit paritas-web`):
+# By default it listens on localhost only: reach it through an SSH tunnel
+# (ssh -L 8080:localhost:8080 <nas>). To reach it from the network, over
+# HTTPS, use a drop-in (`systemctl edit paritas-web`):
 #
 #   [Service]
 #   ExecStart=
-#   ExecStart=/usr/local/sbin/paritas web --listen 0.0.0.0:8080
+#   ExecStart=/usr/local/sbin/paritas web --listen 0.0.0.0:8443
+#
+# At first start that makes a self-signed certificate in /var/lib/paritas
+# and logs its fingerprint (journalctl -u paritas-web): check that the one
+# your browser shows matches. Use your own with --cert and --key.
 #
 # It runs as root only to reach the control socket, and is sandboxed: no
 # capabilities, no devices, a read-only file system.
@@ -26,6 +29,9 @@ Type=simple
 ExecStart=/usr/local/sbin/paritas web
 Restart=on-failure
 RestartSec=5
+# Where a made certificate is kept: the one writable place.
+StateDirectory=paritas
+StateDirectoryMode=0700
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

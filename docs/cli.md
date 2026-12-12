@@ -164,7 +164,7 @@ the rebuild from its checkpoint.
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
 
-### `paritas web [--listen <ADDRESS:PORT>] [--password-file <PATH>] [--demo]`
+### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--demo]`
 
 Serves the web interface until Ctrl-C: a page showing the running array,
 updated every 2 seconds. It shows the array's health (protected,
@@ -194,10 +194,22 @@ Logged in (with the password set by `paritas web-password`), it can also:
 - **Stop the array**, as `paritas stop` does (refused while an array device
   is mounted). It cannot start it again yet: use `systemctl start paritas`.
 
-Logging in is possible only while listening on localhost, reached directly
-or through an SSH tunnel (`ssh -L 8080:localhost:8080 <nas>`), until HTTPS
-is supported, so the password never crosses the network in clear.
-Listening elsewhere, the page is read-only. Five wrong passwords within a
+Logging in is possible over HTTPS, or on localhost (reached directly or
+through an SSH tunnel, `ssh -L 8080:localhost:8080 <nas>`), so the password
+never crosses the network in clear. Over plain HTTP elsewhere, the page is
+read-only. Over HTTPS the session cookie is marked `Secure`, and plain HTTP
+sent to the HTTPS port is redirected to HTTPS.
+
+Listening on the network turns HTTPS on by default. Without `--cert` and
+`--key`, the first start makes a self-signed certificate (for the host
+name, `<host>.local`, `localhost`, 127.0.0.1 and ::1, valid until 2045) and
+keeps it in `/var/lib/paritas/web-cert.pem` and `web-key.pem` (root only)
+for the next starts. Its SHA-256 fingerprint is printed at each start
+(`journalctl -u paritas-web` under systemd): browsers warn about a
+self-signed certificate, so check that the fingerprint they show matches
+before going on. Delete both files to make a new one.
+
+Five wrong passwords within a
 minute block logging in for that minute. A session ends after 30 minutes
 without a request, 12 hours after logging in, or when `paritas web`
 restarts. Logins, failed logins and actions are logged on stderr (the
@@ -205,12 +217,15 @@ journal, under systemd).
 
 | Option | Meaning |
 | --- | --- |
-| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. Elsewhere (such as `0.0.0.0:8080`) the page is read-only, and anyone who can reach the address sees the array's state. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
+| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Anyone who can reach the address sees the array's state without logging in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
+| `--tls auto\|on\|off` | HTTPS. `auto` (the default) is on unless listening on localhost. With `off` on the network, the page is read-only. |
+| `--cert <PATH>`, `--key <PATH>` | Your own certificate (with its chain) and private key, PEM, instead of the self-signed one. Both or neither. |
 | `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page is read-only. |
-| `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
+| `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. With HTTPS, its self-signed certificate is kept in memory only. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
 
 To serve it at boot, install `contrib/systemd/paritas-web.service`, which
-runs it sandboxed.
+runs it sandboxed, on localhost; its comments show how to serve it on the
+network over HTTPS.
 
 ### `paritas web-password [--password-file <PATH>] [--stdin]`
 

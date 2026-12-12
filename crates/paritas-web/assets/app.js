@@ -229,6 +229,11 @@ async function loadSession() {
 }
 
 function renderAccount() {
+  renderAccountItems();
+  if (session.tls) $('mode').textContent = `HTTPS · ${$('mode').textContent}`;
+}
+
+function renderAccountItems() {
   const account = $('account');
   const running = lastStatus && lastStatus.running;
   if (session.logged_in) {
@@ -242,7 +247,8 @@ function renderAccount() {
   } else if (!session.login_allowed) {
     account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
     $('mode').textContent =
-      'Read-only: logging in is possible on localhost only (use an SSH tunnel) · updates every 2 seconds';
+      'Read-only: logging in from the network needs HTTPS (paritas web --tls on), or an SSH tunnel · ' +
+      'updates every 2 seconds';
   } else if (!session.password_set) {
     account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
     $('mode').textContent =

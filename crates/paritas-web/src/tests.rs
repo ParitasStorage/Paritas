@@ -1,14 +1,17 @@
 use super::*;
 use crate::auth::{PasswordSource, hash_password};
 use crate::demo::Demo;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 const PASSWORD: &str = "test password";
 
 fn app(backend: &dyn Backend, local: bool) -> App<'_> {
     let auth = Auth::new(PasswordSource::Fixed(hash_password(PASSWORD).unwrap()));
-    App::new(backend, auth, local, false)
+    App::new(backend, auth, local, false, false)
 }
 
 fn get<'a>(url: &'a str) -> HttpRequest<'a> {
@@ -197,7 +200,13 @@ fn logging_in() {
 fn no_password_set() {
     let demo = Demo::new();
     let path = std::env::temp_dir().join(format!("paritas-nopw-{}", std::process::id()));
-    let app = App::new(&demo, Auth::new(PasswordSource::File(path)), true, false);
+    let app = App::new(
+        &demo,
+        Auth::new(PasswordSource::File(path)),
+        true,
+        false,
+        false,
+    );
     assert_eq!(
         json(&app.respond(&get("/api/session")))["password_set"],
         false
@@ -344,40 +353,66 @@ fn raw(addr: SocketAddr, request: &str) -> String {
     answer
 }
 
-#[test]
-fn over_http() {
-    let web = Web::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+/// A demo app that lives as long as the test process, as servers need.
+fn static_app(local: bool, tls: bool) -> Arc<App<'static>> {
+    let demo: &'static Demo = Box::leak(Box::new(Demo::new()));
+    let auth = Auth::new(PasswordSource::Fixed(hash_password(PASSWORD).unwrap()));
+    Arc::new(App::new(demo, auth, local, tls, false))
+}
+
+/// Runs `web` while `client` runs, then stops it.
+fn with_server(web: Web, app: Arc<App<'static>>, client: impl FnOnce(SocketAddr)) {
     let addr = web.addr();
-    assert_ne!(addr.port(), 0);
-    let demo = Demo::new();
-    let app = app(&demo, true);
     let stop = AtomicBool::new(false);
     thread::scope(|s| {
-        s.spawn(|| web.run(2, &stop, &app));
+        let server = s.spawn(|| web.run(app, &stop).unwrap());
+        client(addr);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    });
+}
+
+fn login_request(host: &str) -> String {
+    let body = format!(r#"{{"password":"{PASSWORD}"}}"#);
+    format!(
+        "POST /api/login HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn over_http() {
+    let web = Web::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    assert_ne!(web.addr().port(), 0);
+    with_server(web, static_app(true, false), |addr| {
         let answer = raw(
             addr,
             "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.contains("Content-Security-Policy: default-src 'self'"));
-        assert!(answer.contains("Cache-Control: no-store"));
+        let lower = answer.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-security-policy: default-src 'self'"),
+            "{answer}"
+        );
+        assert!(lower.contains("cache-control: no-store"));
         assert!(answer.contains(r#""running":true"#));
         let refused = raw(
             addr,
             "GET / HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n",
         );
         assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
-        let body = format!(r#"{{"password":"{PASSWORD}"}}"#);
-        let login = raw(
-            addr,
-            &format!(
-                "POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ),
-        );
+        let login = raw(addr, &login_request("localhost"));
         assert!(login.starts_with("HTTP/1.1 200"), "{login}");
-        assert!(login.contains("Set-Cookie: paritas_session="), "{login}");
+        let cookie = login
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap();
+        assert!(
+            cookie.contains("paritas_session=") && !cookie.contains("Secure"),
+            "{cookie}"
+        );
         let big = "x".repeat(MAX_BODY as usize + 10);
         let too_big = raw(
             addr,
@@ -388,6 +423,98 @@ fn over_http() {
             ),
         );
         assert!(too_big.starts_with("HTTP/1.1 413"), "{too_big}");
-        stop.store(true, Ordering::SeqCst);
+        // Headers that never finish are cut off rather than held forever.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        slow.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = slow.read_to_end(&mut rest);
     });
+}
+
+/// A TLS client trusting only `cert`.
+fn tls_get(addr: SocketAddr, cert_pem: &std::path::Path, request: &str) -> String {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(cert_pem).unwrap() {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, TcpStream::connect(addr).unwrap());
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    let _ = tls.read_to_string(&mut answer);
+    answer
+}
+
+#[test]
+fn over_https() {
+    let dir = std::env::temp_dir().join(format!("paritas-https-{}", std::process::id()));
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let tls = crate::tls::load(&cert, &key, true).unwrap();
+    // Listening on the network (not loopback) over HTTPS: logging in works.
+    let web = Web::bind("0.0.0.0:0".parse().unwrap(), Some(tls.config)).unwrap();
+    let port = web.addr().port();
+    with_server(web, static_app(false, true), |_| {
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let session = tls_get(
+            addr,
+            &cert,
+            "GET /api/session HTTP/1.1\r\nHost: nas.lan\r\nConnection: close\r\n\r\n",
+        );
+        assert!(session.starts_with("HTTP/1.1 200"), "{session}");
+        assert!(session.contains(r#""login_allowed":true"#) && session.contains(r#""tls":true"#));
+        let login = tls_get(addr, &cert, &login_request("nas.lan"));
+        assert!(login.starts_with("HTTP/1.1 200"), "{login}");
+        let cookie = login
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap();
+        assert!(cookie.ends_with("; Secure"), "{cookie}");
+        // Plain HTTP to the HTTPS port is redirected.
+        let plain = raw(
+            addr,
+            "GET /index.html?x=1 HTTP/1.1\r\nHost: nas.lan:8443\r\nConnection: close\r\n\r\n",
+        );
+        assert!(plain.starts_with("HTTP/1.1 308"), "{plain}");
+        assert!(
+            plain
+                .to_ascii_lowercase()
+                .contains("location: https://nas.lan:8443/index.html?x=1"),
+            "{plain}"
+        );
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn https_origin_and_logins() {
+    let demo = Demo::new();
+    let auth = Auth::new(PasswordSource::Fixed(hash_password(PASSWORD).unwrap()));
+    let app = App::new(&demo, auth, false, true, false);
+    let body = format!(r#"{{"password":"{PASSWORD}"}}"#);
+    let login = HttpRequest {
+        host: Some("nas.lan"),
+        origin: Some("https://nas.lan"),
+        ..post("/api/login", &body)
+    };
+    assert_eq!(app.respond(&login).status, 200);
+    // Over HTTPS, an http:// origin is another site.
+    let downgraded = HttpRequest {
+        host: Some("nas.lan"),
+        origin: Some("http://nas.lan"),
+        ..post("/api/login", &body)
+    };
+    assert_eq!(app.respond(&downgraded).status, 403);
 }

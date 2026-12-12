@@ -10,9 +10,10 @@
 //! - It listens on localhost by default. There, every request must name
 //!   localhost as its `Host`, so that a web page elsewhere cannot reach it
 //!   by pointing its own host name at 127.0.0.1 (DNS rebinding).
-//! - Logging in is possible only on localhost (reached directly or through
-//!   an SSH tunnel) until HTTPS is supported, so the password never crosses
-//!   the network in clear. Listening elsewhere, the page is read-only.
+//! - Logging in is possible over HTTPS ([`tls`]), or on localhost (reached
+//!   directly or through an SSH tunnel), so the password never crosses the
+//!   network in clear. Over plain HTTP elsewhere, the page is read-only.
+//!   Over HTTPS the session cookie is `Secure`.
 //! - Sessions live in a cookie that scripts cannot read (`HttpOnly`) and
 //!   other sites cannot send (`SameSite=Strict`). Every request that changes
 //!   something must also carry the session's CSRF token in the
@@ -26,7 +27,7 @@
 //! | --- | --- |
 //! | `GET /`, `/app.js`, `/style.css`, `/icon.svg` | The page and its assets, built into the binary. |
 //! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]) or `{"running":false}`. |
-//! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"demo":…}` |
+//! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}` |
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
 //! | `POST /api/logout` | Ends the session. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
@@ -41,19 +42,18 @@
 //! [`DiskInfo`]: paritasd::control::DiskInfo
 
 use serde_json::{Value, json};
-use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
 
 pub mod auth;
 pub mod backend;
 pub mod demo;
+mod server;
+pub mod tls;
 
 use auth::{Auth, Login};
 pub use backend::{Backend, SocketBackend, StatusResult};
+pub use server::Web;
 
 const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -64,13 +64,13 @@ const ICON: &str = include_str!("../assets/icon.svg");
 const COOKIE: &str = "paritas_session";
 
 /// The header carrying the CSRF token.
-const CSRF_HEADER: &str = "X-Paritas-CSRF";
+pub(crate) const CSRF_HEADER: &str = "X-Paritas-CSRF";
 
 /// Largest request body accepted.
-const MAX_BODY: u64 = 16 << 10;
+pub(crate) const MAX_BODY: u64 = 16 << 10;
 
 /// Headers sent with every answer.
-const SECURITY_HEADERS: [(&str, &str); 4] = [
+pub(crate) const SECURITY_HEADERS: [(&str, &str); 4] = [
     (
         "Content-Security-Policy",
         "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -130,7 +130,7 @@ impl Reply {
         Reply::new(status, "application/json", value.to_string())
     }
 
-    fn error(status: u16, why: &str) -> Reply {
+    pub(crate) fn error(status: u16, why: &str) -> Reply {
         Reply::json(status, json!({ "error": why }))
     }
 
@@ -166,8 +166,9 @@ fn session_cookie(cookie: &str) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-fn cookie(value: &str, max_age: u64) -> String {
-    format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}")
+fn cookie(value: &str, max_age: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}")
 }
 
 fn log(req: &HttpRequest, what: &str) {
@@ -183,19 +184,34 @@ pub struct App<'a> {
     auth: Auth,
     /// Listening on loopback: check `Host`, and allow logging in.
     local: bool,
+    /// Served over HTTPS: allow logging in, and mark the cookie `Secure`.
+    tls: bool,
     demo: bool,
 }
 
 impl<'a> App<'a> {
     /// The interface for `backend`, with logins checked by `auth`. `local`
-    /// says the server listens on loopback only.
-    pub fn new(backend: &'a dyn Backend, auth: Auth, local: bool, demo: bool) -> App<'a> {
+    /// says the server listens on loopback only, `tls` that it serves
+    /// HTTPS.
+    pub fn new(
+        backend: &'a dyn Backend,
+        auth: Auth,
+        local: bool,
+        tls: bool,
+        demo: bool,
+    ) -> App<'a> {
         App {
             backend,
             auth,
             local,
+            tls,
             demo,
         }
+    }
+
+    /// Whether logging in is possible: over HTTPS, or on localhost.
+    fn logins_allowed(&self) -> bool {
+        self.local || self.tls
     }
 
     /// Answers one request.
@@ -241,7 +257,7 @@ impl<'a> App<'a> {
 
     /// The CSRF token of the request's session, if it has a live one.
     fn logged_in(&self, req: &HttpRequest) -> Option<String> {
-        if !self.local {
+        if !self.logins_allowed() {
             return None;
         }
         self.auth.session(req.cookie.and_then(session_cookie)?)
@@ -259,7 +275,8 @@ impl<'a> App<'a> {
                 "logged_in": csrf.is_some(),
                 "csrf": csrf,
                 "password_set": password_set,
-                "login_allowed": self.local,
+                "login_allowed": self.logins_allowed(),
+                "tls": self.tls,
                 "demo": self.demo,
             }),
         )
@@ -269,7 +286,8 @@ impl<'a> App<'a> {
     /// the parsed body.
     fn check_post(&self, req: &HttpRequest) -> Result<Value, Reply> {
         if let Some(origin) = req.origin {
-            let expected = req.host.map(|h| format!("http://{h}"));
+            let scheme = if self.tls { "https" } else { "http" };
+            let expected = req.host.map(|h| format!("{scheme}://{h}"));
             if expected.as_deref() != Some(origin) {
                 return Err(Reply::error(403, "request from another site refused"));
             }
@@ -307,7 +325,8 @@ impl<'a> App<'a> {
                 if let Some(s) = req.cookie.and_then(session_cookie) {
                     self.auth.logout(s);
                 }
-                Reply::json(200, json!({ "done": "logged out" })).with_cookie(cookie("", 0))
+                Reply::json(200, json!({ "done": "logged out" }))
+                    .with_cookie(cookie("", 0, self.tls))
             }
             "/api/replace" => {
                 let (Some(member), Some(disk)) = (body["member"].as_str(), body["disk"].as_str())
@@ -334,10 +353,10 @@ impl<'a> App<'a> {
     }
 
     fn login(&self, req: &HttpRequest, body: &Value) -> Reply {
-        if !self.local {
+        if !self.logins_allowed() {
             return Reply::error(
                 403,
-                "logging in is only possible on localhost until HTTPS is supported",
+                "logging in from the network needs HTTPS: start paritas web with --tls on",
             );
         }
         let Some(password) = body["password"].as_str() else {
@@ -346,8 +365,11 @@ impl<'a> App<'a> {
         match self.auth.login(password) {
             Ok(Login::Ok { session, csrf }) => {
                 log(req, "logged in");
-                Reply::json(200, json!({ "logged_in": true, "csrf": csrf }))
-                    .with_cookie(cookie(&session, 12 * 60 * 60))
+                Reply::json(200, json!({ "logged_in": true, "csrf": csrf })).with_cookie(cookie(
+                    &session,
+                    12 * 60 * 60,
+                    self.tls,
+                ))
             }
             Ok(Login::Wrong) => {
                 log(req, "failed login");
@@ -364,107 +386,6 @@ impl<'a> App<'a> {
             Err(why) => Reply::error(500, &why),
         }
     }
-}
-
-/// A listening web server.
-pub struct Web {
-    server: tiny_http::Server,
-    addr: SocketAddr,
-}
-
-impl Web {
-    /// Listens on `addr` (port 0 picks a free port).
-    pub fn bind(addr: SocketAddr) -> io::Result<Web> {
-        let server = tiny_http::Server::http(addr).map_err(io::Error::other)?;
-        let addr = server.server_addr().to_ip().unwrap_or(addr);
-        Ok(Web { server, addr })
-    }
-
-    /// Where it listens.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    /// Answers requests on `threads` threads until `stop` is set.
-    pub fn run(&self, threads: usize, stop: &AtomicBool, app: &App) {
-        thread::scope(|s| {
-            for _ in 0..threads.max(1) {
-                s.spawn(|| {
-                    while !stop.load(Ordering::SeqCst) {
-                        match self.server.recv_timeout(Duration::from_millis(200)) {
-                            Ok(Some(request)) => answer(request, app),
-                            Ok(None) => {}
-                            Err(e) => {
-                                eprintln!("paritas web: {e}");
-                                thread::sleep(Duration::from_millis(200));
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-fn header(name: &str, value: &str) -> tiny_http::Header {
-    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
-}
-
-fn answer(mut request: tiny_http::Request, app: &App) {
-    let find = |name: &'static str| {
-        request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv(name))
-            .map(|h| h.value.as_str().to_owned())
-    };
-    let (host, origin, content_type, cookie, csrf) = (
-        find("Host"),
-        find("Origin"),
-        find("Content-Type"),
-        find("Cookie"),
-        find(CSRF_HEADER),
-    );
-    let too_big = request.body_length().is_some_and(|n| n as u64 > MAX_BODY);
-    let mut body = Vec::new();
-    let read = request
-        .as_reader()
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut body);
-    let method = request.method().as_str().to_owned();
-    let url = request.url().to_owned();
-    let reply = if too_big || body.len() as u64 > MAX_BODY {
-        Reply::error(413, "request too large")
-    } else if let Err(e) = read {
-        Reply::error(400, &format!("cannot read the request: {e}"))
-    } else {
-        app.respond(&HttpRequest {
-            method: &method,
-            url: &url,
-            host: host.as_deref(),
-            origin: origin.as_deref(),
-            content_type: content_type.as_deref(),
-            cookie: cookie.as_deref(),
-            csrf: csrf.as_deref(),
-            body: &body,
-            remote: request.remote_addr().copied(),
-        })
-    };
-    let mut response = tiny_http::Response::from_data(reply.body)
-        .with_status_code(reply.status)
-        .with_header(header("Content-Type", reply.content_type))
-        .with_header(header("Cache-Control", "no-store"));
-    for (name, value) in SECURITY_HEADERS {
-        response.add_header(header(name, value));
-    }
-    if let Some(c) = &reply.set_cookie {
-        response.add_header(header("Set-Cookie", c));
-    }
-    if reply.status == 405 {
-        response.add_header(header("Allow", "GET, HEAD, POST"));
-    }
-    // A client that hangs up early is not our problem.
-    let _ = request.respond(response);
 }
 
 #[cfg(test)]

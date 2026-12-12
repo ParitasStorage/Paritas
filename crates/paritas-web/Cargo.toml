@@ -10,6 +10,14 @@ publish = false
 [dependencies]
 paritasd = { path = "../paritasd" }
 argon2 = "0.5"
+bytes = "1"
 getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+aws-lc-rs = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json = "1"
-tiny_http = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
