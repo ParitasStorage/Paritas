@@ -40,7 +40,10 @@ showing the array, the space on each disk and the shares, from which a
 logged-in administrator can format a new disk, manage shares and users,
 watch each disk's health (SMART and temperature), replace a failed disk,
 and stop and start the array, over HTTPS from the network or on
-localhost. See the [command-line reference](docs/cli.md) and the
+localhost. `os/build.sh` builds the Paritas OS, a stripped-down Debian
+that boots from a USB stick and runs from RAM with its settings kept on the
+stick, and `paritas-usb` writes it to a stick (see [the OS guide](docs/os.md)).
+See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

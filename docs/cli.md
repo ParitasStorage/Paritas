@@ -6,7 +6,8 @@ the daemon and web UI as they are built.
 
 This page is kept in step with the code: every change to a command, option
 or default updates it in the same commit. `paritas help <command>` prints
-the built-in help.
+the built-in help. `paritas-usb`, which writes the Paritas OS to a USB
+stick, is described in [the OS guide](os.md#writing-a-stick-paritas-usb).
 
 ## General
 
@@ -39,6 +40,8 @@ the built-in help.
   users need `useradd` and `smbpasswd`, and disk health needs `smartctl`
   (`smartmontools`), all Debian packages.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
+  Output piped into a command that stops reading early (`| head`,
+  `| grep -q`) ends the command quietly, as with other Unix tools.
 - **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
   `replace`) correct unreadable sectors from parity as they meet them, and
   say so on stderr. Before stopping, they print a warning for each disk that
@@ -148,7 +151,7 @@ the array stopped and reports why.
 | `--shares-file <PATH>` | Where share settings are kept. Default `/etc/paritas/shares.json`. |
 | `--smb-conf <PATH>` | Where the Samba share definitions are written, while the shares are mounted. Default `/etc/samba/paritas-shares.conf`, which `/etc/samba/smb.conf` must include (see `paritas share`). |
 | `--exports <PATH>` | Where the NFS exports are written. Default `/etc/exports.d/paritas.exports`. |
-| `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
+| `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. If not a single disk of any array has appeared after 20 seconds, it stops waiting and starts with the array stopped (a new system has none). Default 0. Useful at boot, where disks can be slow to appear. |
 
 It answers requests from `paritas status`, `replace`, `format`, `share`,
 `user`, `start` and `stop` on its control socket (see General). Only one

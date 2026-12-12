@@ -345,6 +345,14 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Output piped into a command that stops reading early (`| head`,
+    // `| grep -q`) ends the program quietly, as for other commands,
+    // rather than in a panic.
+    #[cfg(unix)]
+    // SAFETY: done first, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
@@ -787,13 +795,20 @@ fn start_array(
 /// Waits up to `wait` until every member of the array is found, saying
 /// which are being waited for.
 fn wait_for_members(array: Option<Uuid>, devices: &[PathBuf], wait: Duration) -> CmdResult {
-    let deadline = Instant::now() + wait;
+    let started = Instant::now();
+    let deadline = started + wait;
     let mut told = false;
     loop {
         let (inspection, _) = inspect(probe_all(&devices_or_scan(devices.to_vec())?), array);
         let missing: Vec<String> = match &inspection {
             Ok(i) if i.assembly.missing.is_empty() => return Ok(()),
             Ok(i) => i.assembly.missing.iter().map(|&m| member_name(m)).collect(),
+            // No disk of any array after a while: there is probably none
+            // (a new system), so do not wait it out.
+            Err(_) if started.elapsed() >= NO_ARRAY_WAIT => {
+                println!("no array disks found after {}s", NO_ARRAY_WAIT.as_secs());
+                return Ok(());
+            }
             Err(_) => vec!["the array's disks".into()],
         };
         if Instant::now() >= deadline {
@@ -815,6 +830,9 @@ fn wait_for_members(array: Option<Uuid>, devices: &[PathBuf], wait: Duration) ->
         std::thread::sleep(Duration::from_secs(1));
     }
 }
+
+/// How long `--wait` waits when not a single array disk has appeared.
+const NO_ARRAY_WAIT: Duration = Duration::from_secs(20);
 
 fn start_array_with(
     array: Option<String>,

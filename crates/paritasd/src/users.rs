@@ -8,6 +8,24 @@
 /// The comment (GECOS) field that marks a Paritas user.
 pub const MARK: &str = "Paritas user";
 
+/// Where the Paritas OS keeps the users on its USB stick (restored at
+/// boot): their `/etc/passwd` and `/etc/shadow` lines. Only written if
+/// `/boot/config` exists.
+pub const SAVED: &str = "/boot/config/users";
+
+/// The lines of a passwd- or shadow-format listing for `users`.
+pub fn lines_of(listing: &str, users: &[String]) -> String {
+    listing
+        .lines()
+        .filter(|l| {
+            users
+                .iter()
+                .any(|u| l.split(':').next() == Some(u.as_str()))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 /// The Paritas users in a passwd-format listing, by name.
 pub fn users_in(passwd: &str) -> Vec<String> {
     let mut users: Vec<String> = passwd
@@ -60,6 +78,26 @@ mod sys {
                 String::from_utf8_lossy(&out.stderr).trim()
             ))
         }
+    }
+
+    /// Saves the Paritas users to the USB stick, on the Paritas OS.
+    fn save() -> Result<(), String> {
+        let dir = std::path::Path::new(SAVED);
+        if !dir.parent().is_some_and(|p| p.is_dir()) {
+            return Ok(());
+        }
+        let users = list()?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for file in ["passwd", "shadow"] {
+            let listing = std::fs::read_to_string(format!("/etc/{file}"))
+                .map_err(|e| format!("/etc/{file}: {e}"))?;
+            let path = dir.join(file);
+            let tmp = dir.join(format!("{file}.new"));
+            std::fs::write(&tmp, lines_of(&listing, &users))
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     /// The Paritas users.
@@ -121,7 +159,7 @@ mod sys {
             let _ = run("userdel", &[name], None);
             return Err(e);
         }
-        Ok(())
+        save()
     }
 
     /// Removes Paritas user `name` (their files stay).
@@ -132,7 +170,8 @@ mod sys {
         if installed("smbpasswd") {
             let _ = run("smbpasswd", &["-x", name], None);
         }
-        run("userdel", &[name], None)
+        run("userdel", &[name], None)?;
+        save()
     }
 }
 
@@ -147,5 +186,9 @@ mod tests {
                       alice:x:1001:100:Paritas user:/home/alice:/usr/sbin/nologin\n\
                       bob:x:1000:1000:Bob,,,:/home/bob:/bin/bash\n";
         assert_eq!(users_in(passwd), ["alice", "zoe"]);
+        assert_eq!(
+            lines_of(passwd, &["zoe".into()]),
+            "zoe:x:1002:100:Paritas user:/home/zoe:/usr/sbin/nologin\n"
+        );
     }
 }

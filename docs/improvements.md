@@ -345,6 +345,57 @@ it is done (the commit that does it should say so).
   usually has nothing on it yet; the message should say what is lost and how
   to recover (for example, re-add the disk).
 
+## OS image and USB stick
+
+- **`paritas-usb` is Linux only.** Most people write their first stick
+  on Windows or macOS, where only the raw image works, through Rufus,
+  Etcher or `dd`, which cannot keep settings when updating. A Windows (and
+  macOS) build, ideally with a simple window, matters most here.
+- **The raw image's partition is only as large as the image** (about
+  900 MB), however large the stick. Growing the partition to fill the
+  stick at first boot, or in `paritas-usb`, would leave room for updates.
+- **No update from the running system.** `paritas-usb update` refuses a
+  mounted stick, so updating means shutting down and moving the stick to
+  another computer. The web interface should download a release, check
+  it, and replace `paritas/` on the stick in place, keeping the previous
+  release for a fallback boot entry (as Unraid keeps `previous/`).
+- **Releases are not checked.** Neither the build nor `paritas-usb`
+  produces or checks a checksum or signature. Releases should be signed,
+  and the tool and the updater should refuse a file that fails the check.
+- **The build is not reproducible.** Package versions and file times
+  depend on the day it runs. Pinning a Debian snapshot and setting
+  `SOURCE_DATE_EPOCH` would make the same commit produce the same image.
+- **No legacy BIOS boot, no arm64.** Only UEFI x86-64 boots. Older servers
+  without UEFI need a BIOS boot loader (GRUB's `i386-pc` or syslinux) on
+  the stick; arm64 boards need their own build.
+- **The console logs in as root without a password**, and a password set
+  with `passwd` is lost at reboot. Root's password (and the SSH keys)
+  should be set from the web interface and kept on the stick. Anyone at
+  the keyboard can use the console meanwhile.
+- **Settings only as files.** The network (static address, VLANs, bonds),
+  host name, time zone (always UTC) and SSH keys are set by editing files
+  in `config/` on the stick; the web interface should set them.
+- **Logs are lost at reboot.** The journal lives in RAM. An option to keep
+  logs on the array or a pool, send them to a syslog server, or save the
+  last boot's log to the stick at shutdown (Unraid's "mirror syslog to
+  flash") would help find what went wrong.
+- **The stick is not watched or backed up.** If it fails, the settings
+  are gone unless backed up by hand. The system should warn about stick
+  write errors, and keep a backup of `config/` (on the array, or
+  downloadable from the web page). How much it is written is not measured
+  yet either.
+- **Settings on FAT have no permissions.** Every file in `config/` is
+  root-only by mount options, so no service other than root can own a file
+  there. Fine for now; a service running as another user would need its own
+  place.
+- **Firmware is limited** to `firmware-linux-free` and Realtek's. Common
+  NICs and HBAs need more (`firmware-misc-nonfree`, `firmware-bnx2x`,
+  `firmware-qlogic`, Intel's), at some cost in image size.
+- **Software emulation only in tests.** The dev VM has no nested
+  virtualization, so the boot test runs QEMU without KVM (still under a
+  minute per boot). Boot problems specific to real firmware (USB hubs,
+  slow sticks, Secure Boot with enrolled keys) need the hardware tests.
+
 ## Code
 
 - **The independent parity checker** (`tools/verify-parity.py`) and the

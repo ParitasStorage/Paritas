@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/paritas-core", "crates/paritasd", "crates/paritas-cli", "crates/paritas-web"]
+members = ["crates/paritas-core", "crates/paritasd", "crates/paritas-cli", "crates/paritas-web", "crates/paritas-usb"]
 
 [workspace.package]
 edition = "2024"
