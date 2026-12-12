@@ -1,0 +1,483 @@
+//! User shares: folders that span the data disks, as on Unraid.
+//!
+//! A share named `media` is the folder `media` at the top of each data
+//! disk's filesystem (`/mnt/disk1/media`, `/mnt/disk2/media`, …), seen as
+//! one at `/mnt/user/media`. Each share is its own mergerfs mount over the
+//! share's folder on each disk it may use; mergerfs decides which disk a
+//! new file goes to (the share's allocation method) and finds a file on
+//! whichever disk holds it. Every file lives whole on one disk, so a disk
+//! that is lost takes only its own files, and parity rebuilds them.
+//!
+//! Shares are the folders found at the top of the disks, plus those set in
+//! the shares file ([`DEFAULT_CONFIG`]), which also holds each share's
+//! settings. `/mnt/user` itself is a small tmpfs holding the mount points,
+//! so that nothing written there by mistake lands on the system disk.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Where share settings are kept by default.
+pub const DEFAULT_CONFIG: &str = "/etc/paritas/shares.json";
+
+/// The folder, under the mount root, where shares are mounted.
+pub const USER_DIR: &str = "user";
+
+/// How a share picks the disk for a new file or folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Allocation {
+    /// The disk with the most free space.
+    #[default]
+    MostFree,
+    /// The first disk, in disk order, with more than the share's minimum
+    /// free space: fills one disk before the next.
+    FillUp,
+    /// The disk with the smallest share of its space used: disks fill
+    /// evenly, in proportion to their sizes.
+    LeastUsed,
+}
+
+impl Allocation {
+    /// Every method, by name.
+    pub const NAMES: [&str; 3] = ["most-free", "fill-up", "least-used"];
+
+    /// The method named `name` (one of [`Allocation::NAMES`]).
+    pub fn parse(name: &str) -> Result<Allocation, String> {
+        match name {
+            "most-free" => Ok(Allocation::MostFree),
+            "fill-up" => Ok(Allocation::FillUp),
+            "least-used" => Ok(Allocation::LeastUsed),
+            _ => Err(format!(
+                "unknown allocation method {name:?}: use most-free, fill-up or least-used"
+            )),
+        }
+    }
+
+    /// Its name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Allocation::MostFree => "most-free",
+            Allocation::FillUp => "fill-up",
+            Allocation::LeastUsed => "least-used",
+        }
+    }
+
+    /// The mergerfs create policy. Keeping folders together restricts the
+    /// choice to disks where the new item's folder already exists.
+    pub fn policy(self, keep_together: bool) -> &'static str {
+        match (self, keep_together) {
+            (Allocation::MostFree, false) => "mfs",
+            (Allocation::MostFree, true) => "epmfs",
+            (Allocation::FillUp, false) => "ff",
+            (Allocation::FillUp, true) => "epff",
+            (Allocation::LeastUsed, false) => "lup",
+            (Allocation::LeastUsed, true) => "eplup",
+        }
+    }
+}
+
+/// A share's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareConfig {
+    /// Its name: the folder's name on each disk.
+    pub name: String,
+    /// How new files and folders are placed.
+    #[serde(default)]
+    pub allocation: Allocation,
+    /// Put a new file or folder only on a disk where its folder already
+    /// is, so that a folder's contents stay on one disk (once the folder is
+    /// made, everything in it follows).
+    #[serde(default)]
+    pub keep_together: bool,
+    /// Bytes to leave free on each disk: a disk with less is not chosen for
+    /// new files.
+    #[serde(default)]
+    pub min_free: u64,
+    /// The data disks it may use, by number (1 for disk 1); all if `None`.
+    #[serde(default)]
+    pub disks: Option<Vec<usize>>,
+}
+
+/// The shares file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharesFile {
+    /// Every share with settings.
+    #[serde(default)]
+    pub shares: Vec<ShareConfig>,
+}
+
+/// A share's folder on one disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    /// The folder, such as `/mnt/disk2/media`.
+    pub path: PathBuf,
+    /// Whether new files may go there; if not, its files are still seen.
+    pub create: bool,
+}
+
+/// The mergerfs branch list for `branches`.
+pub fn branch_list(branches: &[Branch]) -> Result<String, String> {
+    let list: Vec<String> = branches
+        .iter()
+        .map(|b| {
+            let path = b
+                .path
+                .to_str()
+                .ok_or_else(|| format!("{}: not UTF-8", b.path.display()))?;
+            if path.contains([':', ',', '=']) {
+                return Err(format!(
+                    "{path}: ':', ',' and '=' cannot be in a share's path"
+                ));
+            }
+            Ok(format!("{path}={}", if b.create { "RW" } else { "NC" }))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(list.join(":"))
+}
+
+/// A share's state, as status reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareStatus {
+    /// Its settings (defaults if it has none).
+    pub config: ShareConfig,
+    /// Whether its settings are in the shares file (otherwise it was found
+    /// as a folder on a disk).
+    pub configured: bool,
+    /// The disks holding its folder, such as `disk 2`.
+    pub on_disks: Vec<String>,
+    /// Where it is mounted, if it is.
+    pub mount_point: Option<PathBuf>,
+    /// Space on the disks it may use, if mounted.
+    pub space: Option<crate::fs::Space>,
+    /// Why it is not mounted, if mounting failed.
+    pub error: Option<String>,
+}
+
+/// Checks a share name: letters, digits, spaces, `.`, `-` and `_`, at most
+/// 64 characters, not starting with `.` or a space, and not a name the
+/// system uses.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("{name:?} cannot be a share name: {why}"));
+    if name.is_empty() || name.len() > 64 {
+        return bad("it must have 1 to 64 characters");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+    {
+        return bad("use letters, digits, spaces, '.', '-' and '_'");
+    }
+    if name.starts_with(['.', ' ']) || name.ends_with(' ') {
+        return bad("it cannot start with '.' or a space, or end with a space");
+    }
+    if is_reserved(name) {
+        return bad("the system uses that name");
+    }
+    Ok(())
+}
+
+/// Folders at the top of a disk that are not shares.
+fn is_reserved(name: &str) -> bool {
+    matches!(name, "lost+found") || name.eq_ignore_ascii_case("user")
+}
+
+/// Whether a folder found at the top of a disk is a share.
+pub fn is_share_folder(name: &str) -> bool {
+    check_name(name).is_ok()
+}
+
+impl SharesFile {
+    /// Reads the shares file at `path`; an empty one if it does not exist.
+    pub fn load(path: &Path) -> Result<SharesFile, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SharesFile::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Writes it to `path`, replacing the file whole.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let tmp = path.with_extension("new");
+        let mut text = serde_json::to_string_pretty(self).expect("serialises");
+        text.push('\n');
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp).map_err(fail)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(fail)?;
+        }
+        std::fs::rename(&tmp, path).map_err(fail)
+    }
+
+    /// The settings of share `name`, if it has any.
+    pub fn get(&self, name: &str) -> Option<&ShareConfig> {
+        self.shares.iter().find(|s| s.name == name)
+    }
+
+    /// Sets a share's settings, adding it if new.
+    pub fn put(&mut self, config: ShareConfig) {
+        match self.shares.iter_mut().find(|s| s.name == config.name) {
+            Some(s) => *s = config,
+            None => self.shares.push(config),
+        }
+        self.shares.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    /// Forgets share `name`'s settings.
+    pub fn remove(&mut self, name: &str) {
+        self.shares.retain(|s| s.name != name);
+    }
+}
+
+/// A path as seen from the system's mount namespace, for a process in
+/// another (as `paritas serve` is).
+pub fn host_path(path: &Path) -> PathBuf {
+    Path::new("/proc/1/root").join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// The mergerfs mount options for a share.
+pub fn mount_options(config: &ShareConfig) -> String {
+    format!(
+        "category.create={},minfreespace={},moveonenospc=true,cache.files=off,\
+         dropcacheonclose=true,fsname=share:{}",
+        config.allocation.policy(config.keep_together),
+        config.min_free,
+        config.name.replace([' ', ','], "_"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub use sys::*;
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use super::*;
+
+    fn control_file(point: &Path) -> PathBuf {
+        host_path(&point.join(".mergerfs"))
+    }
+
+    fn set(point: &Path, key: &str, value: &str) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        let file = control_file(point);
+        let c_path =
+            std::ffi::CString::new(file.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let c_key = std::ffi::CString::new(format!("user.mergerfs.{key}")).expect("no NUL");
+        // SAFETY: valid C strings and a buffer of the given length.
+        let r = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_key.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        if r != 0 {
+            return Err(format!(
+                "{}: cannot set {key}: {}",
+                point.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether something is mounted on exactly `point` in the system's
+    /// mount namespace.
+    pub fn is_mount_point(point: &Path) -> bool {
+        std::fs::read_to_string("/proc/1/mountinfo").is_ok_and(|info| {
+            info.lines().any(|line| {
+                line.split(' ')
+                    .nth(4)
+                    .is_some_and(|p| Path::new(&crate::fs::unescape(p)) == point)
+            })
+        })
+    }
+
+    /// Makes sure `/mnt/user` (`user_root`) is a small tmpfs.
+    pub fn mount_user_root(user_root: &Path) -> Result<(), String> {
+        if is_mount_point(user_root) {
+            return Ok(());
+        }
+        crate::fs::host_run(
+            "mount",
+            &[
+                "--mkdir=0755".as_ref(),
+                "-t".as_ref(),
+                "tmpfs".as_ref(),
+                "-o".as_ref(),
+                "mode=0755,size=1m,nosuid,nodev,noexec".as_ref(),
+                "paritas-user".as_ref(),
+                user_root.as_os_str(),
+            ],
+        )
+    }
+
+    /// Makes `dir` (a path in the system's mount namespace) if missing.
+    pub fn make_dir(dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(host_path(dir))
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(format!("{}: {e}", dir.display())),
+        }
+    }
+
+    /// The share folders at the top of the filesystem mounted on `disk`.
+    pub fn folders_on(disk: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(host_path(disk)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| is_share_folder(n))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Mounts share `config` on `point` over `branches` (its folder on each
+    /// disk it may use, which must exist).
+    pub fn mount(config: &ShareConfig, branches: &[Branch], point: &Path) -> Result<(), String> {
+        if !branches.iter().any(|b| b.create) {
+            return Err("no disk it may use is mounted".into());
+        }
+        let list = branch_list(branches)?;
+        let options = mount_options(config);
+        crate::fs::host_run(
+            "mergerfs",
+            &[
+                "-o".as_ref(),
+                options.as_ref(),
+                list.as_ref(),
+                point.as_os_str(),
+            ],
+        )
+    }
+
+    /// Changes a mounted share's disks and allocation in place.
+    pub fn update(config: &ShareConfig, branches: &[Branch], point: &Path) -> Result<(), String> {
+        if !branches.iter().any(|b| b.create) {
+            return Err("no disk it may use is mounted".into());
+        }
+        set(point, "branches", &branch_list(branches)?)?;
+        set(
+            point,
+            "category.create",
+            config.allocation.policy(config.keep_together),
+        )?;
+        set(point, "minfreespace", &config.min_free.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        for ok in ["media", "Photos 2024", "a.b-c_d", "x"] {
+            assert!(check_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            ".hidden",
+            " lead",
+            "trail ",
+            "a/b",
+            "..",
+            "lost+found",
+            "user",
+            "tab\tname",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn branches() {
+        let b = |p: &str, create| Branch {
+            path: p.into(),
+            create,
+        };
+        assert_eq!(
+            branch_list(&[b("/mnt/disk1/media", true), b("/mnt/disk3/media", false)]).unwrap(),
+            "/mnt/disk1/media=RW:/mnt/disk3/media=NC"
+        );
+        assert!(branch_list(&[b("/mnt/a:b/media", true)]).is_err());
+    }
+
+    #[test]
+    fn policies() {
+        assert_eq!(Allocation::MostFree.policy(false), "mfs");
+        assert_eq!(Allocation::FillUp.policy(true), "epff");
+        for name in Allocation::NAMES {
+            assert_eq!(Allocation::parse(name).unwrap().name(), name);
+        }
+        assert!(Allocation::parse("high-water").is_err());
+        let options = mount_options(&ShareConfig {
+            name: "My, Films".into(),
+            allocation: Allocation::LeastUsed,
+            keep_together: true,
+            min_free: 1 << 30,
+            disks: None,
+        });
+        assert_eq!(
+            options,
+            "category.create=eplup,minfreespace=1073741824,moveonenospc=true,cache.files=off,\
+             dropcacheonclose=true,fsname=share:My__Films"
+        );
+    }
+
+    #[test]
+    fn shares_file() {
+        let path = std::env::temp_dir().join(format!("paritas-shares-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut file = SharesFile::load(&path).unwrap();
+        assert!(file.shares.is_empty());
+        file.put(ShareConfig {
+            name: "media".into(),
+            ..ShareConfig::default()
+        });
+        file.put(ShareConfig {
+            name: "backup".into(),
+            allocation: Allocation::FillUp,
+            disks: Some(vec![2, 3]),
+            ..ShareConfig::default()
+        });
+        file.save(&path).unwrap();
+        let again = SharesFile::load(&path).unwrap();
+        assert_eq!(again, file);
+        assert_eq!(again.shares[0].name, "backup", "sorted");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"fill-up\"")
+        );
+        // Missing fields take their defaults.
+        std::fs::write(&path, r#"{"shares":[{"name":"x"}]}"#).unwrap();
+        assert_eq!(
+            SharesFile::load(&path)
+                .unwrap()
+                .get("x")
+                .unwrap()
+                .allocation,
+            Allocation::MostFree
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+}

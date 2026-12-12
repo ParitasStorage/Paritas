@@ -2,6 +2,7 @@
 //! the control socket of `paritas serve`, or the demo.
 
 use paritasd::control::{ArrayStatus, DiskInfo};
+use paritasd::shares::{ShareConfig, ShareStatus};
 use std::path::{Path, PathBuf};
 
 /// The array's state: `None` if it is not being served.
@@ -25,6 +26,12 @@ pub trait Backend: Send + Sync {
     /// Makes a filesystem on a data disk's device, which must have none,
     /// and mounts it.
     fn format(&self, member: &str, filesystem: &str) -> Result<String, String>;
+    /// The user shares; `None` if the array is not being served.
+    fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String>;
+    /// Creates a share or changes its settings.
+    fn save_share(&self, config: ShareConfig) -> Result<String, String>;
+    /// Removes an empty share.
+    fn remove_share(&self, name: &str) -> Result<String, String>;
 }
 
 /// The control socket of `paritas serve`.
@@ -115,6 +122,23 @@ mod socket {
                 filesystem: Some(filesystem.into()),
             })
         }
+
+        fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String> {
+            match self.ask(&Request::Shares)? {
+                Some(Response::Shares(s)) => Ok(Some(s)),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Ok(None),
+            }
+        }
+
+        fn save_share(&self, config: ShareConfig) -> Result<String, String> {
+            self.done(&Request::SaveShare { config })
+        }
+
+        fn remove_share(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveShare { name: name.into() })
+        }
     }
 }
 
@@ -146,6 +170,18 @@ impl Backend for SocketBackend {
     }
 
     fn format(&self, _: &str, _: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String> {
+        Err("needs Linux".into())
+    }
+
+    fn save_share(&self, _: ShareConfig) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn remove_share(&self, _: &str) -> Result<String, String> {
         Err("needs Linux".into())
     }
 }

@@ -108,6 +108,30 @@
         <code>/mnt/disk1</code>, <code>/mnt/disk2</code>, … Never write to the
         disks themselves: that bypasses parity.</p>
     </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Shares</h2>
+        <button type="button" class="button small" id="share-new" hidden>New share…</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Share</th>
+              <th scope="col">Free</th>
+              <th scope="col">New files go to</th>
+              <th scope="col">May use</th>
+              <th scope="col">On</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="shares"></tbody>
+        </table>
+      </div>
+      <p class="note">A share is a folder of the same name on each disk, seen as one at
+        <code>/mnt/user/&lt;share&gt;</code>. Each file lives whole on one disk.</p>
+    </section>
   </div>
 </main>
 
@@ -177,6 +201,37 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="format-submit">Format</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="share-dialog" aria-labelledby="share-title">
+  <form id="share-form">
+    <h2 id="share-title">New share</h2>
+    <label for="share-name">Name</label>
+    <input type="text" id="share-name" autocomplete="off" spellcheck="false" maxlength="64" required>
+    <label for="share-allocation">New files go to</label>
+    <select id="share-allocation">
+      <option value="most-free">The disk with the most free space</option>
+      <option value="fill-up">The first disk with room (fill up one disk at a time)</option>
+      <option value="least-used">The disk with the smallest part used (fill evenly)</option>
+    </select>
+    <label class="confirm">
+      <input type="checkbox" id="share-together">
+      <span>Keep folders together: put new files only on a disk that already
+        holds their folder.</span>
+    </label>
+    <label for="share-minfree">Leave free on each disk (GiB)</label>
+    <input type="number" id="share-minfree" min="0" step="any" value="0">
+    <fieldset>
+      <legend>May use</legend>
+      <label class="confirm"><input type="checkbox" id="share-all" checked> <span>All disks, including ones added later</span></label>
+      <div class="disk-picks" id="share-disks"></div>
+    </fieldset>
+    <p class="form-error" id="share-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="share-submit">Create</button>
     </div>
   </form>
 </dialog>

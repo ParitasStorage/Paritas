@@ -30,6 +30,10 @@ the built-in help.
   (default `/run/paritas/control.sock`, root only). Commands that start the
   array themselves (`run`, `check`, `replace` when no server runs, and a
   second `serve`) refuse while it runs: stop it first with `paritas stop`.
+- **System tools.** `serve` and `format` use `blkid`, `mount` and
+  `umount` (util-linux), `mkfs.xfs` (xfsprogs), `mkfs.btrfs` (btrfs-progs)
+  or `mkfs.ext4` (e2fsprogs), and shares use `mergerfs`, all Debian
+  packages.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
 - **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
   `replace`) correct unreadable sectors from parity as they meet them, and
@@ -94,7 +98,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [DEVICES]...`
+### `paritas serve [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -107,6 +111,7 @@ is mounted at `/mnt/disk1`, `/mnt/disk2`, … (`noatime`), for every program
 on the system to see; one without a filesystem is left alone until
 `paritas format` makes one. A device holding something else (another
 filesystem type, a partition table) is not mounted, and `status` says why.
+Then each share is mounted at `/mnt/user/<share>` (see `paritas share`).
 
 While serving, pending operations (parity builds, rebuilds) run in the
 background, one region at a time, and progress is shown. If a member disk
@@ -119,26 +124,29 @@ is reported on stderr.
 | `--write-mode reconstruct` | Reconstruct-write: a write reads the other data disks and computes parity from scratch. Never reads the target or parity disks; faster for large writes when every disk is spinning. |
 | `--queues <N>` | Queues per device, each with its own thread and 16 workers. Default: the number of CPUs, at most 4. |
 | `--mount-root <DIR>` | Mount the filesystems at `<DIR>/disk1`, `<DIR>/disk2`, … instead of under `/mnt`. |
-| `--no-mount` | Mount nothing: mount the devices yourself (and unmount them before stopping). |
+| `--no-mount` | Mount nothing, disks or shares: mount the devices yourself (and unmount them before stopping). |
+| `--shares-file <PATH>` | Where share settings are kept. Default `/etc/paritas/shares.json`. |
 | `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. Default 0. Useful at boot, where disks can be slow to appear. |
 
 It answers requests from `paritas status`, `replace`, `format` and `stop`
 on its control socket (see General). Only one server runs at a time.
 
-Ctrl-C, SIGTERM or `paritas stop` stops serving: the filesystems it mounted
-are unmounted, and the array is stopped cleanly. This is refused, with the
-reason, and serving goes on, while:
+Ctrl-C, SIGTERM or `paritas stop` stops serving: the shares and the
+filesystems it mounted are unmounted, and the array is stopped cleanly.
+This is refused, with the reason, and serving goes on, while:
 
-- one of its filesystems is in use (it names the programs with a file or
-  directory open in it, such as a shell whose current directory is there);
+- one of its shares or filesystems is in use (it names the programs with a
+  file or directory open in it, such as a shell whose current directory is
+  there);
 - an array device is mounted anywhere else (such as a second mount made by
   hand) or held by another block device (such as device-mapper);
 - a device is still held after unmounting: mounted in another mount
   namespace, or open exclusively by a program;
 - a disk is being formatted.
 
-Fix that, then press Ctrl-C again or rerun `paritas stop`. Filesystems
-already unmounted when one turns out to be in use are mounted again.
+Fix that, then press Ctrl-C again or rerun `paritas stop`. Shares and
+filesystems already unmounted when one turns out to be in use are mounted
+again.
 
 To serve at boot, install the systemd unit in `contrib/systemd/`.
 
@@ -213,7 +221,11 @@ Logged in (with the password set by `paritas web-password`), it can also:
 - **Format a disk** with no filesystem, as `paritas format` does: a
   *Format…* button next to it asks for the filesystem (XFS, Btrfs or ext4)
   and for the disk's name to confirm.
-- **Stop the array**, as `paritas stop` does (unmounting its filesystems,
+- **Manage shares**, as `paritas share` does: the Shares panel lists them
+  (to anyone who can see the page) with their free space and settings;
+  logged in, *New share…*, *Edit…* and *Remove* create, change and remove
+  them.
+- **Stop the array**, as `paritas stop` does (unmounting its shares and filesystems,
   and refused while one is in use). It cannot start it again yet: use
   `systemctl start paritas`.
 
@@ -286,8 +298,8 @@ Linux only.
 ### `paritas stop`
 
 Asks `paritas serve` to stop, and waits until it has exited and the array
-is stopped cleanly. The filesystems it mounted are unmounted first.
-Refused, with the reason, while one of them is in use, an array device is
+is stopped cleanly. The shares and filesystems it mounted are unmounted
+first. Refused, with the reason, while one of them is in use, an array device is
 mounted elsewhere or held by another block device, or a disk is being
 formatted (see `serve`); the server keeps serving. Fails if no server is
 running.
@@ -307,6 +319,43 @@ Since data without a recognisable format would not be found, it asks to
 type the disk's name to confirm; `--yes` skips that, and is needed without
 a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
+
+### `paritas share list | set <NAME> [OPTIONS] | remove <NAME>`
+
+User shares, as on Unraid: a share named `media` is the folder `media` at
+the top of each data disk's filesystem (`/mnt/disk1/media`,
+`/mnt/disk2/media`, …), seen as one folder at `/mnt/user/media`. Each file
+lives whole on one disk, so losing more disks than parity covers loses
+only the files on those disks. Write to the shares, or to the disks
+directly; never to the member disks underneath. Needs `paritas serve`
+running, with the disks mounted. Linux only; uses mergerfs.
+
+A folder made at the top of a disk (by hand, or copied there) is a share
+too, with the default settings, until it is given settings with `set`.
+`/mnt/user` itself only holds the shares: it is a small in-memory
+filesystem, so a file written there by mistake does not fill the system
+disk (and is lost at stop).
+
+- **`list`** shows each share: where it is mounted and the space free on
+  the disks it may use, its settings, and the disks holding its folder.
+- **`set <NAME>`** creates a share, or changes the settings given, keeping
+  the others. Changes apply at once, without unmounting. The name may
+  have letters, digits, spaces, `.`, `-` and `_` (up to 64 characters, not
+  starting with `.`; `user` and `lost+found` are taken).
+- **`remove <NAME>`** removes a share whose folders hold nothing: its folder
+  on each disk, its mount and its settings. One with files is refused:
+  move or delete them first.
+
+| Option of `set` | Meaning |
+| --- | --- |
+| `--allocation most-free` (default) | Each new file or folder goes to the disk with the most free space. |
+| `--allocation fill-up` | To the first disk, in disk order, with more than `--min-free` free: fills one disk before using the next. |
+| `--allocation least-used` | To the disk with the smallest part of its space used: disks fill evenly in proportion to their sizes. (Unraid's "high-water" has no equivalent yet.) |
+| `--keep-together yes\|no` | Put a new file or folder only on a disk that already holds its parent folder, so that a folder's contents stay on one disk (Unraid's split level, at every level). Default no. |
+| `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
+| `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
+
+The settings are kept in `/etc/paritas/shares.json` (`serve --shares-file`).
 
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 

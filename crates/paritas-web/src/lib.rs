@@ -35,12 +35,17 @@
 //! | `POST /api/stop` | Stops the array. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
 //! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
+//! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). |
+//! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
+//! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
 //!
 //! [`ArrayStatus`]: paritasd::control::ArrayStatus
 //! [`DiskInfo`]: paritasd::control::DiskInfo
+//! [`ShareStatus`]: paritasd::shares::ShareStatus
+//! [`ShareConfig`]: paritasd::shares::ShareConfig
 
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -250,8 +255,15 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
+            "/api/shares" => match self.backend.shares() {
+                Ok(Some(s)) => Reply::json(200, json!({ "running": true, "shares": s })),
+                Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),
+                Err(why) => Reply::error(502, &why),
+            },
             "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach"
-            | "/api/rescan" | "/api/format" => Reply::error(405, "use POST"),
+            | "/api/rescan" | "/api/format" | "/api/share" | "/api/share/remove" => {
+                Reply::error(405, "use POST")
+            }
             _ => Reply::error(404, "not found"),
         }
     }
@@ -317,6 +329,8 @@ impl<'a> App<'a> {
                 | "/api/detach"
                 | "/api/rescan"
                 | "/api/format"
+                | "/api/share"
+                | "/api/share/remove"
         ) {
             return Reply::error(404, "not found");
         }
@@ -362,6 +376,22 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("format {member} as {fs}"));
                 Reply::done(self.backend.format(member, fs))
+            }
+            "/api/share" => {
+                let config: paritasd::shares::ShareConfig =
+                    match serde_json::from_value(body.clone()) {
+                        Ok(c) => c,
+                        Err(e) => return Reply::error(400, &format!("bad share settings: {e}")),
+                    };
+                log(req, &format!("save share {:?}", config.name));
+                Reply::done(self.backend.save_share(config))
+            }
+            "/api/share/remove" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                log(req, &format!("remove share {name:?}"));
+                Reply::done(self.backend.remove_share(name))
             }
             _ => unreachable!("checked above"),
         }

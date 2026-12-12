@@ -47,7 +47,7 @@ pub struct Space {
 }
 
 /// Turns `\040`-style escapes in `/proc/*/mountinfo` back into characters.
-fn unescape(field: &str) -> String {
+pub(crate) fn unescape(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -139,6 +139,13 @@ mod sys {
         } else {
             err.lines().last().unwrap_or(err).to_owned()
         })
+    }
+
+    /// Runs `program` with `args` in the system's mount namespace.
+    pub fn host_run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+        let mut cmd = host_command(program)?;
+        cmd.args(args);
+        run(&mut cmd, program).map(drop)
     }
 
     /// What is on `dev`, as `blkid` finds it (reading the device itself,

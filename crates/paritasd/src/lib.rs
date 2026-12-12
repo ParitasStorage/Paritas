@@ -25,6 +25,7 @@ pub mod runtime;
 pub mod scan;
 #[cfg(target_os = "linux")]
 pub mod serve;
+pub mod shares;
 
 mod aligned;
 mod chunkio;

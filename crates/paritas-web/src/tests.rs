@@ -106,6 +106,15 @@ fn status_api() {
         fn format(&self, _: &str, _: &str) -> Result<String, String> {
             unimplemented!()
         }
+        fn shares(&self) -> Result<Option<Vec<paritasd::shares::ShareStatus>>, String> {
+            unimplemented!()
+        }
+        fn save_share(&self, _: paritasd::shares::ShareConfig) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn remove_share(&self, _: &str) -> Result<String, String> {
+            unimplemented!()
+        }
     }
     let off = Fixed(Ok(None));
     assert_eq!(
@@ -345,6 +354,28 @@ fn actions_need_session_csrf_origin_and_json() {
             .as_deref(),
         Some("xfs")
     );
+    // Shares: anyone can list them; changes need the session.
+    let shares = json(&authed(get("/api/shares")));
+    assert_eq!(shares["shares"][0]["config"]["name"], "backup");
+    assert_eq!(
+        app.respond(&post("/api/share", r#"{"name":"docs"}"#))
+            .status,
+        401
+    );
+    let bad = authed(with_csrf(post(
+        "/api/share",
+        r#"{"name":"docs","allocation":"nope"}"#,
+    )));
+    assert_eq!(bad.status, 400);
+    let made = authed(with_csrf(post(
+        "/api/share",
+        r#"{"name":"docs","allocation":"fill-up","disks":[1,2]}"#,
+    )));
+    assert_eq!(made.status, 200, "{:?}", json(&made));
+    let busy = authed(with_csrf(post("/api/share/remove", r#"{"name":"media"}"#)));
+    assert_eq!(busy.status, 409);
+    let gone = authed(with_csrf(post("/api/share/remove", r#"{"name":"docs"}"#)));
+    assert_eq!(gone.status, 200, "{:?}", json(&gone));
     let disks = json(&authed(get("/api/disks")));
     assert!(
         disks.to_string().contains("/dev/sdk"),

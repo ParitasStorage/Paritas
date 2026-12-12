@@ -118,6 +118,36 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
+- **No high-water allocation.** Unraid's default fills disks in halving
+  steps (to half, then three quarters, …), keeping disks spun down longer
+  than most-free does. mergerfs has no such policy; least-used is the
+  closest. A Paritas create policy (or its own FUSE filesystem) could add
+  it.
+- **Keeping folders together is all or nothing.** Unraid's split level
+  limits it to the first N folder levels; here every new item follows its
+  parent folder, so a full disk can refuse new files in a folder while
+  others have room (mergerfs then moves the file only when a write runs
+  out of space).
+- **Share folders are made on every disk a share may use.** mergerfs needs
+  each branch to exist, so an empty `media` folder appears on every disk,
+  where Unraid makes it on demand.
+- **Share folders belong to root, mode 755.** Ownership and permissions
+  for network users come with SMB and NFS.
+- **A share's size is not shown.** Status shows the free space on the
+  disks a share may use, not how much the share holds, which needs a walk
+  of its files (or filesystem quotas).
+- **Shares cannot be renamed** from Paritas; rename the folder on each
+  disk with the array served, then restart.
+- **mergerfs runs with `cache.files=off`.** Safe, but reads and writes go
+  through FUSE without the page cache; `cache.files=auto-full` and FUSE
+  passthrough (mergerfs 2.40 and kernel 6.9 have it) would be faster, and
+  need measuring.
+- **mergerfs is an outside dependency.** It is in Debian, but a missing
+  binary only shows as a mount error per share. Checking for it at start,
+  and the minimal OS image, will need to include it.
+- **Removing a share needs it empty.** The web page could offer to delete
+  its files, with a confirmation.
+
 - **Filesystems are found by `blkid`.** A device whose contents `blkid`
   does not recognise counts as empty and can be formatted, which is why
   formatting asks to type the disk's name. Checking for data beyond

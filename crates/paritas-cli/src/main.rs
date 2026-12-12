@@ -37,6 +37,37 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ShareCommand {
+    /// List the shares, with their settings and the disks holding them.
+    List,
+    /// Create a share, or change its settings (those not given are kept).
+    Set {
+        /// The share's name: letters, digits, spaces, '.', '-' and '_'.
+        name: String,
+        /// How a disk is chosen for each new file or folder: most-free,
+        /// fill-up (in disk order) or least-used (the smallest part used).
+        #[arg(long, value_parser = paritasd::shares::Allocation::NAMES)]
+        allocation: Option<String>,
+        /// Put new files and folders only on disks where their folder
+        /// already is (yes or no).
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), value_name = "yes|no")]
+        keep_together: Option<bool>,
+        /// Leave this much free on each disk (such as 10G): a disk with less
+        /// is not chosen for new files.
+        #[arg(long, value_name = "SIZE")]
+        min_free: Option<String>,
+        /// The disks it may use, such as 1,2,4, or "all".
+        #[arg(long, value_name = "LIST")]
+        disks: Option<String>,
+    },
+    /// Remove an empty share: its folder on each disk, and its settings.
+    Remove {
+        /// The share's name.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// List member disks found on this system (or on the named devices).
     Scan {
@@ -123,9 +154,12 @@ enum Command {
         /// Where to mount the devices' filesystems: <DIR>/disk1, <DIR>/disk2, …
         #[arg(long, value_name = "DIR", default_value = paritasd::fs::DEFAULT_MOUNT_ROOT)]
         mount_root: PathBuf,
-        /// Mount nothing (filesystems are then mounted by hand).
+        /// Mount nothing, disks or shares (filesystems are then mounted by hand).
         #[arg(long, conflicts_with = "mount_root")]
         no_mount: bool,
+        /// Where share settings are kept.
+        #[arg(long, value_name = "PATH", default_value = paritasd::shares::DEFAULT_CONFIG)]
+        shares_file: PathBuf,
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
@@ -143,6 +177,12 @@ enum Command {
         /// Do not ask to confirm.
         #[arg(long)]
         yes: bool,
+    },
+    /// User shares: folders spanning the data disks, seen as one at
+    /// /mnt/user/<share>. Needs `paritas serve` running.
+    Share {
+        #[command(subcommand)]
+        action: ShareCommand,
     },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
@@ -214,6 +254,7 @@ fn main() -> ExitCode {
             filesystem,
             yes,
         } => format_cmd(&disk, &filesystem, yes),
+        Command::Share { action } => share_cmd(action),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -251,6 +292,7 @@ fn main() -> ExitCode {
             array,
             mount_root,
             no_mount,
+            shares_file,
             devices,
         } => serve(
             &write_mode,
@@ -258,6 +300,7 @@ fn main() -> ExitCode {
             Duration::from_secs(wait),
             array,
             (!no_mount).then_some(mount_root),
+            shares_file,
             devices,
         ),
         Command::Check {
@@ -305,7 +348,7 @@ fn done(response: Response) -> CmdResult {
             Ok(())
         }
         Response::Error(why) => Err(why.into()),
-        Response::Status(_) | Response::Disks(_) => {
+        Response::Status(_) | Response::Disks(_) | Response::Shares(_) => {
             Err("unexpected answer from paritas serve".into())
         }
     }
@@ -712,6 +755,7 @@ fn serve(
     wait: Duration,
     array: Option<String>,
     mount_root: Option<PathBuf>,
+    shares_file: PathBuf,
     devices: Vec<PathBuf>,
 ) -> CmdResult {
     use paritasd::serve::{Event, ServeOptions, serve};
@@ -725,6 +769,7 @@ fn serve(
     let mut options = ServeOptions {
         socket: SOCKET.get().cloned(),
         mount_root,
+        shares_file,
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -765,6 +810,9 @@ fn serve(
                 meter = None;
             }
         }
+        Event::ShareMounted { name, point } => {
+            println!("share {name}: mounted on {}", point.display())
+        }
         Event::Mounted { slot, point } => {
             println!(
                 "{}: mounted on {}",
@@ -789,6 +837,7 @@ fn serve(
     _: Duration,
     _: Option<String>,
     _: Option<PathBuf>,
+    _: PathBuf,
     _: Vec<PathBuf>,
 ) -> CmdResult {
     Err("serving the array devices needs Linux (ublk)".into())
@@ -931,6 +980,120 @@ fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
     match ask_server(&req)? {
         Some(response) => done(response),
         None => Err("paritas serve stopped".into()),
+    }
+}
+
+fn list_shares() -> Result<Vec<paritasd::shares::ShareStatus>, Box<dyn std::error::Error>> {
+    match ask_server(&Request::Shares)? {
+        Some(Response::Shares(s)) => Ok(s),
+        Some(other) => done(other).map(|()| Vec::new()),
+        None => Err("shares need the array served: start `paritas serve` first".into()),
+    }
+}
+
+fn share_cmd(action: ShareCommand) -> CmdResult {
+    use paritasd::shares::{Allocation, ShareConfig};
+    match action {
+        ShareCommand::List => {
+            let shares = list_shares()?;
+            if shares.is_empty() {
+                println!("no shares yet: create one with `paritas share set <name>`");
+            }
+            for s in shares {
+                let c = &s.config;
+                let mut how = c.allocation.name().to_owned();
+                if c.keep_together {
+                    how.push_str(", keep together");
+                }
+                if c.min_free > 0 {
+                    how.push_str(&format!(", leave {} free", human(c.min_free)));
+                }
+                let may = c.disks.as_ref().map_or_else(
+                    || "all disks".to_owned(),
+                    |d| {
+                        let d: Vec<String> = d.iter().map(|n| n.to_string()).collect();
+                        format!("disks {}", d.join(","))
+                    },
+                );
+                let place = match (&s.mount_point, &s.space, &s.error) {
+                    (Some(p), Some(space), _) => format!(
+                        "{}, {} free of {}",
+                        p.display(),
+                        human(space.free),
+                        human(space.bytes)
+                    ),
+                    (Some(p), None, _) => p.display().to_string(),
+                    (None, _, Some(e)) => format!("not mounted: {e}"),
+                    (None, _, None) => "not mounted".into(),
+                };
+                let on = if s.on_disks.is_empty() {
+                    "on no disk yet".to_owned()
+                } else {
+                    format!("on {}", s.on_disks.join(", "))
+                };
+                println!("{}", c.name);
+                println!("  {place}");
+                println!("  {how}; may use {may}; {on}");
+                if !s.configured {
+                    println!("  (found on the disks; default settings)");
+                }
+            }
+            Ok(())
+        }
+        ShareCommand::Set {
+            name,
+            allocation,
+            keep_together,
+            min_free,
+            disks,
+        } => {
+            paritasd::shares::check_name(&name)?;
+            let mut config = list_shares()?
+                .into_iter()
+                .find(|s| s.config.name == name)
+                .map_or_else(
+                    || ShareConfig {
+                        name: name.clone(),
+                        ..ShareConfig::default()
+                    },
+                    |s| s.config,
+                );
+            if let Some(a) = allocation {
+                config.allocation = Allocation::parse(&a)?;
+            }
+            if let Some(k) = keep_together {
+                config.keep_together = k;
+            }
+            if let Some(m) = min_free {
+                config.min_free = parse_size(&m)?;
+            }
+            if let Some(d) = disks {
+                config.disks = if d.trim() == "all" {
+                    None
+                } else {
+                    Some(
+                        d.split(',')
+                            .map(|n| {
+                                let n = n.trim();
+                                let n = n.strip_prefix("disk").unwrap_or(n);
+                                n.parse::<usize>()
+                                    .ok()
+                                    .filter(|&n| n >= 1)
+                                    .ok_or_else(|| format!("{n:?} is not a disk number"))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    )
+                };
+            }
+            match ask_server(&Request::SaveShare { config })? {
+                Some(r) => done(r),
+                None => Err("paritas serve stopped".into()),
+            }
+        }
+        ShareCommand::Remove { name } => match ask_server(&Request::RemoveShare { name })? {
+            Some(r) => done(r),
+            None => Err("shares need the array served: start `paritas serve` first".into()),
+        },
     }
 }
 

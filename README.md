@@ -32,11 +32,13 @@ disk as a block device (`/dev/ublkb0`, …) through ublk, surviving disk
 failures, bad sectors (corrected from parity) and crashes, and
 `paritas replace` rebuilds a failed disk onto a new one. `paritas serve`
 runs as a systemd service with a local control API (status, replace, stop),
-and mounts each data disk's filesystem at `/mnt/disk1`, `/mnt/disk2`, …
-(`paritas format` makes one). `paritas web` serves a web page showing the
-array and the space on each disk, from which a logged-in administrator can
-format a new disk, replace a failed one or stop the array, over HTTPS from
-the network or on localhost. See the [command-line reference](docs/cli.md) and the
+mounts each data disk's filesystem at `/mnt/disk1`, `/mnt/disk2`, …
+(`paritas format` makes one), and user shares spanning the disks at
+`/mnt/user/<share>` (`paritas share`). `paritas web` serves a web page
+showing the array, the space on each disk and the shares, from which a
+logged-in administrator can format a new disk, manage shares, replace a
+failed disk or stop the array, over HTTPS from the network or on
+localhost. Shares are not yet exported over SMB or NFS. See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
 
 ## License

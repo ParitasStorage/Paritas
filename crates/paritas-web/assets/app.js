@@ -574,6 +574,165 @@ async function submitReplace(event) {
   refresh();
 }
 
+// --- Shares ---
+
+const ALLOCATIONS = {
+  'most-free': 'Most free space',
+  'fill-up': 'Fill up in order',
+  'least-used': 'Fill evenly',
+};
+
+let lastShares = [];
+let lastSharesKey = '';
+
+function renderShares(body) {
+  const key = JSON.stringify([body, session.logged_in]);
+  if (key === lastSharesKey) return;
+  lastSharesKey = key;
+  lastShares = body.shares || [];
+  $('share-new').hidden = !(session.logged_in && body.running);
+  if (!lastShares.length) {
+    const hint = session.logged_in
+      ? 'No shares yet: create one with New share.'
+      : 'No shares yet: create one with paritas share set <name>.';
+    $('shares').replaceChildren(el('tr', {}, el('td', { colSpan: 6, className: 'muted' }, hint)));
+    return;
+  }
+  $('shares').replaceChildren(
+    ...lastShares.map((s) => {
+      const c = s.config;
+      let place;
+      if (s.space) {
+        const pct = s.space.bytes ? Math.min(100, (100 * s.space.used) / s.space.bytes) : 0;
+        const bar = el('progress', { max: 100, value: pct, className: pct >= 90 ? 'usage full' : 'usage' });
+        bar.setAttribute('aria-label', `${c.name} space used`);
+        place = el(
+          'td',
+          { className: 'wrap share-space' },
+          el('div', { className: 'bar' }, bar, el('span', {}, `${human(s.space.free)} free of ${human(s.space.bytes)}`)),
+        );
+      } else {
+        place = el('td', { className: 'crit-text' }, s.error ? `Not mounted: ${s.error}` : 'Not mounted');
+      }
+      const rules = [ALLOCATIONS[c.allocation] || c.allocation];
+      if (c.keep_together) rules.push('folders kept together');
+      if (c.min_free) rules.push(`leave ${human(c.min_free)} free`);
+      const actions = el('td', { className: 'actions' });
+      if (session.logged_in) {
+        const edit = el('button', { type: 'button', className: 'button small' }, 'Edit…');
+        edit.dataset.shareEdit = c.name;
+        const remove = el('button', { type: 'button', className: 'button small' }, 'Remove');
+        remove.dataset.shareRemove = c.name;
+        actions.append(edit, remove);
+      }
+      return el(
+        'tr',
+        {},
+        el(
+          'th',
+          { scope: 'row' },
+          c.name,
+          el('div', { className: 'muted small-text' }, s.mount_point || `/mnt/user/${c.name}`),
+          s.configured ? null : el('span', { className: 'tag' }, 'found on disk'),
+        ),
+        place,
+        el('td', { className: 'wrap' }, rules.join(', ')),
+        el('td', { className: 'wrap' }, c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks'),
+        el('td', { className: s.on_disks.length ? 'wrap' : 'wrap muted' }, s.on_disks.join(', ') || 'No disk yet'),
+        actions,
+      );
+    }),
+  );
+}
+
+async function refreshShares() {
+  try {
+    const response = await fetch('/api/shares', { cache: 'no-store' });
+    if (response.ok) renderShares(await response.json());
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+let editingShare = null;
+
+function openShare(name) {
+  const share = lastShares.find((s) => s.config.name === name);
+  const c = share
+    ? share.config
+    : { name: '', allocation: 'most-free', keep_together: false, min_free: 0, disks: null };
+  editingShare = share ? name : null;
+  $('share-title').textContent = share ? `Share ${name}` : 'New share';
+  $('share-submit').textContent = share ? 'Save' : 'Create';
+  $('share-name').value = c.name;
+  $('share-name').disabled = Boolean(share);
+  $('share-allocation').value = c.allocation;
+  $('share-together').checked = c.keep_together;
+  $('share-minfree').value = String(Math.round((c.min_free / 2 ** 30) * 100) / 100);
+  $('share-all').checked = !c.disks;
+  const devices = lastStatus?.status?.devices || [];
+  $('share-disks').replaceChildren(
+    ...devices.map((d, i) => {
+      const box = el('input', { type: 'checkbox', value: String(i + 1) });
+      box.checked = !c.disks || c.disks.includes(i + 1);
+      return el('label', { className: 'confirm' }, box, el('span', {}, capitalise(d.name)));
+    }),
+  );
+  syncDiskPicks();
+  $('share-error').textContent = '';
+  $('share-dialog').showModal();
+  if (!share) $('share-name').focus();
+}
+
+function syncDiskPicks() {
+  const all = $('share-all').checked;
+  $('share-disks').setAttribute('aria-disabled', String(all));
+  for (const box of $('share-disks').querySelectorAll('input')) box.disabled = all;
+}
+
+async function submitShare(event) {
+  event.preventDefault();
+  const name = editingShare || $('share-name').value.trim();
+  const gib = Number($('share-minfree').value || 0);
+  if (!(gib >= 0)) {
+    $('share-error').textContent = 'Give the space to leave free in GiB, such as 10.';
+    return;
+  }
+  const disks = $('share-all').checked
+    ? null
+    : [...$('share-disks').querySelectorAll('input:checked')].map((b) => Number(b.value));
+  if (disks && !disks.length) {
+    $('share-error').textContent = 'Choose at least one disk.';
+    return;
+  }
+  const config = {
+    name,
+    allocation: $('share-allocation').value,
+    keep_together: $('share-together').checked,
+    min_free: Math.round(gib * 2 ** 30),
+    disks,
+  };
+  $('share-submit').disabled = true;
+  const [ok, body] = await post('/api/share', config);
+  $('share-submit').disabled = false;
+  if (!ok) {
+    $('share-error').textContent = body.error || 'The share could not be saved.';
+    return;
+  }
+  $('share-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  lastSharesKey = '';
+  refreshShares();
+}
+
+async function removeShare(name) {
+  if (!window.confirm(`Remove share ${name}? Only an empty share can be removed.`)) return;
+  const [ok, body] = await post('/api/share/remove', { name });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The share could not be removed.'));
+  lastSharesKey = '';
+  refreshShares();
+}
+
 let formatting = null;
 
 function openFormat(name) {
@@ -635,6 +794,9 @@ document.addEventListener('click', (event) => {
   if (target.dataset.close !== undefined) target.closest('dialog').close();
   else if (target.dataset.member) openReplace(target.dataset.member);
   else if (target.dataset.format) openFormat(target.dataset.format);
+  else if (target.dataset.shareEdit) openShare(target.dataset.shareEdit);
+  else if (target.dataset.shareRemove) removeShare(target.dataset.shareRemove);
+  else if (target.id === 'share-new') openShare(null);
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
@@ -652,6 +814,8 @@ $('login-form').addEventListener('submit', submitLogin);
 $('replace-form').addEventListener('submit', submitReplace);
 $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
+$('share-form').addEventListener('submit', submitShare);
+$('share-all').addEventListener('change', syncDiskPicks);
 
 function renderError(title, detail) {
   document.body.classList.add('stale');
@@ -678,6 +842,7 @@ async function refresh() {
       );
     } else {
       render(body);
+      await refreshShares();
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }
   } catch {

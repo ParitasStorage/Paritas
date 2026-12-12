@@ -2,7 +2,13 @@
 # Removes the throwaway array made by setup-dm-array.sh (unmounting and
 # stopping it first if it is being served).
 for i in 0 1 2; do umount -l /mnt/ft$i 2>/dev/null; done
-# The server's own mounts, only where they hold array devices.
+# The server's own mounts, only where they hold array devices or shares.
+for p in /mnt/user/*; do
+  [ "$(findmnt -no FSTYPE "$p" 2>/dev/null)" = fuse.mergerfs ] && umount -l "$p"
+done
+[ "$(findmnt -no SOURCE /mnt/user 2>/dev/null)" = paritas-user ] && umount -l /mnt/user
+# Paritas's share processes, lazily unmounted above.
+pkill -f '^mergerfs .*fsname=share:' 
 for i in 1 2 3; do
   case "$(findmnt -no SOURCE /mnt/disk$i 2>/dev/null)" in
     /dev/ublkb*) umount -l /mnt/disk$i ;;

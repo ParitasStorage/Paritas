@@ -14,6 +14,8 @@ here=$(dirname "$0")
 DEVS="/dev/mapper/ftp1 /dev/mapper/ftp2 /dev/mapper/ftd1 /dev/mapper/ftd2 /dev/mapper/ftd3"
 NEW="/dev/mapper/ftp1 /dev/mapper/ftp2 /dev/mapper/ftd1 /dev/mapper/ftn2 /dev/mapper/ftd3"
 log=/tmp/ft-serve.log
+shares=/tmp/ft-shares.json
+rm -f $shares
 out=/tmp/ft-out.txt
 
 pass() { echo "PASS: $1"; }
@@ -52,7 +54,7 @@ wait_devices() {
   udevadm settle
 }
 
-setsid nohup paritas serve --wait 5 $DEVS > $log 2>&1 < /dev/null &
+setsid nohup paritas serve --wait 5 --shares-file $shares $DEVS > $log 2>&1 < /dev/null &
 wait_devices
 expect_ok "status is live" "served by process" paritas status
 pwfile=/tmp/ft-web-password
@@ -93,6 +95,37 @@ expect_ok "the web shows the space" '"mount_point":"/mnt/disk2","name":"disk 2",
 head -c 50M /dev/urandom > /mnt/disk2/blob
 sync
 sum2=$(sha256sum < /mnt/disk2/blob)
+# Shares: one from the web over every disk, one from the shell on disk 1.
+expect_ok "create a share from the web" "created: /mnt/user/media" \
+  api /api/share '{"name":"media","allocation":"most-free","min_free":0}'
+expect_ok "create a share from the shell" "created: /mnt/user/backup" \
+  paritas share set backup --allocation fill-up --disks 1
+expect_refused "a bad share name is refused" "cannot be a share name" paritas share set "a/b"
+[ "$(findmnt -no FSTYPE /mnt/user/media)" = fuse.mergerfs ] && pass "the share is mounted" \
+  || fail "share not mounted"
+for i in 1 2 3 4; do head -c 30M /dev/urandom > "/mnt/user/media/file $i"; done
+echo hello > /mnt/user/backup/note
+sync
+(cd /mnt/user && sha256sum media/* backup/note) > /tmp/ft-share.sha256
+[ -n "$(ls /mnt/disk1/media /mnt/disk2/media)" ] && [ -f /mnt/disk1/backup/note ] \
+  && pass "share files land on the disks" || fail "share files"
+ls /mnt/disk2/media | grep -q . && pass "most-free spread files to the larger disk" \
+  || fail "nothing on disk 2"
+expect_ok "the web lists the shares" '"name":"media"' curl -s -H 'Host: localhost' \
+  http://127.0.0.1:18080/api/shares
+expect_ok "share list" "may use disks 1" paritas share list
+expect_ok "a share with files is not removed" "not empty" \
+  api /api/share/remove '{"name":"media"}'
+# A file put by hand in a disk the share may not use is still seen.
+mkdir -p /mnt/disk2/backup && echo by-hand > /mnt/disk2/backup/by-hand
+paritas share set backup --disks 1 > /dev/null
+[ "$(cat /mnt/user/backup/by-hand)" = by-hand ] && pass "files on other disks are seen" \
+  || fail "file on disk 2 not seen"
+echo new > /mnt/user/backup/new
+[ -f /mnt/disk1/backup/new ] && pass "but new files go to the disks it may use" || fail "placement"
+paritas share set empty > /dev/null
+expect_ok "an empty share is removed" "share empty removed" paritas share remove empty
+[ ! -e /mnt/disk1/empty ] && pass "its folders are gone" || fail "folder left"
 # A mount Paritas did not make blocks stopping.
 mkdir -p /mnt/ft0
 mount /dev/ublkb0 /mnt/ft0
@@ -164,7 +197,17 @@ echo 3 > /proc/sys/vm/drop_caches
 [ "$(sha256sum < /mnt/ft0/blob)" = "$sum" ] && pass "the file verifies" || fail "file"
 [ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the file on the rebuilt disk verifies" \
   || fail "file on disk 2"
+(cd /mnt/user && sha256sum --quiet -c /tmp/ft-share.sha256) && pass "the share files verify" \
+  || fail "share files"
 umount /mnt/ft0
+(cd /mnt/user/media && exec sleep 60) &
+busy=$!
+sleep 1
+expect_refused "stop is refused while a share is in use" "/mnt/user/media is in use by sleep" \
+  paritas stop
+kill $busy
+wait $busy 2> /dev/null || true
+sleep 1
 (cd /mnt/disk2 && exec sleep 60) &
 busy=$!
 sleep 1
@@ -173,9 +216,12 @@ kill $busy
 wait $busy 2> /dev/null || true
 sleep 1
 [ "$(findmnt -no FSTYPE /mnt/disk1)" = ext4 ] && pass "disk 1 is mounted again" || fail "remount"
+[ "$(findmnt -no FSTYPE /mnt/user/media)" = fuse.mergerfs ] && pass "the shares are mounted again" \
+  || fail "share remount"
 expect_ok "stop" "^stopped$" paritas stop
-findmnt /mnt/disk1 > /dev/null || findmnt /mnt/disk2 > /dev/null \
-  && fail "still mounted after stopping" || pass "stopping unmounted the disks"
+findmnt /mnt/disk1 > /dev/null || findmnt /mnt/disk2 > /dev/null || findmnt /mnt/user > /dev/null \
+  && fail "still mounted after stopping" || pass "stopping unmounted the disks and shares"
+pgrep -x mergerfs > /dev/null && fail "mergerfs left running" || pass "no mergerfs left running"
 expect_ok "the web interface shows the array stopped" '"running":false' web 18080
 kill $webpid
 pgrep -f '^paritas serve' > /dev/null && fail "the server is still running"
@@ -189,7 +235,8 @@ cp "$here/../../contrib/systemd/paritas.service" "$here/../../contrib/systemd/pa
 mkdir -p /run/systemd/system/paritas-web.service.d
 printf '[Service]\nExecStart=\nExecStart=%s web --listen 127.0.0.1:18081\n' "$(command -v paritas)" \
   > /run/systemd/system/paritas-web.service.d/test.conf
-printf '[Service]\nExecStart=\nExecStart=%s serve --wait 5 %s\n' "$(command -v paritas)" "$NEW" \
+printf '[Service]\nExecStart=\nExecStart=%s serve --wait 5 --shares-file %s %s\n' \
+  "$(command -v paritas)" "$shares" "$NEW" \
   > /run/systemd/system/paritas.service.d/test.conf
 systemctl daemon-reload
 systemctl start paritas
@@ -198,6 +245,8 @@ expect_ok "status from the service" "served by process" paritas status
 sleep 1
 [ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the service mounted the disks at start" \
   || fail "not mounted by the service"
+(cd /mnt/user && sha256sum --quiet -c /tmp/ft-share.sha256) \
+  && pass "the service mounted the shares at start" || fail "shares not mounted by the service"
 systemctl start paritas-web
 sleep 1
 expect_ok "the sandboxed web service shows the array" '"running":true' web 18081
@@ -222,8 +271,8 @@ expect_ok "plain HTTP is sent to HTTPS" "308" \
 systemctl stop paritas-web
 systemctl stop paritas
 [ "$(systemctl is-active paritas)" = inactive ] && pass "the service stopped" || fail "service"
-findmnt /mnt/disk2 > /dev/null && fail "the service left disk 2 mounted" \
-  || pass "the service unmounted the disks"
+findmnt /mnt/disk2 > /dev/null || findmnt /mnt/user > /dev/null \
+  && fail "the service left disks or shares mounted" || pass "the service unmounted the disks and shares"
 expect_ok "the service stopped the array cleanly" "stopped    cleanly" paritas status $NEW
 rm -rf /run/systemd/system/paritas.service /run/systemd/system/paritas.service.d \
   /run/systemd/system/paritas-web.service /run/systemd/system/paritas-web.service.d

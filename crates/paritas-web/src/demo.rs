@@ -1,7 +1,9 @@
 //! A made-up array for trying the interface without one: two parity disks
 //! and four data disks, disk 3 missing and emulated from parity, disk 4
 //! with corrected read errors and no filesystem yet (formatting it works),
-//! and a few spare disks. Disk 3's failed disk,
+//! and a few spare disks. Shares `media` and `backup` have settings and
+//! files, `isos` is a folder found on disk 1; shares can be created,
+//! changed, and removed while empty. Disk 3's failed disk,
 //! `/dev/sde`, is still attached: detaching it and then rescanning finds a
 //! new disk, `/dev/sdk`, in its place, as hot-swapping would. Replacing disk
 //! 3 starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
@@ -10,6 +12,7 @@
 
 use crate::backend::{Backend, StatusResult};
 use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, MemberStatus};
+use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -33,6 +36,35 @@ struct State {
     inserted: bool,
     /// The filesystem made on disk 4, if any.
     formatted: Option<String>,
+    /// Shares with settings, and whether each has files.
+    shares: Option<Vec<(ShareConfig, bool)>>,
+}
+
+/// Shares with files that have no settings: found on disk 1.
+const FOUND: &str = "isos";
+
+fn initial_shares() -> Vec<(ShareConfig, bool)> {
+    vec![
+        (
+            ShareConfig {
+                name: "backup".into(),
+                allocation: Allocation::FillUp,
+                min_free: 50 << 30,
+                disks: Some(vec![1, 2]),
+                ..ShareConfig::default()
+            },
+            true,
+        ),
+        (
+            ShareConfig {
+                name: "media".into(),
+                keep_together: true,
+                min_free: 20 << 30,
+                ..ShareConfig::default()
+            },
+            true,
+        ),
+    ]
 }
 
 /// The demo array.
@@ -271,6 +303,124 @@ impl Backend for Demo {
         Ok("asked 2 disk controller(s) to look for new disks".into())
     }
 
+    fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String> {
+        let Some(status) = self.status()? else {
+            return Ok(None);
+        };
+        let mut state = self.state.lock().unwrap();
+        let shares = state.shares.get_or_insert_with(initial_shares).clone();
+        let mut all: Vec<(ShareConfig, bool, bool)> = shares
+            .into_iter()
+            .map(|(c, files)| (c, files, true))
+            .collect();
+        if !all.iter().any(|(c, ..)| c.name == FOUND) {
+            all.push((
+                ShareConfig {
+                    name: FOUND.into(),
+                    ..ShareConfig::default()
+                },
+                true,
+                false,
+            ));
+        }
+        all.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(Some(
+            all.into_iter()
+                .map(|(config, _, configured)| {
+                    let usable: Vec<&DeviceStatus> = status
+                        .devices
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, d)| {
+                            d.space.is_some()
+                                && config.disks.as_ref().is_none_or(|n| n.contains(&(i + 1)))
+                        })
+                        .map(|(_, d)| d)
+                        .collect();
+                    let on_disks = if configured {
+                        usable.iter().map(|d| d.name.clone()).collect()
+                    } else {
+                        vec!["disk 1".into()]
+                    };
+                    let space = usable
+                        .iter()
+                        .fold(None, |sum: Option<paritasd::fs::Space>, d| {
+                            let s = d.space.expect("filtered");
+                            let sum = sum.unwrap_or(paritasd::fs::Space {
+                                bytes: 0,
+                                used: 0,
+                                free: 0,
+                            });
+                            Some(paritasd::fs::Space {
+                                bytes: sum.bytes + s.bytes,
+                                used: sum.used + s.used,
+                                free: sum.free + s.free,
+                            })
+                        });
+                    ShareStatus {
+                        mount_point: Some(format!("/mnt/user/{}", config.name).into()),
+                        on_disks,
+                        space,
+                        error: None,
+                        configured,
+                        config,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    fn save_share(&self, config: ShareConfig) -> Result<String, String> {
+        paritasd::shares::check_name(&config.name)?;
+        if let Some(disks) = &config.disks {
+            if disks.is_empty() {
+                return Err("a share needs at least one disk".into());
+            }
+            if let Some(n) = disks.iter().find(|&&n| !(1..=4).contains(&n)) {
+                return Err(format!("there is no disk {n}"));
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        let shares = state.shares.get_or_insert_with(initial_shares);
+        let name = config.name.clone();
+        let message = match shares.iter_mut().find(|(c, _)| c.name == name) {
+            Some((c, _)) => {
+                *c = config;
+                format!("share {name} updated")
+            }
+            None => {
+                let files = name == FOUND;
+                shares.push((config, files));
+                if files {
+                    format!("share {name} updated")
+                } else {
+                    format!("share {name} created: /mnt/user/{name}")
+                }
+            }
+        };
+        Ok(message)
+    }
+
+    fn remove_share(&self, name: &str) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let shares = state.shares.get_or_insert_with(initial_shares);
+        let files = match shares.iter().find(|(c, _)| c.name == name) {
+            Some((_, files)) => *files,
+            None if name == FOUND => true,
+            None => return Err(format!("there is no share {name}")),
+        };
+        if files {
+            return Err(format!(
+                "share {name} is not empty (/mnt/disk1/{name} has files): move or delete them first"
+            ));
+        }
+        shares.retain(|(c, _)| c.name != name);
+        Ok(format!("share {name} removed"))
+    }
+
     fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -303,6 +453,44 @@ impl Backend for Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares() {
+        let demo = Demo::new();
+        let names = |d: &Demo| -> Vec<String> {
+            d.shares()
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.config.name)
+                .collect()
+        };
+        assert_eq!(names(&demo), ["backup", "isos", "media"]);
+        let backup = &demo.shares().unwrap().unwrap()[0];
+        assert_eq!(backup.on_disks, ["disk 1", "disk 2"]);
+        assert!(backup.space.unwrap().free > 0);
+        assert!(
+            demo.remove_share("media")
+                .unwrap_err()
+                .contains("not empty")
+        );
+        assert!(
+            demo.save_share(ShareConfig {
+                name: "a/b".into(),
+                ..ShareConfig::default()
+            })
+            .is_err()
+        );
+        let new = ShareConfig {
+            name: "docs".into(),
+            disks: Some(vec![3]),
+            ..ShareConfig::default()
+        };
+        assert!(demo.save_share(new).unwrap().contains("created"));
+        assert_eq!(names(&demo), ["backup", "docs", "isos", "media"]);
+        demo.remove_share("docs").unwrap();
+        assert!(!names(&demo).contains(&"docs".to_owned()));
+    }
 
     #[test]
     fn format() {

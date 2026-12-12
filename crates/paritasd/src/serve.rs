@@ -29,6 +29,7 @@ use crate::control::{ArrayStatus, Request, Response, Server};
 use crate::device::BlockDevice;
 use crate::names::{member_name, parse_member};
 use crate::runtime::{Array, SlotInfo};
+use crate::shares::{Branch, ShareConfig, ShareStatus, SharesFile};
 use crate::{Error, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
@@ -68,8 +69,10 @@ pub struct ServeOptions {
     /// Where to answer control requests, if anywhere.
     pub socket: Option<PathBuf>,
     /// Where to mount the devices' filesystems (as `disk1`, `disk2`, … in
-    /// it), if anywhere.
+    /// it, and shares in `user`), if anywhere.
     pub mount_root: Option<PathBuf>,
+    /// The shares file.
+    pub shares_file: PathBuf,
 }
 
 impl Default for ServeOptions {
@@ -78,6 +81,7 @@ impl Default for ServeOptions {
             queues: thread::available_parallelism().map_or(2, |n| n.get().min(4) as u16),
             socket: Some(crate::control::DEFAULT_SOCKET.into()),
             mount_root: Some(crate::fs::DEFAULT_MOUNT_ROOT.into()),
+            shares_file: crate::shares::DEFAULT_CONFIG.into(),
         }
     }
 }
@@ -99,6 +103,11 @@ struct Shared<'a> {
     filesystems: Mutex<BTreeMap<usize, FsState>>,
     /// The slot being formatted, if any: stopping waits for it.
     formatting: Mutex<Option<usize>>,
+    /// The shares file.
+    shares_file: PathBuf,
+    /// Why each share that failed to mount did. Held while shares are
+    /// changed, so that changes do not interleave.
+    share_errors: Mutex<BTreeMap<String, String>>,
 }
 
 /// What is known about the filesystem on a device.
@@ -123,6 +132,9 @@ impl Shared<'_> {
         let result = match req {
             Request::Status => return Response::Status(self.status()),
             Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
+            Request::Shares => return Response::Shares(self.shares()),
+            Request::SaveShare { config } => self.save_share(config),
+            Request::RemoveShare { name } => self.remove_share(&name),
             Request::Replace {
                 member,
                 disk,
@@ -288,8 +300,261 @@ impl Shared<'_> {
         *self.formatting.lock().unwrap() = None;
         if let Ok(message) = &result {
             eprintln!("paritasd: {message}");
+            // The new disk joins the shares that may use it.
+            self.sync_shares(&mut |e| {
+                if let Event::Error(e) = e {
+                    eprintln!("paritasd: {e}");
+                }
+            });
         }
         result
+    }
+
+    /// The data disks mounted at their mount points, with those points.
+    fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
+        let Some(root) = &self.mount_root else {
+            return Vec::new();
+        };
+        self.devices
+            .iter()
+            .filter_map(|(slot, path)| {
+                let point = crate::fs::mount_point(root, *slot);
+                crate::fs::mount_points(&device_name(path))
+                    .contains(&point)
+                    .then_some((*slot, point))
+            })
+            .collect()
+    }
+
+    fn user_root(&self) -> Option<PathBuf> {
+        Some(self.mount_root.as_ref()?.join(crate::shares::USER_DIR))
+    }
+
+    /// Every share: those with settings, and folders found on the disks.
+    fn share_configs(&self) -> std::result::Result<Vec<(ShareConfig, bool)>, String> {
+        let file = SharesFile::load(&self.shares_file)?;
+        let mut shares: BTreeMap<String, (ShareConfig, bool)> = file
+            .shares
+            .into_iter()
+            .map(|c| (c.name.clone(), (c, true)))
+            .collect();
+        for (_, point) in self.mounted_disks() {
+            for name in crate::shares::folders_on(&point) {
+                shares.entry(name.clone()).or_insert_with(|| {
+                    (
+                        ShareConfig {
+                            name,
+                            ..ShareConfig::default()
+                        },
+                        false,
+                    )
+                });
+            }
+        }
+        Ok(shares.into_values().collect())
+    }
+
+    /// The share's folder on each mounted disk it may use, made if missing.
+    /// Disks the share may not use still show their folder's files, but
+    /// get no new ones.
+    fn branches(&self, config: &ShareConfig) -> std::result::Result<Vec<Branch>, String> {
+        let mut branches = Vec::new();
+        for (slot, point) in self.mounted_disks() {
+            let dir = point.join(&config.name);
+            let create = config
+                .disks
+                .as_ref()
+                .is_none_or(|d| d.contains(&(slot + 1)));
+            if create {
+                crate::shares::make_dir(&dir)?;
+            } else if !crate::shares::host_path(&dir).is_dir() {
+                continue;
+            }
+            branches.push(Branch { path: dir, create });
+        }
+        Ok(branches)
+    }
+
+    /// Mounts every share not mounted yet at `/mnt/user/<name>`, and brings
+    /// mounted ones up to date with their settings and the disks mounted.
+    fn sync_shares(&self, events: &mut impl FnMut(Event)) {
+        let Some(user_root) = self.user_root() else {
+            return;
+        };
+        let mut errors = self.share_errors.lock().unwrap();
+        let shares = match self.share_configs() {
+            Ok(s) => s,
+            Err(e) => {
+                events(Event::Error(format!("shares not mounted: {e}")));
+                return;
+            }
+        };
+        if shares.is_empty() {
+            return;
+        }
+        if let Err(e) = crate::shares::mount_user_root(&user_root) {
+            events(Event::Error(format!("shares not mounted: {e}")));
+            return;
+        }
+        errors.clear();
+        for (config, _) in shares {
+            let point = user_root.join(&config.name);
+            let result = self.branches(&config).and_then(|branches| {
+                if crate::shares::is_mount_point(&point) {
+                    crate::shares::update(&config, &branches, &point).map(|()| false)
+                } else {
+                    crate::shares::make_dir(&point)?;
+                    crate::shares::mount(&config, &branches, &point).map(|()| true)
+                }
+            });
+            match result {
+                Ok(true) => events(Event::ShareMounted {
+                    name: config.name.clone(),
+                    point,
+                }),
+                Ok(false) => {}
+                Err(e) => {
+                    events(Event::Error(format!(
+                        "share {}: not mounted: {e}",
+                        config.name
+                    )));
+                    errors.insert(config.name, e);
+                }
+            }
+        }
+    }
+
+    fn shares(&self) -> Vec<ShareStatus> {
+        let Ok(shares) = self.share_configs() else {
+            return Vec::new();
+        };
+        let errors = self.share_errors.lock().unwrap().clone();
+        let disks = self.mounted_disks();
+        shares
+            .into_iter()
+            .map(|(config, configured)| {
+                let point = self.user_root().map(|r| r.join(&config.name));
+                let mount_point = point.filter(|p| crate::shares::is_mount_point(p));
+                ShareStatus {
+                    on_disks: disks
+                        .iter()
+                        .filter(|(_, d)| crate::shares::host_path(&d.join(&config.name)).is_dir())
+                        .map(|(slot, _)| member_name(Member::Data(*slot)))
+                        .collect(),
+                    space: mount_point.as_deref().and_then(crate::fs::space),
+                    mount_point,
+                    error: errors.get(&config.name).cloned(),
+                    configured,
+                    config,
+                }
+            })
+            .collect()
+    }
+
+    fn save_share(&self, config: ShareConfig) -> std::result::Result<String, String> {
+        crate::shares::check_name(&config.name)?;
+        if self.mount_root.is_none() {
+            return Err("shares need the disks mounted (paritas serve without --no-mount)".into());
+        }
+        if let Some(disks) = &config.disks {
+            if disks.is_empty() {
+                return Err("a share needs at least one disk".into());
+            }
+            for n in disks {
+                if !self.devices.iter().any(|(slot, _)| slot + 1 == *n) {
+                    return Err(format!("there is no disk {n}"));
+                }
+            }
+        }
+        if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            return Err("the array is stopping".into());
+        }
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let new = file.get(&config.name).is_none();
+        let name = config.name.clone();
+        file.put(config);
+        file.save(&self.shares_file)?;
+        let mut problems = Vec::new();
+        self.sync_shares(&mut |e| {
+            if let Event::Error(e) = e {
+                problems.push(e)
+            }
+        });
+        if let Some(e) = self.share_errors.lock().unwrap().get(&name) {
+            return Err(format!("share {name} saved, but not mounted: {e}"));
+        }
+        let point = self.user_root().expect("checked").join(&name);
+        let message = if new {
+            format!("share {name} created: {}", point.display())
+        } else {
+            format!("share {name} updated")
+        };
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    fn remove_share(&self, name: &str) -> std::result::Result<String, String> {
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let disks = self.mounted_disks();
+        let folders: Vec<PathBuf> = disks
+            .iter()
+            .map(|(_, d)| d.join(name))
+            .filter(|d| crate::shares::host_path(d).is_dir())
+            .collect();
+        if file.get(name).is_none() && folders.is_empty() {
+            return Err(format!("there is no share {name}"));
+        }
+        for dir in &folders {
+            let entries = std::fs::read_dir(crate::shares::host_path(dir))
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            if entries.count() > 0 {
+                return Err(format!(
+                    "share {name} is not empty ({} has files): move or delete them first",
+                    dir.display()
+                ));
+            }
+        }
+        let _guard = self.share_errors.lock().unwrap();
+        if let Some(point) = self.user_root().map(|r| r.join(name)) {
+            if crate::shares::is_mount_point(&point) {
+                unmount_busy(&point)?;
+            }
+            let _ = std::fs::remove_dir(crate::shares::host_path(&point));
+        }
+        for dir in &folders {
+            std::fs::remove_dir(crate::shares::host_path(dir))
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        file.remove(name);
+        file.save(&self.shares_file)?;
+        let message = format!("share {name} removed");
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    /// Unmounts every share and `/mnt/user`. If a share is busy, mounts the
+    /// others again and says why.
+    fn unmount_shares(&self) -> std::result::Result<(), String> {
+        let Some(user_root) = self.user_root() else {
+            return Ok(());
+        };
+        let points: Vec<PathBuf> = std::fs::read_to_string("/proc/1/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4).map(crate::fs::unescape))
+            .map(PathBuf::from)
+            .filter(|p| p.parent() == Some(user_root.as_path()))
+            .collect();
+        for point in points {
+            if let Err(why) = unmount_busy(&point) {
+                self.sync_shares(&mut |_| {});
+                return Err(why);
+            }
+        }
+        if crate::shares::is_mount_point(&user_root) {
+            crate::fs::unmount(&user_root)?;
+        }
+        Ok(())
     }
 
     /// Unmounts the filesystems mounted under the mount root, before
@@ -299,26 +564,18 @@ impl Shared<'_> {
         let Some(root) = &self.mount_root else {
             return Ok(());
         };
+        self.unmount_shares()?;
         let mut done: Vec<(usize, &PathBuf)> = Vec::new();
         for (slot, path) in &self.devices {
             let point = crate::fs::mount_point(root, *slot);
             if !crate::fs::mount_points(&device_name(path)).contains(&point) {
                 continue;
             }
-            if let Err(e) = crate::fs::unmount(&point) {
-                let users = crate::fs::users_of(&point);
-                let why = if users.is_empty() {
-                    format!("{} cannot be unmounted: {e}", point.display())
-                } else {
-                    format!(
-                        "{} is in use by {}; close what uses it",
-                        point.display(),
-                        users.join(", ")
-                    )
-                };
+            if let Err(why) = unmount_busy(&point) {
                 for (slot, path) in done {
                     let _ = self.probe_and_mount(slot, path);
                 }
+                self.sync_shares(&mut |_| {});
                 return Err(why);
             }
             done.push((*slot, path));
@@ -384,6 +641,13 @@ impl Shared<'_> {
 /// Something that happened while serving, for the caller to show.
 #[derive(Debug)]
 pub enum Event {
+    /// A share was mounted.
+    ShareMounted {
+        /// Its name.
+        name: String,
+        /// Where.
+        point: PathBuf,
+    },
     /// A device's filesystem was mounted.
     Mounted {
         /// The data slot.
@@ -693,6 +957,22 @@ fn in_use(name: &str, ours: Option<&Path>) -> Option<String> {
     (!held.is_empty()).then(|| format!("/dev/{name} is held by {}; remove it", held.join(", ")))
 }
 
+/// Unmounts `point`; if that fails, says why, naming the programs using it.
+fn unmount_busy(point: &Path) -> std::result::Result<(), String> {
+    crate::fs::unmount(point).map_err(|e| {
+        let users = crate::fs::users_of(point);
+        if users.is_empty() {
+            format!("{} cannot be unmounted: {e}", point.display())
+        } else {
+            format!(
+                "{} is in use by {}; close what uses it",
+                point.display(),
+                users.join(", ")
+            )
+        }
+    })
+}
+
 /// Whether something (a mounted filesystem, device-mapper, a program) holds
 /// `path` exclusively, so that it cannot be opened with `O_EXCL`.
 fn held_exclusively(path: &Path) -> bool {
@@ -805,12 +1085,15 @@ pub fn serve(
             mount_root: options.mount_root.clone(),
             filesystems: Mutex::new(BTreeMap::new()),
             formatting: Mutex::new(None),
+            shares_file: options.shares_file.clone(),
+            share_errors: Mutex::new(BTreeMap::new()),
         };
         thread::scope(|s| {
             if let Some(server) = &server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
             }
             shared.mount_all(&mut events);
+            shared.sync_shares(&mut events);
             maintain(&shared, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
@@ -884,6 +1167,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                             return;
                         }
                         shared.mount_all(events);
+                        shared.sync_shares(events);
                         busy = held;
                     }
                     Err(why) => busy.push(why),

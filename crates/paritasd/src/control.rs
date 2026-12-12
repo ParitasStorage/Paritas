@@ -61,6 +61,18 @@ pub enum Request {
         /// `xfs` (the default), `btrfs` or `ext4`.
         filesystem: Option<String>,
     },
+    /// The user shares (see [`crate::shares`]).
+    Shares,
+    /// Create a share, or change its settings, and mount it.
+    SaveShare {
+        /// Its settings.
+        config: crate::shares::ShareConfig,
+    },
+    /// Remove an empty share: its folder on each disk, and its settings.
+    RemoveShare {
+        /// Its name.
+        name: String,
+    },
 }
 
 /// The server's answer.
@@ -71,6 +83,8 @@ pub enum Response {
     Status(ArrayStatus),
     /// The answer to [`Request::Disks`].
     Disks(Vec<DiskInfo>),
+    /// The answer to [`Request::Shares`].
+    Shares(Vec<crate::shares::ShareStatus>),
     /// The request was carried out; a message for the user.
     Done(String),
     /// The request failed; why.
