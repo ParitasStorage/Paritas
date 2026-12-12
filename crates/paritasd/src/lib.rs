@@ -24,6 +24,7 @@ pub mod serve;
 
 mod aligned;
 mod chunkio;
+mod fault;
 mod random;
 
 pub use error::{Error, Result};

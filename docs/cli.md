@@ -26,6 +26,13 @@ the built-in help.
 - **Member names.** Parity disks are shown as P, Q, then by row number;
   data disks by their slot.
 - **Exit status.** 0 on success, 1 on any error (with a message on stderr).
+- **Disk errors.** Commands that start an array (`run`, `serve`, `check`,
+  `replace`) correct unreadable sectors from parity as they meet them, and
+  say so on stderr. Before stopping, they print a warning for each disk that
+  had read errors corrected, with the count: such a disk may be starting to
+  fail, so check its SMART data. A disk is failed (marked missing) after
+  20 corrected read errors, or on any write error or sector that stays
+  unreadable after being rewritten.
 
 ## Commands
 

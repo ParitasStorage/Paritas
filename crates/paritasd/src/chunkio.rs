@@ -9,6 +9,7 @@
 //! writes, so reads always see earlier writes.
 
 use crate::aligned::AlignedBuf;
+use crate::fault::Faults;
 use crate::member::MemberDisk;
 use crate::{Error, Result};
 use paritas_core::engine::exec::MemberIo;
@@ -22,14 +23,16 @@ type Writes = Vec<(u64, Vec<u8>)>;
 
 pub(crate) struct ChunkIo<'a> {
     disks: &'a BTreeMap<Member, MemberDisk>,
+    faults: &'a Faults,
     cache: BTreeMap<Member, (u64, AlignedBuf)>,
     writes: Vec<(Member, u64, Vec<u8>)>,
 }
 
 impl<'a> ChunkIo<'a> {
-    pub(crate) fn new(disks: &'a BTreeMap<Member, MemberDisk>) -> ChunkIo<'a> {
+    pub(crate) fn new(disks: &'a BTreeMap<Member, MemberDisk>, faults: &'a Faults) -> ChunkIo<'a> {
         ChunkIo {
             disks,
+            faults,
             cache: BTreeMap::new(),
             writes: Vec::new(),
         }
@@ -57,11 +60,13 @@ impl<'a> ChunkIo<'a> {
                 (range.start < end).then_some((m, disk, range.start..end))
             })
             .collect();
+        let faults = self.faults;
         let results: Vec<Result<(Member, u64, AlignedBuf)>> = thread::scope(|s| {
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|(m, disk, r)| {
                     s.spawn(move || {
+                        faults.check_data(m, disk.path(), r.clone(), false)?;
                         let mut buf = AlignedBuf::zeroed((r.end - r.start) as usize);
                         disk.read_data(&mut buf, r.start).map(|_| (m, r.start, buf))
                     })
@@ -88,18 +93,21 @@ impl<'a> ChunkIo<'a> {
         for (m, offset, data) in self.writes.drain(..) {
             by_member.entry(m).or_default().push((offset, data));
         }
-        let jobs: Vec<(&MemberDisk, Writes)> = by_member
+        let jobs: Vec<(Member, &MemberDisk, Writes)> = by_member
             .into_iter()
-            .map(|(m, w)| Ok((self.disk(m)?, w)))
+            .map(|(m, w)| Ok((m, self.disk(m)?, w)))
             .collect::<Result<_>>()?;
+        let faults = self.faults;
         thread::scope(|s| {
             let handles: Vec<_> = jobs
                 .into_iter()
-                .map(|(disk, writes)| {
+                .map(|(m, disk, writes)| {
                     s.spawn(move || {
-                        writes
-                            .iter()
-                            .try_for_each(|(offset, data)| disk.write_data(data, *offset))
+                        writes.iter().try_for_each(|(offset, data)| {
+                            let range = *offset..offset + data.len() as u64;
+                            faults.check_data(m, disk.path(), range, true)?;
+                            disk.write_data(data, *offset)
+                        })
                     })
                 })
                 .collect();
@@ -123,7 +131,10 @@ impl MemberIo for ChunkIo<'_> {
             }
         }
         self.flush_writes()?;
-        self.disk(member)?.read_data(buf, offset)
+        let disk = self.disk(member)?;
+        let range = offset..offset + buf.len() as u64;
+        self.faults.check_data(member, disk.path(), range, false)?;
+        disk.read_data(buf, offset)
     }
 
     fn write(&mut self, member: Member, offset: u64, data: &[u8]) -> Result<()> {

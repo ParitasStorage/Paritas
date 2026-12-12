@@ -1,6 +1,6 @@
 //! A started array: start-up, I/O, crash resync, member operations, and stop.
 //!
-//! # Start-up (design doc Â§2, Â§5)
+//! # Start-up (design doc §2, §5)
 //!
 //! 1. Assemble from the disks found, and open every present member
 //!    exclusively, checking it is still the disk that was probed.
@@ -50,13 +50,16 @@
 use crate::array::{inspect, write_superblocks};
 use crate::chunkio::ChunkIo;
 use crate::device::BlockDevice;
+use crate::fault::{Fault, Faults};
 use crate::member::{MemberDisk, Role, flush_parallel};
 use crate::random::uuid_v4;
 use crate::scan::Probe;
 use crate::{Error, Result};
 use paritas_core::engine::ArrayView;
 use paritas_core::engine::assembly::{Health, health_of};
-use paritas_core::engine::exec::{ExecError, MemberIo, execute_read, execute_write};
+use paritas_core::engine::exec::{
+    ExecError, MemberIo, execute_read, execute_write, reconstruct_all,
+};
 use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
     CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
@@ -79,8 +82,13 @@ const CHUNK: u64 = 4 << 20;
 /// Default amount of an operation done between checkpoints.
 const DEFAULT_STEP_BYTES: u64 = 512 << 20;
 
-/// How many times a request is retried after members fail under it.
+/// How many times a request is retried after members fail under it, or
+/// after a read error is corrected.
 const MAX_RETRIES: usize = 3;
+
+/// Read errors corrected on one member before it is failed, as in md: a disk
+/// that keeps growing bad sectors is on its way out.
+pub const MAX_READ_ERRORS: u64 = 20;
 
 /// How to start an array.
 #[derive(Clone, Debug, Default)]
@@ -149,29 +157,19 @@ struct State {
     view: ArrayView,
     disks: BTreeMap<Member, MemberDisk>,
     /// Simulated disk failures, for tests.
-    faults: Mutex<BTreeMap<Member, Fault>>,
+    faults: Faults,
 }
 
 impl State {
-    /// Fails like a dead disk if a fault was injected into `member`.
-    fn injected(&self, member: Member, write: bool) -> Result<()> {
-        let fault = self.faults.lock().unwrap().get(&member).copied();
-        if fault == Some(Fault::All) || (write && fault == Some(Fault::Writes)) {
-            let path = self
-                .disks
-                .get(&member)
-                .map_or_else(|| format!("{member}").into(), |d| d.path().to_path_buf());
-            return Err(Error::Io {
-                path,
-                action: "injected fault",
-                source: std::io::Error::other("injected fault"),
-            });
-        }
-        Ok(())
-    }
-
+    /// Fails like the disk would, if a fault was injected into a member,
+    /// for metadata writes and flushes.
     fn injected_any(&self, members: impl Iterator<Item = Member>) -> Result<()> {
-        members.into_iter().try_for_each(|m| self.injected(m, true))
+        members
+            .into_iter()
+            .try_for_each(|m| match self.disks.get(&m) {
+                Some(d) => self.faults.check(m, d.path(), true),
+                None => Ok(()),
+            })
     }
 
     /// The present member an I/O error came from, if any.
@@ -319,15 +317,6 @@ impl Drop for RangeGuard<'_> {
     }
 }
 
-/// A simulated disk failure, for tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
-    /// Every request fails.
-    All,
-    /// Writes fail; reads succeed.
-    Writes,
-}
-
 /// Member I/O for array requests: direct, sequential, and remembering which
 /// member an error came from and whether anything was written.
 struct RequestIo<'a> {
@@ -347,33 +336,40 @@ impl<'a> RequestIo<'a> {
         }
     }
 
-    fn disk(&mut self, member: Member, write: bool) -> Result<&'a MemberDisk> {
-        if let Err(e) = self.state.injected(member, write) {
-            self.failed = Some(member);
-            return Err(e);
-        }
-        self.disks
+    /// Reads or writes `member`, noting which member an I/O error came from.
+    fn io(
+        &mut self,
+        member: Member,
+        range: Range<u64>,
+        write: bool,
+        op: impl FnOnce(&MemberDisk) -> Result<()>,
+    ) -> Result<()> {
+        let disk = self
+            .disks
             .get(&member)
-            .ok_or_else(|| Error::State(format!("{member} is not present")))
+            .ok_or_else(|| Error::State(format!("{member} is not present")))?;
+        let r = self
+            .state
+            .faults
+            .check_data(member, disk.path(), range, write)
+            .and_then(|()| op(disk));
+        if matches!(r, Err(Error::Io { .. })) {
+            self.failed = Some(member);
+        }
+        r
     }
 }
 
 impl MemberIo for RequestIo<'_> {
     type Error = Error;
     fn read(&mut self, member: Member, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let r = self.disk(member, false)?.read_data(buf, offset);
-        if matches!(r, Err(Error::Io { .. })) {
-            self.failed = Some(member);
-        }
-        r
+        let range = offset..offset + buf.len() as u64;
+        self.io(member, range, false, |d| d.read_data(buf, offset))
     }
     fn write(&mut self, member: Member, offset: u64, data: &[u8]) -> Result<()> {
         self.wrote = true;
-        let r = self.disk(member, true)?.write_data(data, offset);
-        if matches!(r, Err(Error::Io { .. })) {
-            self.failed = Some(member);
-        }
-        r
+        let range = offset..offset + data.len() as u64;
+        self.io(member, range, true, |d| d.write_data(data, offset))
     }
 }
 
@@ -426,6 +422,84 @@ pub struct Array {
     region_size: u64,
     covered: u64,
     block_size: u32,
+    /// Read errors corrected on each member since start.
+    read_errors: Mutex<BTreeMap<Member, u64>>,
+}
+
+/// Why a read error could not be corrected.
+enum Uncorrected {
+    /// The member could not be repaired: fail it.
+    FailMember(Error),
+    /// Another member, needed to reconstruct, failed: fail that one.
+    FailOther(Member, Error),
+    /// Too few other members are readable there: the bytes are lost for
+    /// now, but failing the member would lose more.
+    Unrecoverable(Error),
+}
+
+/// Pieces a failing chunk is read in, to locate its unreadable blocks.
+const PIECE: u64 = 64 << 10;
+
+/// Most failed reads one correction may make while locating unreadable
+/// blocks. A disk that fails more is treated as failing everywhere: on a
+/// hard drive each failed read can take seconds.
+const MAX_FAILED_READS: usize = 64;
+
+/// Splits a range into pieces of at most `size` bytes.
+fn pieces(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
+    (range.start..range.end)
+        .step_by(size as usize)
+        .map(move |s| s..(s + size).min(range.end))
+}
+
+/// Finds the unreadable blocks of `member` in `range` (block-aligned),
+/// merged where adjacent. Reads each chunk, then the pieces of a failing
+/// chunk, then the blocks of a failing piece: an isolated bad sector costs
+/// three failed reads.
+fn find_unreadable(
+    io: &mut RequestIo<'_>,
+    member: Member,
+    range: Range<u64>,
+    block: u64,
+) -> Result<Vec<Range<u64>>> {
+    let mut failures = 0;
+    let mut readable = |r: &Range<u64>| -> Result<bool> {
+        let mut buf = vec![0u8; (r.end - r.start) as usize];
+        match io.read(member, r.start, &mut buf) {
+            Ok(()) => Ok(true),
+            Err(e) if e.is_read_error() => {
+                failures += 1;
+                if failures > MAX_FAILED_READS {
+                    return Err(Error::State(format!(
+                        "{member}: more than {MAX_FAILED_READS} reads failed while looking \
+                         for its unreadable blocks; it is failing as a whole"
+                    )));
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let mut bad: Vec<Range<u64>> = Vec::new();
+    for chunk in chunks(range) {
+        if readable(&chunk)? {
+            continue;
+        }
+        for piece in pieces(chunk, PIECE) {
+            if readable(&piece)? {
+                continue;
+            }
+            for b in pieces(piece, block) {
+                if !readable(&b)? {
+                    match bad.last_mut() {
+                        Some(last) if last.end == b.start => last.end = b.end,
+                        _ => bad.push(b),
+                    }
+                }
+            }
+        }
+    }
+    Ok(bad)
 }
 
 impl Array {
@@ -516,7 +590,7 @@ impl Array {
             view: ArrayView::new(&next),
             sb: next,
             disks,
-            faults: Mutex::new(BTreeMap::new()),
+            faults: Faults::default(),
         };
         state.write_superblock()?;
         let array = Array {
@@ -535,6 +609,7 @@ impl Array {
             region_size,
             covered,
             block_size,
+            read_errors: Mutex::new(BTreeMap::new()),
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
         {
@@ -573,7 +648,19 @@ impl Array {
 
     /// Runs `op`; if it fails with an I/O error from a member, fails that
     /// member and runs `op` again without it.
-    fn tolerant<T>(&self, mut op: impl FnMut(&State) -> Result<T>) -> Result<T> {
+    fn tolerant<T>(&self, op: impl FnMut(&State) -> Result<T>) -> Result<T> {
+        self.tolerant_in(None, op)
+    }
+
+    /// [`tolerant`](Self::tolerant) for an `op` confined to `range` (which
+    /// the caller holds locked): read errors there are corrected instead
+    /// (see [`recover`](Self::recover)). Terminates: each retry follows a
+    /// failed member or a corrected read error, and both are limited.
+    fn tolerant_in<T>(
+        &self,
+        range: Option<&Range<u64>>,
+        mut op: impl FnMut(&State) -> Result<T>,
+    ) -> Result<T> {
         loop {
             let state = self.state();
             let e = match op(&state) {
@@ -582,11 +669,115 @@ impl Array {
             };
             let member = state.member_of(&e);
             drop(state);
-            match member {
-                Some(m) => self.fail_member(m, &e)?,
-                None => return Err(e),
+            match (member, range) {
+                (Some(m), Some(r)) => self.recover(m, e, r)?,
+                (Some(m), None) => self.fail_member(m, &e)?,
+                (None, _) => return Err(e),
             }
         }
+    }
+
+    /// Deals with `e`, an I/O error from `member` while working on `range`,
+    /// which the caller holds locked. A read error is corrected (see
+    /// [`correct`](Self::correct)); anything else, or a correction that
+    /// fails, fails the member. `Ok` means the work can be tried again.
+    fn recover(&self, member: Member, e: Error, range: &Range<u64>) -> Result<()> {
+        if !e.is_read_error() {
+            return self.fail_member(member, &e);
+        }
+        match self.correct(member, range) {
+            Ok(()) => Ok(()),
+            Err(Uncorrected::FailMember(why)) => self.fail_member(member, &why),
+            Err(Uncorrected::FailOther(other, why)) => self.fail_member(other, &why),
+            Err(Uncorrected::Unrecoverable(why)) => Err(why),
+        }
+    }
+
+    /// Corrects read errors of `member` in `range`, which the caller holds
+    /// locked: finds the unreadable blocks, reconstructs each from the other
+    /// members, writes it back (a drive remaps a bad sector when it is
+    /// written) and reads it again to check. Readable blocks are left alone.
+    ///
+    /// Counts against the member's budget of [`MAX_READ_ERRORS`], even if
+    /// every block turns out readable (a transient error).
+    fn correct(&self, member: Member, range: &Range<u64>) -> std::result::Result<(), Uncorrected> {
+        use Uncorrected::*;
+        let state = self.state();
+        let Some(disk) = state.disks.get(&member) else {
+            return Ok(()); // Already failed.
+        };
+        let block = disk.device().logical_block_size() as u64;
+        let end = range.end.min(disk.layout().data_bytes);
+        let start = (range.start / block * block).min(end);
+        let mut io = RequestIo::new(&state);
+        let bad = find_unreadable(&mut io, member, start..end, block).map_err(FailMember)?;
+
+        let mut corrected = 0;
+        for seg in bad.iter().flat_map(|b| state.view.segments(b.clone())) {
+            if !state.view.readable(member, seg.start) {
+                continue; // Nothing reads it there, so nothing needs it.
+            }
+            let lost = |why: &str| {
+                Unrecoverable(Error::State(format!(
+                    "{member}: bytes {}..{} are unreadable, and cannot be reconstructed: {why}",
+                    seg.start, seg.end
+                )))
+            };
+            let plan = state
+                .view
+                .reconstruction_of_all(&[member], seg.start)
+                .ok_or_else(|| lost("too few other members are readable there"))?;
+            let mut sources = RequestIo::new(&state);
+            let mut outputs = match reconstruct_all(&mut sources, &plan, &seg) {
+                Ok(o) => o,
+                Err(ExecError::Io(e)) if !e.is_read_error() => {
+                    return Err(match state.member_of(&e) {
+                        Some(other) => FailOther(other, e),
+                        None => Unrecoverable(e),
+                    });
+                }
+                Err(e) => return Err(lost(&exec_error(e).to_string())),
+            };
+            let index = plan.lost().iter().position(|&m| m == member).unwrap();
+            let bytes = outputs.swap_remove(index);
+            io.write(member, seg.start, &bytes).map_err(FailMember)?;
+            let mut back = vec![0u8; bytes.len()];
+            io.read(member, seg.start, &mut back).map_err(|e| {
+                FailMember(Error::State(format!(
+                    "{member}: bytes {}..{} are still unreadable after being rewritten ({e})",
+                    seg.start, seg.end
+                )))
+            })?;
+            if back != bytes {
+                return Err(FailMember(Error::State(format!(
+                    "{member}: bytes {}..{} read back wrong after correction",
+                    seg.start, seg.end
+                ))));
+            }
+            corrected += bytes.len();
+        }
+
+        let count = {
+            let mut counts = self.read_errors.lock().unwrap();
+            let n = counts.entry(member).or_default();
+            *n += 1;
+            *n
+        };
+        eprintln!(
+            "paritasd: {member}: read error; {corrected} unreadable byte(s) rewritten from parity \
+             ({count} read error(s) corrected since start)"
+        );
+        if count > MAX_READ_ERRORS {
+            return Err(FailMember(Error::State(format!(
+                "{member}: more than {MAX_READ_ERRORS} read errors"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Read errors corrected on each member since start.
+    pub fn read_errors(&self) -> BTreeMap<Member, u64> {
+        self.read_errors.lock().unwrap().clone()
     }
 
     /// A copy of the current superblock.
@@ -704,40 +895,45 @@ impl Array {
     /// from parity where its disk is missing.
     pub fn read(&self, slot: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
         let range = offset..offset + buf.len() as u64;
-        for _ in 0..=MAX_RETRIES {
+        // Direct reads take no range lock. Reconstruction, and correcting a
+        // read error, read other members, which must not change underneath.
+        let mut lock = None;
+        let mut retries = 0;
+        loop {
             let state = self.state();
             let plan = state
                 .view
                 .plan_read(slot, range.clone())
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             let direct = plan.iter().all(|s| matches!(s.source, ReadSource::Direct));
-            let (result, failed) = if direct {
-                let mut io = RequestIo::new(&state);
-                let r = execute_read(&mut io, slot, &plan, offset, buf);
-                let failed = io.failed;
-                // Failing a member takes the state lock for writing.
+            if !direct && lock.is_none() {
                 drop(state);
-                (r, failed)
-            } else {
-                // Reconstruction reads other members, which must not change underneath.
-                drop(state);
-                let _lock = self.locks.lock(range.clone());
-                let state = self.state();
-                let plan = state
-                    .view
-                    .plan_read(slot, range.clone())
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
-                let mut io = RequestIo::new(&state);
-                let r = execute_read(&mut io, slot, &plan, offset, buf);
-                (r, io.failed)
-            };
+                lock = Some(self.locks.lock(range.clone()));
+                continue;
+            }
+            let mut io = RequestIo::new(&state);
+            let result = execute_read(&mut io, slot, &plan, offset, buf);
+            let failed = io.failed;
+            // Failing a member takes the state lock for writing.
+            drop(state);
             match (result, failed) {
                 (Ok(()), _) => return Ok(()),
-                (Err(e), Some(member)) => self.fail_member(member, &exec_error(e))?,
+                (Err(e), Some(member)) => {
+                    if retries == MAX_RETRIES {
+                        return Err(Error::State(format!(
+                            "too many members failed during a read ({})",
+                            exec_error(e)
+                        )));
+                    }
+                    retries += 1;
+                    if lock.is_none() {
+                        lock = Some(self.locks.lock(range.clone()));
+                    }
+                    self.recover(member, exec_error(e), &range)?;
+                }
                 (Err(e), None) => return Err(exec_error(e)),
             }
         }
-        Err(Error::State("too many members failed during a read".into()))
     }
 
     /// Writes `data` to data slot `slot` at `offset`, updating parity. With
@@ -769,13 +965,17 @@ impl Array {
                     let Some(member) = io.failed else {
                         return Err(exec_error(e));
                     };
-                    if io.wrote {
-                        // Old contents may already be overwritten: recompute
-                        // parity from the data instead.
+                    let e = exec_error(e);
+                    // Within a segment every read comes before any write, so
+                    // a read error leaves the array consistent, and the write
+                    // can be retried as it was. Any other failure may have
+                    // overwritten old contents: recompute parity from the
+                    // data instead.
+                    if io.wrote && !e.is_read_error() {
                         mode = WriteMode::ReconstructWrite;
                     }
                     drop(state);
-                    self.fail_member(member, &exec_error(e))?;
+                    self.recover(member, e, &range)?;
                 }
             }
         }
@@ -800,7 +1000,7 @@ impl Array {
     }
 
     /// Replaces a missing member with a new disk, **destroying the disk's
-    /// contents**, and starts rebuilding onto it (design doc Â§7.1). The disk
+    /// contents**, and starts rebuilding onto it (design doc §7.1). The disk
     /// may be the member's own stale disk, being re-added.
     ///
     /// The disk is partitioned with a data region of the member's recorded
@@ -859,7 +1059,8 @@ impl Array {
             let mut state = self.state.write().unwrap();
             start_rebuild(&mut state.sb, member, uuid_v4(), bytes)
                 .map_err(|e| Error::State(e.to_string()))?;
-            state.faults.lock().unwrap().remove(&member);
+            state.faults.clear(member);
+            self.read_errors.lock().unwrap().remove(&member);
             state.disks.insert(member, disk);
             state.commit_dropping_failed()?;
         }
@@ -882,21 +1083,23 @@ impl Array {
     /// Makes every request to `member` fail, as if its disk had failed. For tests.
     #[doc(hidden)]
     pub fn inject_fault(&self, member: Member) {
-        self.state()
-            .faults
-            .lock()
-            .unwrap()
-            .insert(member, Fault::All);
+        self.state().faults.set(member, Fault::All);
     }
 
     /// Makes every write to `member` fail, while reads succeed. For tests.
     #[doc(hidden)]
     pub fn inject_write_fault(&self, member: Member) {
+        self.state().faults.set(member, Fault::Writes);
+    }
+
+    /// Makes reads of `ranges` of `member`'s data region fail, as from bad
+    /// sectors. A write repairs the blocks it covers, as a drive remaps them,
+    /// unless `sticky`. For tests.
+    #[doc(hidden)]
+    pub fn inject_bad_blocks(&self, member: Member, ranges: Vec<Range<u64>>, sticky: bool) {
         self.state()
             .faults
-            .lock()
-            .unwrap()
-            .insert(member, Fault::Writes);
+            .set(member, Fault::BadBlocks { ranges, sticky });
     }
 
     /// Clears the bits of dirty regions that have not been written during
@@ -952,7 +1155,9 @@ impl Array {
     /// Checks one region (locked by the caller), with parallel reads and
     /// writes. Members that fail are failed, and the region checked again.
     fn check_region(&self, range: Range<u64>, policy: CheckPolicy) -> Result<CheckReport> {
-        self.tolerant(|state| Self::check_region_once(state, range.clone(), policy))
+        self.tolerant_in(Some(&range), |state| {
+            Self::check_region_once(state, range.clone(), policy)
+        })
     }
 
     fn check_region_once(
@@ -962,7 +1167,7 @@ impl Array {
     ) -> Result<CheckReport> {
         let mut report = CheckReport::default();
         for chunk in chunks(range) {
-            let mut io = ChunkIo::new(&state.disks);
+            let mut io = ChunkIo::new(&state.disks, &state.faults);
             io.prefetch(Self::check_sources(&state.view, chunk.start), &chunk)?;
             report.merge(check_step(&mut io, &state.view, chunk, policy).map_err(step_error)?);
             io.flush_writes()?;
@@ -1100,12 +1305,18 @@ impl Array {
                 return Ok(Some(no_progress));
             }
             if let Err(e) = Self::step_io(&state, &members, state_kind, &range) {
-                // A member failed: fail it, and plan again next time.
+                // A member failed: correct or fail it, and plan again next time.
                 let Some(m) = state.member_of(&e) else {
                     return Err(e);
                 };
                 drop(state);
-                self.fail_member(m, &e)?;
+                self.recover(m, e, &locked)?;
+                if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
+                    // Part of the step may have been applied, and folding a
+                    // range twice undoes it. Make parity match the old
+                    // checkpoint again first, as after a crash.
+                    self.check_region(locked.clone(), CheckPolicy::RewriteParity)?;
+                }
                 return Ok(Some(no_progress));
             }
         }
@@ -1147,7 +1358,7 @@ impl Array {
         {
             let view = &state.view;
             for chunk in chunks(range.clone()) {
-                let mut io = ChunkIo::new(&state.disks);
+                let mut io = ChunkIo::new(&state.disks, &state.faults);
                 match (state_kind, members[0]) {
                     (MemberState::Rebuilding, _) => {
                         let mut sources = Vec::new();
@@ -1202,6 +1413,8 @@ impl Array {
 }
 
 #[cfg(test)]
+// Lists of bad-block ranges often have one element.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::array::{CreateSpec, create};
@@ -1210,7 +1423,7 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    /// GF(2â¸) multiply, bit by bit (independent of `paritas_core::gf`).
+    /// GF(2⁸) multiply, bit by bit (independent of `paritas_core::gf`).
     fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         let mut p = 0u8;
         while b != 0 {
@@ -1281,7 +1494,7 @@ mod tests {
             buf
         }
 
-        /// Checks P = âŠ• Dáµ¢ and Q = âŠ• 2â±Â·Dáµ¢ everywhere, independently of the engine.
+        /// Checks P = ⊕ Dᵢ and Q = ⊕ 2ⁱ·Dᵢ everywhere, independently of the engine.
         fn assert_parity(&self) {
             let p = self.read(0);
             let q = self.read(1);
@@ -1353,7 +1566,7 @@ mod tests {
         {
             let mut state = array.state.write().unwrap();
             let view = state.view.clone();
-            let mut io = ChunkIo::new(&state.disks);
+            let mut io = ChunkIo::new(&state.disks, &state.faults);
             rebuild_step(&mut io, &view, &[Member::Parity(0)], 0..2 * MIB).unwrap();
             io.flush_writes().unwrap();
             advance(&mut state.sb, Member::Parity(0), 2 * MIB).unwrap();
@@ -1950,6 +2163,205 @@ mod tests {
         for (slot, model) in models.iter().enumerate() {
             assert!(rig.read(2 + slot) == *model, "slot {slot} contents");
         }
+    }
+
+    fn slice(v: &[u8], at: u64, len: usize) -> &[u8] {
+        &v[at as usize..at as usize + len]
+    }
+
+    /// Bad sectors on a data disk: the read returns the right data, the
+    /// sectors are rewritten, and the disk stays in the array.
+    #[test]
+    fn read_error_on_data_disk_is_corrected() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let original = rig.read(2); // slot 0
+        let at = 5 * MIB;
+        // Parity is wrong next to the bad sectors: only the unreadable
+        // blocks may be rebuilt from it, or good data would be overwritten.
+        rig.corrupt_parity(0, at + 32768);
+        rig.corrupt_parity(1, at + 32768);
+        array.inject_bad_blocks(
+            Member::Data(0),
+            vec![at + 4096..at + 8192, at + 20480..at + 20992],
+            false,
+        );
+        let mut got = vec![0u8; 65536];
+        array.read(0, at, &mut got).unwrap();
+        assert!(got == slice(&original, at, 65536));
+        assert_eq!(member_state(&array, Member::Data(0)), MemberState::Active);
+        assert_eq!(array.read_errors()[&Member::Data(0)], 1);
+        // Rewritten, so readable again.
+        array.read(0, at, &mut got).unwrap();
+        assert_eq!(array.read_errors()[&Member::Data(0)], 1);
+        array.stop().unwrap();
+        assert!(rig.read(2) == original);
+        rig.corrupt_parity(0, at + 32768);
+        rig.corrupt_parity(1, at + 32768);
+        rig.assert_parity();
+    }
+
+    /// A bad sector on parity Q, met by a read-modify-write.
+    #[test]
+    fn read_error_on_parity_during_write_is_corrected() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.inject_bad_blocks(
+            Member::Parity(1),
+            vec![7 * MIB + 512..7 * MIB + 1024],
+            false,
+        );
+        array.write(0, 7 * MIB, &[0xAB; 4096], false).unwrap();
+        assert_eq!(member_state(&array, Member::Parity(1)), MemberState::Active);
+        assert_eq!(array.read_errors()[&Member::Parity(1)], 1);
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
+    /// Bad sectors met by a parity check, and by a rebuild reading a source.
+    #[test]
+    fn read_errors_during_check_and_rebuild_are_corrected() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.inject_bad_blocks(Member::Data(1), vec![3 * MIB..3 * MIB + 4096], false);
+        let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(report.mismatched, 0);
+        assert_eq!(array.read_errors()[&Member::Data(1)], 1);
+
+        array.inject_fault(Member::Parity(1));
+        array.flush().unwrap();
+        let new = TempDisk::new(40 * MIB);
+        array.replace(Member::Parity(1), new.open(true)).unwrap();
+        array.inject_bad_blocks(Member::Data(0), vec![9 * MIB..9 * MIB + 512], false);
+        run_to_completion(&array);
+        assert_eq!(array.read_errors()[&Member::Data(0)], 1);
+        assert_eq!(member_state(&array, Member::Data(0)), MemberState::Active);
+        array.stop().unwrap();
+        rig.disks[1] = new;
+        rig.assert_parity();
+    }
+
+    /// With no redundancy left, an unreadable sector fails only the
+    /// request: failing its disk would lose the rest of it too.
+    #[test]
+    fn unrecoverable_read_error_fails_only_the_request() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let original = rig.read(3); // slot 1
+        let (array, report) = rig.start(&[1, 2]); // Q and slot 0 gone
+        assert_eq!(report.health.spare_redundancy, Some(0));
+        array.inject_bad_blocks(Member::Data(1), vec![4 * MIB..4 * MIB + 512], false);
+        let mut got = vec![0u8; 8192];
+        let e = array.read(1, 4 * MIB, &mut got).unwrap_err();
+        assert!(e.to_string().contains("cannot be reconstructed"), "{e}");
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Active);
+        array.read(1, 5 * MIB, &mut got).unwrap();
+        assert!(got == slice(&original, 5 * MIB, 8192));
+        assert!(array.read_errors().is_empty());
+        array.stop().unwrap();
+    }
+
+    /// A sector that stays unreadable after being rewritten fails its disk.
+    #[test]
+    fn uncorrectable_sector_fails_the_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let original = rig.read(4); // slot 2
+        array.inject_bad_blocks(Member::Data(2), vec![MIB..MIB + 512], true);
+        let mut got = vec![0u8; 4096];
+        array.read(2, MIB, &mut got).unwrap();
+        assert!(got == slice(&original, MIB, 4096));
+        assert_eq!(member_state(&array, Member::Data(2)), MemberState::Missing);
+        array.stop().unwrap();
+    }
+
+    /// A disk unreadable everywhere is failed after a bounded number of
+    /// failed reads, not one per block.
+    #[test]
+    fn disk_unreadable_everywhere_is_failed() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let original = rig.read(2);
+        array.inject_bad_blocks(Member::Data(0), vec![0..21 * MIB], false);
+        let mut got = vec![0u8; 512 * 1024];
+        array.read(0, MIB, &mut got).unwrap();
+        assert!(got == slice(&original, MIB, got.len()));
+        assert_eq!(member_state(&array, Member::Data(0)), MemberState::Missing);
+        array.stop().unwrap();
+    }
+
+    /// A disk that keeps producing bad sectors is failed after
+    /// MAX_READ_ERRORS corrections.
+    #[test]
+    fn read_error_budget() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let original = rig.read(2);
+        let n = MAX_READ_ERRORS + 1;
+        let at = |k: u64| k * 128 * 1024;
+        array.inject_bad_blocks(
+            Member::Data(0),
+            (0..n).map(|k| at(k)..at(k) + 512).collect(),
+            false,
+        );
+        let mut got = vec![0u8; 4096];
+        for k in 0..n {
+            array.read(0, at(k), &mut got).unwrap();
+            assert!(got == slice(&original, at(k), 4096));
+            let want = if k < MAX_READ_ERRORS {
+                MemberState::Active
+            } else {
+                MemberState::Missing
+            };
+            assert_eq!(
+                member_state(&array, Member::Data(0)),
+                want,
+                "after {}",
+                k + 1
+            );
+        }
+        array.stop().unwrap();
+    }
+
+    /// A fold step that fails part-way must not be applied twice: folding a
+    /// range again would undo it.
+    #[test]
+    fn failed_fold_step_is_not_applied_twice() {
+        use paritas_core::engine::ops::start_fold_out;
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        {
+            let mut state = array.state.write().unwrap();
+            start_fold_out(&mut state.sb, 1).unwrap();
+            state.commit().unwrap();
+        }
+        // Slot 1 is 12 MiB: one step of three 4 MiB chunks. Q fails to read
+        // in the last, after the first two were folded.
+        array.set_step_bytes(12 * MIB);
+        array.inject_bad_blocks(Member::Parity(1), vec![9 * MIB..9 * MIB + 512], false);
+        let s = array.step().unwrap().unwrap();
+        assert_eq!(s.reached, s.from, "no progress");
+        assert_eq!(array.read_errors()[&Member::Parity(1)], 1);
+        run_to_completion(&array);
+        assert!(
+            array
+                .superblock()
+                .members
+                .iter()
+                .all(|e| e.member != Member::Data(1))
+        );
+        let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(report.mismatched, 0);
+        array.stop().unwrap();
     }
 
     /// The replacement fails part-way through its rebuild: it is marked

@@ -135,7 +135,18 @@ If power is lost mid-write, a data disk and its parity can disagree (the **write
 
 ## 6. Failures and degraded operation
 
-When a member fails (I/O errors beyond the retry policy, or the disk disappears), it is marked `missing`, the generation is bumped, and the array keeps running. The request that hit the error is retried without the member; a write that had already written some members is retried as a reconstruct-write, since old contents may be gone. Errors in metadata writes and flushes (bitmap, superblock) fail the member the same way. For now, the first I/O error fails a member: there is no retry policy yet.
+When a member fails (a write or flush error, a read error that cannot be corrected, or the disk disappears), it is marked `missing`, the generation is bumped, and the array keeps running. The request that hit the error is retried without the member; a write that had already written some members is retried as a reconstruct-write, since old contents may be gone. Errors in metadata writes and flushes (bitmap, superblock) fail the member the same way. There is no timeout policy yet.
+
+**Read errors are corrected, not fatal.** A drive reports an unreadable sector as a read error, and remaps the sector when it is next written. So, as md does, a read error from a member (data or parity) is answered by:
+
+1. **Locating** the unreadable blocks within the range being worked on: the range is read in 4 MiB chunks, a failing chunk in 64 KiB pieces, and a failing piece block by block, so an isolated bad sector costs three failed reads. More than 64 failed reads means the disk is failing as a whole: it is failed.
+2. **Reconstructing** just those blocks from the other members, as for an emulated disk. Readable blocks are never rewritten, so parity that is wrong elsewhere cannot spread to good data.
+3. **Rewriting** them, and reading them back to check. A rewrite that fails, or blocks that are still unreadable or read back wrong, fail the member.
+4. **Retrying** the request, check or operation step.
+
+The range is locked throughout, so no write changes it meanwhile. A member is failed after 20 corrected read errors since the array started, since a disk that keeps growing bad sectors is on its way out. Where too few other members are readable to reconstruct a block, only the request fails (the filesystem sees an I/O error for that block); failing the member would lose the rest of it too.
+
+A read error in an operation step can leave the step part-done. A rebuild step can simply be run again, but a fold step cannot (folding a range twice undoes it), so after a failed fold step the range's parity is first recomputed for the old checkpoint, as after a crash (§7).
 
 | Situation | Reads | Writes |
 |---|---|---|
@@ -240,4 +251,4 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 2. **Region size:** 64 MiB is a guess. Smaller regions mean faster crash resync but more frequent bitmap writes. To be benchmarked.
 3. **Detecting outside mounts (§2):** how reliably each supported filesystem records its last mount.
 4. **Minimum kernel and ublk features:** confirm the exact ublk feature set needed (user recovery, user copy or zero-copy) against the 6.12 LTS series.
-5. **Error policy:** retry counts and timeouts before a member is marked failed, and how to treat a slow-but-alive disk.
+5. **Error policy:** timeouts before a member is marked failed, how to treat a slow-but-alive disk, and whether the read error budget (§6) should decay over time.

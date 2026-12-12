@@ -60,14 +60,22 @@ it is done (the commit that does it should say so).
   "foreign" at the next assembly. It should be marked as removed (or its
   metadata wiped, keeping the filesystem).
 - **One unrecoverable operation blocks the others.** The operation furthest
-  behind always runs first; if it cannot proceed (too many members lost),
-  every step fails and other operations make no progress. Skip it, and
-  report it, instead.
-- **The first I/O error fails a member.** There is no retry, and no
-  read-error correction: a single unreadable sector fails the whole disk.
-  Like md, a read error should be answered by reconstructing the sector from
-  parity and rewriting it, and only repeated or write errors should fail the
-  disk. Timeouts need a policy too.
+  behind always runs first; if it cannot proceed (too many members lost, or
+  an unreadable sector that nothing else can reconstruct), every step fails
+  and other operations make no progress. Skip the range, record it as lost
+  (and, where the filesystem allows, say which files it holds), and carry on.
+- **Write errors and timeouts fail a member at once.** Read errors are
+  corrected from parity (design doc §6), but there is no retry for writes
+  and no timeout policy: a disk that is merely slow is waited for, however
+  long.
+- **The read error budget is simple.** A member is failed after 20 corrected
+  read errors since the array started. md's budget decays over time; and
+  the counts are lost at stop, rather than kept with the disk's health
+  history (see the disk health monitoring goal).
+- **Corrections trust parity.** An unreadable block is rebuilt from parity.
+  In a region still waiting for its resync after a crash, parity may be
+  stale and the rebuilt block wrong (the same risk as design doc §5). Only
+  the unreadable blocks are rewritten, so readable data is never put at risk.
 - **The daemon's death takes the devices with it.** If `paritas serve` is
   killed, its ublk devices disappear and mounted filesystems get I/O errors
   (parity stays consistent: the dirty bitmap covers it). ublk's user
@@ -131,6 +139,11 @@ it is done (the commit that does it should say so).
 - **The independent parity checker** (`tools/verify-parity.py`) and the
   ublk failure tests (`tools/vm-tests/`) are run by hand. Make them part of
   an automated test run on the VM.
+- **Bad sectors that a rewrite fixes are not tested on real devices.**
+  device-mapper's `dust` target simulates them, but Debian's kernel does not
+  include it, so `tools/vm-tests/bad-sector-test.sh` covers only sectors
+  that stay unreadable; the usual case is covered by unit tests. A kernel
+  with `CONFIG_DM_DUST` (or the module built separately) would close the gap.
 - **Test binary location on the VM.** The VM tests run whichever `paritas`
   is first in root's `PATH` (`/usr/local/sbin` there); a copy installed
   elsewhere is silently ignored. The scripts should take the binary as an

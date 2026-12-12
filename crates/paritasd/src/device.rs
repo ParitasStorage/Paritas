@@ -111,7 +111,7 @@ impl BlockDevice {
             sys::read_exact_at(&self.file, &mut bounce, offset)
                 .inspect(|_| buf.copy_from_slice(&bounce))
         }
-        .map_err(Error::io(&self.path, "read"))
+        .map_err(Error::io(&self.path, crate::error::READ))
     }
 
     /// Writes all of `buf` at `offset`. Both must be multiples of the logical

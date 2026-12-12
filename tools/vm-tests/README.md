@@ -10,6 +10,7 @@ work on a throwaway array of RAM-backed loop devices (about 1.8 GB of
 | `setup-dm-array.sh` | Creates the throwaway array (`/dev/mapper/ftp1`, `ftp2`, `ftd1`..`ftd3`) and builds its parity. |
 | `failure-test.sh` | Serves it, fills ext4 filesystems, fails a data disk then parity Q under load, and verifies every file. |
 | `replace-test.sh` | Run right after `failure-test.sh`: replaces the failed disk 2 and parity Q with new, larger disks, then drops disk 3 out, writes to it while emulated, and re-adds it. Every file must verify and parity checks must find no mismatch. |
+| `bad-sector-test.sh` | Run after `setup-dm-array.sh`: makes a few sectors of disk 2 unreadable inside a file (device-mapper `flakey`, `error_reads`), and checks that every file still reads correctly, no error reaches the filesystems, and the disk is failed because the sectors stay unreadable after being rewritten. |
 | `crash-test.sh` | Kills the server mid-write, restarts, and checks that parity is consistent. |
 | `fail-disk.sh` | Fails one of the throwaway disks (device-mapper `error` target). |
 | `teardown-dm-array.sh` | Removes the throwaway array. |

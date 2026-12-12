@@ -74,7 +74,7 @@ pub(crate) fn reconstruct<I: MemberIo>(
 
 /// Reconstructs every lost member of `plan` over `range`, reading each
 /// source once. Outputs are in the order of [`RecoveryPlan::lost`].
-pub(crate) fn reconstruct_all<I: MemberIo>(
+pub fn reconstruct_all<I: MemberIo>(
     io: &mut I,
     plan: &RecoveryPlan,
     range: &Range<u64>,

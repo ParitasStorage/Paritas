@@ -47,7 +47,16 @@ pub enum Error {
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The action of a failed read from a device.
+pub(crate) const READ: &str = "read";
+
 impl Error {
+    /// Whether this is a device read that failed, as from an unreadable
+    /// sector (as opposed to a write, flush, or anything else).
+    pub fn is_read_error(&self) -> bool {
+        matches!(self, Error::Io { action, .. } if *action == READ)
+    }
+
     pub(crate) fn io(path: &Path, action: &'static str) -> impl FnOnce(io::Error) -> Error {
         let path = path.to_path_buf();
         move |source| Error::Io {

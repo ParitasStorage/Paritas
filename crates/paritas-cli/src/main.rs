@@ -39,7 +39,7 @@ enum Command {
     },
     /// Create a new array. Destroys everything on the named disks.
     Create {
-        /// A parity disk, in row order (P, then Q, â€¦). Repeat for more.
+        /// A parity disk, in row order (P, then Q, …). Repeat for more.
         #[arg(long = "parity", required = true)]
         parity: Vec<PathBuf>,
         /// A data disk, in slot order. Repeat for more.
@@ -65,7 +65,7 @@ enum Command {
     /// rebuild onto it, and stop the array cleanly. Ctrl-C stops cleanly
     /// after the current step; `run` or `serve` resumes the rebuild.
     Replace {
-        /// The member to replace, as `status` names it: disk1, disk2, â€¦, P,
+        /// The member to replace, as `status` names it: disk1, disk2, …, P,
         /// Q, or parity3 and up.
         member: String,
         /// The new disk. It may be the member's own stale disk, to re-add it.
@@ -441,7 +441,7 @@ fn run(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     stop_array(started)
 }
 
-/// Parses a member name as `status` prints it: disk1â€¦, P, Q, parity3â€¦.
+/// Parses a member name as `status` prints it: disk1…, P, Q, parity3….
 fn parse_member(s: &str) -> Result<Member, String> {
     let lower = s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
     let number = |rest: &str| rest.parse::<usize>().ok().filter(|&n| n >= 1);
@@ -633,6 +633,12 @@ fn report_health(array: &Array) {
         None => println!("health: DATA LOST: more disks are unavailable than parity can cover"),
         Some(0) => println!("health: unprotected: another failure loses data"),
         Some(n) => println!("health: can survive {n} more disk failure(s)"),
+    }
+    for (m, n) in array.read_errors() {
+        println!(
+            "warning: {} had {n} read error(s), corrected from parity; check its health",
+            member_name(m)
+        );
     }
 }
 
