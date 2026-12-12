@@ -94,6 +94,12 @@ fn status_api() {
         fn stop(&self) -> Result<String, String> {
             unimplemented!()
         }
+        fn detach(&self, _: &Path) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn rescan(&self) -> Result<String, String> {
+            unimplemented!()
+        }
     }
     let off = Fixed(Ok(None));
     assert_eq!(
@@ -231,6 +237,12 @@ fn actions_need_session_csrf_origin_and_json() {
     let demo = Demo::new();
     let app = app(&demo, true);
     assert_eq!(app.respond(&post("/api/stop", "")).status, 401);
+    assert_eq!(
+        app.respond(&post("/api/detach", r#"{"disk":"/dev/sde"}"#))
+            .status,
+        401
+    );
+    assert_eq!(app.respond(&post("/api/rescan", "")).status, 401);
     assert_eq!(app.respond(&get("/api/disks")).status, 401);
     let (cookie, csrf) = login(&app);
     let authed = |r: HttpRequest<'static>| -> Reply {
@@ -262,10 +274,41 @@ fn actions_need_session_csrf_origin_and_json() {
     assert_eq!(authed(form).status, 415);
     assert_eq!(demo.status().unwrap().unwrap().members[2].state, "missing");
 
-    // Properly: list disks, replace, stop.
+    // Properly: list disks, detach the old one, rescan, replace, stop.
     let disks = json(&authed(get("/api/disks")));
-    assert_eq!(disks["disks"][0]["path"], "/dev/sdg");
-    assert_eq!(disks["disks"][0]["contents"]["kind"], "blank");
+    assert_eq!(disks["disks"][0]["path"], "/dev/sde");
+    assert_eq!(disks["disks"][0]["contents"]["kind"], "unreadable");
+    assert_eq!(disks["disks"][1]["path"], "/dev/sdg");
+    assert_eq!(disks["disks"][1]["contents"]["kind"], "blank");
+    let with_csrf = |r: HttpRequest<'static>| HttpRequest {
+        csrf: Some(csrf),
+        ..r
+    };
+    let cross_detach = HttpRequest {
+        origin: Some("http://evil.example"),
+        ..with_csrf(post("/api/detach", r#"{"disk":"/dev/sde"}"#))
+    };
+    assert_eq!(authed(cross_detach).status, 403);
+    assert_eq!(authed(with_csrf(post("/api/detach", "{}"))).status, 400);
+    let detached = authed(with_csrf(post("/api/detach", r#"{"disk":"/dev/sde"}"#)));
+    assert_eq!(detached.status, 200, "{:?}", json(&detached));
+    assert!(
+        json(&detached)["done"]
+            .as_str()
+            .unwrap()
+            .contains("spun down")
+    );
+    assert_eq!(
+        authed(with_csrf(post("/api/detach", r#"{"disk":"/dev/sdc"}"#))).status,
+        409,
+        "an array disk"
+    );
+    assert_eq!(authed(with_csrf(post("/api/rescan", ""))).status, 200);
+    let disks = json(&authed(get("/api/disks")));
+    assert!(
+        disks.to_string().contains("/dev/sdk"),
+        "the new disk is found"
+    );
     let replace = |body: &'static str| HttpRequest {
         csrf: Some(csrf),
         ..post("/api/replace", body)

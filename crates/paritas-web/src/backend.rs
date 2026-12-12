@@ -18,6 +18,10 @@ pub trait Backend: Sync {
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
     /// Stops the array.
     fn stop(&self) -> Result<String, String>;
+    /// Spins a disk not in the array down and detaches it, for hot-swapping.
+    fn detach(&self, disk: &Path) -> Result<String, String>;
+    /// Looks for disks put in since.
+    fn rescan(&self) -> Result<String, String>;
 }
 
 /// The control socket of `paritas serve`.
@@ -93,6 +97,14 @@ mod socket {
         fn stop(&self) -> Result<String, String> {
             self.done(&Request::Stop)
         }
+
+        fn detach(&self, disk: &Path) -> Result<String, String> {
+            self.done(&Request::Detach { disk: disk.into() })
+        }
+
+        fn rescan(&self) -> Result<String, String> {
+            self.done(&Request::Rescan)
+        }
     }
 }
 
@@ -112,6 +124,14 @@ impl Backend for SocketBackend {
     }
 
     fn stop(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn detach(&self, _: &Path) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+
+    fn rescan(&self) -> Result<String, String> {
         Err("needs Linux".into())
     }
 }

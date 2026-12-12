@@ -185,6 +185,12 @@ Logged in (with the password set by `paritas web-password`), it can also:
   cannot. The rebuild then runs in the background, as with `paritas
   replace` while serving. To use a disk with data on it, wipe it first, or
   use `paritas replace --force`.
+
+  With hot-swap bays, tick *My server has hot-swap bays* first: the dialog
+  then offers the old disk, if it is still attached and can be identified
+  (by its own array metadata, or because it cannot be read), to spin down
+  and detach, as `paritas detach` does. Pull it out, put the new disk in,
+  and press *Look for new disks* (as `paritas rescan` does) to find it.
 - **Stop the array**, as `paritas stop` does (refused while an array device
   is mounted). It cannot start it again yet: use `systemctl start paritas`.
 
@@ -214,6 +220,30 @@ or with `--stdin` reads one line from standard input. It must have at least
 `/etc/paritas/web-password`), readable by root only. Takes effect at once,
 without restarting `paritas web`; sessions already logged in stay logged
 in.
+
+### `paritas detach <DISK>`
+
+Spins a disk down and detaches it from the system, so it can be pulled out
+of a hot-swap bay without shutting down: the disk's cache is flushed, it is
+told to stop (SCSI START STOP UNIT; SATA disks get STANDBY IMMEDIATE), and
+the kernel forgets it (`/sys/block/<disk>/device/delete`). A disk too
+damaged to spin down is detached anyway, and the message says so.
+
+Refused for a partition, for a disk that is not SCSI or SATA (`sd`; NVMe and
+virtual devices cannot be detached this way), and for a disk in use:
+mounted (or a partition on it), part of the running array, or under another
+device such as LVM or device-mapper. While `paritas serve` runs, this goes
+through it. Linux only.
+
+The disk does not come back until it is put in again (or `paritas rescan`
+finds it, if it never left).
+
+### `paritas rescan`
+
+Asks every SCSI and SATA controller to look for disks put in since. Most
+controllers notice a hot-plugged disk by themselves; this is for those that
+do not, and after `detach`. Goes through `paritas serve` while it runs.
+Linux only.
 
 ### `paritas stop`
 

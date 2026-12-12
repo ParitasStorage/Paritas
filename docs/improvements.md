@@ -138,6 +138,26 @@ it is done (the commit that does it should say so).
   starting needs `systemctl start paritas`; the control API exists only
   while the server runs. A small privileged helper, or systemd's D-Bus API,
   could start it.
+- **Detaching has not been tried on real hardware.** Spinning down and
+  detaching uses SCSI commands through `SG_IO` and the kernel's
+  `device/delete`. Only its refusals and rescanning are covered by the VM
+  test; detaching a disk on the VM was not run (it needs care not to touch
+  the system disk). It needs a test on a disposable disk, ideally a real
+  SATA disk in a hot-swap bay, and with `scsi_debug` in the VM test.
+- **The kernel may wake a disk it detaches.** Detaching flushes and stops
+  the disk, then the kernel's own removal flushes it again, which on some
+  SATA disks spins them back up briefly before the kernel stops them again.
+  Detaching through the kernel alone, with its stop-on-removal settings
+  (`manage_system_start_stop` and friends) turned on, would avoid the
+  second flush.
+- **Only SCSI and SATA disks can be detached.** NVMe drives (removed through
+  their PCI device) and USB disks behind other drivers are refused, and
+  rescanning asks only SCSI hosts (not the PCI bus) to look for new disks.
+- **The old disk is found only if it can be identified.** The hot-swap step
+  offers the member's own disk (by its superblock) or any unreadable disk.
+  A dead disk that does not show up at all cannot be pointed out; recording
+  each member's serial number and bay (see the chassis layout goal) would
+  let the page say which bay to open.
 - **"In use" is detected by an exclusive open.** The disk list marks a disk
   in use when the kernel refuses to open it exclusively; it names the
   devices built on it, but not the mount point of a mounted partition.

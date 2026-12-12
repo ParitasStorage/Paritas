@@ -17,6 +17,7 @@ pub mod control;
 pub mod device;
 pub mod error;
 pub mod gpt;
+pub mod hotplug;
 pub mod member;
 pub mod names;
 pub mod runtime;

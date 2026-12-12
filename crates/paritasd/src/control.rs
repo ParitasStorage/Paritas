@@ -45,6 +45,14 @@ pub enum Request {
     /// The disks that are not in use by the array, and what is on them:
     /// candidates for replacing a member.
     Disks,
+    /// Spin a disk that is not in the array down and detach it, so that it
+    /// can be pulled out (see [`crate::hotplug`]).
+    Detach {
+        /// The disk.
+        disk: PathBuf,
+    },
+    /// Look for disks put in since (see [`crate::hotplug::rescan`]).
+    Rescan,
 }
 
 /// The server's answer.

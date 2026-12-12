@@ -97,6 +97,10 @@ impl Shared<'_> {
                 force,
             } => self.replace(&member, &disk, force),
             Request::Stop => self.request_stop(),
+            Request::Detach { disk } => self.detach(&disk),
+            Request::Rescan => crate::hotplug::rescan()
+                .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
+                .map_err(|e| e.to_string()),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
@@ -130,6 +134,22 @@ impl Shared<'_> {
             member_name(member),
             disk.display()
         );
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    fn detach(&self, disk: &Path) -> std::result::Result<String, String> {
+        let real = std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
+        for (member, path) in self.array.devices() {
+            if std::fs::canonicalize(&path).is_ok_and(|p| p == real) {
+                return Err(format!(
+                    "{} is {} of the running array; it cannot be detached",
+                    disk.display(),
+                    member_name(member)
+                ));
+            }
+        }
+        let message = crate::hotplug::spin_down_and_detach(disk).map_err(|e| e.to_string())?;
         eprintln!("paritasd: {message}");
         Ok(message)
     }

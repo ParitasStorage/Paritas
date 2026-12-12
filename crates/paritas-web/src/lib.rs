@@ -32,6 +32,8 @@
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
 //! | `POST /api/stop` | Stops the array. Logged in. |
+//! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
+//! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
 //!
@@ -231,9 +233,8 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
-            "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" => {
-                Reply::error(405, "use POST")
-            }
+            "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach"
+            | "/api/rescan" => Reply::error(405, "use POST"),
             _ => Reply::error(404, "not found"),
         }
     }
@@ -289,7 +290,10 @@ impl<'a> App<'a> {
         if path == "/api/login" {
             return self.login(req, body);
         }
-        if !matches!(path, "/api/logout" | "/api/replace" | "/api/stop") {
+        if !matches!(
+            path,
+            "/api/logout" | "/api/replace" | "/api/stop" | "/api/detach" | "/api/rescan"
+        ) {
             return Reply::error(404, "not found");
         }
         let Some(csrf) = self.logged_in(req) else {
@@ -317,6 +321,14 @@ impl<'a> App<'a> {
                 log(req, "stop the array");
                 Reply::done(self.backend.stop())
             }
+            "/api/detach" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                log(req, &format!("spin down and detach {disk}"));
+                Reply::done(self.backend.detach(Path::new(disk)))
+            }
+            "/api/rescan" => Reply::done(self.backend.rescan()),
             _ => unreachable!("checked above"),
         }
     }

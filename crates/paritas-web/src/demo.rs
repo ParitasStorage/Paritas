@@ -1,7 +1,9 @@
 //! A made-up array for trying the interface without one: two parity disks
 //! and four data disks, disk 3 missing and emulated from parity, disk 4
-//! with corrected read errors, and a few spare disks. Replacing disk 3
-//! starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
+//! with corrected read errors, and a few spare disks. Disk 3's failed disk,
+//! `/dev/sde`, is still attached: detaching it and then rescanning finds a
+//! new disk, `/dev/sdk`, in its place, as hot-swapping would. Replacing disk
+//! 3 starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
 //! good (restart `paritas web --demo` to start over). The password is
 //! [`PASSWORD`].
 
@@ -24,6 +26,10 @@ struct State {
     stopped: bool,
     /// The disk that replaced disk 3, and when.
     replaced: Option<(PathBuf, Instant)>,
+    /// Disks detached.
+    detached: Vec<PathBuf>,
+    /// Whether a rescan after a detach found the new disk.
+    inserted: bool,
 }
 
 /// The demo array.
@@ -38,14 +44,22 @@ impl Demo {
         Demo::default()
     }
 
-    fn spares() -> Vec<DiskInfo> {
+    fn spares(state: &State) -> Vec<DiskInfo> {
         let disk = |path: &str, tb: u64, model: &str, contents| DiskInfo {
             path: path.into(),
             bytes: tb * TB,
             model: Some(model.into()),
             contents,
         };
-        vec![
+        let mut disks = vec![
+            disk(
+                "/dev/sde",
+                4,
+                "Demo HDD 4TB",
+                DiskContents::Unreadable {
+                    why: "/dev/sde: read: Input/output error (os error 5)".into(),
+                },
+            ),
             disk("/dev/sdg", 8, "Demo HDD 8TB", DiskContents::Blank),
             disk("/dev/sdh", 2, "Demo HDD 2TB", DiskContents::Blank),
             disk("/dev/sdi", 4, "Demo HDD 4TB", DiskContents::Data),
@@ -66,7 +80,13 @@ impl Demo {
                     member: "disk 1".into(),
                 },
             ),
-        ]
+        ];
+        if state.inserted {
+            disks.push(disk("/dev/sdk", 8, "Demo HDD 8TB", DiskContents::Blank));
+        }
+        let used = state.replaced.as_ref().map(|(p, _)| p);
+        disks.retain(|d| !state.detached.contains(&d.path) && Some(&d.path) != used);
+        disks
     }
 }
 
@@ -154,11 +174,7 @@ impl Backend for Demo {
         if state.stopped {
             return Err("the array is not running".into());
         }
-        let used = state.replaced.as_ref().map(|(p, _)| p.clone());
-        Ok(Demo::spares()
-            .into_iter()
-            .filter(|d| Some(&d.path) != used.as_ref())
-            .collect())
+        Ok(Demo::spares(&state))
     }
 
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
@@ -197,6 +213,39 @@ impl Backend for Demo {
         }
         state.stopped = true;
         Ok("stopping: the array devices are being removed (demo: restart paritas web --demo to start over)".into())
+    }
+
+    fn detach(&self, disk: &Path) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        let Some(found) = Demo::spares(&state).into_iter().find(|d| d.path == disk) else {
+            return Err(format!(
+                "{} is in use (mounted, part of the array, or under another device); \
+                 it cannot be detached",
+                disk.display()
+            ));
+        };
+        if matches!(found.contents, DiskContents::InUse { .. }) {
+            return Err(format!(
+                "{} is in use; it cannot be detached",
+                disk.display()
+            ));
+        }
+        state.detached.push(disk.to_path_buf());
+        Ok(format!(
+            "{} is spun down and detached: it can be pulled out now",
+            disk.display()
+        ))
+    }
+
+    fn rescan(&self) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.detached.is_empty() {
+            state.inserted = true;
+        }
+        Ok("asked 2 disk controller(s) to look for new disks".into())
     }
 }
 
@@ -240,5 +289,26 @@ mod tests {
         demo.stop().unwrap();
         assert_eq!(demo.status().unwrap(), None);
         assert!(demo.stop().is_err());
+    }
+
+    #[test]
+    fn hot_swap() {
+        let demo = Demo::new();
+        let paths =
+            |d: &Demo| -> Vec<PathBuf> { d.disks().unwrap().into_iter().map(|d| d.path).collect() };
+        assert!(paths(&demo).contains(&PathBuf::from("/dev/sde")));
+        assert!(demo.detach(Path::new("/dev/sdc")).is_err(), "an array disk");
+        assert!(demo.detach(Path::new("/dev/nvme0n1")).is_err(), "in use");
+        demo.rescan().unwrap();
+        assert!(
+            !paths(&demo).contains(&PathBuf::from("/dev/sdk")),
+            "nothing new yet"
+        );
+        demo.detach(Path::new("/dev/sde")).unwrap();
+        assert!(!paths(&demo).contains(&PathBuf::from("/dev/sde")));
+        demo.rescan().unwrap();
+        assert!(paths(&demo).contains(&PathBuf::from("/dev/sdk")));
+        demo.replace("disk3", Path::new("/dev/sdk")).unwrap();
+        assert!(!paths(&demo).contains(&PathBuf::from("/dev/sdk")));
     }
 }

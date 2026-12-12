@@ -353,37 +353,65 @@ function diskChoice(disk, member) {
   return label;
 }
 
-async function openReplace(name) {
-  const member = lastStatus?.status?.members.find((m) => m.name === name);
-  if (!member) return;
-  replacing = member;
-  $('replace-title').textContent = `Replace ${member.name}`;
-  $('replace-intro').textContent =
-    `${capitalise(member.name)} (${human(member.bytes)}) is rebuilt onto the new disk from parity, ` +
-    'in the background. The array stays in use meanwhile.';
-  $('replace-error').textContent = '';
-  $('replace-confirm').checked = false;
-  $('replace-submit').disabled = false;
-  $('replace-disks').replaceChildren(el('p', { className: 'muted' }, 'Looking for disks…'));
-  $('replace-dialog').showModal();
-  let response;
-  try {
-    response = await fetch('/api/disks', { cache: 'no-store' });
-  } catch {
-    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, 'Lost contact with the web server.'));
+// The disks the replace dialog last listed, and those detached from it.
+let replaceDisks = [];
+let detachedHere = [];
+
+// Disks that may be the old disk of `member`: its own (stale) disk, or one
+// too damaged to read.
+function oldDiskCandidates(member) {
+  return replaceDisks.filter(
+    (d) =>
+      (d.contents.kind === 'this_array' && d.contents.member === member.name) ||
+      d.contents.kind === 'unreadable',
+  );
+}
+
+function renderOldDisks(member) {
+  const candidates = oldDiskCandidates(member);
+  if (!candidates.length && detachedHere.length) {
+    $('hotswap-old').replaceChildren();
     return;
   }
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, body.error || 'Cannot list the disks.'));
+  if (!candidates.length) {
+    $('hotswap-old').replaceChildren(
+      el(
+        'p',
+        { className: 'muted' },
+        `${capitalise(member.name)}’s old disk was not found among the attached disks: it may ` +
+          'already be out, or be too damaged to identify. Check which bay it is in before pulling anything.',
+      ),
+    );
     return;
   }
-  const choices = body.disks.map((d) => diskChoice(d, member));
+  $('hotswap-old').replaceChildren(
+    ...candidates.map((d) => {
+      const what =
+        d.contents.kind === 'unreadable' ? `unreadable (${d.contents.why})` : `${d.contents.member} of this array`;
+      const button = el('button', { type: 'button', className: 'button secondary' }, 'Spin down and detach');
+      button.dataset.detach = d.path;
+      return el(
+        'div',
+        { className: 'disk' },
+        el(
+          'span',
+          { className: 'disk-text' },
+          el('span', { className: 'disk-path mono' }, d.path),
+          el('span', { className: 'muted' }, [d.model, human(d.bytes), what].filter(Boolean).join(' · ')),
+        ),
+        button,
+      );
+    }),
+  );
+}
+
+function renderNewDisks(member) {
+  const choices = replaceDisks.map((d) => diskChoice(d, member));
   const usable = choices.filter((c) => !c.classList.contains('disabled'));
   const unusable = choices.filter((c) => c.classList.contains('disabled'));
   const parts = usable.length
     ? usable
-    : [el('p', { className: 'muted' }, 'No disk can be used. Attach a blank disk at least as large, and try again.')];
+    : [el('p', { className: 'muted' }, 'No disk can be used. Attach a blank disk at least as large, and look again.')];
   if (unusable.length) {
     parts.push(
       el(
@@ -395,6 +423,92 @@ async function openReplace(name) {
     );
   }
   $('replace-disks').replaceChildren(...parts);
+}
+
+// Lists the disks again; returns false (saying why) if it could not.
+async function loadReplaceDisks(member) {
+  let response;
+  try {
+    response = await fetch('/api/disks', { cache: 'no-store' });
+  } catch {
+    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, 'Lost contact with the web server.'));
+    return false;
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    $('replace-disks').replaceChildren(el('p', { className: 'form-error' }, body.error || 'Cannot list the disks.'));
+    return false;
+  }
+  replaceDisks = body.disks;
+  renderOldDisks(member);
+  renderNewDisks(member);
+  return true;
+}
+
+async function openReplace(name) {
+  const member = lastStatus?.status?.members.find((m) => m.name === name);
+  if (!member) return;
+  replacing = member;
+  replaceDisks = [];
+  detachedHere = [];
+  $('replace-title').textContent = `Replace ${member.name}`;
+  $('replace-intro').textContent =
+    `${capitalise(member.name)} (${human(member.bytes)}) is rebuilt onto the new disk from parity, ` +
+    'in the background. The array stays in use meanwhile.';
+  $('replace-error').textContent = '';
+  $('replace-confirm').checked = false;
+  $('replace-submit').disabled = false;
+  $('hotswap').checked = false;
+  $('hotswap-panel').hidden = true;
+  $('hotswap-result').textContent = '';
+  $('rescan-result').textContent = '';
+  $('hotswap-old').replaceChildren();
+  $('replace-disks').replaceChildren(el('p', { className: 'muted' }, 'Looking for disks…'));
+  $('replace-dialog').showModal();
+  await loadReplaceDisks(member);
+}
+
+function setStepResult(id, tone, text) {
+  $(id).className = `step-result ${tone}`;
+  $(id).textContent = text;
+}
+
+async function detachDisk(button) {
+  const path = button.dataset.detach;
+  button.disabled = true;
+  button.textContent = 'Spinning down…';
+  const [ok, body] = await post('/api/detach', { disk: path });
+  if (!ok) {
+    button.disabled = false;
+    button.textContent = 'Spin down and detach';
+    setStepResult('hotswap-result', 'crit', body.error || `${path} could not be detached.`);
+    return;
+  }
+  detachedHere.push(path);
+  setStepResult('hotswap-result', 'ok', `${capitalise(body.done)}.`);
+  await loadReplaceDisks(replacing);
+}
+
+async function rescanDisks(button) {
+  const before = new Set(replaceDisks.map((d) => d.path));
+  button.disabled = true;
+  button.textContent = 'Looking…';
+  const [ok, body] = await post('/api/rescan');
+  button.disabled = false;
+  button.textContent = 'Look for new disks';
+  if (!ok) {
+    setStepResult('rescan-result', 'crit', body.error || 'Could not look for new disks.');
+    return;
+  }
+  if (!(await loadReplaceDisks(replacing))) return;
+  const found = replaceDisks.filter((d) => !before.has(d.path)).map((d) => d.path);
+  setStepResult(
+    'rescan-result',
+    found.length ? 'ok' : 'off',
+    found.length
+      ? `Found ${found.join(', ')}. Choose it below.`
+      : 'No new disk found yet. Some controllers take a few seconds after a disk goes in: look again.',
+  );
 }
 
 async function submitReplace(event) {
@@ -439,6 +553,8 @@ document.addEventListener('click', (event) => {
   if (!target) return;
   if (target.dataset.close !== undefined) target.closest('dialog').close();
   else if (target.dataset.member) openReplace(target.dataset.member);
+  else if (target.dataset.detach) detachDisk(target);
+  else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
   else if (target.id === 'logout') logout();
   else if (target.id === 'notice-close') $('notice').hidden = true;
@@ -446,6 +562,9 @@ document.addEventListener('click', (event) => {
     $('stop-error').textContent = '';
     $('stop-dialog').showModal();
   }
+});
+$('hotswap').addEventListener('change', () => {
+  $('hotswap-panel').hidden = !$('hotswap').checked;
 });
 $('login-form').addEventListener('submit', submitLogin);
 $('replace-form').addEventListener('submit', submitReplace);

@@ -365,3 +365,19 @@ legend { font-weight: 600; font-size: 0.9rem; margin-bottom: 0.4rem; padding: 0;
 .other-disks { margin-top: 0.2rem; }
 .other-disks summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; padding: 0.3rem 0; }
 .other-disks[open] { display: flex; flex-direction: column; gap: 0.4rem; }
+
+/* Hot-swap steps in the replace dialog */
+.hotswap-toggle { padding: 0.6rem 0.7rem; border: 1px dashed var(--border); border-radius: 8px; margin-bottom: 0.75rem; }
+.hotswap {
+  border-left: 3px solid var(--busy);
+  padding: 0.1rem 0 0.1rem 0.9rem;
+  margin: 0 0 0.9rem;
+}
+.hotswap h3 { font-size: 0.9rem; margin: 0.4rem 0 0.4rem; }
+.hotswap .disk { cursor: default; align-items: center; justify-content: space-between; }
+.step-result { font-size: 0.88rem; margin: 0.5rem 0 0.2rem; }
+.step-result:empty { display: none; }
+.step-result.ok { color: var(--ok); }
+.step-result.crit { color: var(--crit); }
+.step-result.off { color: var(--muted); }
+dialog { max-height: calc(100vh - 2rem); overflow-y: auto; }

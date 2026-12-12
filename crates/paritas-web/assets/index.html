@@ -127,8 +127,21 @@
   <form id="replace-form">
     <h2 id="replace-title">Replace a disk</h2>
     <p id="replace-intro"></p>
+    <label class="confirm hotswap-toggle">
+      <input type="checkbox" id="hotswap">
+      <span>My server has hot-swap bays: spin the old disk down first, so I
+        can pull it out and put the new one in its place.</span>
+    </label>
+    <section class="hotswap" id="hotswap-panel" hidden>
+      <h3>1. Take the old disk out</h3>
+      <div class="disk-list" id="hotswap-old"></div>
+      <p class="step-result" id="hotswap-result" role="status"></p>
+      <h3>2. Put the new disk in, then look for it</h3>
+      <p><button type="button" class="button secondary" id="rescan">Look for new disks</button></p>
+      <p class="step-result" id="rescan-result" role="status"></p>
+    </section>
     <fieldset>
-      <legend>Disks not in the array</legend>
+      <legend id="replace-legend">Choose the new disk</legend>
       <div class="disk-list" id="replace-disks"><p class="muted">Looking for disks…</p></div>
     </fieldset>
     <p class="dialog-note">Only blank disks, or this member’s own disk, can be chosen

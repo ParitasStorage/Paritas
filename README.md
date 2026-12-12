@@ -15,6 +15,9 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 - **Containers**: first-class Docker/OCI app management from the web UI.
 - **Virtual machines**: KVM/QEMU with hardware passthrough, managed from the web UI.
 - **Web UI**: a built-in, mobile-friendly administration page for managing everything from the browser.
+- **Unassigned disks**: built into the web UI, what Unraid's Unassigned Devices add-on provides: see every disk that is not in the array or a pool, and mount, unmount, format and share it (USB drives, spare disks, a disk with data to copy in), mount remote SMB and NFS shares, and spin disks down or detach them for hot-swapping.
+- **Disk preclear (burn-in)**: built into the web UI, what Unraid's Preclear Disks add-on provides: test a new disk before it joins the array by reading it all, writing it all, and reading it back to check, comparing its SMART data before and after, so a weak disk fails on the bench rather than in the array. A disk does not need clearing to join a Paritas array (it is folded into parity as it is), so here this is purely a health check.
+- **Hot-swap replacement**: replacing a failed disk from the web UI can first spin the old disk down and detach it, so it can be pulled from a hot-swap bay and the new disk put in its place without shutting down.
 - **Chassis layout view**: arrange drive bays in a front or top-down view of the server in the web UI, matching the physical chassis, so admins can see exactly where each drive is (for example, which bay holds a failed disk).
 - **Phased disk spin-up**: an option in the web UI to start disks in stages, so many drives don't draw peak power at once.
 - **Minimal, appliance-style OS**: a Debian base stripped to the essentials (no compilers, desktop or unneeded services), for less attack surface, a small USB image and fast boot, with a read-only system image and configuration kept separately on the USB stick.

@@ -110,6 +110,12 @@ api /api/disks > $out
 root=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)
 [ "$(disk kind "/dev/$root")" = in_use ] && pass "the system disk is in use" || fail "system disk not in use"
 new=$(disk path ftn2)
+# Hot-swap requests that must be refused before anything is sent to a disk.
+expect_ok "detaching an array disk is refused" "of the running array" \
+  api /api/detach '{"disk":"/dev/mapper/ftd1"}'
+expect_ok "detaching a device that is not SCSI or SATA is refused" "only SCSI and SATA" \
+  api /api/detach "{\"disk\":\"$new\"}"
+expect_ok "rescan for new disks" "disk controller" api /api/rescan '{}'
 expect_ok "a disk with data is refused from the web too" "not blank\|of array" \
   api /api/replace "{\"member\":\"disk2\",\"disk\":\"/dev/mapper/ftd3\"}"
 expect_ok "replace from the web while serving" "rebuilding in the background" \

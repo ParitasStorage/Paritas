@@ -125,6 +125,17 @@ enum Command {
     },
     /// Stop `paritas serve` cleanly, once no array device is in use.
     Stop,
+    /// Spin a disk down and detach it from the system, so that it can be
+    /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
+    /// the running array, or under another device). SCSI and SATA disks
+    /// only. Linux only.
+    Detach {
+        /// The disk, such as /dev/sde.
+        disk: PathBuf,
+    },
+    /// Look for disks put in since (rescans every SCSI and SATA
+    /// controller). Linux only.
+    Rescan,
     /// Serve the web interface until Ctrl-C: the running array's state,
     /// updated every 2 seconds, and, once logged in, replacing a missing
     /// disk and stopping the array.
@@ -169,6 +180,8 @@ fn main() -> ExitCode {
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
         Command::Stop => stop_cmd(),
+        Command::Detach { disk } => detach(&disk),
+        Command::Rescan => rescan(),
         Command::Web {
             listen,
             password_file,
@@ -805,6 +818,24 @@ fn stop_cmd() -> CmdResult {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("stopped");
+    Ok(())
+}
+
+fn detach(disk: &Path) -> CmdResult {
+    let disk = std::path::absolute(disk)?;
+    if let Some(response) = ask_server(&Request::Detach { disk: disk.clone() })? {
+        return done(response);
+    }
+    println!("{}", paritasd::hotplug::spin_down_and_detach(&disk)?);
+    Ok(())
+}
+
+fn rescan() -> CmdResult {
+    if let Some(response) = ask_server(&Request::Rescan)? {
+        return done(response);
+    }
+    let n = paritasd::hotplug::rescan()?;
+    println!("asked {n} disk controller(s) to look for new disks");
     Ok(())
 }
 
