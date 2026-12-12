@@ -116,6 +116,20 @@ expect_ok "detaching an array disk is refused" "of the running array" \
 expect_ok "detaching a device that is not SCSI or SATA is refused" "only SCSI and SATA" \
   api /api/detach "{\"disk\":\"$new\"}"
 expect_ok "rescan for new disks" "disk controller" api /api/rescan '{}'
+# Detach the dev VM's spare test disk through the web and find it again.
+# Only that disk, only if it exists, and never the disk holding /.
+spare=$(readlink -f /dev/testdisk/spare1 2> /dev/null || true)
+rootdisk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)
+if [ -b "$spare" ] && [ "$spare" != "$rootdisk" ]; then
+  expect_ok "spin down and detach the spare disk from the web" "spun down and detached" \
+    api /api/detach "{\"disk\":\"$spare\"}"
+  [ ! -e "/sys/block/${spare##*/}" ] && pass "the spare disk is gone" || fail "spare still attached"
+  api /api/rescan '{}' > $out
+  sleep 2
+  [ -b /dev/testdisk/spare1 ] && pass "a rescan finds the spare disk again" || fail "spare not found"
+else
+  echo "SKIP: no /dev/testdisk/spare1 to detach"
+fi
 expect_ok "a disk with data is refused from the web too" "not blank\|of array" \
   api /api/replace "{\"member\":\"disk2\",\"disk\":\"/dev/mapper/ftd3\"}"
 expect_ok "replace from the web while serving" "rebuilding in the background" \

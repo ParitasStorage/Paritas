@@ -140,10 +140,11 @@ it is done (the commit that does it should say so).
   could start it.
 - **Detaching has not been tried on real hardware.** Spinning down and
   detaching uses SCSI commands through `SG_IO` and the kernel's
-  `device/delete`. Only its refusals and rescanning are covered by the VM
-  test; detaching a disk on the VM was not run (it needs care not to touch
-  the system disk). It needs a test on a disposable disk, ideally a real
-  SATA disk in a hot-swap bay, and with `scsi_debug` in the VM test.
+  `device/delete`. It has been tested on the dev VM's virtual SCSI disk
+  (detached, refused while held by device-mapper, found again by a
+  rescan), which accepts the commands but has nothing to spin. It needs a
+  test with a real SATA disk in a hot-swap bay, including that the disk
+  actually stops.
 - **The kernel may wake a disk it detaches.** Detaching flushes and stops
   the disk, then the kernel's own removal flushes it again, which on some
   SATA disks spins them back up briefly before the kernel stops them again.
