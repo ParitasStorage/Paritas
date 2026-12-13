@@ -201,6 +201,22 @@ function renderStopped(stopped) {
   $('meta').textContent = stopped.array_uuid
     ? `Array ${stopped.array_uuid} · generation ${stopped.generation}`
     : '';
+  if (!stopped.array_uuid && !stopped.members.length) {
+    // A new system: no array has been made yet, which is no fault.
+    setBanner('off', 'No array yet', 'No array disks were found: create the array from the disks (see Getting started on the Dashboard).');
+    $('stopped-title').textContent = 'No array yet';
+    $('stopped-text').replaceChildren(
+      'Create it on the console or over SSH: ',
+      el('code', {}, 'paritas scan'),
+      ' lists the disks, then ',
+      el('code', {}, 'paritas create --parity <disk> --data <disk> …'),
+      ' makes it, and ',
+      el('code', {}, 'paritas start'),
+      ' (or Start array, here) starts it.',
+    );
+    $('stopped-table').hidden = true;
+    return;
+  }
   setBanner(
     stopped.problem ? 'crit' : 'off',
     'Stopped',
@@ -281,18 +297,22 @@ function setBanner(tone, title, detail) {
 // entry (#/settings/system), the way the Settings menu groups its pages.
 
 const PAGES = {
-  main: { title: 'Main' },
+  dashboard: { title: 'Dashboard' },
+  storage: { title: 'Storage' },
   shares: { title: 'Shares' },
   users: { title: 'Users' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
   'settings/notifications': { title: 'Settings › Notifications' },
   notifications: { title: 'Notifications' },
-  // A member's disk, under Main: #/disk/<member>.
-  disk: { title: 'Disk', menu: 'main' },
+  // A member's disk, under Storage: #/disk/<member>.
+  disk: { title: 'Disk', menu: 'storage' },
 };
 
-let route = 'main';
+// Addresses of earlier versions, still followed.
+const OLD_ROUTES = { main: 'storage' };
+
+let route = 'dashboard';
 let routeArg = null;
 
 function showRoute() {
@@ -303,7 +323,12 @@ function showRoute() {
     page = 'disk';
     arg = decodeURIComponent(wanted.slice(5));
   }
-  route = PAGES[page] ? page : 'main';
+  if (OLD_ROUTES[page]) {
+    location.replace(`#/${OLD_ROUTES[page]}`);
+    return;
+  }
+  route = PAGES[page] ? page : 'dashboard';
+  closeBell();
   const changedDisk = route === 'disk' && arg !== routeArg;
   routeArg = route === 'disk' ? arg : null;
   for (const p of document.querySelectorAll('.page')) p.hidden = p.dataset.page !== route;
@@ -314,7 +339,11 @@ function showRoute() {
   }
   if (route === 'notifications') $('bell').setAttribute('aria-current', 'page');
   else $('bell').removeAttribute('aria-current');
-  document.title = route === 'main' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
+  document.title = route === 'dashboard' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
+  if (route === 'dashboard') {
+    renderDashboard();
+    refreshDashboard(true);
+  }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
   if (route === 'settings/notifications') loadNotify(false);
@@ -340,6 +369,13 @@ function renderLocks() {
     $('notes-panel').hidden = true;
     $('notes-actions').hidden = true;
     $('bell').hidden = true;
+    closeBell();
+    $('dash-notes').replaceChildren();
+    $('dash-notes-locked').hidden = false;
+    $('dash-notes-all').hidden = true;
+    $('dash-clock').hidden = true;
+    dashNotify = null;
+    dashSystem = null;
   }
 }
 
@@ -378,7 +414,7 @@ function health(s) {
       `Degraded: can survive ${failures}`,
       `${names} ${verb} missing; data disks are emulated from parity. ` +
         (session.logged_in
-          ? 'Replace it below.'
+          ? 'Replace it with its Replace… button on the Storage page.'
           : `Replace with: paritas replace ${first} <new disk>`),
     ];
   }
@@ -415,6 +451,7 @@ function render(body) {
     $('array').hidden = true;
     $('stopped').hidden = false;
     renderStopped(body.stopped || null);
+    renderDashboard();
     return;
   }
   const s = body.status;
@@ -457,6 +494,7 @@ function render(body) {
   $('t-errors-note').textContent = affected.length
     ? `on ${affected.map((m) => m.name).join(', ')}: check SMART`
     : 'since the array started';
+  renderDashboard();
 }
 
 // --- Session and actions ---
@@ -487,6 +525,7 @@ function renderAccount() {
 
 function renderAccountItems() {
   const account = $('account');
+  $('setup-callout').hidden = session.logged_in || session.password_set || !session.login_allowed || session.demo;
   const running = lastStatus && lastStatus.running;
   $('operations').hidden = !(session.logged_in && running);
   if (session.logged_in) {
@@ -498,9 +537,10 @@ function renderAccountItems() {
       'Read-only: logging in from the network needs HTTPS (paritas web --tls on), or an SSH tunnel · ' +
       'updates every 2 seconds';
   } else if (!session.password_set) {
-    account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
-    $('mode').textContent =
-      'Read-only: set a password with paritas web-password to log in · updates every 2 seconds';
+    account.replaceChildren(
+      setupButton('button primary', 'Choose a password'),
+    );
+    $('mode').textContent = 'Read-only until a password is chosen · updates every 2 seconds';
   } else {
     account.replaceChildren(el('button', { type: 'button', className: 'button primary', id: 'login-open' }, 'Log in'));
     $('mode').textContent = 'Read-only until you log in · updates every 2 seconds';
@@ -561,9 +601,200 @@ async function submitLogin(event) {
   await loadSession();
 }
 
+// A button that opens the dialog choosing the first password.
+function setupButton(className, label) {
+  const button = el('button', { type: 'button', className }, label);
+  button.dataset.setupOpen = '';
+  return button;
+}
+
+function openSetup() {
+  $('setup-error').textContent = '';
+  $('setup-password').value = '';
+  $('setup-again').value = '';
+  $('setup-dialog').showModal();
+}
+
+async function submitSetup(event) {
+  event.preventDefault();
+  if ($('setup-password').value !== $('setup-again').value) {
+    $('setup-error').textContent = 'The two passwords differ.';
+    $('setup-again').focus();
+    return;
+  }
+  const [ok, body] = await post('/api/setup', { password: $('setup-password').value });
+  $('setup-password').value = '';
+  $('setup-again').value = '';
+  if (!ok) {
+    $('setup-error').textContent = capitalise(body.error || 'That did not work.');
+    $('setup-password').focus();
+    return;
+  }
+  $('setup-dialog').close();
+  showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notifications.');
+  await loadSession();
+}
+
 async function logout() {
   await post('/api/logout');
   await loadSession();
+}
+
+// --- Dashboard ---
+
+// What the Dashboard reads besides the status, when logged in: the
+// notification settings (for "Getting started") and the system (its clock).
+let dashNotify = null;
+let dashSystem = null;
+let dashReadAt = 0;
+const DASH_EVERY_MS = 60000;
+
+async function refreshDashboard(force) {
+  if (route !== 'dashboard' || !session.logged_in) return;
+  if (!force && Date.now() - dashReadAt < DASH_EVERY_MS) return;
+  dashReadAt = Date.now();
+  try {
+    const [notify, system] = await Promise.all([
+      fetch('/api/notify', { cache: 'no-store' }),
+      fetch('/api/system', { cache: 'no-store' }),
+    ]);
+    if (!session.logged_in) return;
+    dashNotify = notify.ok ? (await notify.json()).notify : null;
+    dashSystem = system.ok ? (await system.json()).system : null;
+    if (dashSystem) dashSystem.readAt = Date.now();
+  } catch {
+    // The status poll reports a lost connection.
+  }
+  renderDashboard();
+}
+
+function renderDashboard() {
+  const body = lastStatus;
+  // The health line, as on the menu bar's pill.
+  $('dash-health').className = `dash-health ${$('banner').className.replace('banner', '').trim()}`;
+  $('dash-health-title').textContent = $('banner-title').textContent;
+  $('dash-health-detail').textContent = $('banner-detail').textContent;
+
+  // The clock, when it is far off.
+  const sys = dashSystem;
+  const skew = sys && sys.time ? sys.time - Math.round(sys.readAt / 1000) : 0;
+  const clockWrong = session.logged_in && sys && sys.managed && !sys.clock_synced && Math.abs(skew) > 120;
+  $('dash-clock').hidden = !clockWrong;
+  if (clockWrong) {
+    $('dash-clock-text').textContent =
+      `The server’s clock is ${duration(Math.abs(skew))} ${skew < 0 ? 'behind' : 'ahead of'} this computer’s.`;
+  }
+
+  const s = body && body.running ? body.status : null;
+  $('dash-tiles').hidden = !s;
+  $('dash-disks-panel').hidden = !s;
+  if (s) {
+    const mounted = s.devices.filter((d) => d.space);
+    const total = mounted.reduce((sum, d) => sum + d.space.bytes, 0);
+    const used = mounted.reduce((sum, d) => sum + d.space.used, 0);
+    const pct = total ? (100 * used) / total : 0;
+    $('d-space').textContent = total ? `${Math.round(pct)}%` : '—';
+    $('d-space-bar').value = pct;
+    $('d-space-bar').className = pct >= 90 ? 'usage full' : 'usage';
+    $('d-space-note').textContent = total
+      ? `${human(used)} of ${human(total)} · ${human(total - used)} free`
+      : 'no data disk has a filesystem yet';
+
+    const r = s.spare_redundancy;
+    $('d-protection').textContent = r === null || r === undefined ? 'Lost' : plural(r, 'disk', 'disks');
+    $('d-protection-note').textContent =
+      r === null || r === undefined ? 'data is unrecoverable' : 'can fail without data loss';
+
+    const attention = s.members.filter(
+      (m) =>
+        STATES[m.state]?.tone === 'crit' ||
+        m.read_errors > 0 ||
+        (m.health && ['warning', 'failing'].includes(m.health.state)),
+    );
+    $('d-attention').textContent = String(attention.length);
+    $('d-attention-note').textContent = attention.length
+      ? attention.map((m) => capitalise(m.name)).join(', ')
+      : `all ${s.members.length} are healthy`;
+
+    $('d-shares').textContent = String(lastShares.length);
+    $('d-shares-note').textContent = lastShares.length
+      ? lastShares.map((sh) => sh.config.name).slice(0, 4).join(', ') + (lastShares.length > 4 ? ', …' : '')
+      : 'none yet';
+
+    const devices = new Map(s.devices.map((d) => [d.name, d]));
+    $('dash-disks').replaceChildren(
+      ...s.members.map((m) => {
+        const d = devices.get(m.name);
+        const h = m.health;
+        const info = h ? HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' } : null;
+        const parts = [el('a', { href: diskHref(m.name), className: 'disk-link' }, capitalise(m.name))];
+        const tags = el('span', { className: 'dash-disk-tags' });
+        if (STATES[m.state] && m.state !== 'active') tags.append(badge(m.state), ' ');
+        if (info) tags.append(el('span', { className: `badge ${info.tone}` }, info.label));
+        if (h && h.temperature != null && h.state !== 'unavailable') {
+          tags.append(el('span', { className: 'muted' }, ` ${h.temperature} °C`));
+        }
+        parts.push(tags);
+        if (d && d.space && d.space.bytes) {
+          const used = (100 * d.space.used) / d.space.bytes;
+          const bar = el('progress', { max: 100, value: used, className: used >= 90 ? 'usage full' : 'usage' });
+          bar.setAttribute('aria-label', `${capitalise(m.name)} space used`);
+          parts.push(el('span', { className: 'bar' }, bar, el('span', { className: 'muted' }, `${Math.round(used)}%`)));
+        } else {
+          parts.push(el('span', { className: 'muted' }, m.name.startsWith('parity') ? 'parity' : human(m.bytes)));
+        }
+        return el('li', { className: STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' }, ...parts);
+      }),
+    );
+  }
+  renderChecklist(body);
+}
+
+// The first steps on a new system, until all are done.
+function renderChecklist(body) {
+  const s = body && body.running ? body.status : null;
+  const arrayExists = Boolean(s || (body && body.stopped && body.stopped.array_uuid));
+  const formatted = Boolean(s && s.devices.some((d) => d.filesystem));
+  const n = dashNotify && dashNotify.settings;
+  const steps = [
+    {
+      done: session.password_set,
+      text: 'Choose the administrator password',
+      action: session.login_allowed && !session.password_set,
+    },
+    {
+      done: arrayExists,
+      text: 'Create the array from the disks',
+      note: arrayExists ? null : 'on the console or over SSH: paritas scan, then paritas create',
+    },
+    { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
+    { done: lastShares.length > 0, text: 'Create a share', link: ['#/shares', 'Shares ›'] },
+  ];
+  if (session.logged_in) {
+    steps.push({
+      done: Boolean(n && (n.email || n.push.length)),
+      text: 'Choose where notifications are sent',
+      link: ['#/settings/notifications', 'Notifications ›'],
+    });
+  }
+  const left = steps.filter((st) => !st.done).length;
+  // Shown on a new system only: once it all is done, it goes for good.
+  $('dash-start').hidden = left === 0 || session.demo;
+  $('dash-start-count').textContent = `${steps.length - left} of ${steps.length} done`;
+  $('dash-checklist').replaceChildren(
+    ...steps.map((st) => {
+      const item = el(
+        'li',
+        { className: st.done ? 'done' : '' },
+        el('span', { className: 'check', ariaHidden: 'true' }, st.done ? '✓' : ''),
+        el('span', { className: 'step' }, st.text, st.done ? el('span', { className: 'visually-hidden' }, ' (done)') : null),
+      );
+      if (!st.done && st.note) item.append(el('span', { className: 'muted step-note' }, st.note));
+      if (!st.done && st.link) item.append(el('a', { href: st.link[0], className: 'button small' }, st.link[1]));
+      if (!st.done && st.action) item.append(setupButton('button small primary', 'Choose…'));
+      return item;
+    }),
+  );
 }
 
 let replacing = null;
@@ -1168,11 +1399,30 @@ function renderSystem(info) {
   $('system-note').hidden = !info.managed;
   const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
   const none = (text) => el('span', { className: 'muted' }, text);
+  // How far the server's clock is from this computer's, as just read.
+  const skew = info.time ? info.time - Math.round(Date.now() / 1000) : 0;
   $('system-general').replaceChildren(
     ...(info.version ? [row('Paritas OS', info.version)] : []),
     row('Host name', s.hostname, el('span', { className: 'muted' }, ` · also ${s.hostname}.local`)),
     row('Time zone', s.timezone.replaceAll('_', ' ')),
+    ...(info.time
+      ? [
+          row(
+            'Clock',
+            new Date(info.time * 1000).toLocaleString(),
+            el('span', { className: 'muted' }, info.clock_synced ? ' · kept right by NTP' : ' · not kept by NTP'),
+          ),
+        ]
+      : []),
   );
+  const wrong = info.managed && !info.clock_synced && Math.abs(skew) > 120;
+  $('system-clock-warning').hidden = !wrong;
+  if (wrong) {
+    $('system-clock-text').textContent =
+      `The server’s clock is ${duration(Math.abs(skew))} ${skew < 0 ? 'behind' : 'ahead of'} this ` +
+      'computer’s, so notifications and health readings get the wrong times. Without internet ' +
+      'access it cannot set itself.';
+  }
   const net = s.network;
   $('system-network-summary').replaceChildren(
     row('Addresses', net.mode === 'static' ? `Fixed, on ${net.interface}` : 'DHCP on every wired interface'),
@@ -1210,6 +1460,29 @@ function renderSystem(info) {
         )
       : [el('tr', {}, el('td', { colSpan: 4, className: 'muted' }, 'No wired interfaces found.'))]),
   );
+}
+
+// "about 8 months", "3 minutes": a rough length of time.
+function duration(secs) {
+  const units = [
+    [365.25 * 86400, 'year', 'years'],
+    [30.44 * 86400, 'month', 'months'],
+    [86400, 'day', 'days'],
+    [3600, 'hour', 'hours'],
+    [60, 'minute', 'minutes'],
+  ];
+  for (const [size, one, many] of units) {
+    if (secs >= size) return `about ${plural(Math.round(secs / size), one, many)}`;
+  }
+  return plural(Math.round(secs), 'second', 'seconds');
+}
+
+async function setClock(button) {
+  button.disabled = true;
+  const [ok, body] = await post('/api/system/clock', { time: Math.round(Date.now() / 1000) });
+  button.disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+  refreshSystem(true);
 }
 
 function syncNetwork() {
@@ -1361,36 +1634,62 @@ function renderNotes(list) {
   const key = JSON.stringify([list, Math.floor(Date.now() / 60000)]);
   if (key === notesKey) return;
   notesKey = key;
+  renderLatestNotes(list);
   if (!list.notifications.length) {
     $('notes').replaceChildren(el('li', { className: 'muted empty' }, 'No notifications.'));
     return;
   }
-  $('notes').replaceChildren(
-    ...list.notifications.map((n) => {
-      const level = LEVELS[n.level] || LEVELS.info;
-      const when = el('time', { className: 'muted' }, ago(n.time));
-      when.dateTime = new Date(n.time * 1000).toISOString();
-      when.title = new Date(n.time * 1000).toLocaleString();
-      const head = el(
-        'div',
-        { className: 'note-head' },
-        el('span', { className: `badge ${level.tone}` }, level.label),
-        el('strong', { className: 'note-subject' }, n.subject),
-        when,
-      );
-      if (!n.read) {
-        const read = el('button', { type: 'button', className: 'button small' }, 'Mark read');
-        read.dataset.noteRead = n.id;
-        head.append(read);
-      }
-      return el(
-        'li',
-        { className: n.read ? 'note-item' : 'note-item unread' },
-        head,
-        n.body ? el('p', { className: 'note-body' }, n.body) : null,
-      );
-    }),
+  $('notes').replaceChildren(...list.notifications.map((n) => noteItem(n, true)));
+}
+
+// One notification, as listed; with a "Mark read" button if unread and
+// `markable`.
+function noteItem(n, markable) {
+  const level = LEVELS[n.level] || LEVELS.info;
+  const when = el('time', { className: 'muted' }, ago(n.time));
+  when.dateTime = new Date(n.time * 1000).toISOString();
+  when.title = new Date(n.time * 1000).toLocaleString();
+  const head = el(
+    'div',
+    { className: 'note-head' },
+    el('span', { className: `badge ${level.tone}` }, level.label),
+    el('strong', { className: 'note-subject' }, n.subject),
+    when,
   );
+  if (!n.read && markable) {
+    const read = el('button', { type: 'button', className: 'button small' }, 'Mark read');
+    read.dataset.noteRead = n.id;
+    head.append(read);
+  }
+  return el(
+    'li',
+    { className: n.read ? 'note-item' : 'note-item unread' },
+    head,
+    n.body ? el('p', { className: 'note-body' }, n.body) : null,
+  );
+}
+
+// The latest few, in the bell's menu and on the Dashboard.
+function renderLatestNotes(list) {
+  const latest = list.notifications.slice(0, 5);
+  const none = () => el('li', { className: 'muted empty' }, 'No notifications.');
+  $('bell-list').replaceChildren(...(latest.length ? latest.map((n) => noteItem(n, false)) : [none()]));
+  $('bell-read').disabled = !list.unread;
+  $('dash-notes').replaceChildren(...(latest.length ? latest.map((n) => noteItem(n, false)) : [none()]));
+  $('dash-notes-locked').hidden = true;
+  $('dash-notes-all').hidden = false;
+}
+
+function openBell() {
+  if ($('bell').hidden) return;
+  refreshNotes(true);
+  $('bell-menu').hidden = false;
+  $('bell').setAttribute('aria-expanded', 'true');
+}
+
+function closeBell() {
+  $('bell-menu').hidden = true;
+  $('bell').setAttribute('aria-expanded', 'false');
 }
 
 async function markNotesRead(ids) {
@@ -1889,6 +2188,8 @@ async function submitStop(event) {
 }
 
 document.addEventListener('click', (event) => {
+  // A click outside the bell's menu closes it.
+  if (!$('bell-menu').hidden && !event.target.closest('#bell-menu, #bell')) closeBell();
   const target = event.target.closest('button');
   if (!target) return;
   if (target.dataset.close !== undefined) target.closest('dialog').close();
@@ -1913,6 +2214,13 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
+  else if (target.id === 'bell') {
+    if ($('bell-menu').hidden) openBell();
+    else closeBell();
+  } else if (target.id === 'bell-read') markNotesRead(null);
+  else if (target.dataset.clockSet !== undefined) setClock(target);
+  else if (target.dataset.setupOpen !== undefined) openSetup();
+  else if (target.id === 'clock-set') setClock(target);
   else if (target.id === 'logout') logout();
   else if (target.id === 'notice-close') $('notice').hidden = true;
   else if (target.id === 'start-array') startArray();
@@ -1925,6 +2233,7 @@ $('hotswap').addEventListener('change', () => {
   $('hotswap-panel').hidden = !$('hotswap').checked;
 });
 $('login-form').addEventListener('submit', submitLogin);
+$('setup-form').addEventListener('submit', submitSetup);
 $('replace-form').addEventListener('submit', submitReplace);
 $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
@@ -1946,6 +2255,7 @@ function renderError(title, detail) {
   document.body.classList.add('stale');
   lastRendered = '';
   setBanner('crit', title, detail);
+  renderDashboard();
 }
 
 let timer = null;
@@ -1972,6 +2282,8 @@ async function refresh() {
       await refreshSystem(false);
       await refreshNotes(false);
       await refreshDisk(false);
+      await refreshDashboard(false);
+      renderDashboard();
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }
   } catch {
@@ -1985,3 +2297,10 @@ document.addEventListener('visibilitychange', () => {
 });
 showRoute();
 loadSession().then(refresh);
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('bell-menu').hidden) {
+    closeBell();
+    $('bell').focus();
+  }
+});

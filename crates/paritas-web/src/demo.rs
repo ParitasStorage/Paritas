@@ -59,6 +59,10 @@ struct State {
     /// The system's settings, once changed, and whether root has a password.
     system: Option<SystemSettings>,
     root_password: bool,
+    /// How far the made-up clock is from the real one, in seconds; `None`
+    /// until set: then it is 243 days behind, as a board without a clock
+    /// battery might be.
+    clock_offset: Option<i64>,
     /// The notifications, oldest first; `None` until first read.
     notifications: Option<Vec<Notification>>,
     /// The notification settings, secrets included; `None` until changed.
@@ -853,6 +857,9 @@ impl Backend for Demo {
             version: Some("demo".into()),
             settings,
             root_password_set: state.root_password,
+            time: (paritasd::notify::now() as i64 + state.clock_offset.unwrap_or(-243 * 86400))
+                as u64,
+            clock_synced: false,
             interfaces: vec![
                 Interface {
                     name: "enp2s0".into(),
@@ -889,6 +896,18 @@ impl Backend for Demo {
         }
         self.state.lock().unwrap().system = Some(settings);
         Ok("settings saved (demo: nothing is changed)".into())
+    }
+
+    fn set_clock(&self, time: u64) -> Result<String, String> {
+        if !paritasd::system::CLOCK_RANGE.contains(&time) {
+            return Err(format!("{time} is not a time to set the clock to"));
+        }
+        self.state.lock().unwrap().clock_offset =
+            Some(time as i64 - paritasd::notify::now() as i64);
+        Ok(format!(
+            "clock set to {} (demo: the real clock is not changed)",
+            paritasd::notify::format_time(time)
+        ))
     }
 
     fn set_root_password(&self, password: &str) -> Result<String, String> {

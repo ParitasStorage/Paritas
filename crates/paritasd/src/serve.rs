@@ -378,6 +378,7 @@ impl Shared<'_> {
             Request::SetRootPassword { password } => {
                 crate::system::set_root_password(&password).map(|()| "root's password set".into())
             }
+            Request::SetClock { time } => crate::system::set_clock(time),
             Request::Replace {
                 member,
                 disk,
@@ -1723,6 +1724,7 @@ impl Idle<'_> {
             Request::SetRootPassword { password } => {
                 crate::system::set_root_password(&password).map(|()| "root's password set".into())
             }
+            Request::SetClock { time } => crate::system::set_clock(time),
             Request::Notifications
             | Request::ReadNotifications { .. }
             | Request::ClearNotifications

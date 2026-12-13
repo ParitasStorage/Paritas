@@ -11,7 +11,7 @@
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#/main">
+  <a class="brand" href="#/dashboard">
     <img src="/icon.svg" alt="" width="28" height="28">
     <span>Paritas</span>
   </a>
@@ -23,20 +23,30 @@
 
 <nav class="menu" aria-label="Main menu">
   <div class="menu-items" id="menu">
-    <a href="#/main" data-route="main">Main</a>
+    <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+    <a href="#/storage" data-route="storage">Storage</a>
     <a href="#/shares" data-route="shares">Shares</a>
     <a href="#/users" data-route="users">Users</a>
     <a href="#/settings" data-route="settings">Settings</a>
   </div>
   <div class="menu-right">
-    <a class="status-pill" id="status-pill" href="#/main" title="Array health">
+    <a class="status-pill" id="status-pill" href="#/storage" title="Array health">
       <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
     </a>
-    <a class="bell" id="bell" href="#/notifications" hidden>
+    <button type="button" class="bell" id="bell" aria-haspopup="true" aria-expanded="false"
+      aria-controls="bell-menu" hidden>
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1Z" fill="currentColor"/></svg>
       <span class="visually-hidden">Notifications</span>
       <span class="bell-count" id="bell-count" hidden></span>
-    </a>
+    </button>
+    <div class="bell-menu" id="bell-menu" role="region" aria-label="Latest notifications" hidden>
+      <div class="bell-menu-head">
+        <strong>Notifications</strong>
+        <button type="button" class="button small" id="bell-read">Mark all read</button>
+      </div>
+      <ul class="notes compact" id="bell-list"></ul>
+      <a class="bell-all" href="#/notifications">See all notifications</a>
+    </div>
   </div>
 </nav>
 
@@ -46,8 +56,80 @@
     <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
 
-  <!-- Main: the array -->
-  <div class="page" data-page="main" hidden>
+  <section class="callout info welcome" id="setup-callout" hidden>
+    <p><strong>Welcome to Paritas.</strong> Choose the administrator password to start
+      setting up this server.</p>
+    <button type="button" class="button primary" data-setup-open>Choose a password…</button>
+  </section>
+
+  <!-- Dashboard: the server at a glance, each part leading to its page -->
+  <div class="page" data-page="dashboard" hidden>
+    <div class="page-head">
+      <h1>Dashboard</h1>
+    </div>
+    <a class="dash-health" id="dash-health" href="#/storage">
+      <span class="banner-mark" aria-hidden="true"></span>
+      <span>
+        <span class="dash-health-title" id="dash-health-title">Connecting…</span>
+        <span class="dash-health-detail" id="dash-health-detail"></span>
+      </span>
+      <span class="dash-go" aria-hidden="true">›</span>
+    </a>
+    <p class="callout warn with-action" id="dash-clock" hidden>
+      <span id="dash-clock-text"></span>
+      <button type="button" class="button small" data-clock-set>Set it to this computer’s time</button>
+    </p>
+    <section class="panel" id="dash-start" hidden>
+      <div class="panel-head">
+        <h2>Getting started</h2>
+        <span class="muted" id="dash-start-count"></span>
+      </div>
+      <ol class="checklist" id="dash-checklist"></ol>
+    </section>
+    <section class="tiles" id="dash-tiles" aria-label="Summary" hidden>
+      <a class="tile tile-link" href="#/storage">
+        <span class="tile-label">Space used</span>
+        <span class="tile-value" id="d-space"></span>
+        <span class="bar"><progress id="d-space-bar" max="100" value="0" aria-label="Space used"></progress></span>
+        <span class="tile-note" id="d-space-note"></span>
+      </a>
+      <a class="tile tile-link" href="#/storage">
+        <span class="tile-label">Protection</span>
+        <span class="tile-value" id="d-protection"></span>
+        <span class="tile-note" id="d-protection-note"></span>
+      </a>
+      <a class="tile tile-link" href="#/storage">
+        <span class="tile-label">Disks needing attention</span>
+        <span class="tile-value" id="d-attention"></span>
+        <span class="tile-note" id="d-attention-note"></span>
+      </a>
+      <a class="tile tile-link" href="#/shares">
+        <span class="tile-label">Shares</span>
+        <span class="tile-value" id="d-shares"></span>
+        <span class="tile-note" id="d-shares-note"></span>
+      </a>
+    </section>
+    <div class="dash-grid">
+      <section class="panel" id="dash-disks-panel" hidden>
+        <div class="panel-head">
+          <h2>Disks</h2>
+          <a class="button small" href="#/storage">Storage ›</a>
+        </div>
+        <ul class="dash-disks" id="dash-disks"></ul>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Latest notifications</h2>
+          <a class="button small" href="#/notifications" id="dash-notes-all" hidden>All ›</a>
+        </div>
+        <ul class="notes compact" id="dash-notes"></ul>
+        <p class="muted" id="dash-notes-locked">Log in to see the notifications.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Storage: the array -->
+  <div class="page" data-page="storage" hidden>
     <section class="banner" id="banner" role="status" aria-live="polite">
       <div class="banner-mark" aria-hidden="true"></div>
       <div>
@@ -237,7 +319,7 @@
   <div class="page" data-page="disk" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs"><a href="#/main">Main</a> <span aria-hidden="true">›</span></p>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
         <h1 id="disk-title">Disk</h1>
       </div>
     </div>
@@ -437,6 +519,10 @@
         <div class="table-wrap">
           <table class="settings"><tbody id="system-general"></tbody></table>
         </div>
+        <div class="callout warn with-action" id="system-clock-warning" hidden>
+          <p id="system-clock-text"></p>
+          <button type="button" class="button small" id="clock-set">Set it to this computer’s time</button>
+        </div>
       </section>
       <section class="panel">
         <div class="panel-head">
@@ -491,6 +577,23 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary">Log in</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="setup-dialog" aria-labelledby="setup-title">
+  <form id="setup-form">
+    <h2 id="setup-title">Choose the administrator password</h2>
+    <p class="dialog-note">It is asked for to change anything here. Until one is chosen,
+      anyone who can open this page could choose it, so choose it now.</p>
+    <label for="setup-password">Password <span class="muted">(at least 8 characters)</span></label>
+    <input type="password" id="setup-password" autocomplete="new-password" minlength="8" required>
+    <label for="setup-again">The same again</label>
+    <input type="password" id="setup-again" autocomplete="new-password" minlength="8" required>
+    <p class="form-error" id="setup-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary">Set the password</button>
     </div>
   </form>
 </dialog>

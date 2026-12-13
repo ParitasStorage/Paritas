@@ -32,6 +32,7 @@ pub struct Web {
     listener: std::net::TcpListener,
     addr: SocketAddr,
     tls: Option<Arc<rustls::ServerConfig>>,
+    redirect: Option<std::net::TcpListener>,
 }
 
 impl Web {
@@ -45,7 +46,22 @@ impl Web {
             listener,
             addr,
             tls,
+            redirect: None,
         })
+    }
+
+    /// Also listens on `addr` for plain HTTP, answering every request with
+    /// a redirect to the same page over HTTPS (on this server's port).
+    /// Returns where it listens. Only with HTTPS.
+    pub fn redirect_from(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        if self.tls.is_none() {
+            return Err(io::Error::other("a redirect to HTTPS needs HTTPS"));
+        }
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let bound = listener.local_addr()?;
+        self.redirect = Some(listener);
+        Ok(bound)
     }
 
     /// Where it listens.
@@ -61,8 +77,13 @@ impl Web {
             .enable_all()
             .build()?;
         let acceptor = self.tls.map(TlsAcceptor::from);
+        let https_port = self.addr.port();
         let result = runtime.block_on(async {
             let listener = tokio::net::TcpListener::from_std(self.listener)?;
+            let redirect = match self.redirect {
+                Some(l) => Some(tokio::net::TcpListener::from_std(l)?),
+                None => None,
+            };
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             while !stop.load(Ordering::SeqCst) {
                 tokio::select! {
@@ -75,6 +96,11 @@ impl Web {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
                     },
+                    accepted = accept(redirect.as_ref()) => {
+                        if let Ok((stream, _)) = accepted {
+                            tokio::spawn(redirect_connection(stream, https_port));
+                        }
+                    }
                     _ = tick.tick() => {}
                 }
             }
@@ -83,6 +109,71 @@ impl Web {
         runtime.shutdown_timeout(Duration::from_secs(2));
         result
     }
+}
+
+/// Accepts from the listener if there is one; otherwise waits forever.
+async fn accept(listener: Option<&tokio::net::TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A connection to the plain HTTP port: every request is sent to HTTPS.
+async fn redirect_connection(stream: TcpStream, https_port: u16) {
+    let service = service_fn(move |req| redirect_to_port(req, https_port));
+    let _ = builder()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+/// The host part of a `Host` header, without its port: `example.com`,
+/// `192.168.1.10`, `[fe80::1]`.
+fn host_only(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name
+        }
+        _ => host,
+    }
+}
+
+/// Where a plain HTTP request for `path` on `host` goes over HTTPS on
+/// `https_port`.
+fn https_location(host: &str, path: &str, https_port: u16) -> String {
+    let host = host_only(host);
+    if https_port == 443 {
+        format!("https://{host}{path}")
+    } else {
+        format!("https://{host}:{https_port}{path}")
+    }
+}
+
+async fn redirect_to_port(
+    req: Request<Incoming>,
+    https_port: u16,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
+    let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    Ok(redirect(host.map(|h| https_location(h, path, https_port))))
+}
+
+fn redirect(location: Option<String>) -> Response<Full<Bytes>> {
+    let reply = match location {
+        Some(location) => Response::builder()
+            .status(308)
+            .header("Location", location)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from("This page is served over HTTPS.\n"))),
+        None => Response::builder()
+            .status(400)
+            .body(Full::new(Bytes::from("Use https://\n"))),
+    };
+    reply.expect("valid response")
 }
 
 fn builder() -> http1::Builder {
@@ -129,19 +220,10 @@ async fn connection(
 }
 
 async fn redirect_to_https(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    // Sent to the HTTPS port itself: the host names that port already.
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
     let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-    let reply = match host {
-        Some(host) => Response::builder()
-            .status(308)
-            .header("Location", format!("https://{host}{path}"))
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(Full::new(Bytes::from("This page is served over HTTPS.\n"))),
-        None => Response::builder()
-            .status(400)
-            .body(Full::new(Bytes::from("Use https://\n"))),
-    };
-    Ok(reply.expect("valid response"))
+    Ok(redirect(host.map(|host| format!("https://{host}{path}"))))
 }
 
 async fn handle(
@@ -220,4 +302,34 @@ fn response(reply: Reply) -> Response<Full<Bytes>> {
     builder
         .body(Full::new(Bytes::from(reply.body)))
         .expect("valid response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locations() {
+        assert_eq!(
+            https_location("paritas.local", "/", 443),
+            "https://paritas.local/"
+        );
+        assert_eq!(
+            https_location("paritas.local:80", "/a?b", 443),
+            "https://paritas.local/a?b"
+        );
+        assert_eq!(
+            https_location("10.0.0.5:8080", "/", 8443),
+            "https://10.0.0.5:8443/"
+        );
+        assert_eq!(
+            https_location("[fe80::1]:80", "/", 443),
+            "https://[fe80::1]/"
+        );
+        assert_eq!(
+            https_location("[fe80::1]", "/x", 8443),
+            "https://[fe80::1]:8443/x"
+        );
+        assert_eq!(host_only("a:b:c"), "a:b:c");
+    }
 }

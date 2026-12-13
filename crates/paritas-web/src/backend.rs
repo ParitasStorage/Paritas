@@ -62,6 +62,10 @@ pub trait Backend: Send + Sync {
         Err("needs Linux".into())
     }
     /// Sets root's password.
+    /// Sets the system clock, in seconds since 1970.
+    fn set_clock(&self, _time: u64) -> Result<String, String> {
+        Err("not supported".into())
+    }
     fn set_root_password(&self, _password: &str) -> Result<String, String> {
         Err("needs Linux".into())
     }
@@ -259,6 +263,9 @@ mod socket {
             self.done(&Request::SetSystem { settings })
         }
 
+        fn set_clock(&self, time: u64) -> Result<String, String> {
+            self.done(&Request::SetClock { time })
+        }
         fn set_root_password(&self, password: &str) -> Result<String, String> {
             self.done(&Request::SetRootPassword {
                 password: password.into(),

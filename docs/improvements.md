@@ -350,16 +350,6 @@ it is done (the commit that does it should say so).
   parity was ever built, status says data is lost. True, but a new array
   usually has nothing on it yet; the message should say what is lost and how
   to recover (for example, re-add the disk).
-- **Navigation copies Unraid's names, and has no overview.** "Main" says
-  little; "Storage" (or "Array") would say what is there. There is no home
-  page showing at a glance what TrueNAS, Synology or UGREEN dashboards do:
-  array health, capacity, disks needing attention, temperatures and the
-  latest notifications, each linking to its page. The bell goes straight to
-  the Notifications page; a drop-down of the latest few (TrueNAS, UniFi)
-  would save a page change. As containers, VMs and tools arrive, the top
-  bar will run out of room: a collapsible side menu (TrueNAS, UGREEN,
-  UniFi) scales better, and on a phone folds into one button. Settings
-  could be searched.
 - **Settings are changed in dialogs.** Settings › System shows each group
   read-only, with an *Edit…* button that opens a form. Editing in place,
   with *Apply* and *Reset* buttons as Unraid's settings pages have, would
@@ -393,6 +383,35 @@ it is done (the commit that does it should say so).
 
 ## OS image and USB stick
 
+- **The clock is not written to the hardware clock.** Setting it from the
+  web page sets the system clock, and at boot it is moved forward to the
+  newest settings file on the stick or the release's build time; the
+  board's own clock (RTC) is left wrong, and
+  the time lost while the server was off is not regained. Writing the RTC
+  (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
+  the LAN, or the browser at each visit), would keep it right.
+- **Edge and Chrome refuse `paritas.local` with only an IPv6 link-local
+  address.** Cabled straight to a computer whose port has a fixed IPv4
+  address (not 169.254.x.x), the server is reachable only by its IPv6
+  link-local address, which browsers will not open by name or literal. A
+  DHCP server on the server for such direct links (as some appliances
+  offer), or announcing the IPv4 link-local address over mDNS only, would
+  help.
+- **The side menu is still to come.** The top bar holds Dashboard,
+  Storage, Shares, Users and Settings; as containers, VMs and tools are
+  added it will run out of room, and a collapsible side menu (TrueNAS,
+  UGREEN, UniFi) would scale better. Settings could also be searched.
+- **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
+  to (Synology and UGREEN let widgets be chosen), and it shows no history
+  (network or disk throughput, CPU, memory).
+- **"Getting started" cannot create the array.** Creating the array still
+  needs the console or SSH (`paritas create`); a web page choosing parity
+  and data disks from those found would let a server be set up entirely
+  from the browser.
+- **A disk with another OS on it is only "has data".** The ZimaBoard's
+  eMMC holds Home Assistant OS; it is refused as an array disk without
+  `--force` like any disk with data, but naming what is on it (an OS, by
+  its partition labels) would make the warning clearer.
 - **`paritas-usb` is Linux only.** Most people write their first stick
   on Windows or macOS, where only the raw image works, through Rufus,
   Etcher or `dd`, which cannot keep settings when updating. A Windows (and

@@ -121,6 +121,12 @@ pub enum Request {
         /// The password.
         password: String,
     },
+    /// Set the system clock, when NTP does not keep it (on the Paritas OS
+    /// only): for boards without a clock battery or internet.
+    SetClock {
+        /// Seconds since 1970.
+        time: u64,
+    },
     /// The notifications kept (see [`crate::notify`]).
     Notifications,
     /// Mark notifications read.

@@ -392,6 +392,10 @@ enum Command {
         /// The file holding the password's hash (see `web-password`).
         #[arg(long, default_value = paritas_web::auth::DEFAULT_PASSWORD_FILE)]
         password_file: PathBuf,
+        /// Also listen for plain HTTP here (such as [::]:80), sending every
+        /// request to the same page over HTTPS. Needs HTTPS.
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        redirect: Option<std::net::SocketAddr>,
         /// Show a made-up array instead, to try the interface. Its password
         /// is "demo".
         #[arg(long)]
@@ -451,8 +455,9 @@ fn main() -> ExitCode {
             cert,
             key,
             password_file,
+            redirect,
             demo,
-        } => web(listen, &tls, cert, key, password_file, demo),
+        } => web(listen, &tls, cert, key, password_file, redirect, demo),
         Command::WebPassword {
             password_file,
             stdin,
@@ -1899,6 +1904,7 @@ fn web(
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
     password_file: PathBuf,
+    redirect: Option<std::net::SocketAddr>,
     demo: bool,
 ) -> CmdResult {
     use paritas_web::auth::{Auth, PasswordSource, hash_password};
@@ -1931,8 +1937,17 @@ fn web(
     } else {
         None
     };
-    let server =
+    let mut server =
         Web::bind(listen, config).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    if let Some(from) = redirect {
+        if !https {
+            return Err("--redirect sends plain HTTP to HTTPS: it needs HTTPS".into());
+        }
+        let bound = server
+            .redirect_from(from)
+            .map_err(|e| format!("cannot listen on {from}: {e}"))?;
+        println!("plain HTTP on port {} is sent to HTTPS", bound.port());
+    }
     let addr = server.addr();
     let scheme = if https { "https" } else { "http" };
     let shown = if addr.ip().is_unspecified() {
@@ -1969,7 +1984,8 @@ fn web(
     let auth = Auth::new(source);
     if (local || https) && !demo && !auth.password_set()? {
         println!(
-            "no password is set, so the page is read-only; set one with `paritas web-password`"
+            "no password is set yet: the first visit to the page chooses it (or set one with \
+             `paritas web-password`); until then the page is read-only"
         );
     }
     // The server's threads need the backend for as long as the process runs.

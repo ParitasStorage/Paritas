@@ -220,18 +220,29 @@ the rebuild from its checkpoint.
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
 
-### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--demo]`
+### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--redirect <ADDRESS:PORT>] [--demo]`
 
 Serves the web interface until Ctrl-C. A menu bar at the top leads to its
-pages: **Main** (the array), **Shares**, **Users** and **Settings**, whose
-own pages (**Settings › System** and **Settings › Notifications**) are
-listed on it. Each disk on Main leads to its own page (**Main › Disk 2**,
-logged in), and a bell at the right of the menu bar to **Notifications**,
-showing how many are unread. Each page has its own address (`#/shares`,
-`#/settings/system`, `#/disk/disk2`, `#/notifications`, …), so it can be
-bookmarked and reloaded, and the array's health stays in the menu bar on
-every page.
-Pages refresh every 2 seconds. **Main** shows the array's health (protected,
+pages: **Dashboard**, **Storage** (the array), **Shares**, **Users** and
+**Settings**, whose own pages (**Settings › System** and **Settings ›
+Notifications**) are listed on it. Each disk on Storage leads to its own
+page (**Storage › Disk 2**, logged in). The bell at the right of the menu
+bar shows how many notifications are unread, and opens the latest few,
+with *Mark all read* and a link to the **Notifications** page. Each page
+has its own address (`#/storage`, `#/settings/system`, `#/disk/disk2`,
+`#/notifications`, …; `#/main`, of earlier versions, leads to Storage), so
+it can be bookmarked and reloaded, and the array's health stays in the menu
+bar on every page.
+
+The **Dashboard**, the first page, shows the server at a glance, each part
+leading to its page: the array's health, the space used, how many disks
+can fail, the disks needing attention, the shares, each disk with its
+health, temperature and space, and the latest notifications. On a new
+system it lists the first steps (choose the password, create the array,
+format a disk, make a share, choose where notifications go) until all are
+done, and it warns when the server's clock is far from the browser's.
+
+Pages refresh every 2 seconds. **Storage** shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress, health
 (temperature and SMART, with what is wrong) and corrected read errors, and each data disk's array device, marked if it is emulated from
@@ -241,7 +252,13 @@ it cannot start or why the last start failed. While no server runs, it
 says so, and picks the array up once it starts. Needs root, to reach the control socket (see
 `--socket` under General).
 
-Logged in (with the password set by `paritas web-password`), it can also:
+While no password is set, the first visit (over HTTPS, or on localhost)
+offers to choose it, as TrueNAS and others do, and logs in with it; once
+set, it is only changed with `paritas web-password`. Choose it as soon as
+the server is on the network: until then, anyone who can reach the page
+could.
+
+Logged in, it can also:
 
 - **Replace a missing disk.** A *Replace…* button next to the missing
   member lists the disks not in the array, with what is on each. Only a
@@ -269,7 +286,9 @@ Logged in (with the password set by `paritas web-password`), it can also:
 - **Change the system's settings** (logged in), on Settings › System, as
   `paritas system` does: host name and time zone, the network (with each
   interface's MAC address, link and addresses), root's SSH keys and root's
-  console password.
+  console password. When the server's clock is more than 2 minutes from
+  the browser's and NTP does not keep it (a board without a clock battery,
+  or no internet), it offers to set it to the browser's time.
 - **Read notifications** (logged in), on the Notifications page: newest
   first, unread ones marked, to mark read or clear, as `paritas notify` does.
 - **Choose where notifications go** (logged in), on Settings ›
@@ -281,7 +300,7 @@ Logged in (with the password set by `paritas web-password`), it can also:
   (*Short test*, *Extended test*, *Stop test*, with the progress and the
   disk's own log of past tests) and its health history, as `paritas smart`
   does.
-- **Stop the array** from the Array operation panel on Main, as `paritas stop` does (ending network sharing,
+- **Stop the array** from the Array operation panel on Storage, as `paritas stop` does (ending network sharing,
   unmounting its shares and filesystems, and refused while one is in use).
 - **Start the array** again, as `paritas start` does. With a member not
   found, it asks to confirm starting without it (it is then marked missing,
@@ -313,7 +332,8 @@ journal, under systemd).
 | `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Anyone who can reach the address sees the array's state without logging in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
 | `--tls auto\|on\|off` | HTTPS. `auto` (the default) is on unless listening on localhost. With `off` on the network, the page is read-only. |
 | `--cert <PATH>`, `--key <PATH>` | Your own certificate (with its chain) and private key, PEM, instead of the self-signed one. Both or neither. |
-| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page is read-only. |
+| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page is read-only until the first visit chooses one. |
+| `--redirect <ADDRESS:PORT>` | Also listen for plain HTTP here, such as `[::]:80`, and send every request to the same page over HTTPS. Needs HTTPS. Plain HTTP sent to the HTTPS port itself is always redirected. |
 | `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. With HTTPS, its self-signed certificate is kept in memory only. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
 
 To serve it at boot, install `contrib/systemd/paritas-web.service`, which

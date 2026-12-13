@@ -624,3 +624,114 @@ a.disk-link:focus-visible { outline: 2px solid var(--busy); outline-offset: 2px;
 .test-state { margin: 0.2rem 0 0.6rem; }
 .test-state .bar progress { width: 160px; }
 #disk-problems { margin-top: 0.2rem; }
+
+/* A callout with a button beside its text */
+.callout.with-action, .callout.welcome { display: flex; align-items: center; gap: 0.8rem 1rem; flex-wrap: wrap; }
+.callout.with-action p, .callout.welcome p { flex: 1 1 22rem; margin: 0; }
+.callout.with-action { margin: 0.6rem 0 0; }
+.callout.welcome { margin-bottom: 1rem; }
+
+/* Dashboard */
+.dash-health {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 1rem 1.2rem;
+  border-radius: var(--radius);
+  --tone: var(--off);
+  --tone-bg: var(--off-bg);
+  background: var(--tone-bg);
+  border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent);
+  color: var(--text);
+  text-decoration: none;
+}
+.dash-health.ok { --tone: var(--ok); --tone-bg: var(--ok-bg); }
+.dash-health.busy { --tone: var(--busy); --tone-bg: var(--busy-bg); }
+.dash-health.warn { --tone: var(--warn); --tone-bg: var(--warn-bg); }
+.dash-health.crit { --tone: var(--crit); --tone-bg: var(--crit-bg); }
+.dash-health .banner-mark { margin-top: 0; }
+.dash-health > span:nth-child(2) { flex: 1; min-width: 0; }
+.dash-health-title { display: block; font-weight: 650; font-size: 1.15rem; color: var(--tone); }
+.dash-health-detail { display: block; }
+.dash-health-detail:empty { display: none; }
+.dash-go { font-size: 1.6rem; color: var(--tone); line-height: 1; }
+.dash-health:hover { border-color: var(--tone); }
+.dash-health:focus-visible, .tile-link:focus-visible { outline: 2px solid var(--busy); outline-offset: 2px; }
+.tile-link { display: flex; flex-direction: column; color: var(--text); text-decoration: none; }
+.tile-link:hover { border-color: var(--accent); }
+.tile-link .bar { margin: 0.1rem 0 0.25rem; }
+.tile-link .bar progress { width: 100%; }
+.dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 1rem; align-items: start; }
+.dash-disks { list-style: none; margin: 0.3rem 0 0; padding: 0; }
+.dash-disks li {
+  display: grid;
+  grid-template-columns: 6.5rem 1fr 8.5rem;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.92rem;
+}
+.dash-disks li:first-child { border-top: none; }
+.dash-disks li > :last-child { justify-self: end; }
+.dash-disks .bar progress { width: 80px; }
+.dash-disk-tags { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.notes.compact .note-item { padding: 0.5rem 0 0.5rem 0.6rem; }
+.notes.compact .note-head { flex-wrap: nowrap; }
+.notes.compact .note-subject { flex: 1 1 auto; min-width: 0; }
+.notes.compact .note-head time { flex: none; }
+.notes.compact .note-body { font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checklist { list-style: none; margin: 0.4rem 0 0; padding: 0; }
+.checklist li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.7rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+.checklist li:first-child { border-top: none; }
+.checklist .check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  color: var(--ok);
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+.checklist li.done .check { border-color: var(--ok); background: var(--ok-bg); }
+.checklist li.done .step { color: var(--muted); text-decoration: line-through; }
+.checklist .step { font-weight: 600; flex: 1 1 14rem; }
+.checklist .step-note { flex-basis: 100%; padding-left: 2.1rem; font-size: 0.85rem; font-family: var(--mono); }
+@media (max-width: 700px) {
+  .dash-grid { grid-template-columns: minmax(0, 1fr); }
+  .dash-disks li { grid-template-columns: 5.5rem 1fr auto; }
+  .dash-disks .bar progress { width: 50px; }
+}
+
+/* The bell's menu: the latest notifications, under the menu bar's right
+   end (the sticky bar is what it is placed against). */
+button.bell { border: none; background: none; cursor: pointer; font: inherit; }
+.bell[aria-expanded="true"] { color: var(--accent); background: var(--off-bg); }
+.bell-menu {
+  position: absolute;
+  top: calc(100% + 0.35rem);
+  right: 0.75rem;
+  width: min(380px, calc(100vw - 1.5rem));
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.18);
+  padding: 0.6rem 0.9rem 0.7rem;
+  z-index: 10;
+}
+.bell-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border); }
+.bell-menu .notes { margin: 0.2rem 0; }
+.bell-all { display: block; text-align: center; padding-top: 0.5rem; border-top: 1px solid var(--border); color: var(--accent); font-weight: 600; font-size: 0.9rem; text-decoration: none; }
+.bell-all:hover { text-decoration: underline; }

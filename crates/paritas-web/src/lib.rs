@@ -29,6 +29,7 @@
 //! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]), or `{"running":false,"stopped":{…}}` (a [`StoppedStatus`](paritasd::control::StoppedStatus), `null` if no server runs). |
 //! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}` |
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
+//! | `POST /api/setup` | `{"password":"…"}`: sets the first password while none is set, and logs in (409 once one is set). HTTPS or localhost only. |
 //! | `POST /api/logout` | Ends the session. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
@@ -45,6 +46,7 @@
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
 //! | `POST /api/system/root-password` | `{"password":"…"}`: root's console password. Logged in. |
+//! | `POST /api/system/clock` | `{"time":1765500000}` (seconds since 1970): sets the clock, when NTP does not keep it (Paritas OS only). Logged in. |
 //! | `GET /api/notifications` | `{"notifications":[…],"unread":2}` ([`NotificationList`](paritasd::notify::NotificationList)), newest first. Logged in. |
 //! | `POST /api/notifications/read` | `{"ids":[4,5]}`, or `{}` for all: marks notifications read. Logged in. |
 //! | `POST /api/notifications/clear` | Empties the history. Logged in. |
@@ -318,6 +320,8 @@ impl<'a> App<'a> {
                 Err(why) => Reply::error(502, &why),
             },
             "/api/login"
+            | "/api/setup"
+            | "/api/system/clock"
             | "/api/logout"
             | "/api/replace"
             | "/api/stop"
@@ -392,6 +396,9 @@ impl<'a> App<'a> {
         if path == "/api/login" {
             return self.login(req, body);
         }
+        if path == "/api/setup" {
+            return self.setup(req, body);
+        }
         if !matches!(
             path,
             "/api/logout"
@@ -408,6 +415,7 @@ impl<'a> App<'a> {
                 | "/api/user/remove"
                 | "/api/system"
                 | "/api/system/root-password"
+                | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
                 | "/api/notify"
@@ -524,6 +532,13 @@ impl<'a> App<'a> {
                 log(req, "set root's password");
                 Reply::done(self.backend.set_root_password(password))
             }
+            "/api/system/clock" => {
+                let Some(time) = body["time"].as_u64() else {
+                    return Reply::error(400, "give time, in seconds since 1970");
+                };
+                log(req, &format!("set the clock to {time}"));
+                Reply::done(self.backend.set_clock(time))
+            }
             "/api/notifications/read" => {
                 let ids = match &body["ids"] {
                     Value::Null => None,
@@ -574,6 +589,34 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Sets the first password, while none is set: as TrueNAS and others
+    /// do, the first visit (over HTTPS, or on this machine) chooses it.
+    fn setup(&self, req: &HttpRequest, body: &Value) -> Reply {
+        if !self.logins_allowed() {
+            return Reply::error(
+                403,
+                "setting the password from the network needs HTTPS: start paritas web with --tls on",
+            );
+        }
+        let Some(password) = body["password"].as_str() else {
+            return Reply::error(400, "give the password");
+        };
+        match self.auth.set_first_password(password) {
+            Ok(Some(Login::Ok { session, csrf })) => {
+                log(req, "set the first web password, and logged in");
+                Reply::json(
+                    200,
+                    json!({ "logged_in": true, "csrf": csrf, "done": "password set" }),
+                )
+                .with_cookie(cookie(&session, 12 * 60 * 60, self.tls))
+            }
+            Ok(Some(_)) => Reply::error(500, "the password was set, but logging in failed"),
+            Ok(None) => Reply::error(409, "a password is already set: log in with it"),
+            Err(why) if why.starts_with("the password") => Reply::error(400, &why),
+            Err(why) => Reply::error(500, &why),
+        }
+    }
+
     fn login(&self, req: &HttpRequest, body: &Value) -> Reply {
         if !self.logins_allowed() {
             return Reply::error(
@@ -603,7 +646,7 @@ impl<'a> App<'a> {
             }
             Ok(Login::NoPassword) => Reply::error(
                 403,
-                "no password is set; set one with `paritas web-password`",
+                "no password is set yet: choose one on this page, or with `paritas web-password`",
             ),
             Err(why) => Reply::error(500, &why),
         }

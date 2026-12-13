@@ -33,6 +33,9 @@ RestartSec=5
 # Where a made certificate is kept: the one writable place.
 StateDirectory=paritas
 StateDirectoryMode=0700
+# The first password may be chosen on the page (written to
+# /etc/paritas/web-password); the rest of the system stays read-only.
+ReadWritePaths=-/etc/paritas
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

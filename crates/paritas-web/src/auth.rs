@@ -134,6 +134,8 @@ pub struct Auth {
     source: PasswordSource,
     sessions: Mutex<HashMap<String, Session>>,
     failures: Mutex<VecDeque<Instant>>,
+    /// Held while the first password is set, so two cannot race.
+    setting_up: Mutex<()>,
 }
 
 impl Auth {
@@ -143,6 +145,7 @@ impl Auth {
             source,
             sessions: Mutex::new(HashMap::new()),
             failures: Mutex::new(VecDeque::new()),
+            setting_up: Mutex::new(()),
         }
     }
 
@@ -161,6 +164,21 @@ impl Auth {
     /// Whether a password has been set.
     pub fn password_set(&self) -> Result<bool, String> {
         self.hash().map(|h| h.is_some())
+    }
+
+    /// Sets the first password, while none is set, and logs in with it.
+    /// `None` if a password is already set.
+    pub fn set_first_password(&self, password: &str) -> Result<Option<Login>, String> {
+        let PasswordSource::File(path) = &self.source else {
+            return Ok(None);
+        };
+        check_new_password(password)?;
+        let _setting_up = self.setting_up.lock().unwrap();
+        if self.hash()?.is_some() {
+            return Ok(None);
+        }
+        write_password_file(path, &hash_password(password)?)?;
+        self.login(password).map(Some)
     }
 
     /// Tries to log in.
@@ -302,6 +320,27 @@ mod tests {
             *t -= FAILURE_WINDOW + Duration::from_secs(1);
         }
         assert!(matches!(a.login("hunter22").unwrap(), Login::Ok { .. }));
+    }
+
+    #[test]
+    fn first_password() {
+        let dir = std::env::temp_dir().join(format!("paritas-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("web-password");
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        assert!(a.set_first_password("short").is_err());
+        assert!(!path.exists());
+        assert!(matches!(
+            a.set_first_password("first pass"),
+            Ok(Some(Login::Ok { .. }))
+        ));
+        assert!(a.password_set().unwrap());
+        // Only the first: once set, it is changed with the old one known.
+        assert_eq!(a.set_first_password("other pass").unwrap(), None);
+        assert!(matches!(a.login("first pass"), Ok(Login::Ok { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+        let demo = Auth::new(PasswordSource::Fixed(hash_password("demo pass").unwrap()));
+        assert_eq!(demo.set_first_password("new demo pass").unwrap(), None);
     }
 
     #[test]

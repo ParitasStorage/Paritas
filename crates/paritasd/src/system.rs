@@ -93,7 +93,16 @@ pub struct SystemInfo {
     pub interfaces: Vec<Interface>,
     /// The time zones to choose from.
     pub timezones: Vec<String>,
+    /// The system clock when this was read, in seconds since 1970.
+    #[serde(default)]
+    pub time: u64,
+    /// Whether NTP keeps the clock right (then it cannot be set by hand).
+    #[serde(default)]
+    pub clock_synced: bool,
 }
+
+/// The earliest and latest times the clock may be set to: from 2025 to 2100.
+pub const CLOCK_RANGE: std::ops::RangeInclusive<u64> = 1_735_689_600..=4_102_444_800;
 
 /// Refusal off the Paritas OS.
 pub const NOT_MANAGED: &str =
@@ -502,6 +511,44 @@ mod sys {
             .unwrap_or_default()
     }
 
+    fn clock_synced() -> bool {
+        host("/run/systemd/timesync/synchronized").exists()
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// Sets the system clock, and leaves a file on the stick written at
+    /// that time, so the clock is moved forward to it at the next boot
+    /// (`paritas-flash`) if it is behind again.
+    pub fn set_clock(time: u64) -> Result<String, String> {
+        if !managed() {
+            return Err(NOT_MANAGED.into());
+        }
+        if clock_synced() {
+            return Err("NTP keeps the clock right: it cannot be set by hand".into());
+        }
+        if !CLOCK_RANGE.contains(&time) {
+            return Err(format!("{time} is not a time to set the clock to"));
+        }
+        let ts = libc::timespec {
+            tv_sec: time as libc::time_t,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid timespec, read only.
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+            return Err(format!(
+                "cannot set the clock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        write(&stick("state/clock"), &format!("{time}\n"), 0o600)?;
+        Ok(format!("clock set to {}", crate::notify::format_time(time)))
+    }
+
     fn root_password_set() -> bool {
         read(&host("/etc/shadow"))
             .lines()
@@ -534,6 +581,8 @@ mod sys {
             root_password_set: root_password_set(),
             interfaces: interfaces(),
             timezones: timezones(),
+            time: now(),
+            clock_synced: clock_synced(),
         }
     }
 

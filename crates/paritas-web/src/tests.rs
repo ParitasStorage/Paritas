@@ -243,6 +243,28 @@ fn no_password_set() {
             .unwrap()
             .contains("paritas web-password")
     );
+    // The first visit chooses it, and is logged in.
+    assert_eq!(app.respond(&get("/api/setup")).status, 405);
+    let r = app.respond(&post("/api/setup", r#"{"password":"short"}"#));
+    assert_eq!(r.status, 400, "{:?}", json(&r));
+    let r = app.respond(&post("/api/setup", r#"{"password":"first password"}"#));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let pair = r.set_cookie.clone().unwrap();
+    let pair = pair.split(';').next().unwrap();
+    let csrf = json(&r)["csrf"].as_str().unwrap().to_owned();
+    let me = HttpRequest {
+        cookie: Some(pair),
+        ..get("/api/session")
+    };
+    let session = json(&app.respond(&me));
+    assert_eq!(session["logged_in"], true);
+    assert_eq!(session["password_set"], true);
+    assert_eq!(session["csrf"], csrf.as_str());
+    // Only once: then it is a login.
+    let r = app.respond(&post("/api/setup", r#"{"password":"other password"}"#));
+    assert_eq!(r.status, 409);
+    let r = app.respond(&post("/api/login", r#"{"password":"first password"}"#));
+    assert_eq!(r.status, 200);
 }
 
 #[test]
@@ -259,6 +281,10 @@ fn network_listener_is_read_only() {
     let body = format!(r#"{{"password":"{PASSWORD}"}}"#);
     let body: &'static str = Box::leak(body.into_boxed_str());
     let r = app.respond(&lan(post("/api/login", body)));
+    assert_eq!(r.status, 403);
+    assert_eq!(r.set_cookie, None);
+    // Nor can the first password be chosen over plain HTTP from the network.
+    let r = app.respond(&lan(post("/api/setup", body)));
     assert_eq!(r.status, 403);
     assert_eq!(r.set_cookie, None);
     assert_eq!(app.respond(&lan(post("/api/stop", ""))).status, 401);
@@ -585,6 +611,22 @@ fn over_https() {
             "{plain}"
         );
     });
+    // A plain HTTP port that sends everything to HTTPS, on its port.
+    let tls = crate::tls::load(&cert, &key, false).unwrap();
+    let mut web = Web::bind("127.0.0.1:0".parse().unwrap(), Some(tls.config)).unwrap();
+    let https = web.addr().port();
+    let http = web.redirect_from("127.0.0.1:0".parse().unwrap()).unwrap();
+    with_server(web, static_app(false, true), |_| {
+        let plain = raw(
+            http,
+            "GET /#/main HTTP/1.1\r\nHost: nas.lan:80\r\nConnection: close\r\n\r\n",
+        );
+        assert!(plain.starts_with("HTTP/1.1 308"), "{plain}");
+        let location = format!("location: https://nas.lan:{https}/");
+        assert!(plain.to_ascii_lowercase().contains(&location), "{plain}");
+    });
+    let mut plain = Web::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    assert!(plain.redirect_from("127.0.0.1:0".parse().unwrap()).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -676,6 +718,22 @@ fn system_settings() {
         json(&send(get("/api/system")))["system"]["root_password_set"],
         true
     );
+
+    // The demo's clock starts months behind; setting it moves it.
+    let now = paritasd::notify::now();
+    let info = json(&send(get("/api/system")))["system"].clone();
+    assert!(info["time"].as_u64().unwrap() < now - 200 * 86400);
+    assert_eq!(info["clock_synced"], false);
+    assert_eq!(send(get("/api/system/clock")).status, 405);
+    assert!(send(post("/api/system/clock", r#"{"time":"soon"}"#)).status == 400);
+    assert!(send(post("/api/system/clock", r#"{"time":1000}"#)).status >= 400);
+    let body = format!(r#"{{"time":{now}}}"#);
+    let r = send(post("/api/system/clock", &body));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let time = json(&send(get("/api/system")))["system"]["time"]
+        .as_u64()
+        .unwrap();
+    assert!(time.abs_diff(now) < 5, "{time} {now}");
 }
 
 #[test]
