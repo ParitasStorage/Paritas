@@ -121,6 +121,53 @@ pub enum Request {
         /// The password.
         password: String,
     },
+    /// The notifications kept (see [`crate::notify`]).
+    Notifications,
+    /// Mark notifications read.
+    ReadNotifications {
+        /// Which, by number; all if `None`.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+    },
+    /// Empty the notification history.
+    ClearNotifications,
+    /// Make a notification: kept and sent like the server's own.
+    Notify {
+        /// How urgent it is.
+        level: crate::notify::Level,
+        /// What happened, in a line.
+        subject: String,
+        /// More about it.
+        #[serde(default)]
+        body: String,
+    },
+    /// Where notifications are sent (secrets hidden).
+    NotifySettings,
+    /// Change where notifications are sent. Secrets given as
+    /// [`crate::notify::KEPT`] keep their value.
+    SetNotifySettings {
+        /// The new settings, all of them.
+        settings: crate::notify::Settings,
+    },
+    /// Send a test notification to every destination of `settings`, or of
+    /// those saved.
+    TestNotify {
+        /// The settings to try, unsaved; those saved if `None`.
+        #[serde(default)]
+        settings: Option<crate::notify::Settings>,
+    },
+    /// A member's disk: its health now, its history, and its self-tests.
+    DiskDetail {
+        /// The member, by name: `disk2`, `P`, `parity P`.
+        member: String,
+    },
+    /// Start a SMART self-test on a member's disk, or stop the one running.
+    SelfTest {
+        /// The member, by name.
+        member: String,
+        /// Which test, or `abort`.
+        test: crate::health::SelfTest,
+    },
 }
 
 /// The server's answer.
@@ -137,6 +184,12 @@ pub enum Response {
     Users(Vec<String>),
     /// The answer to [`Request::System`].
     System(crate::system::SystemInfo),
+    /// The answer to [`Request::Notifications`].
+    Notifications(crate::notify::NotificationList),
+    /// The answer to [`Request::NotifySettings`].
+    NotifySettings(crate::notify::NotifyInfo),
+    /// The answer to [`Request::DiskDetail`].
+    DiskDetail(DiskDetail),
     /// The answer to [`Request::Status`] while the server runs with the
     /// array stopped.
     Stopped(StoppedStatus),
@@ -144,6 +197,22 @@ pub enum Response {
     Done(String),
     /// The request failed; why.
     Error(String),
+}
+
+/// A member's disk, in detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskDetail {
+    /// The member's name, such as `disk 2`.
+    pub name: String,
+    /// Its disk, if present.
+    pub disk: Option<PathBuf>,
+    /// Its health, as last read.
+    pub health: Option<crate::health::DiskHealth>,
+    /// Its health history, oldest first: kept per disk (by serial number),
+    /// so it follows the disk.
+    pub history: Vec<crate::health::HealthRecord>,
+    /// Its self-tests.
+    pub self_tests: crate::health::SelfTests,
 }
 
 /// A running array's state.

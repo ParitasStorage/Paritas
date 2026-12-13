@@ -148,8 +148,15 @@ function diskCell(m) {
     : el('td', { className: 'muted' }, 'not present');
 }
 
+// The disk page's address for a member: #/disk/disk2, #/disk/parityP.
+function diskHref(name) {
+  return `#/disk/${encodeURIComponent(name.replaceAll(' ', ''))}`;
+}
+
 function memberRow(m, device) {
-  const cells = [el('th', { scope: 'row' }, capitalise(m.name)), diskCell(m)];
+  const link = el('a', { href: diskHref(m.name), className: 'disk-link' }, capitalise(m.name));
+  link.title = `${capitalise(m.name)}: SMART values, self-tests and health history`;
+  const cells = [el('th', { scope: 'row' }, link), diskCell(m)];
   if (device !== undefined) {
     cells.push(
       device
@@ -279,30 +286,66 @@ const PAGES = {
   users: { title: 'Users' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
+  'settings/notifications': { title: 'Settings › Notifications' },
+  notifications: { title: 'Notifications' },
+  // A member's disk, under Main: #/disk/<member>.
+  disk: { title: 'Disk', menu: 'main' },
 };
 
 let route = 'main';
+let routeArg = null;
 
 function showRoute() {
   const wanted = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
-  route = PAGES[wanted] ? wanted : 'main';
-  for (const page of document.querySelectorAll('.page')) page.hidden = page.dataset.page !== route;
-  const top = route.split('/')[0];
+  let page = wanted;
+  let arg = null;
+  if (wanted.startsWith('disk/')) {
+    page = 'disk';
+    arg = decodeURIComponent(wanted.slice(5));
+  }
+  route = PAGES[page] ? page : 'main';
+  const changedDisk = route === 'disk' && arg !== routeArg;
+  routeArg = route === 'disk' ? arg : null;
+  for (const p of document.querySelectorAll('.page')) p.hidden = p.dataset.page !== route;
+  const top = PAGES[route].menu || route.split('/')[0];
   for (const link of document.querySelectorAll('#menu a')) {
     if (link.dataset.route === top) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
+  if (route === 'notifications') $('bell').setAttribute('aria-current', 'page');
+  else $('bell').removeAttribute('aria-current');
   document.title = route === 'main' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
+  if (route === 'settings/notifications') loadNotify(false);
+  if (route === 'notifications') refreshNotes(true);
+  if (route === 'disk') {
+    if (changedDisk) {
+      lastDisk = null;
+      lastDiskKey = '';
+      $('disk-panel').hidden = true;
+      $('disk-error').hidden = true;
+      $('disk-title').textContent = capitalise(arg.replace(/^disk(\d)/i, 'disk $1').replace(/^parity/i, 'parity '));
+    }
+    refreshDisk(true);
+  }
 }
 
 // Pages that need a login say so until one exists.
 function renderLocks() {
   for (const lock of document.querySelectorAll('[data-locked]')) lock.hidden = session.logged_in;
+  if (!session.logged_in) {
+    $('notify-form').hidden = true;
+    $('disk-panel').hidden = true;
+    $('notes-panel').hidden = true;
+    $('notes-actions').hidden = true;
+    $('bell').hidden = true;
+  }
 }
 
 window.addEventListener('hashchange', () => {
+  // A message about the last page's action does not belong on the next.
+  $('notice').hidden = true;
   showRoute();
   window.scrollTo(0, 0);
 });
@@ -432,6 +475,9 @@ async function loadSession() {
   if (lastStatus) render(lastStatus);
   else renderAccount();
   refreshSystem(true);
+  refreshNotes(true);
+  if (route === 'settings/notifications') loadNotify(true);
+  if (route === 'disk') refreshDisk(true);
 }
 
 function renderAccount() {
@@ -1257,6 +1303,536 @@ async function submitRoot(event) {
   refreshSystem(true);
 }
 
+// --- Notifications ---
+
+const LEVELS = {
+  info: { label: 'Info', tone: 'busy' },
+  warning: { label: 'Warning', tone: 'warn' },
+  alert: { label: 'Alert', tone: 'crit' },
+};
+
+// "5 minutes ago", "yesterday", or a date.
+function ago(secs) {
+  const d = Math.max(0, Date.now() / 1000 - secs);
+  if (d < 60) return 'just now';
+  if (d < 3600) return plural(Math.floor(d / 60), 'minute ago', 'minutes ago');
+  if (d < 86400) return plural(Math.floor(d / 3600), 'hour ago', 'hours ago');
+  if (d < 2 * 86400) return 'yesterday';
+  if (d < 14 * 86400) return `${Math.floor(d / 86400)} days ago`;
+  return new Date(secs * 1000).toLocaleDateString();
+}
+
+let notesKey = '';
+let notesReadAt = 0;
+const NOTES_EVERY_MS = 10000;
+
+async function refreshNotes(force) {
+  if (!session.logged_in) {
+    notesKey = '';
+    return;
+  }
+  if (!force && Date.now() - notesReadAt < NOTES_EVERY_MS) return;
+  notesReadAt = Date.now();
+  try {
+    const response = await fetch('/api/notifications', { cache: 'no-store' });
+    if (response.ok) renderNotes(await response.json());
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function renderNotes(list) {
+  if (!session.logged_in) return;
+  const unread = list.notifications.filter((n) => !n.read);
+  $('bell').hidden = false;
+  $('bell-count').hidden = !list.unread;
+  $('bell-count').textContent = list.unread > 99 ? '99+' : String(list.unread);
+  $('bell').title = list.unread ? plural(list.unread, 'unread notification', 'unread notifications') : 'Notifications';
+  $('bell').dataset.level = unread.some((n) => n.level === 'alert')
+    ? 'alert'
+    : unread.some((n) => n.level === 'warning')
+      ? 'warning'
+      : '';
+  $('notes-panel').hidden = false;
+  $('notes-actions').hidden = false;
+  $('notes-read').disabled = !list.unread;
+  $('notes-clear').disabled = !list.notifications.length;
+  // Times move on: redraw at least each minute.
+  const key = JSON.stringify([list, Math.floor(Date.now() / 60000)]);
+  if (key === notesKey) return;
+  notesKey = key;
+  if (!list.notifications.length) {
+    $('notes').replaceChildren(el('li', { className: 'muted empty' }, 'No notifications.'));
+    return;
+  }
+  $('notes').replaceChildren(
+    ...list.notifications.map((n) => {
+      const level = LEVELS[n.level] || LEVELS.info;
+      const when = el('time', { className: 'muted' }, ago(n.time));
+      when.dateTime = new Date(n.time * 1000).toISOString();
+      when.title = new Date(n.time * 1000).toLocaleString();
+      const head = el(
+        'div',
+        { className: 'note-head' },
+        el('span', { className: `badge ${level.tone}` }, level.label),
+        el('strong', { className: 'note-subject' }, n.subject),
+        when,
+      );
+      if (!n.read) {
+        const read = el('button', { type: 'button', className: 'button small' }, 'Mark read');
+        read.dataset.noteRead = n.id;
+        head.append(read);
+      }
+      return el(
+        'li',
+        { className: n.read ? 'note-item' : 'note-item unread' },
+        head,
+        n.body ? el('p', { className: 'note-body' }, n.body) : null,
+      );
+    }),
+  );
+}
+
+async function markNotesRead(ids) {
+  const [ok, body] = await post('/api/notifications/read', ids ? { ids } : {});
+  if (!ok) showNotice('crit', capitalise(body.error || 'That did not work.'));
+  refreshNotes(true);
+}
+
+async function clearNotes() {
+  if (!window.confirm('Clear every notification? They cannot be brought back.')) return;
+  const [ok, body] = await post('/api/notifications/clear', {});
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+  refreshNotes(true);
+}
+
+// --- Settings › Notifications ---
+
+let notifyInfo = null;
+let notifyDirty = false;
+
+const SERVICES = {
+  ntfy: {
+    label: 'ntfy',
+    fields: [
+      ['url', 'Topic address', 'text', 'https://ntfy.sh/my-secret-topic'],
+      ['token', 'Access token', 'secret', 'none: an open topic'],
+    ],
+  },
+  gotify: {
+    label: 'Gotify',
+    fields: [
+      ['url', 'Server address', 'text', 'https://gotify.example.com'],
+      ['token', 'Application token', 'secret', ''],
+    ],
+  },
+  pushover: {
+    label: 'Pushover',
+    fields: [
+      ['user', 'User key', 'secret', ''],
+      ['token', 'Application token', 'secret', ''],
+    ],
+  },
+  telegram: {
+    label: 'Telegram',
+    fields: [
+      ['token', 'Bot token', 'secret', ''],
+      ['chat', 'Chat id, or @channel', 'text', ''],
+    ],
+  },
+  discord: { label: 'Discord', fields: [['url', 'Webhook address', 'secret', 'https://discord.com/api/webhooks/…']] },
+  slack: { label: 'Slack', fields: [['url', 'Webhook address', 'secret', 'https://hooks.slack.com/services/…']] },
+  webhook: { label: 'Webhook', fields: [['url', 'Address to post to (JSON)', 'text', 'https://example.com/hook']] },
+};
+
+function levelOptions(select, value) {
+  select.replaceChildren(
+    el('option', { value: 'info' }, 'Everything (info and up)'),
+    el('option', { value: 'warning' }, 'Warnings and alerts'),
+    el('option', { value: 'alert' }, 'Alerts only'),
+  );
+  select.value = value || 'warning';
+}
+
+// The name the server gives a destination in its delivery reports.
+function destinationLabel(p) {
+  const host = (url) => (url.split('://')[1] || url).split(/[/?]/)[0];
+  switch (p.service) {
+    case 'ntfy':
+      return `ntfy (${p.url.split('://')[1] || p.url})`;
+    case 'gotify':
+      return `Gotify (${host(p.url)})`;
+    case 'pushover':
+      return 'Pushover';
+    case 'telegram':
+      return `Telegram (${p.chat})`;
+    case 'discord':
+      return 'Discord';
+    case 'slack':
+      return 'Slack';
+    default:
+      return `webhook (${host(p.url)})`;
+  }
+}
+
+function showDelivery(node, label) {
+  const d = notifyInfo && notifyInfo.deliveries.find((x) => x.destination === label);
+  if (!d) {
+    node.textContent = '';
+    node.className = 'delivery field-wide';
+    return;
+  }
+  const when = new Date(d.time * 1000).toLocaleString();
+  node.textContent = d.error ? `Last sending failed (${when}): ${d.error}` : `Last sent ${when}.`;
+  node.className = `delivery field-wide ${d.error ? 'crit' : 'ok'}`;
+}
+
+async function loadNotify(force) {
+  if (!session.logged_in) return;
+  if (notifyDirty && !force) return;
+  try {
+    const response = await fetch('/api/notify', { cache: 'no-store' });
+    const body = await response.json();
+    if (!response.ok) {
+      $('notify-form').hidden = false;
+      $('notify-error').textContent = capitalise(body.error || 'The settings could not be read.');
+      return;
+    }
+    notifyInfo = body.notify;
+    fillNotify();
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+let fieldNumber = 0;
+
+function pushRow(p) {
+  const kind = SERVICES[p.service] || SERVICES.webhook;
+  const row = el('fieldset', { className: 'push-item' });
+  row.dataset.service = p.service;
+  row.dataset.id = p.id || 0;
+  const remove = el('button', { type: 'button', className: 'button small' }, 'Remove');
+  remove.dataset.pushRemove = '';
+  row.append(el('legend', {}, kind.label), el('div', { className: 'push-remove' }, remove));
+  const grid = el('div', { className: 'field-grid' });
+  for (const [field, label, type, placeholder] of kind.fields) {
+    const id = `push-field-${++fieldNumber}`;
+    const input = el('input', {
+      id,
+      type: type === 'secret' ? 'password' : 'text',
+      autocomplete: type === 'secret' ? 'new-password' : 'off',
+      spellcheck: false,
+      placeholder,
+      value: p[field] || '',
+    });
+    input.dataset.field = field;
+    grid.append(el('label', { htmlFor: id }, label), input);
+  }
+  const levelId = `push-field-${++fieldNumber}`;
+  const level = el('select', { id: levelId, className: 'level-select' });
+  level.dataset.field = 'level';
+  levelOptions(level, p.level);
+  grid.append(el('label', { htmlFor: levelId }, 'Send'), level);
+  const delivery = el('p', { className: 'delivery field-wide' });
+  if (p.id) showDelivery(delivery, destinationLabel(p));
+  grid.append(delivery);
+  row.append(grid);
+  return row;
+}
+
+function fillNotify() {
+  if (!notifyInfo) return;
+  const s = notifyInfo.settings;
+  const e = s.email;
+  $('notify-form').hidden = false;
+  $('notify-error').textContent = '';
+  $('mail-on').checked = Boolean(e);
+  $('mail-fields').hidden = !e;
+  $('mail-server').value = e ? e.server : '';
+  $('mail-security').value = e ? e.security : 'starttls';
+  $('mail-port').value = e && e.port ? e.port : '';
+  $('mail-user').value = e ? e.username : '';
+  $('mail-password').value = e ? e.password : '';
+  $('mail-from').value = e ? e.from : '';
+  $('mail-to').value = e ? e.to.join(', ') : '';
+  levelOptions($('mail-level'), e ? e.level : 'warning');
+  showDelivery($('mail-delivery'), 'email');
+  syncMailPort();
+  $('push-list').replaceChildren(...s.push.map(pushRow));
+  $('push-none').hidden = s.push.length > 0;
+  $('usage-warning').value = s.usage_warning;
+  $('usage-alert').value = s.usage_alert;
+  setNotifyDirty(false);
+}
+
+function syncMailPort() {
+  $('mail-port').placeholder = { starttls: '587', tls: '465', none: '25' }[$('mail-security').value];
+}
+
+function setNotifyDirty(dirty) {
+  notifyDirty = dirty;
+  $('notify-apply').disabled = !dirty;
+  $('notify-reset').disabled = !dirty;
+}
+
+function notifyChanged(event) {
+  if (event.target.id === 'push-kind') return;
+  if (event.target.id === 'mail-on') $('mail-fields').hidden = !$('mail-on').checked;
+  if (event.target.id === 'mail-security') syncMailPort();
+  setNotifyDirty(true);
+}
+
+function addPush() {
+  const row = pushRow({ service: $('push-kind').value, level: 'warning' });
+  $('push-list').append(row);
+  $('push-none').hidden = true;
+  setNotifyDirty(true);
+  row.querySelector('input').focus();
+}
+
+function removePush(button) {
+  button.closest('.push-item').remove();
+  $('push-none').hidden = $('push-list').children.length > 0;
+  setNotifyDirty(true);
+}
+
+function readNotify() {
+  const number = (id) => {
+    const v = $(id).value.trim();
+    return v === '' ? 0 : Number(v);
+  };
+  const user = $('mail-user').value.trim();
+  const email = $('mail-on').checked
+    ? {
+        server: $('mail-server').value.trim(),
+        port: $('mail-port').value.trim() ? Number($('mail-port').value) : null,
+        security: $('mail-security').value,
+        username: user,
+        password: user ? $('mail-password').value : '',
+        from: $('mail-from').value.trim(),
+        to: $('mail-to').value.split(',').map((t) => t.trim()).filter(Boolean),
+        level: $('mail-level').value,
+      }
+    : null;
+  const push = [...$('push-list').querySelectorAll('.push-item')].map((row) => {
+    const p = { id: Number(row.dataset.id), service: row.dataset.service };
+    for (const input of row.querySelectorAll('[data-field]')) {
+      p[input.dataset.field] = input.tagName === 'SELECT' ? input.value : input.value.trim();
+    }
+    return p;
+  });
+  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert') };
+}
+
+async function applyNotify(event) {
+  event.preventDefault();
+  $('notify-apply').disabled = true;
+  $('notify-error').textContent = '';
+  const [ok, body] = await post('/api/notify', readNotify());
+  if (!ok) {
+    $('notify-apply').disabled = false;
+    $('notify-error').textContent = capitalise(body.error || 'That did not work.');
+    return;
+  }
+  showNotice('ok', capitalise(body.done));
+  await loadNotify(true);
+}
+
+async function testNotify(button) {
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = 'Sending…';
+  $('notify-error').textContent = '';
+  const [ok, body] = await post('/api/notify/test', { settings: readNotify() });
+  button.disabled = false;
+  button.textContent = label;
+  if (ok) showNotice('ok', capitalise(body.done));
+  else $('notify-error').textContent = capitalise(body.error || 'That did not work.');
+  // New delivery results, without touching what is being edited.
+  try {
+    const response = await fetch('/api/notify', { cache: 'no-store' });
+    if (response.ok && notifyInfo) {
+      notifyInfo.deliveries = (await response.json()).notify.deliveries;
+      showDelivery($('mail-delivery'), 'email');
+      for (const row of $('push-list').querySelectorAll('.push-item')) {
+        const p = { service: row.dataset.service };
+        for (const input of row.querySelectorAll('[data-field]')) p[input.dataset.field] = input.value.trim();
+        showDelivery(row.querySelector('.delivery'), destinationLabel(p));
+      }
+    }
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+// --- A disk's page ---
+
+let lastDisk = null;
+let lastDiskKey = '';
+let diskReadAt = 0;
+
+async function refreshDisk(force) {
+  if (route !== 'disk' || !session.logged_in) return;
+  const running = lastDisk && lastDisk.self_tests.running != null;
+  if (!force && Date.now() - diskReadAt < (running ? 5000 : 30000)) return;
+  diskReadAt = Date.now();
+  const wanted = routeArg;
+  try {
+    const response = await fetch(`/api/disk/${encodeURIComponent(wanted)}`, { cache: 'no-store' });
+    const body = await response.json();
+    if (route !== 'disk' || routeArg !== wanted) return;
+    if (!response.ok) {
+      $('disk-panel').hidden = true;
+      $('disk-error').hidden = false;
+      $('disk-error').textContent = capitalise(body.error || 'The disk could not be read.');
+      return;
+    }
+    $('disk-error').hidden = true;
+    renderDisk(body.disk);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function years(hours) {
+  const y = hours / 8766;
+  return y >= 1 ? ` (${y.toFixed(1)} years)` : ` (${Math.round(hours / 24)} days)`;
+}
+
+function renderDisk(d) {
+  if (!session.logged_in) return;
+  lastDisk = d;
+  $('disk-panel').hidden = false;
+  const key = JSON.stringify(d);
+  if (key === lastDiskKey) return;
+  lastDiskKey = key;
+  $('disk-title').textContent = capitalise(d.name);
+  document.title = `${capitalise(d.name)} · Paritas`;
+  const h = d.health;
+  const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
+  const rows = [row('Device', d.disk ? el('code', {}, d.disk) : el('span', { className: 'muted' }, 'not present'))];
+  if (h) {
+    const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
+    if (h.model) rows.push(row('Model', h.model));
+    if (h.serial) rows.push(row('Serial number', el('code', {}, h.serial)));
+    rows.push(
+      row(
+        'Health',
+        el('span', { className: `badge ${info.tone}` }, info.label),
+        h.smart_passed === false ? ' · SMART says it is failing' : '',
+      ),
+    );
+    if (h.rotational != null) rows.push(row('Kind', h.rotational ? 'Hard disk' : 'SSD'));
+    if (h.temperature != null && h.state !== 'unavailable') rows.push(row('Temperature', `${h.temperature} °C`));
+    if (h.power_on_hours != null) {
+      rows.push(row('Powered on', `${h.power_on_hours.toLocaleString()} hours${years(h.power_on_hours)}`));
+    }
+    const count = (label, v) => {
+      if (v == null) return;
+      rows.push(row(label, el('span', { className: v > 0 ? 'warn-text' : '' }, v.toLocaleString())));
+    };
+    count('Reallocated sectors', h.reallocated);
+    count('Pending sectors', h.pending);
+    count('Uncorrectable sectors', h.uncorrectable);
+    count('Link (CRC) errors', h.crc_errors);
+    count('Media errors', h.media_errors);
+    if (h.percentage_used != null) rows.push(row('Endurance used', `${h.percentage_used}%`));
+  }
+  $('disk-health').replaceChildren(...rows);
+  $('disk-problems').hidden = !(h && h.problems.length);
+  $('disk-problems').textContent = h ? h.problems.join(' · ') : '';
+  const read = [];
+  if (h && h.checked_at) read.push(`Read ${new Date(h.checked_at * 1000).toLocaleString()}.`);
+  if (h && h.note) read.push(`${capitalise(h.note)}.`);
+  if (!h) read.push('Not read yet.');
+  $('disk-read').textContent = read.join(' ');
+
+  const t = d.self_tests;
+  const running = t.running != null;
+  const usable = t.supported && !t.note && d.disk;
+  for (const b of document.querySelectorAll('[data-self-test]')) {
+    if (b.dataset.selfTest === 'abort') {
+      b.hidden = !running;
+      b.disabled = false;
+    } else {
+      b.hidden = !usable && !running;
+      b.disabled = running;
+    }
+  }
+  const state = $('disk-test-state');
+  if (running) {
+    const bar = el('progress', { max: 100, value: 100 - t.running });
+    bar.setAttribute('aria-label', 'Self-test progress');
+    state.replaceChildren(el('span', { className: 'bar' }, bar, el('span', {}, `A test is running: ${t.running}% left.`)));
+  } else if (t.note) {
+    state.replaceChildren(`${capitalise(t.note)}.`);
+  } else if (!t.supported) {
+    state.replaceChildren('This disk cannot run self-tests.');
+  } else if (t.minutes) {
+    const [short, long] = t.minutes;
+    const l = long >= 120 ? `${Math.round(long / 6) / 10} hours` : plural(long, 'minute', 'minutes');
+    state.replaceChildren(
+      `No test running. A short test takes about ${plural(short, 'minute', 'minutes')}, an extended one about ${l}.`,
+    );
+  } else {
+    state.replaceChildren('No test running.');
+  }
+  $('disk-tests-wrap').hidden = !t.log.length;
+  $('disk-tests').replaceChildren(
+    ...t.log.slice(0, 21).map((e) => {
+      const [tone, label] = e.passed === true ? ['ok', 'Passed'] : e.passed === false ? ['crit', 'Failed'] : ['off', 'Ended'];
+      return el(
+        'tr',
+        {},
+        el('th', { scope: 'row' }, e.kind),
+        el(
+          'td',
+          { className: 'wrap' },
+          el('span', { className: `badge ${tone}` }, label),
+          ' ',
+          e.status,
+          e.lba != null ? el('span', { className: 'muted' }, ` · first bad sector ${e.lba}`) : '',
+        ),
+        el('td', { className: 'num' }, e.hours != null ? e.hours.toLocaleString() : '—'),
+      );
+    }),
+  );
+
+  const history = [...d.history].reverse();
+  $('disk-history').replaceChildren(
+    ...(history.length
+      ? history.slice(0, 100).map((r) => {
+          const info = HEALTH[r.state] || { label: capitalise(r.state), tone: 'off' };
+          const n = (v) => el('td', { className: v > 0 ? 'num warn-text' : 'num' }, v == null ? '—' : v.toLocaleString());
+          const link = r.crc_errors != null || r.media_errors != null ? (r.crc_errors || 0) + (r.media_errors || 0) : null;
+          return el(
+            'tr',
+            {},
+            el('td', {}, new Date(r.time * 1000).toLocaleString()),
+            el('td', {}, el('span', { className: `badge ${info.tone}` }, info.label)),
+            el('td', { className: 'num' }, r.temperature == null ? '—' : `${r.temperature} °C`),
+            n(r.reallocated),
+            n(r.pending),
+            n(r.uncorrectable),
+            n(link),
+          );
+        })
+      : [el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, 'None yet: readings are kept from the first one on.'))]),
+  );
+}
+
+async function selfTest(test) {
+  const name = lastDisk ? lastDisk.name : routeArg;
+  if (test === 'abort' && !window.confirm(`Stop the self-test running on ${name}?`)) return;
+  for (const b of document.querySelectorAll('[data-self-test]')) b.disabled = true;
+  const [ok, body] = await post('/api/disk/self-test', { member: routeArg, test });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+  lastDiskKey = '';
+  await refreshDisk(true);
+  refreshNotes(true);
+}
+
 let formatting = null;
 
 function openFormat(name) {
@@ -1325,6 +1901,14 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.userRemove) removeUser(target.dataset.userRemove);
   else if (target.id === 'user-new') openUser(null);
   else if (target.dataset.systemEdit) openSystem(target.dataset.systemEdit);
+  else if (target.dataset.selfTest) selfTest(target.dataset.selfTest);
+  else if (target.dataset.noteRead) markNotesRead([Number(target.dataset.noteRead)]);
+  else if (target.id === 'notes-read') markNotesRead(null);
+  else if (target.id === 'notes-clear') clearNotes();
+  else if (target.dataset.pushRemove !== undefined) removePush(target);
+  else if (target.id === 'push-add') addPush();
+  else if (target.id === 'notify-reset') fillNotify();
+  else if (target.id === 'notify-test') testNotify(target);
   else if (target.id === 'root-open') openRoot();
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
@@ -1351,6 +1935,12 @@ $('user-form').addEventListener('submit', submitUser);
 $('system-form').addEventListener('submit', submitSystem);
 $('root-form').addEventListener('submit', submitRoot);
 $('system-network').addEventListener('change', syncNetwork);
+$('notify-form').addEventListener('submit', applyNotify);
+$('notify-form').addEventListener('input', notifyChanged);
+$('notify-form').addEventListener('change', notifyChanged);
+window.addEventListener('beforeunload', (event) => {
+  if (notifyDirty) event.preventDefault();
+});
 
 function renderError(title, detail) {
   document.body.classList.add('stale');
@@ -1380,6 +1970,8 @@ async function refresh() {
       await refreshShares();
       await refreshUsers();
       await refreshSystem(false);
+      await refreshNotes(false);
+      await refreshDisk(false);
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }
   } catch {

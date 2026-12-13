@@ -28,9 +28,16 @@
     <a href="#/users" data-route="users">Users</a>
     <a href="#/settings" data-route="settings">Settings</a>
   </div>
-  <a class="status-pill" id="status-pill" href="#/main" title="Array health">
-    <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
-  </a>
+  <div class="menu-right">
+    <a class="status-pill" id="status-pill" href="#/main" title="Array health">
+      <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
+    </a>
+    <a class="bell" id="bell" href="#/notifications" hidden>
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1Z" fill="currentColor"/></svg>
+      <span class="visually-hidden">Notifications</span>
+      <span class="bell-count" id="bell-count" hidden></span>
+    </a>
+  </div>
 </nav>
 
 <main>
@@ -206,6 +213,98 @@
     </section>
   </div>
 
+  <!-- Notifications -->
+  <div class="page" data-page="notifications" hidden>
+    <div class="page-head">
+      <h1>Notifications</h1>
+      <div class="panel-actions" id="notes-actions" hidden>
+        <a class="button secondary" href="#/settings/notifications">Settings…</a>
+        <button type="button" class="button secondary" id="notes-read">Mark all read</button>
+        <button type="button" class="button danger-outline" id="notes-clear">Clear all</button>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the notifications.</p>
+    </section>
+    <section class="panel" id="notes-panel" hidden>
+      <ol class="notes" id="notes"></ol>
+      <p class="note">The newest 200 are kept. Where they are sent is set in
+        <a href="#/settings/notifications">Settings › Notifications</a>.</p>
+    </section>
+  </div>
+
+  <!-- Disk -->
+  <div class="page" data-page="disk" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/main">Main</a> <span aria-hidden="true">›</span></p>
+        <h1 id="disk-title">Disk</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see a disk’s SMART values, self-tests and history.</p>
+    </section>
+    <p class="callout warn" id="disk-error" hidden></p>
+    <div id="disk-panel" class="stack" hidden>
+      <section class="panel">
+        <h2>Health</h2>
+        <p class="callout warn" id="disk-problems" hidden></p>
+        <div class="table-wrap">
+          <table class="settings"><tbody id="disk-health"></tbody></table>
+        </div>
+        <p class="note" id="disk-read"></p>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>SMART self-tests</h2>
+          <div class="panel-actions" id="disk-test-actions">
+            <button type="button" class="button small" data-self-test="short">Short test</button>
+            <button type="button" class="button small" data-self-test="long">Extended test</button>
+            <button type="button" class="button small" data-self-test="abort" hidden>Stop test</button>
+          </div>
+        </div>
+        <p id="disk-test-state" class="test-state"></p>
+        <div class="table-wrap" id="disk-tests-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Test</th>
+                <th scope="col">Result</th>
+                <th scope="col" class="num">At (power-on hours)</th>
+              </tr>
+            </thead>
+            <tbody id="disk-tests"></tbody>
+          </table>
+        </div>
+        <p class="note">A short test takes minutes; an extended one reads the whole
+          disk and takes hours. The disk keeps working meanwhile, a little slower.
+          A notification tells how each ends.</p>
+      </section>
+      <section class="panel">
+        <h2>Health history</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Read</th>
+                <th scope="col">Health</th>
+                <th scope="col" class="num">Temp.</th>
+                <th scope="col" class="num">Reallocated</th>
+                <th scope="col" class="num">Pending</th>
+                <th scope="col" class="num">Uncorrectable</th>
+                <th scope="col" class="num">Link errors</th>
+              </tr>
+            </thead>
+            <tbody id="disk-history"></tbody>
+          </table>
+        </div>
+        <p class="note">Newest first. A reading is kept when the health or a count
+          changes, and otherwise once a day. The history follows the disk (by its
+          serial number), not its place in the array.</p>
+      </section>
+    </div>
+  </div>
+
   <!-- Settings -->
   <div class="page" data-page="settings" hidden>
     <div class="page-head"><h1>Settings</h1></div>
@@ -214,7 +313,106 @@
         <span class="card-title">System</span>
         <span class="card-text">Host name, time zone, network, SSH keys and the root password</span>
       </a>
+      <a class="card" href="#/settings/notifications">
+        <span class="card-title">Notifications</span>
+        <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
+      </a>
     </nav>
+  </div>
+
+  <!-- Settings › Notifications -->
+  <div class="page" data-page="settings/notifications" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Notifications</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change where notifications are sent.</p>
+    </section>
+    <form id="notify-form" class="stack settings-form" hidden novalidate>
+      <p class="intro">The server tells you when a disk goes missing, protection is
+        lost or regained, a rebuild starts or ends, read errors are corrected, a
+        disk’s health gets worse, a disk fills up, and how self-tests end. Each
+        destination gets the notifications of its level and above:
+        <strong>info</strong> (everything), <strong>warning</strong> or
+        <strong>alert</strong> (needs action now).</p>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Email</h2>
+          <label class="switch"><input type="checkbox" id="mail-on"> Send email</label>
+        </div>
+        <div id="mail-fields" class="field-grid" hidden>
+          <label for="mail-server">Mail server (SMTP)</label>
+          <input type="text" id="mail-server" autocomplete="off" spellcheck="false" placeholder="smtp.example.com">
+          <label for="mail-security">Security</label>
+          <select id="mail-security">
+            <option value="starttls">STARTTLS (port 587)</option>
+            <option value="tls">TLS (port 465)</option>
+            <option value="none">None (port 25; local relays only)</option>
+          </select>
+          <label for="mail-port">Port</label>
+          <input type="number" id="mail-port" min="1" max="65535" placeholder="587">
+          <label for="mail-user">User name</label>
+          <input type="text" id="mail-user" autocomplete="off" spellcheck="false" placeholder="none">
+          <label for="mail-password">Password</label>
+          <input type="password" id="mail-password" autocomplete="new-password">
+          <label for="mail-from">From</label>
+          <input type="text" id="mail-from" autocomplete="off" spellcheck="false" placeholder="Paritas &lt;nas@example.com&gt;">
+          <label for="mail-to">To</label>
+          <input type="text" id="mail-to" autocomplete="off" spellcheck="false" placeholder="you@example.com, other@example.com">
+          <label for="mail-level">Send</label>
+          <select id="mail-level" class="level-select"></select>
+          <p class="delivery field-wide" id="mail-delivery"></p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Push services</h2>
+          <div class="panel-actions">
+            <label class="visually-hidden" for="push-kind">Service to add</label>
+            <select id="push-kind" class="compact">
+              <option value="ntfy">ntfy</option>
+              <option value="gotify">Gotify</option>
+              <option value="pushover">Pushover</option>
+              <option value="telegram">Telegram</option>
+              <option value="discord">Discord</option>
+              <option value="slack">Slack</option>
+              <option value="webhook">Webhook (JSON)</option>
+            </select>
+            <button type="button" class="button small" id="push-add">Add</button>
+          </div>
+        </div>
+        <div id="push-list" class="push-list"></div>
+        <p class="note" id="push-none">None yet: add one above.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Disks filling up</h2>
+        <div class="field-grid">
+          <label for="usage-warning">Warning at</label>
+          <span class="with-unit"><input type="number" id="usage-warning" min="0" max="100"> % full</span>
+          <label for="usage-alert">Alert at</label>
+          <span class="with-unit"><input type="number" id="usage-alert" min="0" max="100"> % full</span>
+        </div>
+        <p class="note">For each data disk; 0 turns it off. Told once each time a disk
+          crosses the level.</p>
+      </section>
+
+      <p class="form-error" id="notify-error" role="alert"></p>
+      <div class="form-actions">
+        <button type="button" class="button secondary" id="notify-test">Send a test</button>
+        <span class="spacer"></span>
+        <button type="button" class="button secondary" id="notify-reset" disabled>Reset</button>
+        <button type="submit" class="button primary" id="notify-apply" disabled>Apply</button>
+      </div>
+      <p class="note">Kept in <code>/etc/paritas/notify.json</code> (on the Paritas OS,
+        in the USB stick’s <code>config/paritas</code> folder), readable by root only.
+        Passwords and tokens are never shown again.</p>
+    </form>
   </div>
 
   <!-- Settings › System -->

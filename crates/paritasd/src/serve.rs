@@ -90,6 +90,12 @@ pub struct ServeOptions {
     /// The last health reading of each member, by name; kept across
     /// stops and starts.
     pub health: HealthCache,
+    /// Where health readings are kept, per disk.
+    pub health_log: Arc<crate::health::HealthLog>,
+    /// Keeps and sends notifications.
+    pub notifier: Arc<crate::notify::Notifier>,
+    /// The disks whose self-test is being watched, to tell when it ends.
+    pub self_tests: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
 }
 
 /// The last health reading of each member, by name.
@@ -107,6 +113,11 @@ impl Default for ServeOptions {
             health_interval: Some(DEFAULT_HEALTH_INTERVAL),
             limits: crate::health::Limits::default(),
             health: HealthCache::default(),
+            // Kept nowhere and sent nowhere unless set: `paritas serve`
+            // sets them.
+            health_log: Arc::new(crate::health::HealthLog::new(None)),
+            notifier: crate::notify::Notifier::in_memory(),
+            self_tests: Arc::default(),
         }
     }
 }
@@ -114,15 +125,18 @@ impl Default for ServeOptions {
 /// How often the disks' health is read by default.
 pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-/// Reads the health of `disks` (member name, disk) into `cache`, keeping
-/// the last reading of a disk that has spun down, and reports changes for
-/// the worse on stderr.
-fn read_health(disks: &[(Member, PathBuf)], limits: &crate::health::Limits, cache: &HealthCache) {
+/// Reads the health of `disks` (member name, disk) into the cache, keeping
+/// the last reading of a disk that has spun down; adds it to the disk's
+/// history, and tells of changes worth telling.
+fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     use crate::health::HealthState;
     for (member, path) in disks {
         let name = member_name(*member);
-        let new = crate::health::read(path, limits);
-        let mut cache = cache.lock().unwrap();
+        let new = crate::health::read(path, &options.limits);
+        if let Err(e) = options.health_log.record(&new) {
+            eprintln!("paritasd: cannot keep {name}'s health history: {e}");
+        }
+        let mut cache = options.health.lock().unwrap();
         let old = cache.get(&name);
         let new = match (new.state, old) {
             // Spun down: keep what was last read, saying so.
@@ -136,22 +150,158 @@ fn read_health(disks: &[(Member, PathBuf)], limits: &crate::health::Limits, cach
             }
             _ => new,
         };
-        let worse = new.state >= HealthState::Warning
-            && old.is_none_or(|o| o.state < new.state || o.problems != new.problems);
-        if worse {
-            eprintln!(
-                "paritasd: {name} ({}): health {}",
-                path.display(),
-                new.summary()
-            );
-        }
+        let change = crate::notify::health_change(&name, old, &new);
         cache.insert(name, new);
+        drop(cache);
+        if let Some((level, subject, body)) = change {
+            options.notifier.notify(level, subject, body);
+        }
+    }
+}
+
+/// Answers the requests that need no array: notifications, and a member
+/// disk's details and self-tests (`members` finds the members' disks).
+/// Gives back any other request.
+fn answer_common(
+    options: &ServeOptions,
+    members: &dyn Fn() -> Vec<(Member, PathBuf)>,
+    req: Request,
+) -> std::result::Result<Response, Box<Request>> {
+    let req = match crate::notify::answer(&options.notifier, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let disk_of = |member: &str| -> std::result::Result<(String, Option<PathBuf>), String> {
+        let m = crate::names::parse_member(member)?;
+        let found = members();
+        if found.is_empty() {
+            return Err("the array's disks were not found".into());
+        }
+        let path = found.into_iter().find(|(x, _)| *x == m).map(|(_, p)| p);
+        Ok((member_name(m), path))
+    };
+    Ok(match req {
+        Request::DiskDetail { member } => {
+            let (name, disk) = match disk_of(&member) {
+                Ok(x) => x,
+                Err(e) => return Ok(Response::Error(e)),
+            };
+            let health = options.health.lock().unwrap().get(&name).cloned();
+            let history = health
+                .as_ref()
+                .map(|h| options.health_log.read(h))
+                .unwrap_or_default();
+            let self_tests = match &disk {
+                Some(d) => crate::health::self_tests(d, false),
+                None => crate::health::SelfTests {
+                    note: Some("the disk is not present".into()),
+                    ..Default::default()
+                },
+            };
+            Response::DiskDetail(crate::control::DiskDetail {
+                name,
+                disk,
+                health,
+                history,
+                self_tests,
+            })
+        }
+        Request::SelfTest { member, test } => {
+            let (name, disk) = match disk_of(&member) {
+                Ok((name, Some(disk))) => (name, disk),
+                Ok((name, None)) => return Ok(Response::Error(format!("{name} is not present"))),
+                Err(e) => return Ok(Response::Error(e)),
+            };
+            if let Err(e) = crate::health::start_self_test(&disk, test) {
+                return Ok(Response::Error(format!("{name}: {e}")));
+            }
+            if test == crate::health::SelfTest::Abort {
+                return Ok(Response::Done(format!("{name}: self-test stopped")));
+            }
+            watch_self_test(options, name.clone(), disk);
+            Response::Done(format!(
+                "{name}: {} self-test started; a notification tells how it ends",
+                test.name()
+            ))
+        }
+        other => return Err(Box::new(other)),
+    })
+}
+
+/// Watches the self-test running on `disk` until it ends, then tells how
+/// it went. One watcher per disk.
+fn watch_self_test(options: &ServeOptions, name: String, disk: PathBuf) {
+    use crate::notify::Level;
+    if !options.self_tests.lock().unwrap().insert(disk.clone()) {
+        return;
+    }
+    let watching = options.self_tests.clone();
+    let notifier = options.notifier.clone();
+    let key = disk.clone();
+    let spawned = thread::Builder::new()
+        .name("self-test".into())
+        .spawn(move || {
+            let started = Instant::now();
+            // A test may take a moment to show as running.
+            thread::sleep(Duration::from_secs(20));
+            while started.elapsed() < Duration::from_secs(48 * 3600) {
+                let t = crate::health::self_tests(&disk, false);
+                if t.running.is_none() && t.note.is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(60));
+            }
+            let t = crate::health::self_tests(&disk, false);
+            let who = {
+                let mut c = name.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                    .unwrap_or_default()
+            };
+            match t.log.first() {
+                Some(e) if e.passed == Some(true) => {
+                    notifier.notify(
+                        Level::Info,
+                        format!("{who}: self-test passed"),
+                        format!("{}: {}", e.kind, e.status),
+                    );
+                }
+                Some(e) if e.passed == Some(false) => notifier.notify(
+                    Level::Alert,
+                    format!("{who}: self-test failed"),
+                    format!(
+                        "{}: {}{}. Replace the disk soon.",
+                        e.kind,
+                        e.status,
+                        e.lba
+                            .map(|l| format!(" (first bad sector {l})"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                Some(e) => notifier.notify(
+                    Level::Info,
+                    format!("{who}: self-test ended"),
+                    format!("{}: {}", e.kind, e.status),
+                ),
+                None => notifier.notify(
+                    Level::Warning,
+                    format!("{who}: self-test result unknown"),
+                    t.note
+                        .unwrap_or_else(|| "the disk's self-test log is empty".into()),
+                ),
+            }
+            watching.lock().unwrap().remove(&disk);
+        });
+    if spawned.is_err() {
+        options.self_tests.lock().unwrap().remove(&key);
     }
 }
 
 /// What the maintenance loop and the control requests share.
 struct Shared<'a> {
     array: &'a Array,
+    /// How the server was started; also what lasts across starts.
+    options: &'a ServeOptions,
     /// Set to ask for a stop; cleared by the maintenance loop if refused.
     stop: &'a AtomicBool,
     /// Set to ask for a stop and for the server to end (Ctrl-C, SIGTERM,
@@ -178,10 +328,6 @@ struct Shared<'a> {
     smb_conf: PathBuf,
     /// Where NFS exports are written.
     exports: PathBuf,
-    /// The last health readings.
-    health: HealthCache,
-    /// Temperature limits.
-    limits: crate::health::Limits,
     /// The shares exported over SMB, as last written.
     smb_shares: Mutex<Vec<String>>,
 }
@@ -205,6 +351,10 @@ fn device_name(path: &Path) -> String {
 
 impl Shared<'_> {
     fn handle(&self, req: Request) -> Response {
+        let req = match answer_common(self.options, &|| self.array.devices(), req) {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let result = match req {
             Request::Status => return Response::Status(self.status()),
             Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
@@ -236,13 +386,22 @@ impl Shared<'_> {
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::CheckHealth => {
-                read_health(&self.array.devices(), &self.limits, &self.health);
+                read_health(&self.array.devices(), self.options);
                 return Response::Status(self.status());
             }
             Request::Detach { disk } => self.detach(&disk),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
+            Request::Notifications
+            | Request::ReadNotifications { .. }
+            | Request::ClearNotifications
+            | Request::Notify { .. }
+            | Request::NotifySettings
+            | Request::SetNotifySettings { .. }
+            | Request::TestNotify { .. }
+            | Request::DiskDetail { .. }
+            | Request::SelfTest { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
@@ -260,7 +419,7 @@ impl Shared<'_> {
 
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
-        let health = self.health.lock().unwrap().clone();
+        let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
             m.health = health.get(&m.name).cloned();
         }
@@ -1318,6 +1477,7 @@ pub fn serve(
     if failure.is_none() {
         let shared = Shared {
             array: &array,
+            options,
             stop,
             exit,
             refused: Mutex::new(None),
@@ -1333,8 +1493,6 @@ pub fn serve(
             share_errors: Mutex::new(BTreeMap::new()),
             smb_conf: options.smb_conf.clone(),
             exports: options.exports.clone(),
-            health: options.health.clone(),
-            limits: options.limits,
             smb_shares: Mutex::new(Vec::new()),
         };
         thread::scope(|s| {
@@ -1345,13 +1503,17 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || {
                     while !shared.finished.load(Ordering::SeqCst) {
-                        read_health(&shared.array.devices(), &shared.limits, &shared.health);
+                        read_health(&shared.array.devices(), options);
                         let read = Instant::now();
                         while read.elapsed() < interval && !shared.finished.load(Ordering::SeqCst) {
                             thread::sleep(Duration::from_millis(500));
                         }
                     }
                 });
+            }
+            {
+                let shared = &shared;
+                s.spawn(move || watch(shared));
             }
             shared.mount_all(&mut events);
             shared.sync_shares(&mut events);
@@ -1502,6 +1664,11 @@ struct Idle<'a> {
 
 impl Idle<'_> {
     fn handle(&self, req: Request) -> Response {
+        let members = || self.find.lock().unwrap().clone().array_members();
+        let req = match answer_common(self.options, &members, req) {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let result = match req {
             Request::Status => {
                 let find = self.find.lock().unwrap().clone();
@@ -1530,11 +1697,7 @@ impl Idle<'_> {
             Request::Detach { disk } => self.detach(&disk),
             Request::CheckHealth => {
                 let find = self.find.lock().unwrap().clone();
-                read_health(
-                    &find.array_members(),
-                    &self.options.limits,
-                    &self.options.health,
-                );
+                read_health(&find.array_members(), self.options);
                 let mut status = find.stopped_status();
                 status.last_error = self.last_error.lock().unwrap().clone();
                 with_health(&mut status, &self.options.health);
@@ -1560,6 +1723,15 @@ impl Idle<'_> {
             Request::SetRootPassword { password } => {
                 crate::system::set_root_password(&password).map(|()| "root's password set".into())
             }
+            Request::Notifications
+            | Request::ReadNotifications { .. }
+            | Request::ClearNotifications
+            | Request::Notify { .. }
+            | Request::NotifySettings
+            | Request::SetNotifySettings { .. }
+            | Request::TestNotify { .. }
+            | Request::DiskDetail { .. }
+            | Request::SelfTest { .. } => unreachable!("answered by answer_common"),
             Request::Replace { .. }
             | Request::Format { .. }
             | Request::Shares
@@ -1694,7 +1866,11 @@ pub fn daemon(
             return Ok(());
         }
         let devices = idle.find.lock().unwrap().devices.clone();
+        let notifier = &options.notifier;
+        let mut started = false;
         let outcome = start(first, &devices).and_then(|array| {
+            started = true;
+            notifier.notify(crate::notify::Level::Info, "The array started", "");
             let served = serve(array, options, server.as_ref(), exit, &mut events)
                 .map_err(|e| e.to_string())?;
             // A disk given by name that the array stopped using stays
@@ -1708,16 +1884,53 @@ pub fn daemon(
                 }
             }
             drop(find);
-            stopped(served)
+            stopped(served)?;
+            notifier.notify(crate::notify::Level::Info, "The array stopped", "");
+            Ok(())
         });
         first = false;
         *idle.wanted.lock().unwrap() = None;
+        if let Err(e) = &outcome {
+            notifier.notify(
+                crate::notify::Level::Alert,
+                if started {
+                    "The array stopped with an error"
+                } else {
+                    "The array could not start"
+                },
+                e.clone(),
+            );
+        }
         if let Err(e) = outcome {
             events(Event::Error(e.clone()));
             *idle.last_error.lock().unwrap() = Some(e);
         }
         if exit.load(Ordering::SeqCst) {
             return Ok(());
+        }
+    }
+}
+
+/// How often the array's state is compared, for notifications.
+const WATCH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Compares the array's state every [`WATCH_INTERVAL`] while it is served,
+/// telling what changed (see [`crate::notify::changes`]).
+fn watch(shared: &Shared<'_>) {
+    use crate::notify::{Snapshot, changes, settle_usage};
+    let notifier = &shared.options.notifier;
+    let mut last: Option<Snapshot> = None;
+    while !shared.finished.load(Ordering::SeqCst) {
+        let settings = notifier.settings().unwrap_or_default();
+        let mut snap = Snapshot::of(&shared.status());
+        settle_usage(last.as_ref(), &mut snap, &settings);
+        for (level, subject, body) in changes(last.as_ref(), &snap, &settings) {
+            notifier.notify(level, subject, body);
+        }
+        last = Some(snap);
+        let since = Instant::now();
+        while since.elapsed() < WATCH_INTERVAL && !shared.finished.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(500));
         }
     }
 }

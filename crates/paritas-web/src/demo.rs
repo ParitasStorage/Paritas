@@ -7,15 +7,22 @@
 //! `/dev/sde`, is still attached: detaching it and then rescanning finds a
 //! new disk, `/dev/sdk`, in its place, as hot-swapping would. Replacing disk
 //! 3 starts a rebuild that finishes after [`REBUILD`]; stopping stops it for
-//! good (restart `paritas web --demo` to start over). The password is
-//! [`PASSWORD`].
+//! good (restart `paritas web --demo` to start over). Notifications,
+//! their settings, disk details and self-tests are made up too: nothing is
+//! sent, and self-tests end after [`SHORT_TEST`] or [`LONG_TEST`] (disk 4's
+//! extended test fails). The password is [`PASSWORD`].
 
 use crate::backend::{Backend, StatusResult};
-use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, MemberStatus};
+use paritasd::control::{
+    ArrayStatus, DeviceStatus, DiskContents, DiskDetail, DiskInfo, MemberStatus,
+};
 use paritasd::exports::{NfsExport, SmbExport, SmbSecurity};
-use paritasd::health::{DiskHealth, HealthState};
+use paritasd::health::{DiskHealth, HealthRecord, HealthState, SelfTest, SelfTestEntry, SelfTests};
+use paritasd::names::{member_name, parse_member};
+use paritasd::notify::{Delivery, Level, Notification, NotificationList, NotifyInfo, Settings};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
 use paritasd::system::{Interface, Network, SystemInfo, SystemSettings};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,6 +32,12 @@ pub const PASSWORD: &str = "demo";
 
 /// How long the demo rebuild takes.
 pub const REBUILD: Duration = Duration::from_secs(90);
+
+/// How long a demo short self-test takes.
+pub const SHORT_TEST: Duration = Duration::from_secs(60);
+
+/// How long a demo extended self-test takes.
+pub const LONG_TEST: Duration = Duration::from_secs(300);
 
 const TB: u64 = 1_000_000_000_000;
 
@@ -46,6 +59,217 @@ struct State {
     /// The system's settings, once changed, and whether root has a password.
     system: Option<SystemSettings>,
     root_password: bool,
+    /// The notifications, oldest first; `None` until first read.
+    notifications: Option<Vec<Notification>>,
+    /// The notification settings, secrets included; `None` until changed.
+    notify: Option<Settings>,
+    /// How the last (pretend) sending to each destination went.
+    deliveries: Vec<Delivery>,
+    /// Self-tests running, by member: which, and since when.
+    tests: BTreeMap<String, (SelfTest, Instant)>,
+    /// Self-tests run in the demo, newest first, by member.
+    tests_done: BTreeMap<String, Vec<SelfTestEntry>>,
+}
+
+/// The demo's notifications at first, oldest first.
+fn initial_notifications() -> Vec<Notification> {
+    let now = paritasd::notify::now();
+    let n = |id, ago: u64, level, subject: &str, body: &str, read| Notification {
+        id,
+        time: now - ago,
+        level,
+        subject: subject.into(),
+        body: body.into(),
+        read,
+    };
+    vec![
+        n(1, 9 * 86_400, Level::Info, "The array started", "", true),
+        n(
+            2,
+            6 * 86_400,
+            Level::Warning,
+            "Disk 3 is 92% full",
+            "Free some space, or add a disk.",
+            true,
+        ),
+        n(
+            3,
+            2 * 86_400,
+            Level::Warning,
+            "Disk 4: 3 read errors corrected from parity",
+            "3 since the array started. Check its health (SMART) and its cable.",
+            true,
+        ),
+        n(
+            4,
+            2 * 86_400 - 600,
+            Level::Warning,
+            "Disk 4 health: warning",
+            "8 sectors pending reallocation; 3 reallocated sectors",
+            true,
+        ),
+        n(
+            5,
+            5 * 3600,
+            Level::Warning,
+            "The array is degraded: it can survive 1 more disk failure",
+            "Replace or put back the missing disk.",
+            false,
+        ),
+        n(
+            6,
+            5 * 3600,
+            Level::Alert,
+            "Disk 3 is missing",
+            "Its data is emulated from parity until it is replaced or put back.",
+            false,
+        ),
+    ]
+}
+
+/// The demo's notification settings at first.
+fn initial_notify() -> Settings {
+    Settings {
+        email: Some(paritasd::notify::Email {
+            server: "smtp.example.com".into(),
+            username: "nas@example.com".into(),
+            password: "demo-password".into(),
+            from: "Paritas <nas@example.com>".into(),
+            to: vec!["admin@example.com".into()],
+            level: Level::Warning,
+            ..Default::default()
+        }),
+        push: vec![paritasd::notify::Push {
+            id: 1,
+            service: paritasd::notify::Service::Ntfy {
+                url: "https://ntfy.sh/paritas-demo".into(),
+                token: String::new(),
+            },
+            level: Level::Info,
+        }],
+        ..Settings::default()
+    }
+}
+
+/// A made-up health history: a reading a day for 30 days, ending with
+/// `h`. Disk 4's bad sectors appear in the last week.
+fn demo_history(name: &str, h: &DiskHealth) -> Vec<HealthRecord> {
+    (0..30u64)
+        .map(|i| {
+            let back = 29 - i;
+            let mut r = HealthRecord::of(h);
+            r.time = h.checked_at - back * 86_400;
+            r.temperature = h.temperature.map(|t| t + (i as i64 * 7 % 5) - 2);
+            r.power_on_hours = h.power_on_hours.map(|p| p - back * 24);
+            r.state = if h.state == HealthState::Standby {
+                HealthState::Ok
+            } else {
+                h.state
+            };
+            if name == "disk 4" {
+                let pending = [(22, 0), (23, 1), (25, 3), (27, 5), (29, 8)]
+                    .iter()
+                    .rev()
+                    .find(|(day, _)| i >= *day)
+                    .map_or(0, |(_, n)| *n);
+                let reallocated = match i {
+                    0..25 => 0,
+                    25..28 => 1,
+                    _ => 3,
+                };
+                r.pending = Some(pending);
+                r.reallocated = Some(reallocated);
+                r.problems.clear();
+                if pending > 0 {
+                    r.problems
+                        .push(format!("{pending} sectors pending reallocation"));
+                }
+                if reallocated > 0 {
+                    r.problems
+                        .push(format!("{reallocated} reallocated sectors"));
+                }
+                r.state = if r.problems.is_empty() {
+                    HealthState::Ok
+                } else {
+                    HealthState::Warning
+                };
+            }
+            r
+        })
+        .collect()
+}
+
+fn test_length(test: SelfTest) -> Duration {
+    if test == SelfTest::Long {
+        LONG_TEST
+    } else {
+        SHORT_TEST
+    }
+}
+
+fn test_kind(test: SelfTest) -> &'static str {
+    if test == SelfTest::Long {
+        "Extended offline"
+    } else {
+        "Short offline"
+    }
+}
+
+/// Ends the demo self-tests whose time is up: logged, and told.
+fn settle_tests(state: &mut State) {
+    let done: Vec<String> = state
+        .tests
+        .iter()
+        .filter(|(_, (test, at))| at.elapsed() >= test_length(*test))
+        .map(|(m, _)| m.clone())
+        .collect();
+    for member in done {
+        let (test, _) = state.tests.remove(&member).expect("listed");
+        let fails = member == "disk 4" && test == SelfTest::Long;
+        let entry = SelfTestEntry {
+            kind: test_kind(test).into(),
+            status: if fails {
+                "Completed: read failure"
+            } else {
+                "Completed without error"
+            }
+            .into(),
+            passed: Some(!fails),
+            hours: None,
+            lba: fails.then_some(1_234_567_890),
+        };
+        let who = {
+            let mut c = member.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        };
+        let list = state
+            .notifications
+            .get_or_insert_with(initial_notifications);
+        let id = list.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        list.push(Notification {
+            id,
+            time: paritasd::notify::now(),
+            level: if fails { Level::Alert } else { Level::Info },
+            subject: format!(
+                "{who}: self-test {}",
+                if fails { "failed" } else { "passed" }
+            ),
+            body: format!(
+                "{}: {}{}",
+                entry.kind,
+                entry.status,
+                if fails {
+                    " (first bad sector 1234567890). Replace the disk soon."
+                } else {
+                    ""
+                }
+            ),
+            read: false,
+        });
+        state.tests_done.entry(member).or_default().insert(0, entry);
+    }
 }
 
 /// The demo system's settings, at first.
@@ -675,6 +899,234 @@ impl Backend for Demo {
         }
         self.state.lock().unwrap().root_password = true;
         Ok("root's password set".into())
+    }
+
+    fn notifications(&self) -> Result<NotificationList, String> {
+        let mut state = self.state.lock().unwrap();
+        settle_tests(&mut state);
+        let list = state
+            .notifications
+            .get_or_insert_with(initial_notifications);
+        Ok(NotificationList {
+            unread: list.iter().filter(|n| !n.read).count(),
+            notifications: list.iter().rev().cloned().collect(),
+        })
+    }
+
+    fn read_notifications(&self, ids: Option<Vec<u64>>) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let mut n = 0;
+        for x in state
+            .notifications
+            .get_or_insert_with(initial_notifications)
+        {
+            if !x.read && ids.as_ref().is_none_or(|ids| ids.contains(&x.id)) {
+                x.read = true;
+                n += 1;
+            }
+        }
+        Ok(format!(
+            "{n} notification{} marked read",
+            if n == 1 { "" } else { "s" }
+        ))
+    }
+
+    fn clear_notifications(&self) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let n = state
+            .notifications
+            .replace(Vec::new())
+            .unwrap_or_else(initial_notifications)
+            .len();
+        Ok(format!(
+            "{n} notification{} cleared",
+            if n == 1 { "" } else { "s" }
+        ))
+    }
+
+    fn notify_settings(&self) -> Result<NotifyInfo, String> {
+        let state = self.state.lock().unwrap();
+        Ok(NotifyInfo {
+            settings: state
+                .notify
+                .clone()
+                .unwrap_or_else(initial_notify)
+                .redacted(),
+            deliveries: state.deliveries.clone(),
+        })
+    }
+
+    fn set_notify_settings(&self, settings: Settings) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let old = state.notify.clone().unwrap_or_else(initial_notify);
+        let new = settings.with_secrets_of(&old)?;
+        new.check()?;
+        let labels: Vec<String> = new
+            .email
+            .iter()
+            .map(|_| "email".to_owned())
+            .chain(new.push.iter().map(|p| p.service.label()))
+            .collect();
+        state.deliveries.retain(|d| labels.contains(&d.destination));
+        state.notify = Some(new);
+        Ok("notification settings saved".into())
+    }
+
+    fn test_notify(&self, settings: Option<Settings>) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let old = state.notify.clone().unwrap_or_else(initial_notify);
+        let settings = match settings {
+            Some(s) => s.with_secrets_of(&old)?,
+            None => old,
+        };
+        settings.check()?;
+        let labels: Vec<String> = settings
+            .email
+            .iter()
+            .map(|_| "email".to_owned())
+            .chain(settings.push.iter().map(|p| p.service.label()))
+            .collect();
+        if labels.is_empty() {
+            return Err("nowhere to send to: set up email or a push service first".into());
+        }
+        let now = paritasd::notify::now();
+        for label in &labels {
+            state.deliveries.retain(|d| &d.destination != label);
+            state.deliveries.push(Delivery {
+                destination: label.clone(),
+                time: now,
+                error: None,
+            });
+        }
+        Ok(format!(
+            "test sent to {} (demo: nothing is sent)",
+            labels.join(", ")
+        ))
+    }
+
+    fn disk_detail(&self, member: &str) -> Result<DiskDetail, String> {
+        let name = member_name(parse_member(member)?);
+        let status = self
+            .status()?
+            .ok_or("the demo array is stopped: start it to see its disks")?;
+        let m = status
+            .members
+            .into_iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("the array has no {name}"))?;
+        let mut state = self.state.lock().unwrap();
+        settle_tests(&mut state);
+        let readable = m
+            .health
+            .as_ref()
+            .filter(|h| !matches!(h.state, HealthState::Unavailable));
+        let history = readable.map(|h| demo_history(&name, h)).unwrap_or_default();
+        let running = state.tests.get(&name);
+        let self_tests = match (&m.disk, readable) {
+            (None, _) => SelfTests {
+                note: Some("the disk is not present".into()),
+                ..SelfTests::default()
+            },
+            (Some(_), None) => SelfTests {
+                note: m.health.as_ref().and_then(|h| h.note.clone()),
+                ..SelfTests::default()
+            },
+            (Some(_), Some(h)) if h.state == HealthState::Standby && running.is_none() => {
+                SelfTests {
+                    note: Some("spun down; not woken to read it".into()),
+                    ..SelfTests::default()
+                }
+            }
+            (Some(_), Some(h)) => {
+                let hours = h.power_on_hours.unwrap_or(0);
+                let entry = |kind: &str, status: &str, passed, back: u64| SelfTestEntry {
+                    kind: kind.into(),
+                    status: status.into(),
+                    passed: Some(passed),
+                    hours: Some(hours.saturating_sub(back)),
+                    lba: None,
+                };
+                let mut log: Vec<SelfTestEntry> = state
+                    .tests_done
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut e| {
+                        e.hours = Some(hours);
+                        e
+                    })
+                    .collect();
+                log.push(entry("Short offline", "Completed without error", true, 168));
+                log.push(entry(
+                    "Extended offline",
+                    "Completed without error",
+                    true,
+                    720,
+                ));
+                SelfTests {
+                    supported: true,
+                    running: running.map(|(test, at)| {
+                        let done = at.elapsed().as_secs_f64() / test_length(*test).as_secs_f64();
+                        // Disks tell what is left in steps of 10%.
+                        (((1.0 - done) * 10.0).ceil() as u64 * 10).clamp(10, 100)
+                    }),
+                    minutes: Some((2, 754)),
+                    log,
+                    note: None,
+                }
+            }
+        };
+        Ok(DiskDetail {
+            name,
+            disk: m.disk,
+            health: m.health,
+            history,
+            self_tests,
+        })
+    }
+
+    fn self_test(&self, member: &str, test: SelfTest) -> Result<String, String> {
+        let detail = self.disk_detail(member)?;
+        let name = detail.name;
+        if detail.disk.is_none() {
+            return Err(format!("{name} is not present"));
+        }
+        if detail
+            .health
+            .as_ref()
+            .is_none_or(|h| h.state == HealthState::Unavailable)
+        {
+            return Err(format!("{name}: the disk does not report SMART data"));
+        }
+        let mut state = self.state.lock().unwrap();
+        if test == SelfTest::Abort {
+            let Some((running, _)) = state.tests.remove(&name) else {
+                return Err(format!("{name}: no self-test is running"));
+            };
+            state.tests_done.entry(name.clone()).or_default().insert(
+                0,
+                SelfTestEntry {
+                    kind: test_kind(running).into(),
+                    status: "Aborted by host".into(),
+                    passed: None,
+                    hours: None,
+                    lba: None,
+                },
+            );
+            return Ok(format!("{name}: self-test stopped"));
+        }
+        if state.tests.contains_key(&name) {
+            return Err(format!(
+                "{name}: a self-test is already running; stop it first"
+            ));
+        }
+        state.tests.insert(name.clone(), (test, Instant::now()));
+        Ok(format!(
+            "{name}: {} self-test started; a notification tells how it ends (demo: in {} seconds)",
+            test.name(),
+            test_length(test).as_secs()
+        ))
     }
 
     fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {

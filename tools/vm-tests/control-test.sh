@@ -6,7 +6,10 @@
 # a test user, if Samba and the NFS server are installed), logging in to the web
 # interface, listing disks and replacing a disk that failed under the server
 # from it (rebuilt in the background, its files intact), and stopping (which
-# unmounts the disks). Then runs the same array and web interface under
+# unmounts the disks). Notifications are checked throughout: kept, and sent
+# by email and to push services and webhooks caught by notify-sink.py, as
+# are a disk's details and self-tests (refused: these disks have no SMART).
+# Then runs the same array and web interface under
 # their systemd units (mounting the disks at start), installed in /run only
 # (gone at reboot) and removed at the end.
 # Run as root after setup-dm-array.sh.
@@ -18,6 +21,14 @@ log=/tmp/ft-serve.log
 shares=/tmp/ft-shares.json
 rm -f $shares
 out=/tmp/ft-out.txt
+notify=/tmp/ft-notify.json
+state=/tmp/ft-state
+sink=/tmp/ft-sink.log
+rm -rf $notify $state $sink
+pkill -f notify-sink.py 2> /dev/null || true
+python3 "$here/notify-sink.py" 18099 18025 $sink > /dev/null 2>&1 < /dev/null &
+sinkpid=$!
+trap 'kill $sinkpid 2> /dev/null || true' EXIT
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; cat $out; exit 1; }
@@ -55,7 +66,8 @@ wait_devices() {
   udevadm settle
 }
 
-setsid nohup paritas serve --wait 5 --shares-file $shares $DEVS > $log 2>&1 < /dev/null &
+setsid nohup paritas serve --wait 5 --shares-file $shares --notify-file $notify --state-dir $state \
+  $DEVS > $log 2>&1 < /dev/null &
 wait_devices
 expect_ok "status is live" "served by process" paritas status
 # Disk health: these device-mapper disks have no SMART, which is no fault.
@@ -88,6 +100,72 @@ csrf=$(api /api/login '{"password":"vm test password"}' | sed -n 's/.*"csrf":"\(
 [ -n "$csrf" ] && pass "log in to the web interface" || fail "web login"
 expect_ok "the session is live" '"logged_in":true' api /api/session
 expect_refused "starting the array again is refused" "stop it first" paritas run $DEVS
+
+# Notifications: kept by the server, and sent to notify-sink.py.
+# told PATTERN: waits up to 30 s for a notification matching PATTERN.
+told() {
+  for i in $(seq 1 30); do
+    paritas notify list > $out
+    grep -q "$1" $out && return 0
+    sleep 1
+  done
+  return 1
+}
+# sent N PATTERN: waits up to 10 s for N deliveries matching PATTERN.
+sent() {
+  for i in $(seq 1 10); do
+    [ "$(grep -c "$2" $sink)" -ge "$1" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+told "The array started" && pass "the start is told" || fail "no start notification"
+expect_ok "send to a webhook" "settings saved" \
+  paritas notify push add webhook --url http://127.0.0.1:18099/hook --level info
+expect_ok "and to ntfy" "settings saved" \
+  paritas notify push add ntfy --url http://127.0.0.1:18099/ntfy/alerts --level warning
+expect_ok "and to Gotify, its token read from standard input" "settings saved" \
+  sh -c "echo gotify-secret-1 | paritas notify push add gotify --url http://127.0.0.1:18099/gotify --token - --level alert"
+expect_ok "and by email" "settings saved" \
+  paritas notify email --server 127.0.0.1 --port 18025 --security none \
+  --from 'Paritas <nas@example.com>' --to admin@example.com,ops@example.com --level info
+expect_refused "an ntfy address without a topic is refused" "end with the topic" \
+  paritas notify push add ntfy --url https://ntfy.sh/
+expect_ok "the settings are shown" "push 3: Gotify (127.0.0.1:18099), alert and up" paritas notify show
+paritas notify show > $out
+grep -q gotify-secret-1 $out && fail "the token is shown" || pass "the token is not shown"
+grep -q gotify-secret-1 $notify && [ "$(stat -c %a $notify)" = 600 ] \
+  && pass "it is kept, readable by root only" || fail "the settings file"
+api /api/notify > $out
+grep -q gotify-secret-1 $out && fail "the web shows the token" || pass "the web does not show it"
+grep -q '"token":"\*\*\*\*\*\*\*\*"' $out && pass "the web shows that it is set" || fail "token not shown as set"
+expect_ok "a test goes to every destination" \
+  "test sent to email, webhook (127.0.0.1:18099), ntfy (127.0.0.1:18099/ntfy/alerts), Gotify (127.0.0.1:18099)" \
+  paritas notify test
+sent 4 "Test notification" && pass "all four received it" || fail "test deliveries: $(cat $sink)"
+grep -q '"topic":"alerts"' $sink && pass "ntfy got its topic" || fail "ntfy topic"
+grep -qi "X-Gotify-Key: gotify-secret-1" $sink && pass "Gotify got its token" || fail "gotify token"
+grep -q "^Subject: \[$(hostname)\] Test notification" $sink && pass "the email names the server" \
+  || fail "email subject"
+grep -q "RCPT TO:<ops@example.com>" $sink && pass "and goes to each recipient" || fail "recipients"
+expect_ok "the last sending is shown" "last sent" paritas notify show
+expect_ok "a script makes a notification" "notification made" \
+  paritas notify send --level warning "Backup finished" "All 3 jobs done"
+sent 3 "Backup finished" && pass "sent to those taking warnings" || fail "script notification"
+sleep 1
+[ "$(grep -c "Backup finished" $sink)" = 3 ] && pass "but not to Gotify (alerts only)" \
+  || fail "Gotify got a warning"
+expect_ok "it is listed, unread" "Backup finished  (unread)" paritas notify list
+expect_ok "the web lists it" '"subject":"Backup finished"' api /api/notifications
+expect_ok "mark them read" "marked read" paritas notify read
+expect_ok "none unread" "no notifications unread" paritas notify list --unread
+# A disk's details and self-tests: these disks have no SMART.
+if command -v smartctl > /dev/null; then
+  expect_ok "smart show reads a disk" "self-tests: " paritas smart show disk1
+  expect_refused "a self-test on a disk without SMART is refused" "disk 1: " paritas smart test disk1
+  expect_ok "the web shows a disk's page" '"name":"disk 1"' api /api/disk/disk1
+  expect_ok "a member the array lacks is refused" "bad member" api /api/disk/disk0
+fi
 expect_refused "a second server is refused" "stop it first" paritas serve $DEVS
 
 # Filesystems: disk 1 formatted from the shell, disk 2 from the web.
@@ -204,6 +282,10 @@ expect_ok "stop from the web is refused while mounted" "mounted on /mnt/ft0" api
 sh "$here/fail-disk.sh" ftd2 > /dev/null
 dd if=/dev/ublkb1 of=/dev/null bs=1M count=8 iflag=direct 2> /dev/null
 expect_ok "disk 2 is emulated after failing" "emulated from parity" paritas status
+told "Disk 2 is missing" && pass "a missing disk is told" || fail "no missing-disk notification"
+grep -q "The array is degraded: it can survive 1 more disk failure" $out \
+  && pass "and the protection lost" || fail "no degraded notification"
+sent 4 "Disk 2 is missing" && pass "an alert goes to every destination" || fail "alert deliveries"
 dmsetup remove ftn2 2> /dev/null || true
 rm -f /dev/shm/ft/ftn2
 truncate -s 450M /dev/shm/ft/ftn2
@@ -256,6 +338,10 @@ for i in $(seq 1 120); do
   sleep 1
 done
 grep -q "can survive 2 more" $out && pass "the rebuild finished in the background" || fail "rebuild"
+told "The array is fully protected again" && pass "the protection regained is told" \
+  || fail "no protected-again notification"
+# Its start may come and go between two looks: this rebuild takes a second.
+grep -q "Disk 2 is rebuilt" $out && pass "and the rebuild's end" || fail "rebuild notification"
 echo 3 > /proc/sys/vm/drop_caches
 [ "$(sha256sum < /mnt/ft0/blob)" = "$sum" ] && pass "the file verifies" || fail "file"
 [ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the file on the rebuilt disk verifies" \
@@ -311,6 +397,8 @@ if [ -n "$smbconf" ] && command -v smbd > /dev/null; then
 fi
 expect_refused "starting a running array is refused" "already running" paritas start
 expect_ok "stop from the shell" "^stopped$" paritas stop
+told "The array stopped" && pass "the stop is told" || fail "no stop notification"
+expect_ok "notifications are kept while stopped" "Backup finished" paritas notify list
 # Disk 3 vanishes while stopped: a start is refused until it is back.
 table3=$(dmsetup table ftd3)
 dmsetup remove ftd3
@@ -332,8 +420,8 @@ cp "$here/../../contrib/systemd/paritas.service" "$here/../../contrib/systemd/pa
 mkdir -p /run/systemd/system/paritas-web.service.d
 printf '[Service]\nExecStart=\nExecStart=%s web --listen 127.0.0.1:18081\n' "$(command -v paritas)" \
   > /run/systemd/system/paritas-web.service.d/test.conf
-printf '[Service]\nExecStart=\nExecStart=%s serve --wait 5 --shares-file %s %s\n' \
-  "$(command -v paritas)" "$shares" "$NEW" \
+printf '[Service]\nExecStart=\nExecStart=%s serve --wait 5 --shares-file %s --notify-file %s --state-dir %s %s\n' \
+  "$(command -v paritas)" "$shares" "$notify" "$state" "$NEW" \
   > /run/systemd/system/paritas.service.d/test.conf
 systemctl daemon-reload
 systemctl start paritas
@@ -375,3 +463,4 @@ rm -rf /run/systemd/system/paritas.service /run/systemd/system/paritas.service.d
   /run/systemd/system/paritas-web.service /run/systemd/system/paritas-web.service.d
 rm -f $cert /var/lib/paritas/web-key.pem
 systemctl daemon-reload
+rm -rf $notify $state $sink

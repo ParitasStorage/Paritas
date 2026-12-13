@@ -1,7 +1,9 @@
 //! Where the web interface gets the array's state and sends its requests:
 //! the control socket of `paritas serve`, or the demo.
 
-use paritasd::control::{ArrayStatus, DiskInfo, StoppedStatus};
+use paritasd::control::{ArrayStatus, DiskDetail, DiskInfo, StoppedStatus};
+use paritasd::health::SelfTest;
+use paritasd::notify::{NotificationList, NotifyInfo, Settings};
 use paritasd::shares::{ShareConfig, ShareStatus};
 use paritasd::system::{SystemInfo, SystemSettings};
 use std::path::{Path, PathBuf};
@@ -61,6 +63,38 @@ pub trait Backend: Send + Sync {
     }
     /// Sets root's password.
     fn set_root_password(&self, _password: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// The notifications kept.
+    fn notifications(&self) -> Result<NotificationList, String> {
+        Err("needs Linux".into())
+    }
+    /// Marks notifications read: those numbered `ids`, or all.
+    fn read_notifications(&self, _ids: Option<Vec<u64>>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Empties the notification history.
+    fn clear_notifications(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Where notifications are sent, secrets hidden.
+    fn notify_settings(&self) -> Result<NotifyInfo, String> {
+        Err("needs Linux".into())
+    }
+    /// Changes where notifications are sent.
+    fn set_notify_settings(&self, _settings: Settings) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Sends a test notification with `settings`, or those saved.
+    fn test_notify(&self, _settings: Option<Settings>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// A member's disk in detail.
+    fn disk_detail(&self, _member: &str) -> Result<DiskDetail, String> {
+        Err("needs Linux".into())
+    }
+    /// Starts a self-test on a member's disk, or stops it.
+    fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
         Err("needs Linux".into())
     }
 }
@@ -228,6 +262,58 @@ mod socket {
         fn set_root_password(&self, password: &str) -> Result<String, String> {
             self.done(&Request::SetRootPassword {
                 password: password.into(),
+            })
+        }
+
+        fn notifications(&self) -> Result<NotificationList, String> {
+            match self.ask(&Request::Notifications)? {
+                Some(Response::Notifications(list)) => Ok(list),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn read_notifications(&self, ids: Option<Vec<u64>>) -> Result<String, String> {
+            self.done(&Request::ReadNotifications { ids })
+        }
+
+        fn clear_notifications(&self) -> Result<String, String> {
+            self.done(&Request::ClearNotifications)
+        }
+
+        fn notify_settings(&self) -> Result<NotifyInfo, String> {
+            match self.ask(&Request::NotifySettings)? {
+                Some(Response::NotifySettings(info)) => Ok(info),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn set_notify_settings(&self, settings: Settings) -> Result<String, String> {
+            self.done(&Request::SetNotifySettings { settings })
+        }
+
+        fn test_notify(&self, settings: Option<Settings>) -> Result<String, String> {
+            self.done(&Request::TestNotify { settings })
+        }
+
+        fn disk_detail(&self, member: &str) -> Result<DiskDetail, String> {
+            match self.ask(&Request::DiskDetail {
+                member: member.into(),
+            })? {
+                Some(Response::DiskDetail(d)) => Ok(d),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn self_test(&self, member: &str, test: SelfTest) -> Result<String, String> {
+            self.done(&Request::SelfTest {
+                member: member.into(),
+                test,
             })
         }
     }

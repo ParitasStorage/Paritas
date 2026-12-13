@@ -677,3 +677,155 @@ fn system_settings() {
         true
     );
 }
+
+#[test]
+fn notifications_and_settings() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    for path in ["/api/notifications", "/api/notify", "/api/disk/disk4"] {
+        assert_eq!(app.respond(&get(path)).status, 401, "{path}");
+    }
+    assert_eq!(app.respond(&get("/api/notify/test")).status, 405);
+    let (cookie, csrf) = login(&app);
+    let send = |r: HttpRequest<'_>| -> Reply {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..r
+        })
+    };
+    let list = json(&send(get("/api/notifications")));
+    assert_eq!(list["unread"], 2);
+    let newest = &list["notifications"][0];
+    assert_eq!(newest["level"], "alert");
+    let id = newest["id"].as_u64().unwrap();
+    let r = send(post(
+        "/api/notifications/read",
+        &format!(r#"{{"ids":[{id}]}}"#),
+    ));
+    assert_eq!(json(&r)["done"], "1 notification marked read");
+    assert_eq!(json(&send(get("/api/notifications")))["unread"], 1);
+    assert_eq!(
+        send(post("/api/notifications/read", r#"{"ids":"x"}"#)).status,
+        400
+    );
+    send(post("/api/notifications/read", "{}"));
+    assert_eq!(json(&send(get("/api/notifications")))["unread"], 0);
+
+    // Settings: secrets are hidden, and kept when sent back hidden.
+    let info = json(&send(get("/api/notify")))["notify"].clone();
+    let text = info.to_string();
+    assert!(!text.contains("demo-password"), "{text}");
+    assert_eq!(
+        info["settings"]["email"]["password"],
+        paritasd::notify::KEPT
+    );
+    let mut settings = info["settings"].clone();
+    settings["push"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"service": "gotify", "url": "https://gotify.example.com", "token": "Ab12", "level": "alert"}));
+    settings["usage_warning"] = json!(85);
+    let r = send(post("/api/notify", &settings.to_string()));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let info = json(&send(get("/api/notify")))["notify"].clone();
+    assert_eq!(info["settings"]["usage_warning"], 85);
+    assert_eq!(info["settings"]["push"][1]["token"], paritasd::notify::KEPT);
+    assert_eq!(info["settings"]["push"][1]["id"], 2);
+    let r = send(post("/api/notify/test", "{}"));
+    assert!(
+        json(&r)["done"]
+            .as_str()
+            .unwrap()
+            .contains("Gotify (gotify.example.com)")
+    );
+    assert_eq!(
+        json(&send(get("/api/notify")))["notify"]["deliveries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // A bad one is refused, and changes nothing.
+    let mut bad = info["settings"].clone();
+    bad["email"]["to"] = json!(["not an address"]);
+    let r = send(post("/api/notify", &bad.to_string()));
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not an email address")
+    );
+    let r = send(post(
+        "/api/notify/test",
+        &json!({ "settings": bad }).to_string(),
+    ));
+    assert!(r.status >= 400);
+    assert_eq!(
+        json(&send(get("/api/notify")))["notify"]["settings"],
+        info["settings"]
+    );
+
+    // Disks: details, and a self-test that runs.
+    let d = json(&send(get("/api/disk/disk4")))["disk"].clone();
+    assert_eq!(d["name"], "disk 4");
+    assert_eq!(d["history"].as_array().unwrap().len(), 30);
+    assert_eq!(d["self_tests"]["supported"], true);
+    assert!(d["self_tests"]["running"].is_null());
+    let missing = json(&send(get("/api/disk/disk3")))["disk"].clone();
+    assert_eq!(missing["self_tests"]["note"], "the disk is not present");
+    assert!(send(get("/api/disk/disk9")).status >= 400);
+    let r = send(post(
+        "/api/disk/self-test",
+        r#"{"member":"disk4","test":"long"}"#,
+    ));
+    assert!(
+        json(&r)["done"]
+            .as_str()
+            .unwrap()
+            .contains("extended self-test started")
+    );
+    let d = json(&send(get("/api/disk/disk4")))["disk"].clone();
+    assert_eq!(d["self_tests"]["running"], 100);
+    let r = send(post(
+        "/api/disk/self-test",
+        r#"{"member":"disk4","test":"short"}"#,
+    ));
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already running")
+    );
+    let r = send(post(
+        "/api/disk/self-test",
+        r#"{"member":"disk4","test":"abort"}"#,
+    ));
+    assert_eq!(json(&r)["done"], "disk 4: self-test stopped");
+    let d = json(&send(get("/api/disk/disk4")))["disk"].clone();
+    assert_eq!(d["self_tests"]["log"][0]["status"], "Aborted by host");
+    assert_eq!(d["self_tests"]["log"][0]["kind"], "Extended offline");
+    assert_eq!(
+        send(post(
+            "/api/disk/self-test",
+            r#"{"member":"disk3","test":"short"}"#
+        ))
+        .status,
+        409
+    );
+    assert_eq!(
+        send(post(
+            "/api/disk/self-test",
+            r#"{"member":"disk1","test":"bogus"}"#
+        ))
+        .status,
+        400
+    );
+
+    let r = send(post("/api/notifications/clear", "{}"));
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        json(&send(get("/api/notifications")))["notifications"],
+        json!([])
+    );
+}

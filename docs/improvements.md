@@ -118,13 +118,21 @@ it is done (the commit that does it should say so).
 
 ## Usability
 
-- **Disk health has no history or alerts.** Readings are judged one at a
-  time: a count that grows (pending sectors going from 8 to 40) is not
-  flagged as growing, nothing is kept across restarts, and nothing is sent
-  anywhere (e-mail, push) when a disk gets worse; it is only logged and
-  shown. Unraid notifies, and lets a known count be acknowledged.
-- **No SMART self-tests.** Short and extended self-tests cannot be started
-  or their results shown, and there is no schedule for them.
+- **A known health count cannot be acknowledged.** A disk with 8
+  reallocated sectors stays at warning, its bell and banner with it. Unraid
+  lets a count be acknowledged, so only a further change notifies and
+  warns.
+- **No schedule for SMART self-tests.** They are started by hand only;
+  Unraid users often run an extended test monthly. A schedule per disk (or
+  all disks, one at a time) would catch failing sectors before a rebuild
+  needs them.
+- **Health history is a table only.** The disk page lists the readings; a
+  chart of temperature and of the counts over time would show a trend at a
+  glance. Readings only show when the state or a count changed, or once a
+  day, so temperatures in between are not kept.
+- **Health is only read every 30 minutes.** A disk getting worse is told
+  at the next reading, and nothing reads the disks of a stopped array
+  unless asked (`paritas health`), so none are told then.
 - **Health limits are global.** Temperature limits are per kind of disk
   (hard disk, SSD), not per disk, and the attributes watched are fixed.
 - **Disks outside the array are not watched.** Spares, unassigned disks and
@@ -235,8 +243,6 @@ it is done (the commit that does it should say so).
 - **Finding the programs that hold a disk scans `/proc`.** Saying who keeps
   a filesystem busy reads every process's open files; slow with very many
   processes, and memory mappings are not looked at.
-- **No warning when a disk is nearly full.** The page colours a disk's bar
-  at 90% used, but nothing alerts.
 
 - **The control API is root only and unauthenticated.** Access is decided
   by the socket's permissions alone, so `paritas web` runs as root (though
@@ -344,13 +350,46 @@ it is done (the commit that does it should say so).
   parity was ever built, status says data is lost. True, but a new array
   usually has nothing on it yet; the message should say what is lost and how
   to recover (for example, re-add the disk).
+- **Navigation copies Unraid's names, and has no overview.** "Main" says
+  little; "Storage" (or "Array") would say what is there. There is no home
+  page showing at a glance what TrueNAS, Synology or UGREEN dashboards do:
+  array health, capacity, disks needing attention, temperatures and the
+  latest notifications, each linking to its page. The bell goes straight to
+  the Notifications page; a drop-down of the latest few (TrueNAS, UniFi)
+  would save a page change. As containers, VMs and tools arrive, the top
+  bar will run out of room: a collapsible side menu (TrueNAS, UGREEN,
+  UniFi) scales better, and on a phone folds into one button. Settings
+  could be searched.
 - **Settings are changed in dialogs.** Settings › System shows each group
   read-only, with an *Edit…* button that opens a form. Editing in place,
   with *Apply* and *Reset* buttons as Unraid's settings pages have, would
   save a click and show what is being changed beside what is set.
-- **No page for a single disk.** Unraid opens a page per disk (identity,
-  SMART attributes, self-tests, settings) from Main; here a disk is one
-  table row.
+- **A disk's page shows no SMART attributes.** It shows the counts that
+  matter and the health judged from them, but not the full attribute table
+  Unraid shows, nor per-disk settings (spin-down, temperature limits).
+- **States between two looks are not notified.** The server compares the
+  array's state every 10 seconds, so a rebuild that starts and ends between
+  two looks is told only as finished, and a disk that goes missing and comes
+  back as quickly not at all. Events could be sent where they happen instead.
+- **Notifications are sent once.** A destination that fails (mail server
+  down, no network) is not retried, and the notification is not sent
+  anywhere else; it is kept, and the failure shown. A retry with back-off,
+  and a summary of what was missed, would cover short outages.
+- **Mail and push TLS trust only the public authorities.** A mail server
+  or self-hosted Gotify/ntfy with a certificate from a private CA cannot be
+  used with TLS (only `--security none`, in clear). A setting to add a CA,
+  or to trust a given certificate, is needed.
+- **No digest or quiet hours.** Every notification is sent as it happens;
+  a burst (a disk failing with many read errors) sends many. Unraid
+  offers per-category choices; grouping, a daily summary, or rate limiting
+  would help.
+- **The demo sends nothing.** `paritas web --demo` records test sends as if
+  they went, so delivery to real services is only checked on the VM (with a
+  local catcher, not the real services).
+- **Notifications and health history are written to the USB stick.** On
+  the Paritas OS `/var/lib/paritas` is on the stick: each notification and
+  each changed health reading rewrites or appends a small file. Small, but
+  stick wear should be watched as more state lands there.
 
 ## OS image and USB stick
 

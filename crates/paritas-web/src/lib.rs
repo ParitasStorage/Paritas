@@ -45,6 +45,14 @@
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
 //! | `POST /api/system/root-password` | `{"password":"…"}`: root's console password. Logged in. |
+//! | `GET /api/notifications` | `{"notifications":[…],"unread":2}` ([`NotificationList`](paritasd::notify::NotificationList)), newest first. Logged in. |
+//! | `POST /api/notifications/read` | `{"ids":[4,5]}`, or `{}` for all: marks notifications read. Logged in. |
+//! | `POST /api/notifications/clear` | Empties the history. Logged in. |
+//! | `GET /api/notify` | `{"notify":{…}}` ([`NotifyInfo`](paritasd::notify::NotifyInfo)): where notifications go, secrets shown as `********`, and how the last sending to each went. Logged in. |
+//! | `POST /api/notify` | A [`Settings`](paritasd::notify::Settings), all of it; secrets sent as `********` are kept. Logged in. |
+//! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
+//! | `GET /api/disk/<member>` | `{"disk":{…}}` ([`DiskDetail`](paritasd::control::DiskDetail)): a member's disk with its health, history and self-tests; `<member>` as `disk2` or `P`. Logged in. |
+//! | `POST /api/disk/self-test` | `{"member":"disk2","test":"short"}` (`long`, `abort`): starts a SMART self-test, or stops it. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
@@ -281,6 +289,29 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
+            "/api/notifications" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.notifications() {
+                    Ok(list) => Reply::json(200, json!(list)),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/notify" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.notify_settings() {
+                    Ok(info) => Reply::json(200, json!({ "notify": info })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            p if p.starts_with("/api/disk/") && p != "/api/disk/self-test" => {
+                match self.logged_in(req) {
+                    None => Reply::error(401, "log in first"),
+                    Some(_) => match self.backend.disk_detail(&p["/api/disk/".len()..]) {
+                        Ok(d) => Reply::json(200, json!({ "disk": d })),
+                        Err(why) => Reply::error(502, &why),
+                    },
+                }
+            }
             "/api/shares" => match self.backend.shares() {
                 Ok(Some(s)) => Reply::json(200, json!({ "running": true, "shares": s })),
                 Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),
@@ -299,7 +330,11 @@ impl<'a> App<'a> {
             | "/api/user/add"
             | "/api/user/password"
             | "/api/user/remove"
-            | "/api/system/root-password" => Reply::error(405, "use POST"),
+            | "/api/system/root-password"
+            | "/api/notifications/read"
+            | "/api/notifications/clear"
+            | "/api/notify/test"
+            | "/api/disk/self-test" => Reply::error(405, "use POST"),
             _ => Reply::error(404, "not found"),
         }
     }
@@ -373,6 +408,11 @@ impl<'a> App<'a> {
                 | "/api/user/remove"
                 | "/api/system"
                 | "/api/system/root-password"
+                | "/api/notifications/read"
+                | "/api/notifications/clear"
+                | "/api/notify"
+                | "/api/notify/test"
+                | "/api/disk/self-test"
         ) {
             return Reply::error(404, "not found");
         }
@@ -483,6 +523,52 @@ impl<'a> App<'a> {
                 };
                 log(req, "set root's password");
                 Reply::done(self.backend.set_root_password(password))
+            }
+            "/api/notifications/read" => {
+                let ids = match &body["ids"] {
+                    Value::Null => None,
+                    v => match serde_json::from_value::<Vec<u64>>(v.clone()) {
+                        Ok(ids) => Some(ids),
+                        Err(_) => return Reply::error(400, "ids must be a list of numbers"),
+                    },
+                };
+                Reply::done(self.backend.read_notifications(ids))
+            }
+            "/api/notifications/clear" => {
+                log(req, "clear the notifications");
+                Reply::done(self.backend.clear_notifications())
+            }
+            "/api/notify" => {
+                let settings: paritasd::notify::Settings =
+                    match serde_json::from_value(body.clone()) {
+                        Ok(s) => s,
+                        Err(e) => return Reply::error(400, &format!("bad settings: {e}")),
+                    };
+                log(req, "change the notification settings");
+                Reply::done(self.backend.set_notify_settings(settings))
+            }
+            "/api/notify/test" => {
+                let settings = match &body["settings"] {
+                    Value::Null => None,
+                    v => match serde_json::from_value(v.clone()) {
+                        Ok(s) => Some(s),
+                        Err(e) => return Reply::error(400, &format!("bad settings: {e}")),
+                    },
+                };
+                log(req, "send a test notification");
+                Reply::done(self.backend.test_notify(settings))
+            }
+            "/api/disk/self-test" => {
+                let Some(member) = body["member"].as_str() else {
+                    return Reply::error(400, "give member");
+                };
+                let test: paritasd::health::SelfTest =
+                    match serde_json::from_value(body["test"].clone()) {
+                        Ok(t) => t,
+                        Err(_) => return Reply::error(400, "test must be short, long or abort"),
+                    };
+                log(req, &format!("{} self-test on {member:?}", test.name()));
+                Reply::done(self.backend.self_test(member, test))
             }
             _ => unreachable!("checked above"),
         }

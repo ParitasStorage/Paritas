@@ -106,7 +106,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [DEVICES]...`
+### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [--notify-file <PATH>] [--state-dir <DIR>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
 after an unclean stop, as `run` does) and serves each data slot as a block
@@ -140,7 +140,7 @@ the array stopped and reports why.
 | Option | Meaning |
 | --- | --- |
 | `--no-start` | Do not start the array: wait for `paritas start`. |
-| `--health-interval <MINUTES>` | Read the member disks' health (see `paritas health`) at start and then every this many minutes. Default 30; 0 never. A disk that gets worse is reported on stderr. |
+| `--health-interval <MINUTES>` | Read the member disks' health (see `paritas health`) at start and then every this many minutes. Default 30; 0 never. A disk that gets worse is reported on stderr and notified (see `paritas notify`), and each reading is added to the disk's health history (see `paritas smart`). |
 | `--hdd-temp <WARN,CRIT>` | Hard disk temperature limits in °C: a warning at or above the first, failing at or above the second. Default `45,55`. |
 | `--ssd-temp <WARN,CRIT>` | The same for SSDs and NVMe drives. Default `60,70`. |
 | `--write-mode rmw` (default) | Read-modify-write: a write reads the old data and parity, then writes the new. Touches only the target and parity disks. |
@@ -151,10 +151,12 @@ the array stopped and reports why.
 | `--shares-file <PATH>` | Where share settings are kept. Default `/etc/paritas/shares.json`. |
 | `--smb-conf <PATH>` | Where the Samba share definitions are written, while the shares are mounted. Default `/etc/samba/paritas-shares.conf`, which `/etc/samba/smb.conf` must include (see `paritas share`). |
 | `--exports <PATH>` | Where the NFS exports are written. Default `/etc/exports.d/paritas.exports`. |
+| `--notify-file <PATH>` | Where notification settings are kept (see `paritas notify`). Default `/etc/paritas/notify.json`. |
+| `--state-dir <DIR>` | Where the notifications (`notifications.json`) and each disk's health history (`health/`) are kept. Default `/var/lib/paritas`. |
 | `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. If not a single disk of any array has appeared after 20 seconds, it stops waiting and starts with the array stopped (a new system has none). Default 0. Useful at boot, where disks can be slow to appear. |
 
 It answers requests from `paritas status`, `replace`, `format`, `share`,
-`user`, `start` and `stop` on its control socket (see General). Only one
+`user`, `notify`, `smart`, `start` and `stop` on its control socket (see General). Only one
 server runs at a time.
 
 Ctrl-C, SIGTERM or `paritas stop` stops serving: network sharing ends,
@@ -222,9 +224,13 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A menu bar at the top leads to its
 pages: **Main** (the array), **Shares**, **Users** and **Settings**, whose
-own pages (so far **Settings › System**) are listed on it. Each page has its
-own address (`#/shares`, `#/settings/system`, …), so it can be bookmarked
-and reloaded, and the array's health stays in the menu bar on every page.
+own pages (**Settings › System** and **Settings › Notifications**) are
+listed on it. Each disk on Main leads to its own page (**Main › Disk 2**,
+logged in), and a bell at the right of the menu bar to **Notifications**,
+showing how many are unread. Each page has its own address (`#/shares`,
+`#/settings/system`, `#/disk/disk2`, `#/notifications`, …), so it can be
+bookmarked and reloaded, and the array's health stays in the menu bar on
+every page.
 Pages refresh every 2 seconds. **Main** shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress, health
@@ -264,7 +270,18 @@ Logged in (with the password set by `paritas web-password`), it can also:
   `paritas system` does: host name and time zone, the network (with each
   interface's MAC address, link and addresses), root's SSH keys and root's
   console password.
-- **Stop the array** from the foot of Main, as `paritas stop` does (ending network sharing,
+- **Read notifications** (logged in), on the Notifications page: newest
+  first, unread ones marked, to mark read or clear, as `paritas notify` does.
+- **Choose where notifications go** (logged in), on Settings ›
+  Notifications: email, push services and how full a disk may get, each
+  destination with the least level it gets and how its last sending went;
+  *Send a test* tries the settings on the page before they are applied.
+  Passwords and tokens are never shown, only that they are set.
+- **See a disk's page** (logged in): its health in full, SMART self-tests
+  (*Short test*, *Extended test*, *Stop test*, with the progress and the
+  disk's own log of past tests) and its health history, as `paritas smart`
+  does.
+- **Stop the array** from the Array operation panel on Main, as `paritas stop` does (ending network sharing,
   unmounting its shares and filesystems, and refused while one is in use).
 - **Start the array** again, as `paritas start` does. With a member not
   found, it asks to confirm starting without it (it is then marked missing,
@@ -373,6 +390,61 @@ Disks in USB enclosures that `smartctl` does not recognise are tried as
 SATA behind a SAT bridge, which most are. `paritas status` shows each
 disk's last reading; the web page shows it in a Health column, and names
 disks needing attention in its banner.
+
+### `paritas notify <COMMAND>`
+
+Notifications: `paritas serve` tells of a disk going missing, protection
+lost or regained, a rebuild started and finished, read errors corrected
+from parity, a disk's health getting worse (and back to ok), a data disk
+filling up, a self-test ending, and the array starting, stopping or
+failing. Each has a level: **info**, **warning** or **alert** (needs action
+now). The newest 200 are kept in `/var/lib/paritas/notifications.json`
+(`serve --state-dir`), and each is sent to every destination set up for
+its level or lower: by email and to push services. Without a running
+server, the commands read and change the files directly.
+
+| Command | What it does |
+| --- | --- |
+| `list [--unread]` | The notifications kept, newest first, numbered. |
+| `read [IDS]...` | Mark those numbered read; with none, all. |
+| `clear` | Empty the history. |
+| `send [--level info\|warning\|alert] <SUBJECT> [BODY]` | Make a notification, kept and sent like the server's own: for scripts and cron jobs. Default level info. |
+| `show` | Where notifications are sent, with secrets hidden, and how the last sending to each went. |
+| `email [OPTIONS]` | Send them by email; settings not given are kept. `--server`, `--port` (default 587 for `--security starttls`, 465 for `tls`, 25 for `none`), `--user` and `--password` (`-` reads it from standard input), `--from` (such as `"Paritas <nas@example.com>"`), `--to` (comma-separated), `--level` (default warning). `--off` stops sending email. |
+| `push add <SERVICE> [OPTIONS]` | Add a push destination: `ntfy` (`--url` the topic's address, such as `https://ntfy.sh/mytopic`; `--token` for a protected topic), `gotify` (`--url` the server, `--token` the application's), `pushover` (`--user` key, `--token` the application's), `telegram` (`--token` the bot's, `--chat` an id or `@channel`), `discord` or `slack` (`--url` the webhook), or `webhook` (`--url`: gets a JSON POST of `host`, `id`, `time`, `level`, `subject` and `body`). `--level` the least level sent (default warning). A `--token` of `-` is read from standard input. |
+| `push remove <NUMBER>` | Remove a push destination, numbered as `show` lists them. |
+| `disk-full [--warning <PCT>] [--alert <PCT>]` | When a data disk counts as full: a warning (default 90) and an alert (default 98); 0 turns either off. Told once each time a disk crosses the level, not again until it has dropped 2 points below it. |
+| `test` | Send a test to every destination and say how each went. |
+
+The settings are kept in `/etc/paritas/notify.json` (`serve
+--notify-file`), readable by root only, as they hold the mail password and
+push tokens; `show` and the web page never show these. Email goes over TLS
+(`starttls` or `tls`) checked against the public certificate authorities;
+`none` sends in clear, for a mail relay on the local network only. A
+destination that fails is tried once per notification, and the failure
+shown by `show` and on the web page.
+
+### `paritas smart show | test <MEMBER> [--long | --abort]`
+
+A member disk's SMART details, self-tests and health history. `MEMBER` is
+as for `replace`: `disk2`, `P`, `parity Q`, ….
+
+| Command | What it does |
+| --- | --- |
+| `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), and its health history. |
+| `test <MEMBER>` | Start a short self-test (a couple of minutes). |
+| `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
+| `test <MEMBER> --abort` | Stop the test running. |
+
+The disk keeps working during a test, a little slower; a spun-down disk is
+woken for it. While `paritas serve` runs, it watches the test and notifies
+its result. Disks without SMART, such as virtual disks or USB enclosures
+that hide it, cannot run self-tests. Needs `smartctl` (`smartmontools`).
+
+The health history is kept per disk, by model and serial number, in
+`/var/lib/paritas/health/` (`serve --state-dir`): a reading is added when
+its health or one of its counts changes, and otherwise once a day, with
+the newest 2000 kept. It follows the disk if it moves to another slot.
 
 ### `paritas start [--force]`
 

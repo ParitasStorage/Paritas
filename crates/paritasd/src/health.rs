@@ -289,6 +289,363 @@ pub fn assess(json: &Value, limits: &Limits) -> DiskHealth {
     h
 }
 
+// --- History ---
+
+/// Where each disk's health history is kept: a file per disk.
+pub const DEFAULT_HISTORY_DIR: &str = "/var/lib/paritas/health";
+
+/// How long a disk's history goes without a record while nothing changes.
+const RECORD_EVERY: u64 = 24 * 3600;
+
+/// How many records a disk's history keeps; trimmed to three quarters of
+/// this when reached.
+const HISTORY_RECORDS: usize = 2000;
+
+/// One reading in a disk's history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthRecord {
+    /// When it was read, in seconds since 1970.
+    pub time: u64,
+    /// The judgement.
+    pub state: HealthState,
+    /// Temperature in °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<i64>,
+    /// Hours powered on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    /// Sectors reallocated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reallocated: Option<u64>,
+    /// Sectors pending reallocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<u64>,
+    /// Uncorrectable sectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncorrectable: Option<u64>,
+    /// Link CRC errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc_errors: Option<u64>,
+    /// NVMe media errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_errors: Option<u64>,
+    /// NVMe endurance used, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage_used: Option<u64>,
+    /// What was wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+impl HealthRecord {
+    /// The record of a reading.
+    pub fn of(h: &DiskHealth) -> HealthRecord {
+        HealthRecord {
+            time: h.checked_at,
+            state: h.state,
+            temperature: h.temperature,
+            power_on_hours: h.power_on_hours,
+            reallocated: h.reallocated,
+            pending: h.pending,
+            uncorrectable: h.uncorrectable,
+            crc_errors: h.crc_errors,
+            media_errors: h.media_errors,
+            percentage_used: h.percentage_used,
+            problems: h.problems.clone(),
+        }
+    }
+
+    /// Whether `other` says something new: another judgement, or a count
+    /// that moved. Temperature and hours alone do not count.
+    fn differs(&self, other: &HealthRecord) -> bool {
+        self.state != other.state
+            || self.reallocated != other.reallocated
+            || self.pending != other.pending
+            || self.uncorrectable != other.uncorrectable
+            || self.crc_errors != other.crc_errors
+            || self.media_errors != other.media_errors
+            || self.percentage_used != other.percentage_used
+    }
+}
+
+/// The name a disk's history is kept under: its model and serial number,
+/// so that it follows the disk, not its place in the array.
+pub fn history_key(h: &DiskHealth) -> Option<String> {
+    let serial = h.serial.as_deref()?.trim();
+    if serial.is_empty() {
+        return None;
+    }
+    let model = h.model.as_deref().unwrap_or("disk").trim();
+    let key: String = format!("{model}_{serial}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(key.trim_start_matches('.').to_owned())
+}
+
+/// Each disk's health history, kept in a directory: a record is added when
+/// the judgement or a count changes, and otherwise once a day, so that the
+/// stick it is kept on is not worn by every reading.
+#[derive(Debug)]
+pub struct HealthLog {
+    dir: Option<std::path::PathBuf>,
+    last: std::sync::Mutex<std::collections::BTreeMap<String, HealthRecord>>,
+}
+
+impl HealthLog {
+    /// A history kept in `dir`; kept nowhere if `None`.
+    pub fn new(dir: Option<std::path::PathBuf>) -> HealthLog {
+        HealthLog {
+            dir,
+            last: Default::default(),
+        }
+    }
+
+    fn file(&self, key: &str) -> Option<std::path::PathBuf> {
+        Some(self.dir.as_ref()?.join(format!("{key}.jsonl")))
+    }
+
+    /// Adds `h` to its disk's history if it says something new, or if the
+    /// last record is a day old. Readings without data (spun down,
+    /// unavailable) are not kept. Returns whether it was added.
+    pub fn record(&self, h: &DiskHealth) -> Result<bool, String> {
+        if matches!(h.state, HealthState::Standby | HealthState::Unavailable) {
+            return Ok(false);
+        }
+        let Some((key, file)) = history_key(h).and_then(|k| Some((k.clone(), self.file(&k)?)))
+        else {
+            return Ok(false);
+        };
+        let new = HealthRecord::of(h);
+        let mut last = self.last.lock().unwrap();
+        if !last.contains_key(&key) {
+            if let Some(old) = read_records(&file).pop() {
+                last.insert(key.clone(), old);
+            }
+        }
+        if let Some(old) = last.get(&key) {
+            if !old.differs(&new) && new.time < old.time + RECORD_EVERY {
+                return Ok(false);
+            }
+        }
+        append_record(&file, &new)?;
+        last.insert(key, new);
+        Ok(true)
+    }
+
+    /// The history of the disk read as `h`, oldest first.
+    pub fn read(&self, h: &DiskHealth) -> Vec<HealthRecord> {
+        history_key(h)
+            .and_then(|k| self.file(&k))
+            .map(|f| read_records(&f))
+            .unwrap_or_default()
+    }
+}
+
+fn read_records(file: &std::path::Path) -> Vec<HealthRecord> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn append_record(file: &std::path::Path, record: &HealthRecord) -> Result<(), String> {
+    append_capped(file, record, HISTORY_RECORDS)
+}
+
+fn append_capped(file: &std::path::Path, record: &HealthRecord, cap: usize) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("{}: {e}", file.display());
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let lines = std::fs::read(file).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
+    if lines + 1 >= cap {
+        let mut records = read_records(file);
+        // Rewrite, keeping the newest.
+        records.drain(..(records.len() + 1).saturating_sub(cap * 3 / 4));
+        records.push(record.clone());
+        let mut text = String::new();
+        for r in &records {
+            text.push_str(&serde_json::to_string(r).expect("serialises"));
+            text.push('\n');
+        }
+        let tmp = file.with_extension("new");
+        std::fs::write(&tmp, text).map_err(fail)?;
+        return std::fs::rename(&tmp, file).map_err(fail);
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .map_err(fail)?;
+    let mut line = serde_json::to_string(record).expect("serialises");
+    line.push('\n');
+    f.write_all(line.as_bytes()).map_err(fail)
+}
+
+// --- Self-tests ---
+
+/// A SMART self-test to start, or stopping the one running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfTest {
+    /// A short test: a few minutes.
+    Short,
+    /// An extended (long) test: reads the whole surface; hours.
+    Long,
+    /// Stop the test running.
+    Abort,
+}
+
+impl SelfTest {
+    /// Its name, as shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            SelfTest::Short => "short",
+            SelfTest::Long => "extended",
+            SelfTest::Abort => "abort",
+        }
+    }
+}
+
+/// A finished self-test, from the disk's log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfTestEntry {
+    /// What test it was, as the disk says (`Short offline`, …).
+    pub kind: String,
+    /// How it ended, as the disk says.
+    pub status: String,
+    /// Whether it passed; `None` if it was stopped or did not finish.
+    pub passed: Option<bool>,
+    /// The disk's age when it ran, in power-on hours.
+    pub hours: Option<u64>,
+    /// The first sector that failed, if one did.
+    #[serde(default)]
+    pub lba: Option<u64>,
+}
+
+/// A disk's self-tests: the one running, and its log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfTests {
+    /// Whether the disk can run self-tests.
+    pub supported: bool,
+    /// How much of the running test is left, in percent; `None` if none
+    /// runs.
+    pub running: Option<u64>,
+    /// About how long a short and an extended test take, in minutes.
+    #[serde(default)]
+    pub minutes: Option<(u64, u64)>,
+    /// Finished tests, newest first.
+    pub log: Vec<SelfTestEntry>,
+    /// Why nothing is known, or other notes.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Reads smartctl's JSON answer to `-c -l selftest`.
+pub fn parse_self_tests(json: &Value) -> SelfTests {
+    let mut t = SelfTests::default();
+    let ata = &json["ata_smart_data"];
+    let nvme = &json["nvme_self_test_log"];
+    if ata.is_object() {
+        t.supported = ata["capabilities"]["self_tests_supported"]
+            .as_bool()
+            .unwrap_or(true);
+        let status = &ata["self_test"]["status"];
+        if status["value"].as_u64().is_some_and(|v| v >> 4 == 0xF) {
+            t.running = Some(status["remaining_percent"].as_u64().unwrap_or(100));
+        }
+        let minutes = &ata["self_test"]["polling_minutes"];
+        if let (Some(s), Some(l)) = (minutes["short"].as_u64(), minutes["extended"].as_u64()) {
+            t.minutes = Some((s, l));
+        }
+        t.log = json["ata_smart_self_test_log"]["standard"]["table"]
+            .as_array()
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|e| SelfTestEntry {
+                        kind: e["type"]["string"].as_str().unwrap_or("?").to_owned(),
+                        status: e["status"]["string"].as_str().unwrap_or("?").to_owned(),
+                        passed: e["status"]["passed"].as_bool(),
+                        hours: e["lifetime_hours"].as_u64(),
+                        lba: e["lba"].as_u64(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    } else if nvme.is_object() {
+        t.supported = true;
+        if nvme["current_self_test_operation"]["value"]
+            .as_u64()
+            .is_some_and(|v| v != 0)
+        {
+            let done = nvme["current_self_test_completion_percent"]
+                .as_u64()
+                .unwrap_or(0);
+            t.running = Some(100u64.saturating_sub(done));
+        }
+        t.log = nvme["table"]
+            .as_array()
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|e| {
+                        let result = e["self_test_result"]["value"].as_u64();
+                        SelfTestEntry {
+                            kind: e["self_test_code"]["string"]
+                                .as_str()
+                                .unwrap_or("?")
+                                .to_owned(),
+                            status: e["self_test_result"]["string"]
+                                .as_str()
+                                .unwrap_or("?")
+                                .to_owned(),
+                            // 0: no error; 1, 2: aborted; others: failed.
+                            passed: match result {
+                                Some(0) => Some(true),
+                                Some(1 | 2) | None => None,
+                                Some(_) => Some(false),
+                            },
+                            hours: e["power_on_hours"].as_u64(),
+                            lba: e["lba"].as_u64(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    } else {
+        t.note = Some(
+            messages(json)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "this disk does not report self-tests".into()),
+        );
+    }
+    t
+}
+
+/// Whether smartctl's answer says its command failed (bits 0 to 2 of its
+/// exit status: bad arguments, the device could not be opened, a SMART
+/// command failed).
+pub fn command_failed(json: &Value) -> Option<String> {
+    let exit = json["smartctl"]["exit_status"].as_u64().unwrap_or(0);
+    (exit & 0x7 != 0).then(|| {
+        messages(json)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| format!("smartctl failed (status {exit})"))
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub use sys::*;
 
@@ -298,9 +655,9 @@ mod sys {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    fn smartctl(disk: &Path, sat: bool) -> Result<Value, String> {
+    fn smartctl(disk: &Path, args: &[&str], sat: bool) -> Result<Value, String> {
         let mut cmd = Command::new("smartctl");
-        cmd.args(["-j", "-a", "-n", "standby"]);
+        cmd.arg("-j").args(args);
         if sat {
             cmd.args(["-d", "sat"]);
         }
@@ -320,13 +677,21 @@ mod sys {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("smartctl's answer: {e}"))
     }
 
+    /// Runs smartctl with `args`, again as SATA behind a USB bridge if it
+    /// did not recognise the bridge.
+    fn smartctl_any(disk: &Path, args: &[&str]) -> Result<Value, String> {
+        let json = smartctl(disk, args, false)?;
+        if unknown_usb_bridge(&json) {
+            if let Ok(sat) = smartctl(disk, args, true) {
+                return Ok(sat);
+            }
+        }
+        Ok(json)
+    }
+
     /// Reads `disk`'s health now (without waking it if spun down).
     pub fn read(disk: &Path, limits: &Limits) -> DiskHealth {
-        let mut health = match smartctl(disk, false) {
-            Ok(json) if unknown_usb_bridge(&json) => match smartctl(disk, true) {
-                Ok(sat) => assess(&sat, limits),
-                Err(_) => assess(&json, limits),
-            },
+        let mut health = match smartctl_any(disk, &["-a", "-n", "standby"]) {
             Ok(json) => assess(&json, limits),
             Err(e) => DiskHealth {
                 note: Some(e),
@@ -337,6 +702,41 @@ mod sys {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         health
+    }
+
+    /// Reads `disk`'s self-tests: the one running, and its log. Wakes the
+    /// disk if `wake`; otherwise a spun-down disk is reported as such.
+    pub fn self_tests(disk: &Path, wake: bool) -> SelfTests {
+        let mut args = vec!["-c", "-l", "selftest"];
+        if !wake {
+            args.extend(["-n", "standby"]);
+        }
+        match smartctl_any(disk, &args) {
+            Ok(json) if in_standby(&json) => SelfTests {
+                note: Some("spun down; not woken to read it".into()),
+                ..SelfTests::default()
+            },
+            Ok(json) => parse_self_tests(&json),
+            Err(e) => SelfTests {
+                note: Some(e),
+                ..SelfTests::default()
+            },
+        }
+    }
+
+    /// Starts a self-test on `disk`, or stops the one running.
+    pub fn start_self_test(disk: &Path, test: SelfTest) -> Result<(), String> {
+        let arg = match test {
+            SelfTest::Short => "-t short",
+            SelfTest::Long => "-t long",
+            SelfTest::Abort => "-X",
+        };
+        let args: Vec<&str> = arg.split(' ').collect();
+        let json = smartctl_any(disk, &args)?;
+        match command_failed(&json) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 }
 
@@ -470,5 +870,142 @@ mod tests {
             "scsi_grown_defect_list": 12
         });
         assert_eq!(assess(&sas, &l).problems, ["12 reallocated sectors"]);
+    }
+
+    #[test]
+    fn history_records_changes_and_daily() {
+        let dir = std::env::temp_dir().join(format!("paritas-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = HealthLog::new(Some(dir.clone()));
+        let mut h = DiskHealth {
+            state: HealthState::Ok,
+            checked_at: 1_000_000,
+            model: Some("WDC WD80/EFAX".into()),
+            serial: Some("ABC 123".into()),
+            temperature: Some(34),
+            reallocated: Some(0),
+            ..DiskHealth::default()
+        };
+        assert_eq!(history_key(&h).unwrap(), "WDC_WD80_EFAX_ABC_123");
+        assert!(log.record(&h).unwrap());
+        // Warmer, an hour later: nothing new.
+        h.checked_at += 3600;
+        h.temperature = Some(40);
+        assert!(!log.record(&h).unwrap());
+        // A sector reallocated: kept.
+        h.checked_at += 3600;
+        h.reallocated = Some(1);
+        h.state = HealthState::Warning;
+        assert!(log.record(&h).unwrap());
+        // Spun down: not kept.
+        h.state = HealthState::Standby;
+        assert!(!log.record(&h).unwrap());
+        // A day on: kept, and found by a new log (after a restart).
+        h.state = HealthState::Warning;
+        h.checked_at += RECORD_EVERY;
+        let again = HealthLog::new(Some(dir.clone()));
+        assert!(again.record(&h).unwrap());
+        let records = again.read(&h);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1].reallocated, Some(1));
+        assert_eq!(records[2].temperature, Some(40));
+        // No serial: no history.
+        h.serial = None;
+        assert!(!again.record(&h).unwrap());
+        assert!(again.read(&h).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_is_trimmed() {
+        let dir = std::env::temp_dir().join(format!("paritas-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("d.jsonl");
+        for i in 0..20 {
+            append_capped(
+                &file,
+                &HealthRecord {
+                    time: i,
+                    ..HealthRecord::default()
+                },
+                20,
+            )
+            .unwrap();
+        }
+        let records = read_records(&file);
+        assert_eq!(records.len(), 15);
+        assert_eq!(records.last().unwrap().time, 19);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ata_self_tests() {
+        let running = json!({
+            "smartctl": {"exit_status": 0},
+            "ata_smart_data": {
+                "capabilities": {"self_tests_supported": true},
+                "self_test": {
+                    "status": {"value": 249, "string": "in progress, 90% remaining", "remaining_percent": 90},
+                    "polling_minutes": {"short": 2, "extended": 754}
+                }
+            },
+            "ata_smart_self_test_log": {"standard": {"table": [
+                {"type": {"value": 2, "string": "Extended offline"},
+                 "status": {"value": 121, "string": "Completed: read failure", "passed": false},
+                 "lifetime_hours": 4021, "lba": 123456},
+                {"type": {"value": 1, "string": "Short offline"},
+                 "status": {"value": 0, "string": "Completed without error", "passed": true},
+                 "lifetime_hours": 4000}
+            ]}}
+        });
+        let t = parse_self_tests(&running);
+        assert!(t.supported);
+        assert_eq!(t.running, Some(90));
+        assert_eq!(t.minutes, Some((2, 754)));
+        assert_eq!(t.log.len(), 2);
+        assert_eq!(t.log[0].passed, Some(false));
+        assert_eq!(t.log[0].lba, Some(123456));
+        assert_eq!(t.log[1].kind, "Short offline");
+        let mut idle = running.clone();
+        idle["ata_smart_data"]["self_test"]["status"] =
+            json!({"value": 0, "string": "completed without error", "passed": true});
+        assert_eq!(parse_self_tests(&idle).running, None);
+    }
+
+    #[test]
+    fn nvme_and_missing_self_tests() {
+        let nvme = json!({
+            "smartctl": {"exit_status": 0},
+            "nvme_self_test_log": {
+                "current_self_test_operation": {"value": 1, "string": "Short self-test in progress"},
+                "current_self_test_completion_percent": 30,
+                "table": [
+                    {"self_test_code": {"value": 1, "string": "Short"},
+                     "self_test_result": {"value": 0, "string": "Completed without error"},
+                     "power_on_hours": 10},
+                    {"self_test_code": {"value": 2, "string": "Extended"},
+                     "self_test_result": {"value": 1, "string": "Aborted: Self-test command"},
+                     "power_on_hours": 9},
+                    {"self_test_code": {"value": 2, "string": "Extended"},
+                     "self_test_result": {"value": 7, "string": "Completed: failed segment"},
+                     "power_on_hours": 8}
+                ]
+            }
+        });
+        let t = parse_self_tests(&nvme);
+        assert_eq!(t.running, Some(70));
+        assert_eq!(
+            t.log.iter().map(|e| e.passed).collect::<Vec<_>>(),
+            [Some(true), None, Some(false)]
+        );
+        let none = json!({"smartctl": {"exit_status": 4, "messages": [{"string": "SMART not supported"}]}});
+        let t = parse_self_tests(&none);
+        assert!(!t.supported);
+        assert_eq!(t.note.as_deref(), Some("SMART not supported"));
+        assert_eq!(
+            command_failed(&none).as_deref(),
+            Some("SMART not supported")
+        );
+        assert_eq!(command_failed(&nvme), None);
     }
 }

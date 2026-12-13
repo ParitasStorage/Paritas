@@ -4,6 +4,8 @@
 //! `paritas serve` runs, `status`, `replace` and `stop` go through its
 //! control socket instead (see `paritasd::control`).
 
+mod alerts;
+
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
 use paritas_core::engine::plan::WriteMode;
@@ -275,6 +277,13 @@ enum Command {
         /// Where the NFS exports are written.
         #[arg(long, value_name = "PATH", default_value = paritasd::exports::DEFAULT_EXPORTS)]
         exports: PathBuf,
+        /// Where the notification settings are kept (see `paritas notify`).
+        #[arg(long, value_name = "PATH", default_value = paritasd::notify::DEFAULT_SETTINGS)]
+        notify_file: PathBuf,
+        /// Where the notification history (notifications.json) and each
+        /// disk's health history (health/) are kept.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/paritas")]
+        state_dir: PathBuf,
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
@@ -334,6 +343,20 @@ enum Command {
     System {
         #[command(subcommand)]
         action: SystemCommand,
+    },
+    /// Notifications: the history kept by `paritas serve`, and where they
+    /// are sent (email, push services). Disks missing, protection lost or
+    /// regained, rebuilds, read errors, health getting worse, disks filling
+    /// up, and self-test results are told.
+    Notify {
+        #[command(subcommand)]
+        action: alerts::NotifyCommand,
+    },
+    /// A member disk's health in detail (SMART values, self-tests, health
+    /// history), and SMART self-tests. Linux only; needs smartmontools.
+    Smart {
+        #[command(subcommand)]
+        action: alerts::SmartCommand,
     },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
@@ -418,6 +441,8 @@ fn main() -> ExitCode {
         Command::Share { action } => share_cmd(action),
         Command::User { action } => user_cmd(action),
         Command::System { action } => system_cmd(action),
+        Command::Notify { action } => alerts::notify_cmd(action),
+        Command::Smart { action } => alerts::smart_cmd(action),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -462,13 +487,15 @@ fn main() -> ExitCode {
             shares_file,
             smb_conf,
             exports,
+            notify_file,
+            state_dir,
             devices,
         } => serve(
             &write_mode,
             queues,
             (Duration::from_secs(wait), no_start),
             (!no_mount).then_some(mount_root),
-            (shares_file, smb_conf, exports),
+            (shares_file, smb_conf, exports, notify_file, state_dir),
             (array, devices),
             (
                 (health_interval > 0).then(|| Duration::from_secs(health_interval * 60)),
@@ -530,7 +557,10 @@ fn done(response: Response) -> CmdResult {
         | Response::Disks(_)
         | Response::Shares(_)
         | Response::Users(_)
-        | Response::System(_) => Err("unexpected answer from paritas serve".into()),
+        | Response::System(_)
+        | Response::Notifications(_)
+        | Response::NotifySettings(_)
+        | Response::DiskDetail(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
 
@@ -579,7 +609,7 @@ fn parse_limits(s: &str) -> Result<(i64, i64), String> {
     Ok((w, c))
 }
 
-fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::health::DiskHealth) {
+pub(crate) fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::health::DiskHealth) {
     println!(
         "{name}{}: {}",
         disk.map(|d| format!(" ({})", d.display()))
@@ -1098,7 +1128,13 @@ fn serve(
     queues: Option<u16>,
     (wait, no_start): (Duration, bool),
     mount_root: Option<PathBuf>,
-    (shares_file, smb_conf, exports): (PathBuf, PathBuf, PathBuf),
+    (shares_file, smb_conf, exports, notify_file, state_dir): (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ),
     (array, devices): (Option<String>, Vec<PathBuf>),
     (health_interval, limits): (Option<Duration>, paritasd::health::Limits),
 ) -> CmdResult {
@@ -1129,6 +1165,13 @@ fn serve(
         exports,
         health_interval,
         limits,
+        health_log: Arc::new(paritasd::health::HealthLog::new(Some(
+            state_dir.join("health"),
+        ))),
+        notifier: paritasd::notify::Notifier::new(
+            notify_file,
+            state_dir.join("notifications.json"),
+        ),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -1221,7 +1264,7 @@ fn serve(
     _: Option<u16>,
     _: (Duration, bool),
     _: Option<PathBuf>,
-    _: (PathBuf, PathBuf, PathBuf),
+    _: (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf),
     _: (Option<String>, Vec<PathBuf>),
     _: (Option<Duration>, paritasd::health::Limits),
 ) -> CmdResult {
