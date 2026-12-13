@@ -390,6 +390,42 @@ it is done (the commit that does it should say so).
   the time lost while the server was off is not regained. Writing the RTC
   (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
   the LAN, or the browser at each visit), would keep it right.
+- **UGREEN front-panel LEDs, fans and bay numbers.** On the DXP models
+  the disk and network LEDs are driven over SMBus (I2C address 0x3a on the
+  Intel i801 bus) and the fans by an ITE IT8613E. Paritas leaves both as the
+  firmware set them. Driving the LEDs from paritasd through `i2c-dev` (no
+  extra kernel module, so the signed kernel is kept) would show each bay's
+  state and light a failed disk's bay; reading the fans (it87) would show
+  them on the Dashboard; and naming disks by bay ("bay 3") would help
+  replace the right one. Needs a unit to test, as does whether the BIOS
+  watchdog must be turned off.
+- **Wi-Fi cannot be used.** The image has Wi-Fi drivers and firmware
+  (Realtek RTL8852BE and others) and the regulatory database, but nothing
+  to join a network: no wpa_supplicant or iwd, no country setting, and no
+  page for it. A Wi-Fi panel on Settings › System would make boards
+  without a wired link usable.
+- **USB-C controllers on NVIDIA cards are not managed.** Debian's kernel
+  builds neither `i2c_nvidia_gpu` nor `ucsi_ccg`, and its signed kernel
+  loads only Debian's modules, so the USB-C port of a GTX 16xx/RTX 20xx
+  card works as USB but reports no roles or power. Only a kernel of
+  Paritas's own (signed with its own key) would fix this.
+- **Hardware support is checked by PCI ID only, at build time.** Devices
+  on USB (network adapters, SATA bridges), and the system's own report
+  of devices without a driver, are not covered. A Settings › Hardware
+  page listing every device with its driver (or "no driver"), and a
+  warning when a device has none, would show gaps on real systems.
+- **All firmware is copied to RAM.** The system runs from RAM, so the
+  graphics firmware for GPUs a server does not have still takes memory
+  (adding the Intel, AMD and NVIDIA graphics firmware grew the system
+  from 236 to 320 MB, and the initrd, which copies GPU firmware too, from
+  57 to 103 MB). Loading the root file system from the stick instead of
+  RAM, keeping GPU firmware out of the initrd, or firmware on demand,
+  would spare small boards.
+- **The IPv4 link-local address changes at every boot.** networkd picks
+  it from the machine ID, which is made new at each boot (the system runs
+  fresh from RAM), so the 169.254.x.x address differs each time (seen on
+  the ZimaBoard). Keeping the machine ID on the stick, or setting
+  `IPv4LLStartAddress=` from the MAC address, would keep it stable.
 - **Edge and Chrome refuse `paritas.local` with only an IPv6 link-local
   address.** Cabled straight to a computer whose port has a fixed IPv4
   address (not 169.254.x.x), the server is reachable only by its IPv6
