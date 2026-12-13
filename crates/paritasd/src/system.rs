@@ -1,0 +1,813 @@
+//! The system's own settings on the Paritas OS: host name, time zone,
+//! network, SSH keys and root's password (see docs/os.md).
+//!
+//! Each is kept on the USB stick, in the files the boot script
+//! (`paritas-flash`) reads, and applied to the running system at once:
+//!
+//! | Setting | On the stick (`/boot/config/…`) | In the system |
+//! | --- | --- | --- |
+//! | host name | `hostname` | `/etc/hostname`, `/etc/hosts`, the kernel |
+//! | time zone | `timezone` | `/etc/localtime`, `/etc/timezone` |
+//! | network | `network/10-paritas.network` (absent: DHCP) | `/etc/systemd/network/`, then `networkctl` |
+//! | SSH keys | `ssh/authorized_keys` | `/root/.ssh/authorized_keys` |
+//! | root's password | `users/root` (its hash) | `/etc/shadow` |
+//!
+//! Elsewhere (a Debian system running Paritas, the dev VM) the system is
+//! set up with its own tools: the settings are shown but not changed.
+
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+/// The stick's settings folder, as mounted by the Paritas OS.
+pub const STICK: &str = "/boot/config";
+/// The file the Paritas OS writes when the image is built.
+pub const RELEASE: &str = "/etc/paritas-release";
+/// The network file Paritas writes; it comes before the default
+/// (`80-wired.network`: DHCP on every wired interface).
+pub const NETWORK_FILE: &str = "10-paritas.network";
+/// Where time zones are.
+pub const ZONEINFO: &str = "/usr/share/zoneinfo";
+
+/// How the server gets its address.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum Network {
+    /// DHCP on every wired interface (the default).
+    #[default]
+    Dhcp,
+    /// A fixed address on one interface; the others keep DHCP.
+    Static {
+        /// The interface, such as `enp2s0`.
+        interface: String,
+        /// The address and prefix length, such as `192.168.1.10/24`.
+        address: String,
+        /// The default gateway, if any.
+        #[serde(default)]
+        gateway: Option<String>,
+        /// DNS servers.
+        #[serde(default)]
+        dns: Vec<String>,
+    },
+}
+
+/// The settings that can be changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSettings {
+    /// The host name (also its name on the network: `<name>.local`).
+    pub hostname: String,
+    /// The time zone, such as `Europe/London` or `UTC`.
+    pub timezone: String,
+    /// How it gets its address.
+    pub network: Network,
+    /// Public keys that may log in as root over SSH, one per entry.
+    pub ssh_keys: Vec<String>,
+}
+
+/// A network interface, as found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interface {
+    /// Its name, such as `enp2s0`.
+    pub name: String,
+    /// Its MAC address.
+    pub mac: String,
+    /// Whether a cable is connected and the link up.
+    pub up: bool,
+    /// Its addresses, with prefix lengths.
+    pub addresses: Vec<String>,
+}
+
+/// The system's settings and state, as shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemInfo {
+    /// Whether the Paritas OS manages this system, so that the settings
+    /// can be changed here.
+    pub managed: bool,
+    /// The Paritas OS release, if it is one.
+    pub version: Option<String>,
+    /// The settings.
+    pub settings: SystemSettings,
+    /// Whether root has a password (otherwise the console logs in without
+    /// one).
+    pub root_password_set: bool,
+    /// The wired network interfaces.
+    pub interfaces: Vec<Interface>,
+    /// The time zones to choose from.
+    pub timezones: Vec<String>,
+}
+
+/// Refusal off the Paritas OS.
+pub const NOT_MANAGED: &str =
+    "this system is not running the Paritas OS: set it up with its own tools";
+
+/// Checks a host name: a DNS label (letters, digits and `-`, up to 63, not
+/// starting or ending with `-`).
+pub fn check_hostname(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a valid host name: use letters, digits and -, up to 63, \
+             not starting or ending with -"
+        ))
+    }
+}
+
+/// Checks the form of a time zone name (that it exists is checked
+/// against the system's zone files).
+pub fn check_timezone_name(zone: &str) -> Result<(), String> {
+    let ok = !zone.is_empty()
+        && zone.len() <= 64
+        && zone
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{zone:?} is not a time zone"))
+    }
+}
+
+/// Checks an `address/prefix`.
+fn check_cidr(cidr: &str) -> Result<(), String> {
+    let bad =
+        || format!("{cidr:?} is not an address with a prefix length, such as 192.168.1.10/24");
+    let (ip, prefix) = cidr.split_once('/').ok_or_else(bad)?;
+    let ip: IpAddr = ip.parse().map_err(|_| bad())?;
+    let prefix: u8 = prefix.parse().map_err(|_| bad())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix == 0 || prefix > max || ip.is_unspecified() || ip.is_multicast() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn check_ip(what: &str, ip: &str) -> Result<IpAddr, String> {
+    ip.parse()
+        .map_err(|_| format!("{ip:?} is not an IP address ({what})"))
+}
+
+/// Checks an interface name (as the kernel allows).
+fn check_interface(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() < 16
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{name:?} is not an interface name"))
+    }
+}
+
+/// Checks one SSH public key line: `<type> <base64> [comment]`.
+pub fn check_ssh_key(key: &str) -> Result<(), String> {
+    const TYPES: [&str; 6] = [
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-dss",
+    ];
+    // Security keys (FIDO): OpenSSH names them with its own suffix.
+    const SECURITY_KEY_TYPES: [&str; 2] = ["sk-ssh-ed25519", "sk-ecdsa-sha2-nistp256"];
+    const OPENSSH_SUFFIX: &str = "@openssh.com";
+    let short = || key.chars().take(40).collect::<String>();
+    if key.contains(['\n', '\r', '\0']) {
+        return Err(format!("an SSH key must be one line: {}…", short()));
+    }
+    let mut parts = key.split_whitespace();
+    let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else {
+        return Err(format!("not an SSH public key: {}", short()));
+    };
+    let security_key = kind
+        .strip_suffix(OPENSSH_SUFFIX)
+        .is_some_and(|base| SECURITY_KEY_TYPES.contains(&base));
+    if !TYPES.contains(&kind) && !security_key {
+        return Err(format!(
+            "not an SSH public key (type {kind:?}; options before the key are not supported): {}",
+            short()
+        ));
+    }
+    if blob.len() < 32
+        || !blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    {
+        return Err(format!("not an SSH public key (bad key data): {}", short()));
+    }
+    Ok(())
+}
+
+/// The SSH keys in an `authorized_keys` file: its non-blank lines that are
+/// not comments.
+pub fn keys_in(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+/// Checks settings before they are applied, and tidies them (trims, drops
+/// blank keys).
+pub fn check(settings: &mut SystemSettings) -> Result<(), String> {
+    settings.hostname = settings.hostname.trim().to_string();
+    settings.timezone = settings.timezone.trim().to_string();
+    check_hostname(&settings.hostname)?;
+    check_timezone_name(&settings.timezone)?;
+    if let Network::Static {
+        interface,
+        address,
+        gateway,
+        dns,
+    } = &mut settings.network
+    {
+        *interface = interface.trim().to_string();
+        *address = address.trim().to_string();
+        check_interface(interface)?;
+        check_cidr(address)?;
+        if let Some(g) = gateway {
+            *g = g.trim().to_string();
+        }
+        if gateway.as_deref() == Some("") {
+            *gateway = None;
+        }
+        if let Some(g) = gateway {
+            check_ip("gateway", g)?;
+        }
+        dns.iter_mut().for_each(|d| *d = d.trim().to_string());
+        dns.retain(|d| !d.is_empty());
+        for d in dns.iter() {
+            check_ip("DNS server", d)?;
+        }
+    }
+    settings.ssh_keys = settings
+        .ssh_keys
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    for key in &settings.ssh_keys {
+        check_ssh_key(key)?;
+    }
+    Ok(())
+}
+
+/// The systemd-networkd file for a network setting (None for DHCP, which
+/// the default file covers).
+pub fn network_file(network: &Network) -> Option<String> {
+    let Network::Static {
+        interface,
+        address,
+        gateway,
+        dns,
+    } = network
+    else {
+        return None;
+    };
+    let mut text = format!(
+        "# Written by Paritas (the web page, or `paritas system set`).\n\
+         [Match]\nName={interface}\n\n[Network]\nAddress={address}\n"
+    );
+    if let Some(g) = gateway {
+        text += &format!("Gateway={g}\n");
+    }
+    for d in dns {
+        text += &format!("DNS={d}\n");
+    }
+    // Without a gateway or DNS of its own, the interface still takes
+    // IPv6 router advertisements, as with DHCP.
+    text += "IPv6AcceptRA=yes\n";
+    Some(text)
+}
+
+/// The network setting in a file written by [`network_file`] (DHCP if it
+/// cannot be read as one).
+pub fn parse_network_file(text: &str) -> Network {
+    let mut interface = None;
+    let mut address = None;
+    let mut gateway = None;
+    let mut dns = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().to_string();
+        match key.trim() {
+            "Name" => interface = Some(value),
+            "Address" => address = Some(value),
+            "Gateway" => gateway = Some(value),
+            "DNS" => dns.push(value),
+            _ => {}
+        }
+    }
+    match (interface, address) {
+        (Some(interface), Some(address)) => Network::Static {
+            interface,
+            address,
+            gateway,
+            dns,
+        },
+        _ => Network::Dhcp,
+    }
+}
+
+/// The wired interfaces in `ip -j address show` output (not loopback,
+/// bridges or virtual ones other tools add, which have no `link_type`
+/// ether or have a `linkinfo`).
+pub fn interfaces_in(ip_json: &str) -> Vec<Interface> {
+    let Ok(serde_json::Value::Array(links)) = serde_json::from_str(ip_json) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Interface> = links
+        .iter()
+        .filter(|l| l["link_type"] == "ether" && l.get("linkinfo").is_none())
+        .map(|l| Interface {
+            name: l["ifname"].as_str().unwrap_or("").to_string(),
+            mac: l["address"].as_str().unwrap_or("").to_string(),
+            up: l["operstate"] == "UP",
+            addresses: l["addr_info"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["scope"] != "link")
+                .filter_map(|a| {
+                    Some(format!(
+                        "{}/{}",
+                        a["local"].as_str()?,
+                        a["prefixlen"].as_u64()?
+                    ))
+                })
+                .collect(),
+        })
+        .filter(|i| !i.name.is_empty())
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Whether a path under the zone files is a time zone to offer: the
+/// regions' zones and `UTC`, not the old aliases (`US/Eastern`, `posix/…`).
+pub fn offered_zone(zone: &str) -> bool {
+    const REGIONS: [&str; 10] = [
+        "Africa",
+        "America",
+        "Antarctica",
+        "Arctic",
+        "Asia",
+        "Atlantic",
+        "Australia",
+        "Europe",
+        "Indian",
+        "Pacific",
+    ];
+    zone == "UTC"
+        || zone
+            .split_once('/')
+            .is_some_and(|(region, _)| REGIONS.contains(&region))
+}
+
+/// Updates the `127.0.1.1` line of a hosts file for a new host name.
+pub fn hosts_with(hosts: &str, name: &str) -> String {
+    let mut found = false;
+    let mut out: String = hosts
+        .lines()
+        .map(|l| {
+            if l.split_whitespace().next() == Some("127.0.1.1") {
+                found = true;
+                format!("127.0.1.1\t{name}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    if !found {
+        out += &format!("127.0.1.1\t{name}\n");
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub use sys::*;
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use super::*;
+    use crate::shares::host_path;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    fn stick(rel: &str) -> PathBuf {
+        host_path(&Path::new(STICK).join(rel))
+    }
+
+    fn host(path: &str) -> PathBuf {
+        host_path(Path::new(path))
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn write(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let tmp = path.with_extension("paritas-new");
+        std::fs::write(&tmp, text).map_err(fail)?;
+        // FAT has no modes: there this quietly does nothing.
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+        std::fs::rename(&tmp, path).map_err(fail)
+    }
+
+    fn remove(path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs a program in the host's mount namespace.
+    fn host_run(program: &str, args: &[&str]) -> Result<(), String> {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        crate::fs::host_run(program, &args)
+    }
+
+    /// Whether the Paritas OS manages this system: its release file and
+    /// the stick's settings folder are there.
+    pub fn managed() -> bool {
+        host(RELEASE).is_file() && host_path(Path::new(STICK)).is_dir()
+    }
+
+    fn timezone() -> String {
+        let zone = read(&host("/etc/timezone")).trim().to_string();
+        if !zone.is_empty() {
+            return zone;
+        }
+        std::fs::read_link(host("/etc/localtime"))
+            .ok()
+            .and_then(|t| {
+                t.strip_prefix(ZONEINFO)
+                    .ok()
+                    .map(|z| z.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "UTC".into())
+    }
+
+    fn timezones() -> Vec<String> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(base) else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if rel.split('/').count() < 3 {
+                        walk(base, &path, out);
+                    }
+                } else if offered_zone(&rel) {
+                    out.push(rel);
+                }
+            }
+        }
+        let base = host(ZONEINFO);
+        let mut zones = Vec::new();
+        walk(&base, &base, &mut zones);
+        zones.sort();
+        zones
+    }
+
+    fn interfaces() -> Vec<Interface> {
+        Command::new("ip")
+            .args(["-j", "address", "show"])
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| interfaces_in(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    fn root_password_set() -> bool {
+        read(&host("/etc/shadow"))
+            .lines()
+            .find_map(|l| l.strip_prefix("root:"))
+            .and_then(|rest| rest.split(':').next())
+            .is_some_and(|hash| !hash.is_empty() && !hash.starts_with(['!', '*']))
+    }
+
+    /// The settings, as in effect now.
+    pub fn info() -> SystemInfo {
+        let managed = managed();
+        let hostname = read(&host("/etc/hostname")).trim().to_string();
+        let network = parse_network_file(&read(&host(&format!(
+            "/etc/systemd/network/{NETWORK_FILE}"
+        ))));
+        let ssh_keys = keys_in(&read(&host("/root/.ssh/authorized_keys")));
+        let version = read(&host(RELEASE))
+            .lines()
+            .find_map(|l| l.strip_prefix("PARITAS_VERSION="))
+            .map(String::from);
+        SystemInfo {
+            managed,
+            version,
+            settings: SystemSettings {
+                hostname,
+                timezone: timezone(),
+                network,
+                ssh_keys,
+            },
+            root_password_set: root_password_set(),
+            interfaces: interfaces(),
+            timezones: timezones(),
+        }
+    }
+
+    /// Applies new settings, and keeps them on the stick. Returns what
+    /// changed, for the user.
+    pub fn apply(mut new: SystemSettings) -> Result<String, String> {
+        if !managed() {
+            return Err(NOT_MANAGED.into());
+        }
+        check(&mut new)?;
+        if !host(ZONEINFO).join(&new.timezone).is_file() {
+            return Err(format!("{:?} is not a time zone", new.timezone));
+        }
+        let old = info().settings;
+        let mut changed = Vec::new();
+
+        if new.hostname != old.hostname {
+            write(&stick("hostname"), &format!("{}\n", new.hostname), 0o644)?;
+            write(
+                &host("/etc/hostname"),
+                &format!("{}\n", new.hostname),
+                0o644,
+            )?;
+            let hosts = hosts_with(&read(&host("/etc/hosts")), &new.hostname);
+            write(&host("/etc/hosts"), &hosts, 0o644)?;
+            host_run("hostname", &[&new.hostname])?;
+            // Announce the new name, and let Samba take it.
+            let _ = host_run("systemctl", &["try-restart", "avahi-daemon.service"]);
+            let _ = host_run(
+                "systemctl",
+                &["try-reload-or-restart", "smbd.service", "nmbd.service"],
+            );
+            changed.push(format!("host name {}", new.hostname));
+        }
+
+        if new.timezone != old.timezone {
+            write(&stick("timezone"), &format!("{}\n", new.timezone), 0o644)?;
+            let link = host("/etc/localtime");
+            let tmp = link.with_extension("paritas-new");
+            let _ = std::fs::remove_file(&tmp);
+            std::os::unix::fs::symlink(Path::new(ZONEINFO).join(&new.timezone), &tmp)
+                .and_then(|()| std::fs::rename(&tmp, &link))
+                .map_err(|e| format!("/etc/localtime: {e}"))?;
+            write(
+                &host("/etc/timezone"),
+                &format!("{}\n", new.timezone),
+                0o644,
+            )?;
+            changed.push(format!("time zone {}", new.timezone));
+        }
+
+        if new.ssh_keys != old.ssh_keys {
+            let text: String = new.ssh_keys.iter().map(|k| format!("{k}\n")).collect();
+            write(&stick("ssh/authorized_keys"), &text, 0o600)?;
+            let dir = host("/root/.ssh");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("/root/.ssh: {e}"))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            write(&dir.join("authorized_keys"), &text, 0o600)?;
+            changed.push(format!("{} SSH key(s)", new.ssh_keys.len()));
+        }
+
+        // The network last: the answer may not reach a client whose
+        // address it changes.
+        if new.network != old.network {
+            let etc = host(&format!("/etc/systemd/network/{NETWORK_FILE}"));
+            let on_stick = stick(&format!("network/{NETWORK_FILE}"));
+            match network_file(&new.network) {
+                Some(text) => {
+                    write(&on_stick, &text, 0o644)?;
+                    write(&etc, &text, 0o644)?;
+                }
+                None => {
+                    remove(&on_stick)?;
+                    remove(&etc)?;
+                }
+            }
+            host_run("networkctl", &["reload"])?;
+            for network in [&old.network, &new.network] {
+                if let Network::Static { interface, .. } = network {
+                    // Not found (unplugged, renamed) is no error here.
+                    let _ = host_run("networkctl", &["reconfigure", interface]);
+                }
+            }
+            changed.push(match &new.network {
+                Network::Dhcp => "network: DHCP".to_string(),
+                Network::Static {
+                    interface, address, ..
+                } => format!("network: {address} on {interface}"),
+            });
+        }
+
+        Ok(if changed.is_empty() {
+            "nothing changed".into()
+        } else {
+            format!("set {}", changed.join(", "))
+        })
+    }
+
+    /// Sets root's password (for the console; SSH takes keys only), and
+    /// keeps its hash on the stick.
+    pub fn set_root_password(password: &str) -> Result<(), String> {
+        if !managed() {
+            return Err(NOT_MANAGED.into());
+        }
+        if password.chars().count() < 8 || password.contains(['\n', '\r', '\0', ':']) {
+            return Err(
+                "the password must be at least 8 characters, on one line, without :".into(),
+            );
+        }
+        let mut child = Command::new("chpasswd")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run chpasswd: {e}"))?;
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(format!("root:{password}\n").as_bytes())
+            .map_err(|e| format!("chpasswd: {e}"))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("chpasswd: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "chpasswd: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let hash = read(&host("/etc/shadow"))
+            .lines()
+            .find_map(|l| l.strip_prefix("root:"))
+            .and_then(|rest| rest.split(':').next())
+            .map(String::from)
+            .ok_or("root is not in /etc/shadow")?;
+        write(&stick("users/root"), &format!("{hash}\n"), 0o600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> SystemSettings {
+        SystemSettings {
+            hostname: " tower ".into(),
+            timezone: "Europe/London".into(),
+            network: Network::Static {
+                interface: "enp2s0".into(),
+                address: "192.168.1.10/24".into(),
+                gateway: Some("".into()),
+                dns: vec!["192.168.1.1".into(), " ".into()],
+            },
+            ssh_keys: vec![
+                " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGg4cXk2bmV3a2V5Zm9ydGVzdGluZ3BhcmkK me@pc "
+                    .into(),
+                "".into(),
+            ],
+        }
+    }
+
+    const OPENSSH_SUFFIX_TEST: &str = "@openssh.com";
+
+    #[test]
+    fn checks() {
+        let mut s = settings();
+        check(&mut s).unwrap();
+        assert_eq!(s.hostname, "tower");
+        assert_eq!(s.ssh_keys.len(), 1);
+        assert!(s.ssh_keys[0].starts_with("ssh-ed25519 "));
+        let Network::Static { gateway, dns, .. } = &s.network else {
+            panic!()
+        };
+        assert_eq!(gateway, &None);
+        assert_eq!(dns, &["192.168.1.1"]);
+
+        for bad in ["", "-a", "a-", "a b", "a.b", &"x".repeat(64)] {
+            assert!(check_hostname(bad).is_err(), "{bad}");
+        }
+        assert!(check_hostname("nas-01").is_ok());
+        for bad in ["", "../etc/passwd", "Europe/../x", "/UTC", "a b"] {
+            assert!(check_timezone_name(bad).is_err(), "{bad}");
+        }
+        assert!(check_timezone_name("America/Argentina/Buenos_Aires").is_ok());
+        assert!(check_timezone_name("Etc/GMT+5").is_ok());
+        for bad in [
+            "192.168.1.10",
+            "192.168.1.10/33",
+            "0.0.0.0/8",
+            "nas/24",
+            "fe80::1/129",
+        ] {
+            assert!(check_cidr(bad).is_err(), "{bad}");
+        }
+        assert!(check_cidr("fd00::10/64").is_ok());
+        let mut s = settings();
+        s.network = Network::Static {
+            interface: "enp2s0\n[Network]".into(),
+            address: "10.0.0.2/8".into(),
+            gateway: None,
+            dns: vec![],
+        };
+        assert!(check(&mut s).is_err(), "no injection into the network file");
+        assert!(check_ssh_key("ssh-ed25519 AAAA").is_err());
+        let blob = "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAI";
+        assert!(check_ssh_key(&format!("sk-ssh-ed25519{OPENSSH_SUFFIX_TEST} {blob} key")).is_ok());
+        assert!(check_ssh_key(&format!("sk-other{OPENSSH_SUFFIX_TEST} {blob}")).is_err());
+        assert!(check_ssh_key(&format!("sk-ssh-ed25519 {blob}")).is_err());
+        assert!(
+            check_ssh_key("command=\"x\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGg4cXk2").is_err()
+        );
+        assert!(check_ssh_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGg4cXk2\nssh-rsa x").is_err());
+        assert_eq!(keys_in("# c\n\n ssh-rsa AAAA x \n"), ["ssh-rsa AAAA x"]);
+    }
+
+    #[test]
+    fn network_files() {
+        let mut s = settings();
+        check(&mut s).unwrap();
+        let text = network_file(&s.network).unwrap();
+        assert!(text.contains("[Match]\nName=enp2s0\n"));
+        assert!(text.contains("Address=192.168.1.10/24\n"));
+        assert!(!text.contains("Gateway"));
+        assert_eq!(parse_network_file(&text), s.network);
+        let full = Network::Static {
+            interface: "eth0".into(),
+            address: "10.0.0.5/8".into(),
+            gateway: Some("10.0.0.1".into()),
+            dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
+        };
+        assert_eq!(parse_network_file(&network_file(&full).unwrap()), full);
+        assert_eq!(network_file(&Network::Dhcp), None);
+        assert_eq!(parse_network_file(""), Network::Dhcp);
+    }
+
+    #[test]
+    fn interfaces() {
+        let ip = r#"[
+          {"ifname":"lo","link_type":"loopback","operstate":"UNKNOWN","address":"00:00:00:00:00:00","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host"}]},
+          {"ifname":"enp3s0","link_type":"ether","operstate":"DOWN","address":"52:54:00:00:00:02","addr_info":[]},
+          {"ifname":"enp2s0","link_type":"ether","operstate":"UP","address":"52:54:00:00:00:01","addr_info":[
+            {"family":"inet","local":"192.168.1.10","prefixlen":24,"scope":"global"},
+            {"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"}]},
+          {"ifname":"docker0","link_type":"ether","operstate":"DOWN","address":"02:42:00:00:00:01","linkinfo":{"info_kind":"bridge"},"addr_info":[]}
+        ]"#;
+        let found = interfaces_in(ip);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "enp2s0");
+        assert!(found[0].up);
+        assert_eq!(found[0].addresses, ["192.168.1.10/24"]);
+        assert!(!found[1].up);
+        assert_eq!(interfaces_in("not json"), []);
+    }
+
+    #[test]
+    fn zones_and_hosts() {
+        assert!(offered_zone("UTC"));
+        assert!(offered_zone("Europe/London"));
+        assert!(offered_zone("America/Argentina/Salta"));
+        assert!(!offered_zone("US/Eastern"));
+        assert!(!offered_zone("posix/Europe/London"));
+        assert!(!offered_zone("zone.tab"));
+        assert_eq!(
+            hosts_with(
+                "127.0.0.1\tlocalhost\n127.0.1.1\tparitas\n::1\tlocalhost\n",
+                "tower"
+            ),
+            "127.0.0.1\tlocalhost\n127.0.1.1\ttower\n::1\tlocalhost\n"
+        );
+        assert_eq!(
+            hosts_with("127.0.0.1 localhost\n", "t"),
+            "127.0.0.1 localhost\n127.0.1.1\tt\n"
+        );
+    }
+}

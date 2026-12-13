@@ -15,6 +15,7 @@ use paritasd::control::{ArrayStatus, DeviceStatus, DiskContents, DiskInfo, Membe
 use paritasd::exports::{NfsExport, SmbExport, SmbSecurity};
 use paritasd::health::{DiskHealth, HealthState};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
+use paritasd::system::{Interface, Network, SystemInfo, SystemSettings};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -42,6 +43,19 @@ struct State {
     shares: Option<Vec<(ShareConfig, bool)>>,
     /// The users; `None` until first changed.
     users: Option<Vec<String>>,
+    /// The system's settings, once changed, and whether root has a password.
+    system: Option<SystemSettings>,
+    root_password: bool,
+}
+
+/// The demo system's settings, at first.
+fn initial_system() -> SystemSettings {
+    SystemSettings {
+        hostname: "paritas".into(),
+        timezone: "UTC".into(),
+        network: Network::Dhcp,
+        ssh_keys: vec![],
+    }
 }
 
 /// A disk in a USB enclosure whose bridge hides SMART.
@@ -599,6 +613,68 @@ impl Backend for Demo {
             share.smb.write.retain(|u| u != name);
         }
         Ok(format!("user {name} removed"))
+    }
+
+    fn system(&self) -> Result<SystemInfo, String> {
+        let state = self.state.lock().unwrap();
+        let settings = state.system.clone().unwrap_or_else(initial_system);
+        let address = match &settings.network {
+            Network::Static {
+                interface, address, ..
+            } if interface == "enp2s0" => address.clone(),
+            _ => "192.168.1.23/24".into(),
+        };
+        Ok(SystemInfo {
+            managed: true,
+            version: Some("demo".into()),
+            settings,
+            root_password_set: state.root_password,
+            interfaces: vec![
+                Interface {
+                    name: "enp2s0".into(),
+                    mac: "52:54:00:12:34:56".into(),
+                    up: true,
+                    addresses: vec![address],
+                },
+                Interface {
+                    name: "enp3s0".into(),
+                    mac: "52:54:00:12:34:57".into(),
+                    up: false,
+                    addresses: vec![],
+                },
+            ],
+            timezones: [
+                "UTC",
+                "America/Chicago",
+                "America/Los_Angeles",
+                "America/New_York",
+                "Asia/Tokyo",
+                "Australia/Sydney",
+                "Europe/Berlin",
+                "Europe/London",
+            ]
+            .map(String::from)
+            .to_vec(),
+        })
+    }
+
+    fn set_system(&self, mut settings: SystemSettings) -> Result<String, String> {
+        paritasd::system::check(&mut settings)?;
+        if !self.system()?.timezones.contains(&settings.timezone) {
+            return Err(format!("{:?} is not a time zone", settings.timezone));
+        }
+        self.state.lock().unwrap().system = Some(settings);
+        Ok("settings saved (demo: nothing is changed)".into())
+    }
+
+    fn set_root_password(&self, password: &str) -> Result<String, String> {
+        if password.chars().count() < 8 || password.contains(['\n', '\r', '\0', ':']) {
+            return Err(
+                "the password must be at least 8 characters, on one line, without :".into(),
+            );
+        }
+        self.state.lock().unwrap().root_password = true;
+        Ok("root's password set".into())
     }
 
     fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {

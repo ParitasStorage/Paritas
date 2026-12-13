@@ -475,6 +475,38 @@ running, and otherwise changes the system directly.
   them off every share's lists (their files stay, owned by their old user
   number).
 
+### `paritas system show | set [OPTIONS] | root-password [--stdin]`
+
+The system's own settings on the Paritas OS (see [the OS guide](os.md)):
+host name, time zone, network, the SSH keys that may log in as root, and
+root's console password. Each change is applied at once and kept on the
+USB stick, in the files of its `config` folder, so it survives reboots and
+updates. Goes through `paritas serve` if it is running, and otherwise
+changes the system directly. Off the Paritas OS (a Debian system running
+Paritas), the settings are shown but every change is refused: such a
+system is set up with its own tools.
+
+- **`show`** prints the settings, the wired network interfaces (with MAC
+  address, link and addresses), whether root has a password, and the SSH
+  keys (type and comment).
+- **`set`** changes those given, keeping the others:
+
+  | Option | Sets |
+  | --- | --- |
+  | `--hostname <NAME>` | The host name: letters, digits and `-`, up to 63. The server is also found as `<name>.local`. |
+  | `--timezone <ZONE>` | The time zone, such as `Europe/London` or `UTC`. |
+  | `--dhcp` | Get an address by DHCP on every wired interface (the default). |
+  | `--address <ADDR/PREFIX> --interface <NAME>` | A fixed address on one interface, such as `--address 192.168.1.10/24 --interface enp2s0`; other interfaces keep DHCP. With `--gateway <IP>` and `--dns <IP,IP>`. |
+  | `--ssh-keys <FILE>` | The public keys that may log in as root over SSH, replacing those set: a file in `authorized_keys` form (`-` reads standard input; an empty file removes them all). Options before a key are not accepted. |
+
+  Everything is checked before anything is changed. The network is changed
+  last: a client connected through an address that changes loses its
+  connection.
+- **`root-password`** sets root's password, for logging in on the console
+  (SSH takes keys only), asking twice (or reading one line from standard
+  input with `--stdin`). At least 8 characters. Only its hash is kept on
+  the stick. Until it is set, the console logs in as root without one.
+
 ### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
 
 Starts the array, compares every data region against its parity, reports

@@ -350,31 +350,55 @@ it is done (the commit that does it should say so).
 - **`paritas-usb` is Linux only.** Most people write their first stick
   on Windows or macOS, where only the raw image works, through Rufus,
   Etcher or `dd`, which cannot keep settings when updating. A Windows (and
-  macOS) build, ideally with a simple window, matters most here.
+  macOS) build, ideally with a simple window, matters most here. It should
+  also offer the releases published on GitHub (downloading and checking
+  the chosen one), besides a zip or folder already downloaded.
 - **The raw image's partition is only as large as the image** (about
   900 MB), however large the stick. Growing the partition to fill the
   stick at first boot, or in `paritas-usb`, would leave room for updates.
 - **No update from the running system.** `paritas-usb update` refuses a
   mounted stick, so updating means shutting down and moving the stick to
-  another computer. The web interface should download a release, check
-  it, and replace `paritas/` on the stick in place, keeping the previous
-  release for a fallback boot entry (as Unraid keeps `previous/`).
-- **Releases are not checked.** Neither the build nor `paritas-usb`
-  produces or checks a checksum or signature. Releases should be signed,
-  and the tool and the updater should refuse a file that fails the check.
+  another computer. Planned: the web interface's update page lists the
+  releases published on the project's GitHub Releases (with their notes),
+  downloads the chosen one, checks it, and replaces `paritas/` on the
+  stick in place, keeping the previous release for a fallback boot entry
+  (as Unraid keeps `previous/`). For a server without internet access (or
+  when GitHub cannot be reached), a release downloaded by hand, with its
+  checksum checked, can be uploaded to the page instead.
+- **Releases are not checked, or published.** Neither the build nor
+  `paritas-usb` produces or checks a checksum or signature, and nothing
+  publishes releases yet. Each GitHub release should carry the zip, the raw
+  image, a `SHA256SUMS` file and a signature over it, and the tool and the
+  updater should refuse a file that fails the check.
 - **The build is not reproducible.** Package versions and file times
   depend on the day it runs. Pinning a Debian snapshot and setting
   `SOURCE_DATE_EPOCH` would make the same commit produce the same image.
 - **No legacy BIOS boot, no arm64.** Only UEFI x86-64 boots. Older servers
   without UEFI need a BIOS boot loader (GRUB's `i386-pc` or syslinux) on
   the stick; arm64 boards need their own build.
-- **The console logs in as root without a password**, and a password set
-  with `passwd` is lost at reboot. Root's password (and the SSH keys)
-  should be set from the web interface and kept on the stick. Anyone at
-  the keyboard can use the console meanwhile.
-- **Settings only as files.** The network (static address, VLANs, bonds),
-  host name, time zone (always UTC) and SSH keys are set by editing files
-  in `config/` on the stick; the web interface should set them.
+- **The console logs in as root without a password until one is set.**
+  The web page warns, but a new system is open at its keyboard until
+  then. A first-boot setup (asking for the web and root passwords on the
+  console, or in the web page before anything else) would close that gap.
+  `passwd` on the console still works, but lasts only until reboot.
+- **A network change cannot lock you out safely.** A wrong fixed address
+  or gateway set from the web page takes effect at once, and is kept; the
+  only way back is the console, or editing `config/network/` on the stick
+  in another computer. Routers' approach would help: apply, then go back
+  by itself unless the change is confirmed from the new address within a
+  minute.
+- **Only one fixed address.** The network settings cover DHCP, or one
+  address (IPv4 or IPv6) with a gateway and DNS servers on one interface.
+  Bonds, bridges (for VMs), VLANs, several addresses, jumbo frames and
+  IPv6-only setups need systemd-networkd files written by hand in
+  `config/network/`, and the page does not show them.
+- **The host name reaches SMB clients late.** Samba is reloaded, but
+  clients that cached the old NetBIOS name, and Windows' network browsing,
+  can take minutes to catch up; avahi (`<name>.local`) is restarted at
+  once.
+- **No time servers setting.** The clock is set by `systemd-timesyncd`
+  from Debian's NTP pool; a local time server cannot be chosen from the
+  page.
 - **Logs are lost at reboot.** The journal lives in RAM. An option to keep
   logs on the array or a pool, send them to a syslog server, or save the
   last boot's log to the stick at shutdown (Unraid's "mirror syslog to

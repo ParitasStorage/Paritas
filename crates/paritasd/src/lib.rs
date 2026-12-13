@@ -28,6 +28,7 @@ pub mod scan;
 #[cfg(target_os = "linux")]
 pub mod serve;
 pub mod shares;
+pub mod system;
 pub mod users;
 
 mod aligned;

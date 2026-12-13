@@ -66,6 +66,50 @@ enum UserCommand {
 }
 
 #[derive(Subcommand)]
+enum SystemCommand {
+    /// Show the system's settings, network interfaces and state.
+    Show,
+    /// Change the system's settings (those not given are kept).
+    Set {
+        /// The host name: letters, digits and '-' (its network name is
+        /// <name>.local).
+        #[arg(long)]
+        hostname: Option<String>,
+        /// The time zone, such as Europe/London or UTC.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Get an address by DHCP on every wired interface (the default).
+        #[arg(long, conflicts_with_all = ["address", "interface", "gateway", "dns"])]
+        dhcp: bool,
+        /// A fixed address with its prefix length, such as 192.168.1.10/24,
+        /// on --interface (other interfaces keep DHCP).
+        #[arg(long, requires = "interface")]
+        address: Option<String>,
+        /// The interface for --address, such as enp2s0.
+        #[arg(long, requires = "address")]
+        interface: Option<String>,
+        /// The default gateway, with --address.
+        #[arg(long, requires = "address")]
+        gateway: Option<String>,
+        /// DNS servers, comma-separated, with --address.
+        #[arg(long, requires = "address", value_delimiter = ',')]
+        dns: Option<Vec<String>>,
+        /// Public keys that may log in as root over SSH: a file in
+        /// authorized_keys form ("-" for standard input; an empty file
+        /// removes them all).
+        #[arg(long)]
+        ssh_keys: Option<PathBuf>,
+    },
+    /// Set root's password, for logging in on the console. Asks twice, or
+    /// reads one line from standard input with --stdin.
+    RootPassword {
+        /// Read the password from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ShareCommand {
     /// List the shares, with their settings and the disks holding them.
     List,
@@ -284,6 +328,13 @@ enum Command {
         #[command(subcommand)]
         action: UserCommand,
     },
+    /// The system's settings on the Paritas OS: host name, time zone,
+    /// network, SSH keys, root's password. Kept on the USB stick. Elsewhere
+    /// they are only shown.
+    System {
+        #[command(subcommand)]
+        action: SystemCommand,
+    },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
     /// the running array, or under another device). SCSI and SATA disks
@@ -366,6 +417,7 @@ fn main() -> ExitCode {
         } => format_cmd(&disk, &filesystem, yes),
         Command::Share { action } => share_cmd(action),
         Command::User { action } => user_cmd(action),
+        Command::System { action } => system_cmd(action),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -477,7 +529,8 @@ fn done(response: Response) -> CmdResult {
         | Response::Stopped(_)
         | Response::Disks(_)
         | Response::Shares(_)
-        | Response::Users(_) => Err("unexpected answer from paritas serve".into()),
+        | Response::Users(_)
+        | Response::System(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
 
@@ -1639,6 +1692,153 @@ fn user_local(request: Request) -> CmdResult {
 #[cfg(not(target_os = "linux"))]
 fn user_local(_: Request) -> CmdResult {
     Err("users need Linux".into())
+}
+
+fn system_cmd(action: SystemCommand) -> CmdResult {
+    use paritasd::system::{self, Network, SystemInfo};
+    // The settings now, through the server if it runs.
+    let info = || -> Result<SystemInfo, Box<dyn std::error::Error>> {
+        match ask_server(&Request::System)? {
+            Some(Response::System(info)) => Ok(info),
+            Some(Response::Error(why)) => Err(why.into()),
+            Some(_) => Err("unexpected answer from paritas serve".into()),
+            None => system_local_info(),
+        }
+    };
+    let request = match action {
+        SystemCommand::Show => {
+            print_system(&info()?);
+            return Ok(());
+        }
+        SystemCommand::Set {
+            hostname,
+            timezone,
+            dhcp,
+            address,
+            interface,
+            gateway,
+            dns,
+            ssh_keys,
+        } => {
+            let mut settings = info()?.settings;
+            if let Some(h) = hostname {
+                settings.hostname = h;
+            }
+            if let Some(t) = timezone {
+                settings.timezone = t;
+            }
+            if dhcp {
+                settings.network = Network::Dhcp;
+            }
+            if let (Some(address), Some(interface)) = (address, interface) {
+                settings.network = Network::Static {
+                    interface,
+                    address,
+                    gateway,
+                    dns: dns.unwrap_or_default(),
+                };
+            }
+            if let Some(path) = ssh_keys {
+                let text = if path == Path::new("-") {
+                    std::io::read_to_string(std::io::stdin())?
+                } else {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?
+                };
+                settings.ssh_keys = system::keys_in(&text);
+            }
+            system::check(&mut settings)?;
+            Request::SetSystem { settings }
+        }
+        SystemCommand::RootPassword { stdin } => Request::SetRootPassword {
+            password: read_new_password(stdin, "root")?,
+        },
+    };
+    match ask_server(&request)? {
+        Some(response) => done(response),
+        None => system_local(request),
+    }
+}
+
+fn print_system(info: &paritasd::system::SystemInfo) {
+    use paritasd::system::Network;
+    let s = &info.settings;
+    match &info.version {
+        Some(v) if info.managed => println!("Paritas OS {v}"),
+        _ => println!("not the Paritas OS: settings are shown, not changed here"),
+    }
+    println!("host name:  {}", s.hostname);
+    println!("time zone:  {}", s.timezone);
+    match &s.network {
+        Network::Dhcp => println!("network:    DHCP on every wired interface"),
+        Network::Static {
+            interface,
+            address,
+            gateway,
+            dns,
+        } => {
+            println!("network:    {address} on {interface}");
+            if let Some(g) = gateway {
+                println!("gateway:    {g}");
+            }
+            if !dns.is_empty() {
+                println!("DNS:        {}", dns.join(", "));
+            }
+        }
+    }
+    for i in &info.interfaces {
+        let link = if i.up { "up" } else { "down" };
+        let addrs = if i.addresses.is_empty() {
+            "no address".to_string()
+        } else {
+            i.addresses.join(", ")
+        };
+        println!("  {:<12} {}  {link:<4}  {addrs}", i.name, i.mac);
+    }
+    println!(
+        "root:       {}",
+        if info.root_password_set {
+            "password set"
+        } else {
+            "no password: the console logs in without one"
+        }
+    );
+    println!("SSH keys:   {}", s.ssh_keys.len());
+    for k in &s.ssh_keys {
+        let mut parts = k.split_whitespace();
+        let kind = parts.next().unwrap_or("");
+        let comment: Vec<&str> = parts.skip(1).collect();
+        println!("  {kind} {}", comment.join(" "));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_local_info() -> Result<paritasd::system::SystemInfo, Box<dyn std::error::Error>> {
+    Ok(paritasd::system::info())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_local_info() -> Result<paritasd::system::SystemInfo, Box<dyn std::error::Error>> {
+    Err("system settings need Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn system_local(request: Request) -> CmdResult {
+    let message = match request {
+        Request::SetSystem { settings } => paritasd::system::apply(settings)?,
+        Request::SetRootPassword { password } => {
+            paritasd::system::set_root_password(&password)?;
+            "root's password set".into()
+        }
+        _ => unreachable!("system requests only"),
+    };
+    println!("{message}");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_local(_: Request) -> CmdResult {
+    Err("system settings need Linux".into())
 }
 
 fn rescan() -> CmdResult {

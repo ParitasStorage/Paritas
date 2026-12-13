@@ -3,6 +3,7 @@
 
 use paritasd::control::{ArrayStatus, DiskInfo, StoppedStatus};
 use paritasd::shares::{ShareConfig, ShareStatus};
+use paritasd::system::{SystemInfo, SystemSettings};
 use std::path::{Path, PathBuf};
 
 /// The array's state: `None` if it is not being served.
@@ -50,6 +51,18 @@ pub trait Backend: Send + Sync {
     fn set_password(&self, name: &str, password: &str) -> Result<String, String>;
     /// Removes a user.
     fn remove_user(&self, name: &str) -> Result<String, String>;
+    /// The system's settings.
+    fn system(&self) -> Result<SystemInfo, String> {
+        Err("needs Linux".into())
+    }
+    /// Changes the system's settings.
+    fn set_system(&self, _settings: SystemSettings) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Sets root's password.
+    fn set_root_password(&self, _password: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
 }
 
 /// The control socket of `paritas serve`.
@@ -197,6 +210,25 @@ mod socket {
 
         fn remove_user(&self, name: &str) -> Result<String, String> {
             self.done(&Request::RemoveUser { name: name.into() })
+        }
+
+        fn system(&self) -> Result<SystemInfo, String> {
+            match self.ask(&Request::System)? {
+                Some(Response::System(info)) => Ok(info),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn set_system(&self, settings: SystemSettings) -> Result<String, String> {
+            self.done(&Request::SetSystem { settings })
+        }
+
+        fn set_root_password(&self, password: &str) -> Result<String, String> {
+            self.done(&Request::SetRootPassword {
+                password: password.into(),
+            })
         }
     }
 }

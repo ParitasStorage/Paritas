@@ -608,3 +608,72 @@ fn https_origin_and_logins() {
     };
     assert_eq!(app.respond(&downgraded).status, 403);
 }
+
+#[test]
+fn system_settings() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/system")).status, 401);
+    assert_eq!(
+        app.respond(&post(
+            "/api/system/root-password",
+            r#"{"password":"long enough"}"#
+        ))
+        .status,
+        401
+    );
+    assert_eq!(app.respond(&get("/api/system/root-password")).status, 405);
+    let (cookie, csrf) = login(&app);
+    let send = |r: HttpRequest<'_>| -> Reply {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..r
+        })
+    };
+    let info = json(&send(get("/api/system")))["system"].clone();
+    assert_eq!(info["settings"]["hostname"], "paritas");
+    assert_eq!(info["settings"]["network"], json!({ "mode": "dhcp" }));
+    assert_eq!(info["root_password_set"], false);
+    assert!(info["timezones"].as_array().unwrap().len() > 3);
+
+    let good = r#"{"hostname":"tower","timezone":"Europe/London",
+        "network":{"mode":"static","interface":"enp2s0","address":"192.168.1.10/24",
+                   "gateway":"192.168.1.1","dns":["192.168.1.1"]},
+        "ssh_keys":["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGg4cXk2bmV3a2V5 me@pc"]}"#;
+    let r = send(post("/api/system", good));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let info = json(&send(get("/api/system")))["system"].clone();
+    assert_eq!(info["settings"]["hostname"], "tower");
+    assert_eq!(info["settings"]["network"]["address"], "192.168.1.10/24");
+    assert_eq!(info["interfaces"][0]["addresses"][0], "192.168.1.10/24");
+
+    for bad in [
+        good.replace("tower", "no good"),
+        good.replace("Europe/London", "Mars/Olympus"),
+        good.replace("/24", ""),
+        good.replace("ssh-ed25519 AAAA", "ssh-ed25519 AA!A"),
+        r#"{"hostname":"x"}"#.to_string(),
+    ] {
+        let r = send(post("/api/system", &bad));
+        assert!((400..500).contains(&r.status), "{bad}: {}", r.status);
+        assert!(json(&r)["error"].is_string(), "{bad}");
+    }
+    assert_eq!(
+        json(&send(get("/api/system")))["system"]["settings"]["hostname"],
+        "tower",
+        "a refused change changes nothing"
+    );
+
+    let r = send(post("/api/system/root-password", r#"{"password":"short"}"#));
+    assert!(r.status >= 400);
+    let r = send(post(
+        "/api/system/root-password",
+        r#"{"password":"long enough"}"#,
+    ));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert_eq!(
+        json(&send(get("/api/system")))["system"]["root_password_set"],
+        true
+    );
+}

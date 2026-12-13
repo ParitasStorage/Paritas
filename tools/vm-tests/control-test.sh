@@ -136,6 +136,15 @@ echo new > /mnt/user/backup/new
 paritas share set empty > /dev/null
 expect_ok "an empty share is removed" "share empty removed" paritas share remove empty
 [ ! -e /mnt/disk1/empty ] && pass "its folders are gone" || fail "folder left"
+# System settings: shown, but never changed off the Paritas OS (this VM is
+# set up with its own tools).
+expect_ok "the system's settings are shown" "not the Paritas OS" paritas system show
+expect_ok "the web shows them too" '"managed":false' api /api/system
+expect_refused "they are not changed here" "not running the Paritas OS" \
+  paritas system set --hostname changed-by-test
+expect_refused "nor root's password" "not running the Paritas OS" \
+  sh -c 'echo "long password" | paritas system root-password --stdin'
+[ "$(hostname)" != changed-by-test ] && pass "the host name is unchanged" || fail "host name changed"
 # Network sharing, if Samba and the NFS server are installed (and smb.conf
 # includes the share definitions Paritas writes).
 smbconf=/etc/samba/paritas-shares.conf

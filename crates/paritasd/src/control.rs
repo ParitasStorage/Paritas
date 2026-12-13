@@ -109,6 +109,18 @@ pub enum Request {
         /// Their name.
         name: String,
     },
+    /// The system's settings (see [`crate::system`]).
+    System,
+    /// Change the system's settings (on the Paritas OS only).
+    SetSystem {
+        /// The new settings, all of them.
+        settings: crate::system::SystemSettings,
+    },
+    /// Set root's password (on the Paritas OS only).
+    SetRootPassword {
+        /// The password.
+        password: String,
+    },
 }
 
 /// The server's answer.
@@ -123,6 +135,8 @@ pub enum Response {
     Shares(Vec<crate::shares::ShareStatus>),
     /// The answer to [`Request::Users`].
     Users(Vec<String>),
+    /// The answer to [`Request::System`].
+    System(crate::system::SystemInfo),
     /// The answer to [`Request::Status`] while the server runs with the
     /// array stopped.
     Stopped(StoppedStatus),

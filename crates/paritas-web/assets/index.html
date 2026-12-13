@@ -170,6 +170,39 @@
       <p class="note">Users sign in to SMB shares with their name and password. They
         cannot log in to the server itself.</p>
     </section>
+
+    <section class="panel" id="system-panel" hidden>
+      <div class="panel-head">
+        <h2>System</h2>
+        <div class="panel-actions" id="system-actions">
+          <button type="button" class="button small" id="root-open">Root password…</button>
+          <button type="button" class="button small" id="system-open">Settings…</button>
+        </div>
+      </div>
+      <p class="callout warn" id="system-root-warning" hidden>Root has no password:
+        anyone at the server’s keyboard can log in on its console. Set one with
+        <strong>Root password…</strong></p>
+      <div class="table-wrap">
+        <table class="settings">
+          <tbody id="system-settings"></tbody>
+        </table>
+      </div>
+      <h3 class="subhead">Network interfaces</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Interface</th>
+              <th scope="col">MAC address</th>
+              <th scope="col">Link</th>
+              <th scope="col">Addresses</th>
+            </tr>
+          </thead>
+          <tbody id="system-interfaces"></tbody>
+        </table>
+      </div>
+      <p class="note" id="system-note">Kept on the USB stick, in its <code>config</code> folder.</p>
+    </section>
   </div>
 </main>
 
@@ -307,6 +340,60 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="user-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="system-dialog" aria-labelledby="system-title">
+  <form id="system-form">
+    <h2 id="system-title">System settings</h2>
+    <label for="system-hostname">Host name</label>
+    <input type="text" id="system-hostname" autocomplete="off" spellcheck="false" maxlength="63" required>
+    <p class="dialog-note">Letters, digits and <code>-</code>. The server is also found as <code>&lt;name&gt;.local</code>.</p>
+    <label for="system-timezone">Time zone</label>
+    <select id="system-timezone"></select>
+    <label for="system-network">Network</label>
+    <select id="system-network">
+      <option value="dhcp">DHCP: get an address from the router, on every wired interface</option>
+      <option value="static">A fixed address, on one interface</option>
+    </select>
+    <div id="system-static" hidden>
+      <label for="system-interface">Interface</label>
+      <select id="system-interface"></select>
+      <label for="system-address">Address, with its prefix length</label>
+      <input type="text" id="system-address" autocomplete="off" spellcheck="false" placeholder="192.168.1.10/24">
+      <label for="system-gateway">Gateway (router)</label>
+      <input type="text" id="system-gateway" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+      <label for="system-dns">DNS servers, separated by commas</label>
+      <input type="text" id="system-dns" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+      <p class="dialog-note">Other interfaces keep using DHCP. If this changes the address you
+        reached this page at, the page stops answering here: open it at the new address.</p>
+    </div>
+    <label for="system-keys">SSH keys that may log in as root</label>
+    <textarea id="system-keys" rows="4" spellcheck="false" placeholder="ssh-ed25519 AAAA… name@computer"></textarea>
+    <p class="dialog-note">One public key per line. SSH accepts keys only, never passwords.</p>
+    <p class="form-error" id="system-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="system-submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="root-dialog" aria-labelledby="root-title">
+  <form id="root-form">
+    <h2 id="root-title">Root password</h2>
+    <p>For logging in on the server’s own screen and keyboard (or its serial
+      console). It is not used over the network: SSH takes keys only.</p>
+    <label for="root-password">Password</label>
+    <input type="password" id="root-password" autocomplete="new-password" minlength="8" required>
+    <label for="root-again">Again</label>
+    <input type="password" id="root-again" autocomplete="new-password" minlength="8" required>
+    <p class="dialog-note">At least 8 characters.</p>
+    <p class="form-error" id="root-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="root-submit">Set</button>
     </div>
   </form>
 </dialog>

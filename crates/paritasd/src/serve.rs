@@ -223,6 +223,11 @@ impl Shared<'_> {
             Request::SetPassword { name, password } => crate::users::set_password(&name, &password)
                 .map(|()| format!("password of {name} changed")),
             Request::RemoveUser { name } => self.remove_user(&name),
+            Request::System => return Response::System(crate::system::info()),
+            Request::SetSystem { settings } => crate::system::apply(settings),
+            Request::SetRootPassword { password } => {
+                crate::system::set_root_password(&password).map(|()| "root's password set".into())
+            }
             Request::Replace {
                 member,
                 disk,
@@ -1550,6 +1555,11 @@ impl Idle<'_> {
                 drop_user_from_shares(&self.options.shares_file, &name)?;
                 Ok(format!("user {name} removed"))
             }),
+            Request::System => return Response::System(crate::system::info()),
+            Request::SetSystem { settings } => crate::system::apply(settings),
+            Request::SetRootPassword { password } => {
+                crate::system::set_root_password(&password).map(|()| "root's password set".into())
+            }
             Request::Replace { .. }
             | Request::Format { .. }
             | Request::Shares

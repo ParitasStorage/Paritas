@@ -1034,6 +1034,179 @@ async function removeUser(name) {
   refreshUsers();
 }
 
+// --- System ---
+
+let lastSystem = null;
+let lastSystemKey = '';
+let systemReadAt = 0;
+const SYSTEM_EVERY_MS = 30000;
+
+async function refreshSystem(force) {
+  if (!session.logged_in) {
+    $('system-panel').hidden = true;
+    lastSystem = null;
+    lastSystemKey = '';
+    return;
+  }
+  if (!force && lastSystem && Date.now() - systemReadAt < SYSTEM_EVERY_MS) return;
+  try {
+    const response = await fetch('/api/system', { cache: 'no-store' });
+    if (!response.ok) {
+      $('system-panel').hidden = true;
+      return;
+    }
+    systemReadAt = Date.now();
+    renderSystem((await response.json()).system);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function describeNetwork(network) {
+  if (network.mode !== 'static') return 'DHCP on every wired interface';
+  let text = `${network.address} on ${network.interface}`;
+  if (network.gateway) text += `, gateway ${network.gateway}`;
+  if (network.dns.length) text += `, DNS ${network.dns.join(', ')}`;
+  return text;
+}
+
+function renderSystem(info) {
+  lastSystem = info;
+  $('system-panel').hidden = false;
+  const key = JSON.stringify(info);
+  if (key === lastSystemKey) return;
+  lastSystemKey = key;
+  const s = info.settings;
+  $('system-actions').hidden = !info.managed;
+  $('system-root-warning').hidden = !info.managed || info.root_password_set;
+  $('system-note').replaceChildren(
+    ...(info.managed
+      ? ['Kept on the USB stick, in its ', el('code', {}, 'config'), ' folder.']
+      : ['This system is not running the Paritas OS: its settings are shown here, but are changed with its own tools.']),
+  );
+  const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
+  const keys = s.ssh_keys.map((k) => {
+    const parts = k.split(/\s+/);
+    return `${parts[0]}${parts.length > 2 ? ` ${parts.slice(2).join(' ')}` : ''}`;
+  });
+  $('system-settings').replaceChildren(
+    ...(info.version ? [row('Paritas OS', info.version)] : []),
+    row('Host name', s.hostname),
+    row('Time zone', s.timezone),
+    row('Network', describeNetwork(s.network)),
+    row('SSH keys', keys.length ? keys.join(', ') : el('span', { className: 'muted' }, 'None: SSH logins are not possible')),
+    row(
+      'Root password',
+      info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
+    ),
+  );
+  $('system-interfaces').replaceChildren(
+    ...(info.interfaces.length
+      ? info.interfaces.map((i) =>
+          el(
+            'tr',
+            {},
+            el('th', { scope: 'row' }, i.name),
+            el('td', {}, el('code', {}, i.mac)),
+            el('td', {}, el('span', { className: i.up ? 'badge ok' : 'badge off' }, i.up ? 'Up' : 'No link')),
+            el('td', { className: i.addresses.length ? 'wrap' : 'wrap muted' }, i.addresses.join(', ') || 'None'),
+          ),
+        )
+      : [el('tr', {}, el('td', { colSpan: 4, className: 'muted' }, 'No wired interfaces found.'))]),
+  );
+}
+
+function syncNetwork() {
+  $('system-static').hidden = $('system-network').value !== 'static';
+}
+
+function openSystem() {
+  const info = lastSystem;
+  if (!info) return;
+  const s = info.settings;
+  $('system-hostname').value = s.hostname;
+  const zones = info.timezones.includes(s.timezone) ? info.timezones : [s.timezone, ...info.timezones];
+  $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
+  $('system-timezone').value = s.timezone;
+  $('system-network').value = s.network.mode;
+  const names = info.interfaces.map((i) => i.name);
+  if (s.network.mode === 'static' && !names.includes(s.network.interface)) names.unshift(s.network.interface);
+  $('system-interface').replaceChildren(
+    ...names.map((n) => {
+      const found = info.interfaces.find((i) => i.name === n);
+      const label = found ? `${n} (${found.up ? 'link up' : 'no link'}${found.addresses.length ? `, now ${found.addresses[0]}` : ''})` : `${n} (not found)`;
+      return el('option', { value: n }, label);
+    }),
+  );
+  const up = info.interfaces.find((i) => i.up);
+  const net = s.network.mode === 'static' ? s.network : null;
+  $('system-interface').value = net ? net.interface : (up || info.interfaces[0] || {}).name || '';
+  $('system-address').value = net ? net.address : (up && up.addresses.find((a) => a.includes('.'))) || '';
+  $('system-gateway').value = net ? net.gateway || '' : '';
+  $('system-dns').value = net ? net.dns.join(', ') : '';
+  $('system-keys').value = s.ssh_keys.join('\n');
+  $('system-error').textContent = '';
+  syncNetwork();
+  $('system-dialog').showModal();
+  $('system-hostname').focus();
+}
+
+async function submitSystem(event) {
+  event.preventDefault();
+  const network =
+    $('system-network').value === 'static'
+      ? {
+          mode: 'static',
+          interface: $('system-interface').value,
+          address: $('system-address').value.trim(),
+          gateway: $('system-gateway').value.trim() || null,
+          dns: $('system-dns').value.split(',').map((d) => d.trim()).filter(Boolean),
+        }
+      : { mode: 'dhcp' };
+  const settings = {
+    hostname: $('system-hostname').value.trim(),
+    timezone: $('system-timezone').value,
+    network,
+    ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
+  };
+  $('system-submit').disabled = true;
+  const [ok, body] = await post('/api/system', settings);
+  $('system-submit').disabled = false;
+  if (!ok) {
+    $('system-error').textContent = body.error || 'That did not work.';
+    return;
+  }
+  $('system-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  refreshSystem(true);
+}
+
+function openRoot() {
+  $('root-password').value = '';
+  $('root-again').value = '';
+  $('root-error').textContent = '';
+  $('root-dialog').showModal();
+  $('root-password').focus();
+}
+
+async function submitRoot(event) {
+  event.preventDefault();
+  if ($('root-password').value !== $('root-again').value) {
+    $('root-error').textContent = 'The passwords differ.';
+    return;
+  }
+  $('root-submit').disabled = true;
+  const [ok, body] = await post('/api/system/root-password', { password: $('root-password').value });
+  $('root-submit').disabled = false;
+  if (!ok) {
+    $('root-error').textContent = body.error || 'That did not work.';
+    return;
+  }
+  $('root-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  refreshSystem(true);
+}
+
 let formatting = null;
 
 function openFormat(name) {
@@ -1101,6 +1274,8 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.userPassword) openUser(target.dataset.userPassword);
   else if (target.dataset.userRemove) removeUser(target.dataset.userRemove);
   else if (target.id === 'user-new') openUser(null);
+  else if (target.id === 'system-open') openSystem();
+  else if (target.id === 'root-open') openRoot();
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'login-open') openLogin();
@@ -1123,6 +1298,9 @@ $('share-form').addEventListener('submit', submitShare);
 $('share-all').addEventListener('change', syncDiskPicks);
 $('share-smb').addEventListener('change', syncSmb);
 $('user-form').addEventListener('submit', submitUser);
+$('system-form').addEventListener('submit', submitSystem);
+$('root-form').addEventListener('submit', submitRoot);
+$('system-network').addEventListener('change', syncNetwork);
 
 function renderError(title, detail) {
   document.body.classList.add('stale');
@@ -1151,6 +1329,7 @@ async function refresh() {
       render(body);
       await refreshShares();
       await refreshUsers();
+      await refreshSystem(false);
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }
   } catch {

@@ -42,6 +42,9 @@
 //! | `GET /api/users` | `{"users":["alice",…]}`: who may use the shares. Logged in. |
 //! | `POST /api/user/add`, `/api/user/password` | `{"name":"alice","password":"…"}`. Logged in. |
 //! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
+//! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
+//! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
+//! | `POST /api/system/root-password` | `{"password":"…"}`: root's console password. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
 //! Errors are a status code and `{"error":"…"}`.
@@ -264,6 +267,13 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
+            "/api/system" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.system() {
+                    Ok(info) => Reply::json(200, json!({ "system": info })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
             "/api/users" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.users() {
@@ -276,11 +286,20 @@ impl<'a> App<'a> {
                 Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),
                 Err(why) => Reply::error(502, &why),
             },
-            "/api/login" | "/api/logout" | "/api/replace" | "/api/stop" | "/api/start"
-            | "/api/detach" | "/api/rescan" | "/api/format" | "/api/share"
-            | "/api/share/remove" | "/api/user/add" | "/api/user/password" | "/api/user/remove" => {
-                Reply::error(405, "use POST")
-            }
+            "/api/login"
+            | "/api/logout"
+            | "/api/replace"
+            | "/api/stop"
+            | "/api/start"
+            | "/api/detach"
+            | "/api/rescan"
+            | "/api/format"
+            | "/api/share"
+            | "/api/share/remove"
+            | "/api/user/add"
+            | "/api/user/password"
+            | "/api/user/remove"
+            | "/api/system/root-password" => Reply::error(405, "use POST"),
             _ => Reply::error(404, "not found"),
         }
     }
@@ -352,6 +371,8 @@ impl<'a> App<'a> {
                 | "/api/user/add"
                 | "/api/user/password"
                 | "/api/user/remove"
+                | "/api/system"
+                | "/api/system/root-password"
         ) {
             return Reply::error(404, "not found");
         }
@@ -446,6 +467,22 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("remove user {name:?}"));
                 Reply::done(self.backend.remove_user(name))
+            }
+            "/api/system" => {
+                let settings: paritasd::system::SystemSettings =
+                    match serde_json::from_value(body.clone()) {
+                        Ok(s) => s,
+                        Err(e) => return Reply::error(400, &format!("bad settings: {e}")),
+                    };
+                log(req, "change the system's settings");
+                Reply::done(self.backend.set_system(settings))
+            }
+            "/api/system/root-password" => {
+                let Some(password) = body["password"].as_str() else {
+                    return Reply::error(400, "give password");
+                };
+                log(req, "set root's password");
+                Reply::done(self.backend.set_root_password(password))
             }
             _ => unreachable!("checked above"),
         }
