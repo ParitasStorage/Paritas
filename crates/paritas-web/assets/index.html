@@ -11,125 +11,153 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand">
+  <a class="brand" href="#/main">
     <img src="/icon.svg" alt="" width="28" height="28">
     <span>Paritas</span>
-  </div>
+  </a>
   <div class="top-right">
     <p class="meta" id="meta"></p>
     <div class="account" id="account"></div>
   </div>
 </header>
 
-<main>
-  <section class="banner" id="banner" role="status" aria-live="polite">
-    <div class="banner-mark" aria-hidden="true"></div>
-    <div>
-      <p class="banner-title" id="banner-title">Connecting…</p>
-      <p class="banner-detail" id="banner-detail"></p>
-    </div>
-  </section>
+<nav class="menu" aria-label="Main menu">
+  <div class="menu-items" id="menu">
+    <a href="#/main" data-route="main">Main</a>
+    <a href="#/shares" data-route="shares">Shares</a>
+    <a href="#/users" data-route="users">Users</a>
+    <a href="#/settings" data-route="settings">Settings</a>
+  </div>
+  <a class="status-pill" id="status-pill" href="#/main" title="Array health">
+    <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
+  </a>
+</nav>
 
+<main>
   <section class="notice" id="notice" role="alert" hidden>
     <p id="notice-text"></p>
     <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
 
-  <section class="stopped" id="stopped" hidden>
-    <div class="panel-head">
-      <h2 id="stopped-title">The array is not running</h2>
-      <button type="button" class="button primary" id="start-array" hidden>Start array</button>
-    </div>
-    <p id="stopped-text"></p>
-    <div id="stopped-problems"></div>
-    <div class="table-wrap" id="stopped-table" hidden>
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">Disk</th>
-            <th scope="col">Found on</th>
-            <th scope="col" class="num">Size</th>
-            <th scope="col">State</th>
-            <th scope="col">Health</th>
-          </tr>
-        </thead>
-        <tbody id="stopped-members"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <div id="array" hidden>
-    <section class="tiles" aria-label="Summary">
-      <div class="tile">
-        <p class="tile-label">Usable capacity</p>
-        <p class="tile-value" id="t-capacity"></p>
-        <p class="tile-note" id="t-capacity-note"></p>
-      </div>
-      <div class="tile">
-        <p class="tile-label">Protection</p>
-        <p class="tile-value" id="t-protection"></p>
-        <p class="tile-note" id="t-protection-note"></p>
-      </div>
-      <div class="tile">
-        <p class="tile-label">Disks</p>
-        <p class="tile-value" id="t-disks"></p>
-        <p class="tile-note" id="t-disks-note"></p>
-      </div>
-      <div class="tile">
-        <p class="tile-label">Corrected read errors</p>
-        <p class="tile-value" id="t-errors"></p>
-        <p class="tile-note" id="t-errors-note"></p>
+  <!-- Main: the array -->
+  <div class="page" data-page="main" hidden>
+    <section class="banner" id="banner" role="status" aria-live="polite">
+      <div class="banner-mark" aria-hidden="true"></div>
+      <div>
+        <p class="banner-title" id="banner-title">Connecting…</p>
+        <p class="banner-detail" id="banner-detail"></p>
       </div>
     </section>
 
-    <section class="panel">
-      <h2>Parity disks</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Disk</th>
-              <th scope="col">Device</th>
-              <th scope="col" class="num">Size</th>
-              <th scope="col">State</th>
-              <th scope="col">Progress</th>
-              <th scope="col">Health</th>
-            </tr>
-          </thead>
-          <tbody id="parity"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="panel">
-      <h2>Data disks</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Disk</th>
-              <th scope="col">Device</th>
-              <th scope="col">Array device</th>
-              <th scope="col" class="num">Size</th>
-              <th scope="col">State</th>
-              <th scope="col">Progress</th>
-              <th scope="col">Health</th>
-              <th scope="col">Filesystem</th>
-            </tr>
-          </thead>
-          <tbody id="data"></tbody>
-        </table>
-      </div>
-      <p class="note">Each array device’s filesystem is mounted at
-        <code>/mnt/disk1</code>, <code>/mnt/disk2</code>, … Never write to the
-        disks themselves: that bypasses parity.</p>
-    </section>
-
-    <section class="panel">
+    <section class="stopped" id="stopped" hidden>
       <div class="panel-head">
-        <h2>Shares</h2>
-        <button type="button" class="button small" id="share-new" hidden>New share…</button>
+        <h2 id="stopped-title">The array is not running</h2>
+        <button type="button" class="button primary" id="start-array" hidden>Start array</button>
       </div>
+      <p id="stopped-text"></p>
+      <div id="stopped-problems"></div>
+      <div class="table-wrap" id="stopped-table" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Disk</th>
+              <th scope="col">Found on</th>
+              <th scope="col" class="num">Size</th>
+              <th scope="col">State</th>
+              <th scope="col">Health</th>
+            </tr>
+          </thead>
+          <tbody id="stopped-members"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div id="array" class="stack" hidden>
+      <section class="tiles" aria-label="Summary">
+        <div class="tile">
+          <p class="tile-label">Usable capacity</p>
+          <p class="tile-value" id="t-capacity"></p>
+          <p class="tile-note" id="t-capacity-note"></p>
+        </div>
+        <div class="tile">
+          <p class="tile-label">Protection</p>
+          <p class="tile-value" id="t-protection"></p>
+          <p class="tile-note" id="t-protection-note"></p>
+        </div>
+        <div class="tile">
+          <p class="tile-label">Disks</p>
+          <p class="tile-value" id="t-disks"></p>
+          <p class="tile-note" id="t-disks-note"></p>
+        </div>
+        <div class="tile">
+          <p class="tile-label">Corrected read errors</p>
+          <p class="tile-value" id="t-errors"></p>
+          <p class="tile-note" id="t-errors-note"></p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Parity disks</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Disk</th>
+                <th scope="col">Device</th>
+                <th scope="col" class="num">Size</th>
+                <th scope="col">State</th>
+                <th scope="col">Progress</th>
+                <th scope="col">Health</th>
+              </tr>
+            </thead>
+            <tbody id="parity"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Data disks</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Disk</th>
+                <th scope="col">Device</th>
+                <th scope="col">Array device</th>
+                <th scope="col" class="num">Size</th>
+                <th scope="col">State</th>
+                <th scope="col">Progress</th>
+                <th scope="col">Health</th>
+                <th scope="col">Filesystem</th>
+              </tr>
+            </thead>
+            <tbody id="data"></tbody>
+          </table>
+        </div>
+        <p class="note">Each array device’s filesystem is mounted at
+          <code>/mnt/disk1</code>, <code>/mnt/disk2</code>, … Never write to the
+          disks themselves: that bypasses parity.</p>
+      </section>
+
+      <section class="panel operations" id="operations" hidden>
+        <div class="panel-head">
+          <div>
+            <h2>Array operation</h2>
+            <p class="note">Stopping ends network sharing and unmounts the shares and disks.</p>
+          </div>
+          <button type="button" class="button danger-outline" id="stop-open">Stop array</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Shares -->
+  <div class="page" data-page="shares" hidden>
+    <div class="page-head">
+      <h1>Shares</h1>
+      <button type="button" class="button primary" id="share-new" hidden>New share…</button>
+    </div>
+    <section class="panel">
       <div class="table-wrap">
         <table>
           <thead>
@@ -149,12 +177,15 @@
       <p class="note">A share is a folder of the same name on each disk, seen as one at
         <code>/mnt/user/&lt;share&gt;</code>. Each file lives whole on one disk.</p>
     </section>
+  </div>
 
+  <!-- Users -->
+  <div class="page" data-page="users" hidden>
+    <div class="page-head">
+      <h1>Users</h1>
+      <button type="button" class="button primary" id="user-new" hidden>Add user…</button>
+    </div>
     <section class="panel" id="users-panel" hidden>
-      <div class="panel-head">
-        <h2>Users</h2>
-        <button type="button" class="button small" id="user-new">Add user…</button>
-      </div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -170,39 +201,85 @@
       <p class="note">Users sign in to SMB shares with their name and password. They
         cannot log in to the server itself.</p>
     </section>
-
-    <section class="panel" id="system-panel" hidden>
-      <div class="panel-head">
-        <h2>System</h2>
-        <div class="panel-actions" id="system-actions">
-          <button type="button" class="button small" id="root-open">Root password…</button>
-          <button type="button" class="button small" id="system-open">Settings…</button>
-        </div>
-      </div>
-      <p class="callout warn" id="system-root-warning" hidden>Root has no password:
-        anyone at the server’s keyboard can log in on its console. Set one with
-        <strong>Root password…</strong></p>
-      <div class="table-wrap">
-        <table class="settings">
-          <tbody id="system-settings"></tbody>
-        </table>
-      </div>
-      <h3 class="subhead">Network interfaces</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Interface</th>
-              <th scope="col">MAC address</th>
-              <th scope="col">Link</th>
-              <th scope="col">Addresses</th>
-            </tr>
-          </thead>
-          <tbody id="system-interfaces"></tbody>
-        </table>
-      </div>
-      <p class="note" id="system-note">Kept on the USB stick, in its <code>config</code> folder.</p>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and manage users.</p>
     </section>
+  </div>
+
+  <!-- Settings -->
+  <div class="page" data-page="settings" hidden>
+    <div class="page-head"><h1>Settings</h1></div>
+    <nav class="cards" aria-label="Settings">
+      <a class="card" href="#/settings/system">
+        <span class="card-title">System</span>
+        <span class="card-text">Host name, time zone, network, SSH keys and the root password</span>
+      </a>
+    </nav>
+  </div>
+
+  <!-- Settings › System -->
+  <div class="page" data-page="settings/system" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>System</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change the system’s settings.</p>
+    </section>
+    <div id="system-panel" class="stack" hidden>
+      <p class="callout info" id="system-unmanaged" hidden>This system is not running the
+        Paritas OS: its settings are shown here, but are changed with its own tools.</p>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>General</h2>
+          <button type="button" class="button small" data-system-edit="system-hostname" hidden>Edit…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="settings"><tbody id="system-general"></tbody></table>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Network</h2>
+          <button type="button" class="button small" data-system-edit="system-network" hidden>Edit…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="settings"><tbody id="system-network-summary"></tbody></table>
+        </div>
+        <h3 class="subhead">Interfaces</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Interface</th>
+                <th scope="col">MAC address</th>
+                <th scope="col">Link</th>
+                <th scope="col">Addresses</th>
+              </tr>
+            </thead>
+            <tbody id="system-interfaces"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Root access</h2>
+          <div class="panel-actions">
+            <button type="button" class="button small" id="root-open" hidden>Root password…</button>
+            <button type="button" class="button small" data-system-edit="system-keys" hidden>SSH keys…</button>
+          </div>
+        </div>
+        <p class="callout warn" id="system-root-warning" hidden>Root has no password:
+          anyone at the server’s keyboard can log in on its console. Set one with
+          <strong>Root password…</strong></p>
+        <div class="table-wrap">
+          <table class="settings"><tbody id="system-root"></tbody></table>
+        </div>
+        <p class="note" id="system-note">Kept on the USB stick, in its <code>config</code> folder.</p>
+      </section>
+    </div>
   </div>
 </main>
 

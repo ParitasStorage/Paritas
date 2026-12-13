@@ -73,6 +73,8 @@ code, .mono { font-family: var(--mono); font-size: 0.9em; }
 }
 
 .brand {
+  color: inherit;
+  text-decoration: none;
   display: flex;
   align-items: center;
   gap: 0.6rem;
@@ -94,8 +96,86 @@ main {
   gap: 1.25rem;
 }
 
-#array { display: flex; flex-direction: column; gap: 1.25rem; }
-main > *, #array > * { min-width: 0; }
+.page, .stack { display: flex; flex-direction: column; gap: 1.25rem; }
+main > *, .page > *, .stack > * { min-width: 0; }
+
+/* Menu bar */
+.menu {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0 1.5rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.menu-items { display: flex; gap: 0.25rem; overflow-x: auto; scrollbar-width: none; }
+.menu-items a {
+  padding: 0.7rem 0.85rem 0.6rem;
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 0.92rem;
+  border-bottom: 3px solid transparent;
+  white-space: nowrap;
+}
+.menu-items a:hover { color: var(--text); }
+.menu-items a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); }
+.menu a:focus-visible, .card:focus-visible, .crumbs a:focus-visible { outline: 2px solid var(--busy); outline-offset: -2px; }
+.status-pill {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.2rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  --tone: var(--off);
+  --tone-bg: var(--off-bg);
+  color: var(--tone);
+  background: var(--tone-bg);
+}
+.status-pill.ok { --tone: var(--ok); --tone-bg: var(--ok-bg); }
+.status-pill.busy { --tone: var(--busy); --tone-bg: var(--busy-bg); }
+.status-pill.warn { --tone: var(--warn); --tone-bg: var(--warn-bg); }
+.status-pill.crit { --tone: var(--crit); --tone-bg: var(--crit-bg); }
+.status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone); }
+#status-pill-text { overflow: hidden; text-overflow: ellipsis; }
+
+/* Pages */
+.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.page-head h1 { margin: 0; font-size: 1.35rem; font-weight: 650; }
+.crumbs { font-size: 0.85rem; color: var(--muted); }
+.crumbs a { color: var(--muted); text-decoration: none; }
+.crumbs a:hover { color: var(--accent); text-decoration: underline; }
+.operations { padding-bottom: 1rem; }
+.operations .panel-head { align-items: center; }
+.operations .note { padding: 0; }
+.locked p { padding: 0.4rem 0 0.8rem; color: var(--muted); }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 1rem; }
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 1rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: inherit;
+  text-decoration: none;
+}
+.card:hover { border-color: var(--accent); }
+.card-title { font-weight: 650; color: var(--accent); }
+.card-text { color: var(--muted); font-size: 0.88rem; }
 
 /* Health banner */
 .banner {
@@ -264,6 +344,7 @@ table.settings th[scope="row"] { width: 11rem; color: var(--muted); font-weight:
   border-radius: 8px;
   font-size: 0.9rem;
 }
+.callout.info { color: var(--text); background: var(--busy-bg); border: 1px solid color-mix(in srgb, var(--busy) 35%, transparent); margin: 0; }
 .callout.warn { color: var(--text); background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
 
 .stopped {
@@ -278,7 +359,7 @@ table.settings th[scope="row"] { width: 11rem; color: var(--muted); font-weight:
 .stopped .table-wrap { margin-top: 0.75rem; }
 
 /* Data shown is out of date. */
-body.stale #array { opacity: 0.55; filter: grayscale(0.6); transition: opacity 0.3s; }
+body.stale main .page { opacity: 0.55; filter: grayscale(0.6); transition: opacity 0.3s; }
 
 footer {
   display: flex;
@@ -294,6 +375,9 @@ footer {
 @media (max-width: 600px) {
   main { padding: 1rem; }
   .top { padding: 0.8rem 1rem; }
+  .menu { padding: 0 0.5rem; flex-wrap: wrap; gap: 0; }
+  .menu-items { order: 2; width: 100%; }
+  .status-pill { max-width: 100%; margin: 0.4rem 0.35rem 0; }
 }
 
 /* Account area */

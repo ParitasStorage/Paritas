@@ -264,7 +264,48 @@ function setBanner(tone, title, detail) {
   $('banner').className = `banner ${tone}`;
   $('banner-title').textContent = title;
   $('banner-detail').textContent = detail || '';
+  $('status-pill').className = `status-pill ${tone}`;
+  $('status-pill-text').textContent = title;
+  $('status-pill').title = detail ? `${title}: ${detail}` : title;
 }
+
+// --- Pages ---
+// Each menu entry is a page at #/<route>; sub-pages nest under their menu
+// entry (#/settings/system), the way the Settings menu groups its pages.
+
+const PAGES = {
+  main: { title: 'Main' },
+  shares: { title: 'Shares' },
+  users: { title: 'Users' },
+  settings: { title: 'Settings' },
+  'settings/system': { title: 'Settings › System' },
+};
+
+let route = 'main';
+
+function showRoute() {
+  const wanted = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
+  route = PAGES[wanted] ? wanted : 'main';
+  for (const page of document.querySelectorAll('.page')) page.hidden = page.dataset.page !== route;
+  const top = route.split('/')[0];
+  for (const link of document.querySelectorAll('#menu a')) {
+    if (link.dataset.route === top) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  document.title = route === 'main' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
+  renderLocks();
+  if (route === 'settings/system') refreshSystem(true);
+}
+
+// Pages that need a login say so until one exists.
+function renderLocks() {
+  for (const lock of document.querySelectorAll('[data-locked]')) lock.hidden = session.logged_in;
+}
+
+window.addEventListener('hashchange', () => {
+  showRoute();
+  window.scrollTo(0, 0);
+});
 
 function health(s) {
   const rebuilding = s.members.filter((m) => s.rebuilding.includes(m.name));
@@ -387,8 +428,10 @@ async function loadSession() {
     // The status poll reports a lost connection.
   }
   lastRendered = '';
+  renderLocks();
   if (lastStatus) render(lastStatus);
   else renderAccount();
+  refreshSystem(true);
 }
 
 function renderAccount() {
@@ -399,13 +442,9 @@ function renderAccount() {
 function renderAccountItems() {
   const account = $('account');
   const running = lastStatus && lastStatus.running;
+  $('operations').hidden = !(session.logged_in && running);
   if (session.logged_in) {
-    const items = [];
-    if (running) {
-      items.push(el('button', { type: 'button', className: 'button danger-outline', id: 'stop-open' }, 'Stop array'));
-    }
-    items.push(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
-    account.replaceChildren(...items);
+    account.replaceChildren(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
     $('mode').textContent = 'Logged in · updates every 2 seconds';
   } else if (!session.login_allowed) {
     account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
@@ -727,7 +766,9 @@ function renderShares(body) {
   lastShares = body.shares || [];
   $('share-new').hidden = !(session.logged_in && body.running);
   if (!lastShares.length) {
-    const hint = session.logged_in
+    const hint = body.running === false
+      ? 'The array is not running: start it from Main to see its shares.'
+      : session.logged_in
       ? 'No shares yet: create one with New share.'
       : 'No shares yet: create one with paritas share set <name>.';
     $('shares').replaceChildren(el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, hint)));
@@ -929,6 +970,7 @@ let lastUsers = [];
 let lastUsersKey = '';
 
 async function refreshUsers() {
+  $('user-new').hidden = !session.logged_in;
   if (!session.logged_in) {
     $('users-panel').hidden = true;
     lastUsers = [];
@@ -948,6 +990,7 @@ async function refreshUsers() {
 }
 
 function renderUsers(users) {
+  if (!session.logged_in) return;
   const key = JSON.stringify([users, lastShares.map((s) => c0(s).smb)]);
   $('users-panel').hidden = false;
   lastUsers = users;
@@ -1048,6 +1091,7 @@ async function refreshSystem(force) {
     lastSystemKey = '';
     return;
   }
+  if (route !== 'settings/system') return;
   if (!force && lastSystem && Date.now() - systemReadAt < SYSTEM_EVERY_MS) return;
   try {
     const response = await fetch('/api/system', { cache: 'no-store' });
@@ -1062,43 +1106,49 @@ async function refreshSystem(force) {
   }
 }
 
-function describeNetwork(network) {
-  if (network.mode !== 'static') return 'DHCP on every wired interface';
-  let text = `${network.address} on ${network.interface}`;
-  if (network.gateway) text += `, gateway ${network.gateway}`;
-  if (network.dns.length) text += `, DNS ${network.dns.join(', ')}`;
-  return text;
-}
-
 function renderSystem(info) {
+  // A read that was under way when the session ended shows nothing.
+  if (!session.logged_in) return;
   lastSystem = info;
   $('system-panel').hidden = false;
   const key = JSON.stringify(info);
   if (key === lastSystemKey) return;
   lastSystemKey = key;
   const s = info.settings;
-  $('system-actions').hidden = !info.managed;
+  for (const button of document.querySelectorAll('[data-system-edit]')) button.hidden = !info.managed;
+  $('root-open').hidden = !info.managed;
+  $('system-unmanaged').hidden = info.managed;
   $('system-root-warning').hidden = !info.managed || info.root_password_set;
-  $('system-note').replaceChildren(
-    ...(info.managed
-      ? ['Kept on the USB stick, in its ', el('code', {}, 'config'), ' folder.']
-      : ['This system is not running the Paritas OS: its settings are shown here, but are changed with its own tools.']),
-  );
+  $('system-note').hidden = !info.managed;
   const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
+  const none = (text) => el('span', { className: 'muted' }, text);
+  $('system-general').replaceChildren(
+    ...(info.version ? [row('Paritas OS', info.version)] : []),
+    row('Host name', s.hostname, el('span', { className: 'muted' }, ` · also ${s.hostname}.local`)),
+    row('Time zone', s.timezone.replaceAll('_', ' ')),
+  );
+  const net = s.network;
+  $('system-network-summary').replaceChildren(
+    row('Addresses', net.mode === 'static' ? `Fixed, on ${net.interface}` : 'DHCP on every wired interface'),
+    ...(net.mode === 'static'
+      ? [
+          row('Address', el('code', {}, net.address)),
+          row('Gateway', net.gateway ? el('code', {}, net.gateway) : none('None')),
+          row('DNS servers', net.dns.length ? net.dns.join(', ') : none('None')),
+        ]
+      : []),
+  );
   const keys = s.ssh_keys.map((k) => {
     const parts = k.split(/\s+/);
-    return `${parts[0]}${parts.length > 2 ? ` ${parts.slice(2).join(' ')}` : ''}`;
+    return el('div', {}, el('code', {}, parts[0]), parts.length > 2 ? ` ${parts.slice(2).join(' ')}` : '');
   });
-  $('system-settings').replaceChildren(
-    ...(info.version ? [row('Paritas OS', info.version)] : []),
-    row('Host name', s.hostname),
-    row('Time zone', s.timezone),
-    row('Network', describeNetwork(s.network)),
-    row('SSH keys', keys.length ? keys.join(', ') : el('span', { className: 'muted' }, 'None: SSH logins are not possible')),
+  $('system-root').replaceChildren(
     row(
       'Root password',
       info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
+      el('span', { className: 'muted' }, ' · for the console only'),
     ),
+    row('SSH keys', ...(keys.length ? keys : [none('None: SSH logins are not possible')])),
   );
   $('system-interfaces').replaceChildren(
     ...(info.interfaces.length
@@ -1120,7 +1170,7 @@ function syncNetwork() {
   $('system-static').hidden = $('system-network').value !== 'static';
 }
 
-function openSystem() {
+function openSystem(focus) {
   const info = lastSystem;
   if (!info) return;
   const s = info.settings;
@@ -1148,7 +1198,7 @@ function openSystem() {
   $('system-error').textContent = '';
   syncNetwork();
   $('system-dialog').showModal();
-  $('system-hostname').focus();
+  $(focus || 'system-hostname').focus();
 }
 
 async function submitSystem(event) {
@@ -1274,7 +1324,7 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.userPassword) openUser(target.dataset.userPassword);
   else if (target.dataset.userRemove) removeUser(target.dataset.userRemove);
   else if (target.id === 'user-new') openUser(null);
-  else if (target.id === 'system-open') openSystem();
+  else if (target.dataset.systemEdit) openSystem(target.dataset.systemEdit);
   else if (target.id === 'root-open') openRoot();
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
@@ -1341,4 +1391,5 @@ async function refresh() {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh();
 });
+showRoute();
 loadSession().then(refresh);

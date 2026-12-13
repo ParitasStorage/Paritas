@@ -344,6 +344,13 @@ it is done (the commit that does it should say so).
   parity was ever built, status says data is lost. True, but a new array
   usually has nothing on it yet; the message should say what is lost and how
   to recover (for example, re-add the disk).
+- **Settings are changed in dialogs.** Settings › System shows each group
+  read-only, with an *Edit…* button that opens a form. Editing in place,
+  with *Apply* and *Reset* buttons as Unraid's settings pages have, would
+  save a click and show what is being changed beside what is set.
+- **No page for a single disk.** Unraid opens a page per disk (identity,
+  SMART attributes, self-tests, settings) from Main; here a disk is one
+  table row.
 
 ## OS image and USB stick
 

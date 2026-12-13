@@ -220,8 +220,12 @@ the rebuild from its checkpoint.
 
 ### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--demo]`
 
-Serves the web interface until Ctrl-C: a page showing the running array,
-updated every 2 seconds. It shows the array's health (protected,
+Serves the web interface until Ctrl-C. A menu bar at the top leads to its
+pages: **Main** (the array), **Shares**, **Users** and **Settings**, whose
+own pages (so far **Settings › System**) are listed on it. Each page has its
+own address (`#/shares`, `#/settings/system`, …), so it can be bookmarked
+and reloaded, and the array's health stays in the menu bar on every page.
+Pages refresh every 2 seconds. **Main** shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress, health
 (temperature and SMART, with what is wrong) and corrected read errors, and each data disk's array device, marked if it is emulated from
@@ -250,13 +254,17 @@ Logged in (with the password set by `paritas web-password`), it can also:
 - **Format a disk** with no filesystem, as `paritas format` does: a
   *Format…* button next to it asks for the filesystem (XFS, Btrfs or ext4)
   and for the disk's name to confirm.
-- **Manage shares**, as `paritas share` does: the Shares panel lists them
+- **Manage shares**, as `paritas share` does: the Shares page lists them
   (to anyone who can see the page) with their free space and settings;
   logged in, *New share…*, *Edit…* and *Remove* create, change and remove
   them, including who may use them over SMB and NFS.
-- **Manage users** (logged in): add users, change their passwords and remove
-  them, and see the shares each may use over SMB.
-- **Stop the array**, as `paritas stop` does (ending network sharing,
+- **Manage users** (logged in), on the Users page: add users, change their
+  passwords and remove them, and see the shares each may use over SMB.
+- **Change the system's settings** (logged in), on Settings › System, as
+  `paritas system` does: host name and time zone, the network (with each
+  interface's MAC address, link and addresses), root's SSH keys and root's
+  console password.
+- **Stop the array** from the foot of Main, as `paritas stop` does (ending network sharing,
   unmounting its shares and filesystems, and refused while one is in use).
 - **Start the array** again, as `paritas start` does. With a member not
   found, it asks to confirm starting without it (it is then marked missing,
