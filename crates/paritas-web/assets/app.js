@@ -257,13 +257,15 @@ function renderStopped(stopped) {
   $('stopped-members').replaceChildren(
     ...stopped.members.map((m) => {
       const found = stopped.not_found.includes(m.name);
+      const back = (stopped.returning || []).includes(m.name);
       const outOfDate = m.state === 'missing' && m.disk;
+      const note = back ? ' (back: brought up to date at start)' : outOfDate ? ' (out of date)' : null;
       return el(
         'tr',
         { className: found || STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' },
         el('th', { scope: 'row' }, capitalise(m.name)),
         m.disk
-          ? el('td', { className: 'mono' }, m.disk, outOfDate ? el('span', { className: 'muted' }, ' (out of date)') : null)
+          ? el('td', { className: 'mono' }, m.disk, note ? el('span', { className: 'muted' }, note) : null)
           : el('td', { className: 'muted' }, 'not found'),
         el('td', { className: 'num' }, human(m.bytes)),
         el('td', {}, found ? badge('missing') : badge(m.state)),

@@ -633,6 +633,7 @@ impl Backend for Demo {
                 })
                 .collect(),
             not_found: Vec::new(),
+            returning: Vec::new(),
             spare_redundancy: s.spare_redundancy,
             problem: None,
             last_error: None,

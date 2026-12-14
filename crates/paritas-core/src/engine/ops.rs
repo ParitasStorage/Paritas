@@ -251,6 +251,18 @@ pub fn rebuild_step<I: MemberIo>(
             return Err(StepError::WrongState(member));
         }
     }
+    reconstruct_range(io, view, members, range)
+}
+
+/// Rebuilds `range` of `members` (data or parity) from the others, in any
+/// state: they are treated as lost, and every other member as `view` says.
+/// For bringing back a member that is out of date in `range` only.
+pub fn reconstruct_range<I: MemberIo>(
+    io: &mut I,
+    view: &ArrayView,
+    members: &[Member],
+    range: Range<u64>,
+) -> Result<(), StepError<I::Error>> {
     for seg in view.segments(range) {
         let plan = view
             .reconstruction_of_all(members, seg.start)

@@ -68,13 +68,18 @@ if paritas replace disk3 /dev/mapper/ftd1 /dev/mapper/ftp1 /dev/mapper/ftnq \
 fi
 grep -q 'pass --force' /tmp/ft-refused.log && echo "PASS: refused a disk that belongs to the array"
 
-# Disk 3 drops out; slot 3 is written while emulated; then it is re-added.
+# Disk 3 drops out; slot 3 is written while emulated; then it comes back
+# and the start brings it up to date, rebuilding only what was written.
 serve /dev/mapper/ftp1 /dev/mapper/ftnq /dev/mapper/ftd1 /dev/mapper/ftn2
 head -c 20M /dev/urandom > /mnt/ft2/emulated
 sync
 (cd /mnt && sha256sum ft2/emulated >> $sums)
 stop_server
-paritas replace disk3 /dev/mapper/ftd3 $DEVS
+paritas status $DEVS | grep -q 'ftd3 (back)' && echo "PASS: status says disk 3 is back"
+paritas replace disk3 /dev/mapper/ftd3 $DEVS | tee /tmp/ft-back.log
+grep -q 'nothing to replace' /tmp/ft-back.log \
+  && grep -q 'disk 3 back in use. Only what changed' /tmp/ft-back.log \
+  && echo "PASS: disk 3 is brought back, not rebuilt in full"
 check $DEVS
 serve $DEVS
 verify "after re-adding disk 3"

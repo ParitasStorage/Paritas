@@ -1635,12 +1635,16 @@ impl Find {
             })
             .collect();
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
-        status.spare_redundancy = a.health().spare_redundancy;
+        let returning = crate::runtime::returning_members(a);
+        status.returning = returning.iter().map(|&m| member_name(m)).collect();
+        status.spare_redundancy =
+            crate::runtime::health_with_returning(a, &returning).spare_redundancy;
         if status.spare_redundancy.is_none() {
             let stale: Vec<String> = a
                 .stale
                 .keys()
                 .filter(|m| matches!(m, paritas_core::recovery::Member::Data(_)))
+                .filter(|m| !returning.contains(m))
                 .map(|&m| member_name(m))
                 .collect();
             status.problem = Some(if stale.is_empty() {

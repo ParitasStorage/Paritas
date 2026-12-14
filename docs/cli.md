@@ -91,14 +91,34 @@ Otherwise, shows an array as recorded on its disks, without starting it: every
 member with its state (active, missing, rebuilding and how far, folding in
 or out), size and device, whether the array was stopped cleanly, and its
 health — how many more disk failures it can survive, or which data is
-unprotected or lost. Read-only.
+unprotected or lost. A missing member whose disk is found again is shown
+`(back)` if starting will bring it up to date (see *Disks that come back*
+below), or `(stale)` if it is out of date everywhere and must be replaced
+or accepted with `trust`; health counts the ones coming back. Read-only.
+
+#### Disks that come back
+
+While a disk is missing, the parity disks record where it falls behind:
+where it is written, or would have been, while missing. When its disk is
+found again at a start (`run`, `serve`, or `start` from the web page), it
+is brought back before the array devices are served: only those parts
+are rebuilt from the other disks, often nothing at all for a cable or hub
+that failed and was fixed. Start prints `disk 2 (/dev/sdb) is back: it is
+out of date in 64.0 MiB`, then `disk 2 back in use`, and a notification
+says so. Where several disks fell behind in the same place at once, too
+many for parity to rebuild (a controller failing under load), they are
+taken as they are and parity recomputed there: anything written there
+while they were missing is lost, and the notification says so (a
+warning). A disk is out of date everywhere, as before, if it dropped out
+while no parity disk was present, or after other software ran the array.
 
 ### `paritas run [--array <UUID>] [DEVICES]...`
 
 Starts the array, then:
 
-1. after an unclean stop, resynchronises parity in the regions the dirty
-   bitmap marks (all of them if the bitmap was lost);
+1. brings back disks that were missing and are found again (see *Disks
+   that come back* above); after an unclean stop, resynchronises parity in
+   the regions the dirty bitmap marks (all of them if the bitmap was lost);
 2. runs pending operations (parity builds, rebuilds, folds) to completion,
    showing progress and speed;
 3. stops the array cleanly.
@@ -108,8 +128,8 @@ Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 
 ### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [--notify-file <PATH>] [--state-dir <DIR>] [DEVICES]...`
 
-Linux only; needs the `ublk_drv` kernel module. Starts the array (resyncing
-after an unclean stop, as `run` does) and serves each data slot as a block
+Linux only; needs the `ublk_drv` kernel module. Starts the array (bringing
+back disks found again, and resyncing after an unclean stop, as `run` does) and serves each data slot as a block
 device, `/dev/ublkb<slot>` (disk 1 is `/dev/ublkb0`). Every write to these
 devices goes through the parity engine, and a missing disk's device is
 emulated from parity. Never write to the member disks themselves.
@@ -210,11 +230,12 @@ taken out of an array.
 
 ### `paritas trust <MEMBER>... --yes [--array <UUID>] [-- DEVICES...]`
 
-The way back when more disks dropped out than parity covers, but the disks
-themselves are fine: a cable, hub or controller failed and they came back.
-They are then *out of date* (marked missing, but found), the array cannot
-start (`status` says so, and names them), and neither they nor parity can
-be rebuilt from the rest.
+The way back when more disks dropped out than parity covers, the disks
+themselves are fine, and they are out of date everywhere (`status` shows
+them `(stale)`): usually they come back by themselves (see *Disks that
+come back* under `status`), but not if no parity disk was there to
+record their absence. The array then cannot start (`status` says so, and
+names them), and neither they nor parity can be rebuilt from the rest.
 
 `trust` accepts the named data disks as they are: each keeps its files as
 they were when it dropped out, and every parity disk that is present is
@@ -255,7 +276,9 @@ disks probed. `DISK` must not be in the `DEVICES` list.
 1. Before starting the array, checks that the member is missing and that
    `DISK` is blank. A disk that is not blank is refused unless `--force` is
    given, except the member's own stale disk, which can be re-added without
-   it (for example after a loose cable made it drop out).
+   it (for example after a loose cable made it drop out). If the start
+   brings the member back instead (see *Disks that come back*), there is
+   nothing to replace, and `replace` says so and stops.
 2. Starts the array (resyncing after an unclean stop, as `run` does).
 3. Partitions `DISK` with a data region of the member's recorded size. A
    larger disk's extra space is left unused for now. Refused if the disk

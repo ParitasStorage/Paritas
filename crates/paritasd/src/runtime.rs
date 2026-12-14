@@ -43,7 +43,24 @@
 //!
 //! An I/O error on a member fails it: the member is marked missing in a
 //! persisted superblock, its disk closed, and the request retried without
-//! it. A write that failed after some of its writes were issued is retried
+//! it.
+//!
+//! # Members coming back (design doc §6.1)
+//!
+//! An active member that drops out gets an entry in the out-of-date record
+//! on the parity disks, seeded with the regions dirty at that moment (a
+//! write may have been under way on it). Before any write that leaves a
+//! missing member behind (a write to its data slot, or any write while a
+//! parity disk is missing), the units it covers are marked in that
+//! member's entry and the record persisted, as for the dirty bitmap. When
+//! the member's disk is found again at a start, it is brought back by
+//! [`Array::bring_back`]: only its out-of-date units are rebuilt from the
+//! others. A unit that cannot be rebuilt, because too many members are out
+//! of date there at once, is accepted as the disks hold it and its parity
+//! recomputed, as after a crash. The record is rewritten with every
+//! superblock change and stores the generation; one older than the
+//! superblock is not trusted, and members without an entry are rebuilt in
+//! full, as before. A write that failed after some of its writes were issued is retried
 //! as a reconstruct-write, which recomputes parity from the data rather than
 //! from old (possibly already overwritten) contents.
 
@@ -56,6 +73,7 @@ use crate::random::uuid_v4;
 use crate::scan::Probe;
 use crate::{Error, Result};
 use paritas_core::engine::ArrayView;
+use paritas_core::engine::assembly::health_of as health_of_sb;
 use paritas_core::engine::assembly::{Health, health_of};
 use paritas_core::engine::exec::{
     ExecError, MemberIo, execute_read, execute_write, reconstruct_all,
@@ -63,18 +81,19 @@ use paritas_core::engine::exec::{
 use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
     CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
-    rebuild_step, start_fold_in, start_rebuild,
+    rebuild_step, reconstruct_range, start_fold_in, start_rebuild,
 };
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
 use paritas_core::format::bitmap::DirtyBitmap;
+use paritas_core::format::outdated::OutOfDate;
 use paritas_core::format::superblock::{MemberState, Superblock};
 use paritas_core::recovery::Member;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Largest single read or write a step issues to one member.
 const CHUNK: u64 = 4 << 20;
@@ -112,14 +131,33 @@ pub struct StartReport {
     pub dirty_regions: u64,
     /// Members marked missing at this start (they were not found).
     pub newly_missing: Vec<Member>,
-    /// Members found but out of date; they must be rebuilt.
+    /// Members found but out of date everywhere; they must be rebuilt.
     pub stale: Vec<(Member, PathBuf)>,
+    /// Members found out of date in places only, with how many units
+    /// (see [`Array::record_unit`]): [`Array::bring_back`] brings them back.
+    pub returning: Vec<(Member, PathBuf, u64)>,
     /// Metadata repaired on each disk.
     pub repaired: Vec<(PathBuf, String)>,
     /// Disks that looked like members but could not be used.
     pub unusable: Vec<(PathBuf, Error)>,
     /// Protection after start.
     pub health: Health,
+}
+
+/// What [`Array::bring_back`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BroughtBack {
+    /// Members now back in use.
+    pub members: Vec<Member>,
+    /// Units rebuilt from the other members.
+    pub rebuilt: u64,
+    /// Units where too many members were out of date to rebuild them:
+    /// accepted as the disks hold them, with parity recomputed. Anything
+    /// written to them while their member was missing is lost.
+    pub accepted: u64,
+    /// Members still out of date somewhere, because parity could not be
+    /// recomputed there either (a data disk is missing); they stay missing.
+    pub left: Vec<Member>,
 }
 
 /// What one call to [`Array::step`] did.
@@ -155,9 +193,61 @@ pub struct SlotInfo {
 struct State {
     sb: Superblock,
     view: ArrayView,
+    /// Open disks: members in use, and missing members being brought back.
     disks: BTreeMap<Member, MemberDisk>,
     /// Simulated disk failures, for tests.
     faults: Faults,
+    /// The out-of-date record. Locked after the state, never before.
+    record: Mutex<OutOfDate>,
+    /// A copy of the dirty bitmap's bits, for seeding a failing member's
+    /// entry in the record (the tracker cannot be locked then).
+    dirty: Arc<DirtyMirror>,
+}
+
+/// The dirty bitmap's bits, readable without the tracker.
+#[derive(Debug)]
+struct DirtyMirror {
+    region_size: u64,
+    words: Vec<AtomicU64>,
+}
+
+impl DirtyMirror {
+    fn of(bitmap: &DirtyBitmap) -> DirtyMirror {
+        let words = (0..bitmap.region_count().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let mirror = DirtyMirror {
+            region_size: bitmap.region_size(),
+            words,
+        };
+        for r in bitmap.dirty_regions() {
+            mirror.set(r);
+        }
+        mirror
+    }
+
+    fn set(&self, region: u64) {
+        self.words[(region / 64) as usize].fetch_or(1 << (region % 64), Ordering::SeqCst);
+    }
+
+    fn clear(&self, region: u64) {
+        self.words[(region / 64) as usize].fetch_and(!(1 << (region % 64)), Ordering::SeqCst);
+    }
+
+    /// The dirty regions, as byte ranges.
+    fn ranges(&self) -> Vec<Range<u64>> {
+        let rs = self.region_size;
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(|(w, word)| {
+                let bits = word.load(Ordering::SeqCst);
+                (0..64u64)
+                    .filter(move |i| bits & (1 << i) != 0)
+                    .map(move |i| (w as u64 * 64 + i) * rs..(w as u64 * 64 + i + 1) * rs)
+            })
+            .collect()
+    }
 }
 
 impl State {
@@ -211,12 +301,88 @@ impl State {
             .iter_mut()
             .find(|e| e.member == member)
             .expect("present member is in the table");
+        let was = entry.state;
         entry.state = entry.state.on_failure();
         if !entry.state.has_checkpoint() {
             entry.checkpoint = 0;
         }
+        let uuid = entry.uuid;
+        if was == MemberState::Active {
+            // From here on, writes that leave it behind are recorded. A
+            // write may have been under way on it in any dirty region.
+            let record = self.record.get_mut().unwrap();
+            if record.track(uuid) {
+                for r in self.dirty.ranges() {
+                    record.mark(uuid, r.start, r.end - r.start);
+                }
+            }
+        }
         self.view = ArrayView::new(&self.sb);
         true
+    }
+
+    /// Whether `member` is in use: its disk is open and it is not missing
+    /// (a missing member's disk is open while it is brought back).
+    fn in_use(&self, member: Member) -> bool {
+        self.disks.contains_key(&member)
+            && self
+                .sb
+                .members
+                .iter()
+                .any(|e| e.member == member && !e.state.is_missing())
+    }
+
+    /// Missing members whose disks are open, to be brought back.
+    fn returning(&self) -> Vec<(Member, Uuid)> {
+        self.sb
+            .members
+            .iter()
+            .filter(|e| e.state == MemberState::Missing && self.disks.contains_key(&e.member))
+            .map(|e| (e.member, e.uuid))
+            .collect()
+    }
+
+    /// Writes the out-of-date record, with the current generation, to every
+    /// present parity disk, durably.
+    fn write_record(&self, record: &mut OutOfDate) -> Result<()> {
+        let parity: Vec<Member> = self
+            .disks
+            .keys()
+            .copied()
+            .filter(|m| matches!(m, Member::Parity(_)))
+            .collect();
+        self.injected_any(parity.iter().copied())?;
+        record.set_generation(self.sb.generation);
+        let (slot, bytes) = record.encode_next();
+        let disks: Vec<&MemberDisk> = parity.iter().map(|m| &self.disks[m]).collect();
+        for d in &disks {
+            d.write_outdated(slot, &bytes)?;
+        }
+        flush_parallel(disks)
+    }
+
+    /// Records that a write to `range` (of data slot `slot`, or of parity
+    /// only) leaves missing members behind, persisting the record if that
+    /// changed it.
+    fn mark_outdated(&self, slot: Option<usize>, range: &Range<u64>) -> Result<()> {
+        let mut record = self.record.lock().unwrap();
+        let mut changed = false;
+        for e in &self.sb.members {
+            if e.state != MemberState::Missing {
+                continue;
+            }
+            let behind = match e.member {
+                Member::Parity(_) => true,
+                Member::Data(s) => Some(s) == slot,
+            };
+            if behind {
+                changed |= record.mark(e.uuid, range.start, range.end - range.start);
+            }
+        }
+        if changed {
+            self.write_record(&mut record)?;
+        }
+        Ok(())
     }
 
     /// [`State::commit`], failing any member whose superblock cannot be
@@ -250,11 +416,25 @@ impl State {
         write_superblocks(&targets, &self.sb)
     }
 
-    /// Records a change to the superblock: next generation, written everywhere.
+    /// Records a change to the superblock: next generation, written
+    /// everywhere, then the out-of-date record with that generation.
     fn commit(&mut self) -> Result<()> {
         self.sb.generation += 1;
         self.view = ArrayView::new(&self.sb);
-        self.write_superblock()
+        self.write_superblock()?;
+        let missing: BTreeSet<Uuid> = self
+            .sb
+            .members
+            .iter()
+            .filter(|e| e.state == MemberState::Missing)
+            .map(|e| e.uuid)
+            .collect();
+        let mut record = self.record.lock().unwrap();
+        let gone: Vec<Uuid> = record.members().filter(|u| !missing.contains(u)).collect();
+        for u in gone {
+            record.forget(u);
+        }
+        self.write_record(&mut record)
     }
 
     fn flush_all(&self) -> Result<()> {
@@ -431,6 +611,8 @@ fn covered_bytes(sb: &Superblock) -> u64 {
 pub struct Array {
     state: RwLock<State>,
     tracker: Mutex<Tracker>,
+    /// The tracker's bits, shared with the state.
+    dirty: Arc<DirtyMirror>,
     locks: LockTable,
     step_bytes: AtomicU64,
     write_mode: WriteMode,
@@ -517,6 +699,62 @@ fn find_unreadable(
     Ok(bad)
 }
 
+/// The stale members of an assembled array that a start would bring back
+/// (see [`Array::bring_back`]): those the out-of-date record on the parity
+/// disks tracks. Reads the record; opens nothing for writing.
+pub fn returning_members(
+    assembly: &paritas_core::engine::assembly::Assembly<PathBuf>,
+) -> Vec<Member> {
+    let sb = &assembly.superblock;
+    let Ok(fresh) = OutOfDate::new(sb.array_uuid, sb.region_size, covered_bytes(sb)) else {
+        return Vec::new();
+    };
+    let record = assembly
+        .present
+        .iter()
+        .filter(|(m, _)| matches!(m, Member::Parity(_)))
+        .filter_map(|(_, path)| {
+            MemberDisk::open(path, false)
+                .ok()?
+                .read_outdated(sb.array_uuid)
+                .ok()
+        })
+        .filter(|r| {
+            r.generation() == sb.generation
+                && r.unit() == fresh.unit()
+                && r.units() == fresh.units()
+        })
+        .max_by_key(|r| r.sequence());
+    let Some(record) = record else {
+        return Vec::new();
+    };
+    assembly
+        .stale
+        .keys()
+        .copied()
+        .filter(|m| {
+            sb.members
+                .iter()
+                .any(|e| e.member == *m && e.state == MemberState::Missing && record.tracks(e.uuid))
+        })
+        .collect()
+}
+
+/// [`health_of`] the array as it would be once the members in `returning`
+/// are brought back.
+pub fn health_with_returning(
+    assembly: &paritas_core::engine::assembly::Assembly<PathBuf>,
+    returning: &[Member],
+) -> Health {
+    let mut sb = assembly.next_superblock();
+    for e in &mut sb.members {
+        if returning.contains(&e.member) {
+            e.state = MemberState::Active;
+        }
+    }
+    health_of_sb(&sb)
+}
+
 impl Array {
     /// Starts the array from probe results (see the module documentation).
     pub fn start(
@@ -526,21 +764,6 @@ impl Array {
         let (inspection, unusable) = inspect(probes, options.array);
         let inspection = inspection?;
         let assembly = inspection.assembly;
-        let health = assembly.health();
-        if health.spare_redundancy.is_none() {
-            let names: Vec<String> = health
-                .unavailable_data
-                .iter()
-                .map(|&slot| crate::names::member_name(Member::Data(slot)))
-                .collect();
-            return Err(Error::State(format!(
-                "not starting: {} {} unavailable, and parity cannot cover {}",
-                crate::names::list(&names),
-                if names.len() == 1 { "is" } else { "are" },
-                if names.len() == 1 { "it" } else { "them" }
-            )));
-        }
-
         let next = assembly.next_superblock();
         let mut repaired = inspection.needs_repair;
         let mut disks = BTreeMap::new();
@@ -562,7 +785,80 @@ impl Array {
         }
         repaired.retain(|(path, _)| assembly.present.values().any(|p| p == path));
 
-        let newly_missing = next
+        let region_size = next.region_size;
+        let covered = covered_bytes(&next);
+        // The out-of-date record, if it saw every change up to the newest
+        // superblock (see the module documentation).
+        let fresh_record = OutOfDate::new(next.array_uuid, region_size, covered)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut record = disks
+            .iter()
+            .filter(|(m, _)| matches!(m, Member::Parity(_)))
+            .filter_map(|(_, d)| d.read_outdated(next.array_uuid).ok())
+            .filter(|r| {
+                r.generation() == assembly.superblock.generation
+                    && r.unit() == fresh_record.unit()
+                    && r.units() == fresh_record.units()
+            })
+            .max_by_key(|r| r.sequence())
+            .unwrap_or(fresh_record);
+
+        // Stale members with an entry come back: open their disks.
+        let mut returning = Vec::new();
+        let mut stale = Vec::new();
+        for (&member, path) in &assembly.stale {
+            let entry = next.members.iter().find(|e| e.member == member).unwrap();
+            let usable = entry.state == MemberState::Missing && record.tracks(entry.uuid);
+            let opened = usable
+                .then(|| -> Result<MemberDisk> {
+                    let disk = MemberDisk::open(path, true)?;
+                    let (own, _) = disk.read_superblock()?;
+                    if own.array_uuid != next.array_uuid || own.member_uuid != entry.uuid {
+                        return Err(Error::State(format!(
+                            "{} changed since it was scanned",
+                            path.display()
+                        )));
+                    }
+                    disk.check_against(&own)?;
+                    Ok(disk)
+                })
+                .and_then(Result::ok);
+            match opened {
+                Some(disk) => {
+                    returning.push((
+                        member,
+                        path.clone(),
+                        record.out_of_date(entry.uuid).len() as u64,
+                    ));
+                    disks.insert(member, disk);
+                }
+                None => stale.push((member, path.clone())),
+            }
+        }
+
+        // Protection once the returning members are back.
+        let mut hoped = next.clone();
+        for e in &mut hoped.members {
+            if returning.iter().any(|(m, _, _)| *m == e.member) {
+                e.state = MemberState::Active;
+            }
+        }
+        let health = health_of_sb(&hoped);
+        if health.spare_redundancy.is_none() {
+            let names: Vec<String> = health
+                .unavailable_data
+                .iter()
+                .map(|&slot| crate::names::member_name(Member::Data(slot)))
+                .collect();
+            return Err(Error::State(format!(
+                "not starting: {} {} unavailable, and parity cannot cover {}",
+                crate::names::list(&names),
+                if names.len() == 1 { "is" } else { "are" },
+                if names.len() == 1 { "it" } else { "them" }
+            )));
+        }
+
+        let newly_missing: Vec<Member> = next
             .members
             .iter()
             .filter(|e| {
@@ -577,13 +873,11 @@ impl Array {
             .collect();
 
         let was_clean = assembly.was_clean();
-        let region_size = next.region_size;
-        let covered = covered_bytes(&next);
         let fresh = DirtyBitmap::new(next.array_uuid, region_size, covered)
             .map_err(|e| Error::Invalid(e.to_string()))?;
         let found = disks
             .iter()
-            .filter(|(m, _)| matches!(m, Member::Parity(_)))
+            .filter(|(m, _)| matches!(m, Member::Parity(_)) && assembly.present.contains_key(m))
             .filter_map(|(_, d)| d.read_bitmap(next.array_uuid).ok())
             .filter(|b| b.region_size() == region_size && b.region_count() == fresh.region_count())
             .max_by_key(|b| b.sequence());
@@ -603,18 +897,50 @@ impl Array {
             }
         };
 
+        // Members that were active and are now missing are tracked from
+        // here, seeded with the regions a write may have been under way in.
+        for e in &next.members {
+            let was_active = assembly
+                .superblock
+                .members
+                .iter()
+                .any(|old| old.member == e.member && old.state == MemberState::Active);
+            if !(newly_missing.contains(&e.member) && was_active) || bitmap_lost {
+                continue;
+            }
+            if record.track(e.uuid) {
+                for r in bitmap.dirty_regions() {
+                    record.mark(e.uuid, r * region_size, region_size);
+                }
+            }
+        }
+        let missing: BTreeSet<Uuid> = next
+            .members
+            .iter()
+            .filter(|e| e.state == MemberState::Missing)
+            .map(|e| e.uuid)
+            .collect();
+        let gone: Vec<Uuid> = record.members().filter(|u| !missing.contains(u)).collect();
+        for u in gone {
+            record.forget(u);
+        }
+
         let block_size = disks
             .values()
             .map(|d| d.device().logical_block_size())
             .max()
             .unwrap_or(512);
+        let dirty = Arc::new(DirtyMirror::of(&bitmap));
         let state = State {
             view: ArrayView::new(&next),
             sb: next,
             disks,
             faults: Faults::default(),
+            record: Mutex::new(record),
+            dirty: dirty.clone(),
         };
         state.write_superblock()?;
+        state.write_record(&mut state.record.lock().unwrap())?;
         let array = Array {
             state: RwLock::new(state),
             tracker: Mutex::new(Tracker {
@@ -622,6 +948,7 @@ impl Array {
                 epoch: 0,
                 last_write: BTreeMap::new(),
             }),
+            dirty,
             locks: LockTable::default(),
             step_bytes: AtomicU64::new(0),
             write_mode: match options.write_mode {
@@ -646,7 +973,8 @@ impl Array {
             bitmap_lost,
             dirty_regions: array.dirty_regions(),
             newly_missing,
-            stale: assembly.stale.into_iter().collect(),
+            stale,
+            returning,
             repaired,
             unusable,
             health: array.health(),
@@ -809,9 +1137,11 @@ impl Array {
 
     /// Where each present member is.
     pub fn devices(&self) -> Vec<(Member, PathBuf)> {
-        self.state()
+        let state = self.state();
+        state
             .disks
             .iter()
+            .filter(|(m, _)| state.in_use(**m))
             .map(|(&m, d)| (m, d.path().to_path_buf()))
             .collect()
     }
@@ -827,7 +1157,7 @@ impl Array {
                 Member::Data(slot) => Some(SlotInfo {
                     slot,
                     bytes: e.data_region_bytes,
-                    present: state.disks.contains_key(&e.member),
+                    present: state.in_use(e.member),
                 }),
                 Member::Parity(_) => None,
             })
@@ -873,6 +1203,7 @@ impl Array {
         let rs = self.region_size;
         for region in range.start / rs..range.end.div_ceil(rs) {
             t.last_write.insert(region, epoch);
+            self.dirty.set(region);
         }
         if t.bitmap.mark(range.start, range.end - range.start) {
             self.tolerant(|state| self.persist(&mut t, state))?;
@@ -890,6 +1221,7 @@ impl Array {
         while region * rs < range.end {
             if self.region_range(region).end <= range.end {
                 t.bitmap.clear(region);
+                self.dirty.clear(region);
                 t.last_write.remove(&region);
             }
             region += 1;
@@ -974,6 +1306,16 @@ impl Array {
                 .view
                 .plan_write(slot, range.clone(), mode, |_| true)
                 .map_err(|e| Error::State(e.to_string()))?;
+            // Planned, so it will be written: record the missing members it
+            // leaves behind first.
+            if let Err(e) = state.mark_outdated(Some(slot), &range) {
+                let Some(member) = state.member_of(&e) else {
+                    return Err(e);
+                };
+                drop(state);
+                self.fail_member(member, &e)?;
+                continue;
+            }
             let mut io = RequestIo::new(&state);
             match execute_write(&mut io, slot, &plan, offset, data) {
                 Ok(()) => {
@@ -1048,7 +1390,7 @@ impl Array {
                 )));
             }
             let canonical = path.canonicalize().ok();
-            for (m, d) in &state.disks {
+            for (m, d) in state.disks.iter().filter(|(m, _)| **m != member) {
                 let same_number = d
                     .device()
                     .device_number()
@@ -1253,6 +1595,7 @@ impl Array {
         let mut t = self.tracker();
         for (region, _) in &held {
             t.bitmap.clear(*region);
+            self.dirty.clear(*region);
             t.last_write.remove(region);
         }
         self.tolerant(|state| {
@@ -1353,6 +1696,145 @@ impl Array {
         Ok(report)
     }
 
+    /// Bytes per unit of the out-of-date record.
+    pub fn record_unit(&self) -> u64 {
+        self.state().record.lock().unwrap().unit()
+    }
+
+    /// Brings back missing members whose disks were found at start (see
+    /// [`StartReport::returning`]): rebuilds the units where each is out of
+    /// date, then puts it back in use. Run it before the array devices are
+    /// served, since until then those members are emulated. `progress` is
+    /// called with (units done, units in total).
+    pub fn bring_back(&self, mut progress: impl FnMut(u64, u64)) -> Result<BroughtBack> {
+        let (unit, units) = {
+            let state = self.state();
+            let record = state.record.lock().unwrap();
+            let units: BTreeSet<u64> = state
+                .returning()
+                .iter()
+                .flat_map(|(_, uuid)| record.out_of_date(*uuid))
+                .collect();
+            (record.unit(), units)
+        };
+        let mut done = BroughtBack::default();
+        let total = units.len() as u64;
+        for (n, &u) in units.iter().enumerate() {
+            let range = u * unit..((u + 1) * unit).min(self.covered);
+            let _lock = self.locks.lock(range.clone());
+            self.mark(&range)?;
+            match self.tolerant(|state| Self::bring_back_unit(state, u, &range))? {
+                Some(true) => done.rebuilt += 1,
+                Some(false) => done.accepted += 1,
+                None => {}
+            }
+            self.clear_covered(&range);
+            progress(n as u64 + 1, total);
+        }
+        let mut state = self.state.write().unwrap();
+        let back: Vec<Member> = {
+            let record = state.record.lock().unwrap();
+            state
+                .returning()
+                .into_iter()
+                .filter(|(_, uuid)| record.out_of_date(*uuid).is_empty())
+                .map(|(m, _)| m)
+                .collect()
+        };
+        for e in &mut state.sb.members {
+            if back.contains(&e.member) {
+                e.state = MemberState::Active;
+                e.checkpoint = 0;
+            }
+        }
+        state.commit_dropping_failed()?;
+        done.members = back.into_iter().filter(|m| state.in_use(*m)).collect();
+        done.left = state.returning().into_iter().map(|(m, _)| m).collect();
+        Ok(done)
+    }
+
+    /// Brings unit `u` (`range`, locked by the caller) of the returning
+    /// members up to date: rebuilds those out of date there from the
+    /// others, or, if too many are, accepts the data disks as they are and
+    /// recomputes parity. Returns whether it was rebuilt, or `None` if it
+    /// could not be done (it stays out of date).
+    fn bring_back_unit(state: &State, u: u64, range: &Range<u64>) -> Result<Option<bool>> {
+        let returning = state.returning();
+        let targets: Vec<Member> = {
+            let record = state.record.lock().unwrap();
+            returning
+                .iter()
+                .filter(|(_, uuid)| record.is_out_of_date(*uuid, u))
+                .map(|(m, _)| *m)
+                .collect()
+        };
+        // As if every returning member were back: those not out of date
+        // here are sources.
+        let mut sb = state.sb.clone();
+        for e in &mut sb.members {
+            if returning.iter().any(|(m, _)| *m == e.member) {
+                e.state = MemberState::Active;
+            }
+        }
+        let view = ArrayView::new(&sb);
+        let rebuild = |seg: &Range<u64>| -> Result<bool> {
+            let here: Vec<Member> = targets
+                .iter()
+                .copied()
+                .filter(|&m| match m {
+                    Member::Data(s) => view.in_parity(s, seg.start),
+                    Member::Parity(_) => true,
+                })
+                .collect();
+            if here.is_empty() {
+                return Ok(true);
+            }
+            for chunk in chunks(seg.clone()) {
+                let Some(plan) = view.reconstruction_of_all(&here, chunk.start) else {
+                    return Ok(false);
+                };
+                let mut io = ChunkIo::new(&state.disks, &state.faults);
+                io.prefetch(plan.sources().to_vec(), &chunk)?;
+                match reconstruct_range(&mut io, &view, &here, chunk) {
+                    Ok(()) => {}
+                    Err(StepError::Unrecoverable(_)) => return Ok(false),
+                    Err(e) => return Err(step_error(e)),
+                }
+                io.flush_writes()?;
+            }
+            Ok(true)
+        };
+        let mut rebuilt = true;
+        for seg in view.segments(range.clone()) {
+            if !rebuild(&seg)? {
+                rebuilt = false;
+                break;
+            }
+        }
+        if !rebuilt {
+            // Take the data disks as they are, and make parity match them.
+            for chunk in chunks(range.clone()) {
+                let mut io = ChunkIo::new(&state.disks, &state.faults);
+                io.prefetch(Self::check_sources(&view, chunk.start), &chunk)?;
+                let report = check_step(&mut io, &view, chunk, CheckPolicy::RewriteParity)
+                    .map_err(step_error)?;
+                io.flush_writes()?;
+                if !report.skipped.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+        state.flush_all()?;
+        let mut record = state.record.lock().unwrap();
+        for m in &targets {
+            if let Some((_, uuid)) = returning.iter().find(|(r, _)| r == m) {
+                record.clear(*uuid, u);
+            }
+        }
+        state.write_record(&mut record)?;
+        Ok(Some(rebuilt))
+    }
+
     /// Present members with an operation in progress, and their next region.
     fn pending(state: &State) -> Vec<(Member, Range<u64>)> {
         state
@@ -1423,6 +1905,10 @@ impl Array {
             done: false,
         };
         self.mark(&range)?;
+        if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
+            // Folding changes parity: a missing parity disk falls behind.
+            self.tolerant(|state| state.mark_outdated(None, &range))?;
+        }
         {
             let state = self.state();
             // Members may have failed while waiting for the lock.
@@ -1801,11 +2287,17 @@ mod tests {
         assert_eq!(report.health.spare_redundancy, Some(1));
         array.stop().unwrap();
 
-        // It comes back, but the array carried on without it.
+        // It comes back; nothing was written while it was gone.
         let (array, report) = rig.start(&[]);
         assert!(report.newly_missing.is_empty());
-        assert_eq!(report.stale.len(), 1);
-        assert_eq!(report.stale[0].0, Member::Data(1));
+        assert!(report.stale.is_empty());
+        assert_eq!(
+            report.returning,
+            vec![(Member::Data(1), rig.disks[3].path.clone(), 0)]
+        );
+        let back = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(back.members, vec![Member::Data(1)]);
+        assert_eq!((back.rebuilt, back.accepted), (0, 0));
         array.stop().unwrap();
 
         // Three disks gone: more than parity covers, so it does not start.
@@ -1979,12 +2471,19 @@ mod tests {
         assert!(got.iter().all(|&b| b == 0x11));
         array.stop().unwrap();
 
-        // The failures were persisted: slot 0's disk is stale at the next start.
+        // The failures were persisted; at the next start both disks are
+        // found again, and brought up to date where they fell behind.
         let (array, report) = rig.start(&[]);
-        assert_eq!(report.stale.len(), 2);
+        assert!(report.stale.is_empty());
+        assert_eq!(report.returning.len(), 2);
+        let back = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(back.members, vec![Member::Data(0), Member::Parity(1)]);
+        assert_eq!(back.accepted, 0);
+        assert_eq!(array.health().spare_redundancy, Some(2));
         array.read(0, 3 * MIB, &mut got).unwrap();
         assert!(got.iter().all(|&b| b == 0x11));
         array.stop().unwrap();
+        rig.assert_parity();
     }
 
     #[test]
@@ -2025,12 +2524,18 @@ mod tests {
         assert!(back == original0[6 * MIB as usize..6 * MIB as usize + 65536]);
         array.stop().unwrap();
 
-        // From parity alone after a restart.
+        // From parity alone after a restart, until the disks are brought
+        // back, and from them afterwards.
         let (array, report) = rig.start(&[]);
-        assert_eq!(report.stale.len(), 2);
+        assert_eq!(report.returning.len(), 2);
+        array.read(1, 6 * MIB, &mut back).unwrap();
+        assert!(back == data);
+        let back_in = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(back_in.members.len(), 2);
         array.read(1, 6 * MIB, &mut back).unwrap();
         assert!(back == data);
         array.stop().unwrap();
+        rig.assert_parity();
     }
 
     /// Parity Q fails after P was updated (parity is written before data):
@@ -2210,12 +2715,16 @@ mod tests {
         array.write(1, 0, &[0x99; 65536], false).unwrap();
         let model = read_slot(&array, 1, rig.read(3).len());
         array.stop().unwrap();
+        // Without the out-of-date record (as if written by software that
+        // does not keep it), the disk is out of date everywhere.
+        wipe_records(&rig);
 
         let (array, report) = rig.start(&[]);
         assert_eq!(
             report.stale,
             vec![(Member::Data(1), rig.disks[3].path.clone())]
         );
+        assert!(report.returning.is_empty());
         array
             .replace(Member::Data(1), rig.disks[3].open(true))
             .unwrap();
@@ -2226,6 +2735,138 @@ mod tests {
         let (array, report) = rig.start(&[]);
         assert!(report.stale.is_empty());
         array.stop().unwrap();
+    }
+
+    /// Zeroes the out-of-date record on the parity disks.
+    fn wipe_records(rig: &Rig) {
+        for i in [0, 1] {
+            let m = MemberDisk::open(&rig.disks[i].path, true).unwrap();
+            for slot in paritas_core::format::outdated::SLOT_OFFSETS {
+                m.device()
+                    .zero(
+                        m.layout().metadata_offset + slot,
+                        paritas_core::format::outdated::SLOT_BYTES,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A data disk absent for a while comes back: only what was written to
+    /// it meanwhile is rebuilt.
+    #[test]
+    fn returning_disk_rebuilds_only_what_changed() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array
+            .write(1, 5 * MIB + 4096, &[0x99; 8192], false)
+            .unwrap();
+        array.write(0, 9 * MIB, &[0x42; 4096], false).unwrap();
+        let model = read_slot(&array, 1, rig.read(3).len());
+        array.stop().unwrap();
+
+        let (array, report) = rig.start(&[]);
+        assert_eq!(
+            report.health.spare_redundancy,
+            Some(1),
+            "emulated until back"
+        );
+        assert_eq!(
+            report.returning,
+            vec![(Member::Data(1), rig.disks[3].path.clone(), 1)]
+        );
+        // Emulated until brought back.
+        assert!(!array.data_slots()[1].present);
+        let back = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(back.members, vec![Member::Data(1)]);
+        assert_eq!((back.rebuilt, back.accepted), (1, 0));
+        assert!(back.left.is_empty());
+        assert!(array.data_slots()[1].present);
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+        assert!(rig.read(3) == model);
+        rig.assert_parity();
+        let (array, report) = rig.start(&[]);
+        assert!(report.returning.is_empty() && report.stale.is_empty());
+        array.stop().unwrap();
+    }
+
+    /// A parity disk drops out while the array runs, and comes back.
+    #[test]
+    fn returning_parity_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array
+            .fail_member(Member::Parity(0), &Error::State("test".into()))
+            .unwrap();
+        array.write(0, 7 * MIB, &[0x77; 4096], false).unwrap();
+        array.stop().unwrap();
+        let (array, report) = rig.start(&[]);
+        assert_eq!(
+            report.returning,
+            vec![(Member::Parity(0), rig.disks[0].path.clone(), 1)]
+        );
+        let back = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(back.members, vec![Member::Parity(0)]);
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
+    /// More data disks drop out than parity covers, as when a controller
+    /// fails: one first, which is then written to, and two more. They all
+    /// come back; the first is rebuilt where the others were not busy.
+    #[test]
+    fn controller_failure_and_return() {
+        for idle in [true, false] {
+            let rig = Rig::new();
+            let (array, _) = rig.start(&[]);
+            run_to_completion(&array);
+            array.clean_idle().unwrap();
+            array.clean_idle().unwrap();
+            array
+                .fail_member(Member::Data(1), &Error::State("gone".into()))
+                .unwrap();
+            // Where all three data disks overlap, so that if all are out of
+            // date there, two parity disks cannot rebuild them.
+            array.write(1, 64 << 10, &[0x5a; 4096], false).unwrap();
+            let model = read_slot(&array, 1, rig.read(3).len());
+            if idle {
+                // The write is long done when the others go.
+                array.clean_idle().unwrap();
+                array.clean_idle().unwrap();
+            }
+            for m in [Member::Data(0), Member::Data(2)] {
+                array.fail_member(m, &Error::State("gone".into())).unwrap();
+            }
+            assert_eq!(array.health().spare_redundancy, None);
+            assert!(array.write(0, 0, &[1; 4096], false).is_err());
+            drop(array);
+
+            let (array, report) = rig.start(&[]);
+            assert_eq!(report.returning.len(), 3);
+            assert!(report.stale.is_empty());
+            let back = array.bring_back(|_, _| {}).unwrap();
+            assert_eq!(back.members.len(), 3);
+            if idle {
+                assert_eq!((back.rebuilt, back.accepted), (1, 0));
+            } else {
+                // Every disk may have been mid-write there: taken as it is.
+                assert_eq!((back.rebuilt, back.accepted), (0, 1));
+            }
+            assert_eq!(array.health().spare_redundancy, Some(2));
+            array.stop().unwrap();
+            if idle {
+                assert!(
+                    rig.read(3) == model,
+                    "the write made while missing survives"
+                );
+            }
+            rig.assert_parity();
+        }
     }
 
     #[test]

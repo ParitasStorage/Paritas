@@ -14,11 +14,9 @@ hardware go on.
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
 
-1. *A disk that drops out is out of date even if nothing was written*,
-   and *More disks lost than parity covers stops the whole array.* Found
-   by unplugging disks on the test board: one failed hub or controller
-   takes a whole array offline, recoverable only by accepting the disks
-   (`paritas trust`) and rebuilding parity for hours, unprotected.
+1. *More disks lost than parity covers stops the whole array.* Found by
+   unplugging disks on the test board: while a failed hub or controller
+   is out, the whole array is offline, healthy disks included.
 2. *No parity check while the array is served.* Parity going wrong (a
    bug, a bad cable, a disk returning bad data) is only found by a check,
    and today a check takes the shares away for hours, so none will be
@@ -33,10 +31,9 @@ unseen.
    flaky cables, one timeout fails a disk and forces a full rebuild,
    unprotected meanwhile. Retrying, and telling a slow disk from a dead
    one, matters most on the cheap hardware Paritas targets.
-6. *The boot start does not ask about missing disks*, and *Re-adding a
-   stale disk rebuilds all of it.* A disk slow to appear at boot becomes
-   missing, and coming back costs a full rebuild; together they turn a
-   loose cable into a day without protection.
+6. *The boot start does not ask about missing disks*, and *A disk that
+   comes back is taken back only at a start.* A disk slow to appear at
+   boot becomes missing until the array is restarted.
 7. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
 
@@ -183,17 +180,29 @@ arm64*.
   nothing records the size: an array created from mixed disks, or whose
   only 4 KiB-sector disk is missing at start, gets a different size, which
   some filesystems will not mount. Record a fixed size per array at creation.
-- **A disk that drops out is out of date even if nothing was written.**
-  When a hub or controller fails, every disk on it drops out at once.
-  Each is marked missing, so when they come back they are out of date
-  (stale), though no write reached them or parity in between: on the
-  test board, a USB hub carries all four data disks, and its failure
-  would leave the array unable to start until the disks are accepted
-  with `paritas trust` and parity is rebuilt (hours, unprotected).
-  Recording, per missing member, the regions written while it was gone
-  (a bitmap, as for the dirty regions) would let a returning disk be
-  taken back at once when none were, and rebuild only those regions
-  otherwise (which also fixes the next entry).
+- **A disk that comes back is taken back only at a start.** A missing
+  disk whose disk is found again (a replugged cable, hub or controller) is
+  brought up to date when the array next starts, rebuilding only what
+  changed while it was gone. While the array runs, it stays missing until
+  the array is stopped and started; md re-adds such a disk at once. The
+  bring-back could run in the background, as a rebuild does.
+- **Bringing disks back delays the start.** Disks that come back are
+  brought up to date before the array devices are served, since until
+  then they are emulated. That takes seconds for a loose cable, but after
+  a long absence with many writes it is as long as a rebuild of what was
+  written, with the shares away meanwhile.
+- **Some missing disks are not tracked.** The out-of-date record lives on
+  the parity disks and holds 16 members: a disk that drops out while no
+  parity disk is present (or with 16 already tracked), and any missing
+  disk after software that does not keep the record ran the array, is
+  out of date everywhere and must be rebuilt in full or accepted.
+- **A crash while a data disk is missing leaves parity unresynced.** At
+  an unclean start, dirty regions are resynced from the data, but where a
+  data disk is missing that is impossible: the region is skipped and its
+  dirty bit cleared anyway. If parity there was mid-update, it stays
+  wrong, and the missing disk, rebuilt or brought back, may be wrong
+  there. Keeping such regions in the record until the disk is back would
+  let them be resynced then.
 - **Health does not mention a disk being folded in.** While a new disk
   is folded into parity, status and the page say the array "can survive
   1 more disk failure", which is true for the other disks, but the new
@@ -206,10 +215,6 @@ arm64*.
   data is gone. A forced start that serves the present data disks, and
   leaves the lost slots unreadable, would keep the rest available while
   disks are found or replaced.
-- **Re-adding a stale disk rebuilds all of it.** A disk that dropped out
-  briefly (a loose cable) is rebuilt in full, although only the regions
-  written while it was out differ. A per-member record of those regions, as
-  md's write-intent bitmap keeps, would let it catch up in seconds.
 - **A replacement disk's extra space is unused.** A larger disk gets a data
   region of the old size (design doc §7.1). Growing a data disk (§7.4) and
   swapping in a larger parity disk (§7.5) are not implemented yet.

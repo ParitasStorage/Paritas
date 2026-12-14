@@ -780,6 +780,14 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size '{s}' too large"))
 }
 
+/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
+fn capitalise_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = bytes as f64;
@@ -1013,12 +1021,15 @@ fn start_array_with(
 /// Starts the array found on `devices`, resyncing it if it was not
 /// stopped cleanly. Returns it, and then what the resync did, as a
 /// notification's body.
+/// A notification to raise about a start: level, subject and body.
+type Notice = (paritasd::notify::Level, String, String);
+
 fn start_found(
     array: Option<Uuid>,
     devices: Vec<PathBuf>,
     write_mode: WriteMode,
     wait: Duration,
-) -> Result<(Array, Option<String>), Box<dyn std::error::Error>> {
+) -> Result<(Array, Vec<Notice>), Box<dyn std::error::Error>> {
     let options = StartOptions { array, write_mode };
     if !wait.is_zero() {
         wait_for_members(options.array, &devices, wait)?;
@@ -1048,7 +1059,10 @@ fn start_found(
             path.display()
         );
     }
-    let mut recovery = None;
+    let mut notices = Vec::new();
+    if !report.returning.is_empty() {
+        notices.extend(bring_back(&started, &report)?);
+    }
     if !report.was_clean {
         if report.bitmap_lost {
             println!(
@@ -1079,13 +1093,86 @@ fn start_found(
                 report.dirty_regions
             )
         };
-        recovery = Some(format!(
-            "Power was lost, the system crashed, or the server ended without stopping \
-             the array. {what}: {} parity byte(s) corrected{skipped}.",
-            fixed.mismatched
+        notices.push((
+            paritasd::notify::Level::Warning,
+            "The array was not stopped cleanly".to_string(),
+            format!(
+                "Power was lost, the system crashed, or the server ended without stopping \
+                 the array. {what}: {} parity byte(s) corrected{skipped}.",
+                fixed.mismatched
+            ),
         ));
     }
-    Ok((started, recovery))
+    Ok((started, notices))
+}
+
+/// Brings back the members found again at start, and says how it went.
+fn bring_back(
+    started: &Array,
+    report: &paritasd::runtime::StartReport,
+) -> Result<Vec<Notice>, Box<dyn std::error::Error>> {
+    use paritasd::notify::Level;
+    let unit = started.record_unit();
+    for (m, path, units) in &report.returning {
+        println!(
+            "{} ({}) is back: {} out of date in {}",
+            member_name(*m),
+            path.display(),
+            if *units == 0 { "it was not" } else { "it is" },
+            if *units == 0 {
+                "any place".to_string()
+            } else {
+                human(units * unit)
+            }
+        );
+    }
+    let mut meter = Meter::new("bring back");
+    let done = started.bring_back(|n, total| meter.update(n, total, 0, false))?;
+    let names: Vec<String> = done.members.iter().map(|m| member_name(*m)).collect();
+    let mut notices = Vec::new();
+    if !names.is_empty() {
+        let list = paritasd::names::list(&names);
+        let rebuilt = if done.rebuilt == 0 {
+            "Nothing had changed while it was gone, so nothing needed rebuilding.".to_string()
+        } else {
+            format!(
+                "Only what changed while it was gone was rebuilt ({}).",
+                human(done.rebuilt * unit)
+            )
+        };
+        let (level, accepted) = if done.accepted == 0 {
+            (Level::Info, String::new())
+        } else {
+            (
+                Level::Warning,
+                format!(
+                    " In {} too many disks were out of date at once to rebuild them: \
+                     the disks were taken as they were and parity recomputed, so \
+                     anything written there while they were missing is lost. Check \
+                     the files most recently written.",
+                    human(done.accepted * unit)
+                ),
+            )
+        };
+        println!("{list} back in use. {rebuilt}{accepted}");
+        notices.push((
+            level,
+            format!(
+                "{} {} back",
+                capitalise_first(&list),
+                if names.len() == 1 { "is" } else { "are" }
+            ),
+            format!("{rebuilt}{accepted}"),
+        ));
+    }
+    for m in &done.left {
+        println!(
+            "{} could not be brought back: parts of it cannot be rebuilt or checked \
+             while other disks are missing",
+            member_name(*m)
+        );
+    }
+    Ok(notices)
 }
 
 fn stop_array(array: Array) -> CmdResult {
@@ -1155,6 +1242,18 @@ fn replace(
     }
     let stop = interrupt_flag()?;
     let started = start_array(array, devices)?;
+    let back = started
+        .superblock()
+        .members
+        .iter()
+        .any(|e| e.member == member && e.state != MemberState::Missing);
+    if back {
+        println!(
+            "{} came back and was brought up to date by the start: nothing to replace",
+            member_name(member)
+        );
+        return stop_array(started);
+    }
     let dev = BlockDevice::open(&disk, true)?;
     if let Err(e) = started.replace(member, dev) {
         stop_array(started)?;
@@ -1345,19 +1444,15 @@ fn serve(
     }
     let notifier = options.notifier.clone();
     let start = |first: bool, devices: &[PathBuf]| {
-        let (started, recovery) = start_found(
+        let (started, notices) = start_found(
             array,
             devices.to_vec(),
             mode,
             if first { wait } else { Duration::ZERO },
         )
         .map_err(|e| e.to_string())?;
-        if let Some(body) = recovery {
-            notifier.notify(
-                paritasd::notify::Level::Warning,
-                "The array was not stopped cleanly",
-                body,
-            );
+        for (level, subject, body) in notices {
+            notifier.notify(level, subject, body);
         }
         report_health(&started);
         Ok(started)
@@ -2314,6 +2409,7 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     );
     println!("region     {}", human(sb.region_size));
     println!();
+    let returning = paritasd::runtime::returning_members(a);
     let mut members = sb.members.clone();
     members.sort_by_key(|m| m.member);
     for m in &members {
@@ -2322,9 +2418,13 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
             .get(&m.member)
             .map(|p| p.display().to_string())
             .or_else(|| {
-                a.stale
-                    .get(&m.member)
-                    .map(|p| format!("{} (stale)", p.display()))
+                a.stale.get(&m.member).map(|p| {
+                    if returning.contains(&m.member) {
+                        format!("{} (back)", p.display())
+                    } else {
+                        format!("{} (stale)", p.display())
+                    }
+                })
             })
             .unwrap_or_else(|| "not found".into());
         println!(
@@ -2340,9 +2440,23 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
         );
     }
     println!();
-    let h = a.health();
+    let h = paritasd::runtime::health_with_returning(a, &returning);
     let rebuilding: Vec<String> = h.rebuilding.iter().map(|&m| member_name(m)).collect();
     print_health(h.spare_redundancy, &rebuilding);
+    if !returning.is_empty() {
+        let names: Vec<String> = returning.iter().map(|&m| member_name(m)).collect();
+        println!(
+            "back       {}: starting brings {} up to date, rebuilding only what \
+             changed while {} gone",
+            paritasd::names::list(&names),
+            if names.len() == 1 { "it" } else { "them" },
+            if names.len() == 1 {
+                "it was"
+            } else {
+                "they were"
+            }
+        );
+    }
     for (path, what) in &inspection.needs_repair {
         println!(
             "repair     {}: {what} will be rewritten at start",

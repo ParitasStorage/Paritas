@@ -309,6 +309,10 @@ pub struct StoppedStatus {
     pub members: Vec<MemberStatus>,
     /// Members expected but not found: starting marks them missing.
     pub not_found: Vec<String>,
+    /// Missing members found again, out of date only where they were
+    /// written while missing: starting brings them back.
+    #[serde(default)]
+    pub returning: Vec<String>,
     /// How many more disk failures the array survives once started; `None`
     /// if data is lost.
     pub spare_redundancy: Option<usize>,

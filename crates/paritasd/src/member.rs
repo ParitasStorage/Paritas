@@ -10,6 +10,7 @@ use crate::gpt::{self, Geometry, Partition};
 use crate::random::uuid_v4;
 use crate::{Error, Result};
 use paritas_core::format::bitmap::{self, DirtyBitmap};
+use paritas_core::format::outdated::{self, OutOfDate};
 use paritas_core::format::superblock::{CopyStatus, SUPERBLOCK_SIZE, Superblock, choose_copy};
 use paritas_core::format::{
     BITMAP_SLOT_BYTES, BITMAP_SLOT_OFFSETS, DATA_PARTITION_ALIGN, DATA_PARTITION_OFFSET,
@@ -339,6 +340,38 @@ impl MemberDisk {
         self.dev.write_at(
             &padded,
             self.layout.metadata_offset + BITMAP_SLOT_OFFSETS[slot],
+        )
+    }
+
+    /// Reads the out-of-date record (parity disks only).
+    pub fn read_outdated(&self, array_uuid: Uuid) -> Result<OutOfDate> {
+        let mut slots = [
+            vec![0u8; outdated::SLOT_BYTES as usize],
+            vec![0u8; outdated::SLOT_BYTES as usize],
+        ];
+        for (slot, buf) in slots.iter_mut().enumerate() {
+            self.dev.read_at(
+                buf,
+                self.layout.metadata_offset + outdated::SLOT_OFFSETS[slot],
+            )?;
+        }
+        outdated::choose_slot(&slots[0], &slots[1], array_uuid)
+            .map_err(Error::format(self.path(), "out-of-date record"))
+    }
+
+    /// Writes an encoded out-of-date record to a slot, as returned by
+    /// [`OutOfDate::encode_next`]. Not durable until [`flush`](Self::flush).
+    pub fn write_outdated(&self, slot: usize, bytes: &[u8]) -> Result<()> {
+        assert!(
+            bytes.len() as u64 <= outdated::SLOT_BYTES,
+            "record larger than its slot"
+        );
+        let bs = self.dev.logical_block_size() as usize;
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().next_multiple_of(bs), 0);
+        self.dev.write_at(
+            &padded,
+            self.layout.metadata_offset + outdated::SLOT_OFFSETS[slot],
         )
     }
 

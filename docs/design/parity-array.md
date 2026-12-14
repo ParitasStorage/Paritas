@@ -33,8 +33,10 @@ Every member uses a GPT partition table with two partitions:
   | Offset | Size | Contents |
   |---|---|---|
   | 0 | 16 KiB | Superblock, copy A |
+  | 32 KiB | 960 KiB | Out-of-date record, slot 0 (parity disks only) |
   | 1 MiB | 7 MiB | Dirty-region bitmap, slot 0 (parity disks only) |
   | 8 MiB | 7 MiB | Dirty-region bitmap, slot 1 (parity disks only) |
+  | 15 MiB | 960 KiB | Out-of-date record, slot 1 (parity disks only) |
   | 16 MiB − 16 KiB | 16 KiB | Superblock, copy B |
 
 - **Partition 2 (data region)**
@@ -75,6 +77,14 @@ Every member carries the full member table, so the array can be reassembled corr
 One bit per region of the largest data region (20 TB ÷ 64 MiB ≈ 300,000 bits ≈ 37 KiB). Stored on **every parity disk's** metadata partition, so tracking writes never wakes a sleeping data disk. See §5.
 
 The bitmap has two slots written alternately (slot = sequence number mod 2), each with its own sequence number and CRC32C. A write torn by power loss leaves the previous copy intact, and the valid slot with the higher sequence wins. If neither slot is valid after an unclean stop, every region is treated as dirty. A 7 MiB slot holds about 58.7 million regions: 3.5 PiB at the default region size, or 56 TiB at the 1 MiB minimum.
+
+### 2.3 Out-of-date record
+
+For each member that dropped out while active, the parts of the array where its contents may no longer match the rest: where it was written, or would have been, while missing, and where a write may have been under way when it dropped out. It lets a disk that comes back (a cable, hub or controller that failed and was fixed) catch up by rebuilding only those parts, as md's write-intent bitmap does; a member without an entry is out of date everywhere, as before.
+
+- **Granularity:** units of the smallest power-of-two multiple of the region size at which 16 entries fit in a slot (the region size itself up to about 30 TiB at 64 MiB regions). At most 16 members are tracked at once.
+- **Storage:** on every parity disk, two slots written alternately with a sequence number and CRC32C, like the bitmap. The exact layout is in `crates/paritas-core/src/format/outdated.rs`. Old arrays have zeroes there, which is an empty record.
+- **Trust:** the record is rewritten after every superblock change and stores the superblock generation. At assembly a record is used only if its generation equals the newest superblock's: any change it did not see (software that does not keep it, a crash between the two writes, every parity disk gone) makes every missing member untracked.
 
 ## 3. Parity maths
 
@@ -155,6 +165,18 @@ A read error in an operation step can leave the step part-done. A rebuild step c
 | **More failures than parity** | Surviving data disks remain readable. Failed disks are lost; their array devices return errors. | Writes to surviving data disks continue, with whatever parity remains. |
 
 Device *k* while emulated is labelled `emulated` in the UI and API, so users know its data is being reconstructed and the array is unprotected against further failures.
+
+### 6.1 Members coming back
+
+When an active member fails or is not found at a start, it gets an entry in the out-of-date record (§2.3), seeded with the regions dirty at that moment, all under the state lock before any write proceeds without it. From then on, before a planned write that leaves missing members behind, its units are marked for them and the record persisted: for a write to data slot *k*, missing data disk *k*; for any write, and any fold step, every missing parity disk. A write that cannot be planned (too many members lost) marks nothing, since nothing is written.
+
+At the next start, a member marked missing whose disk is found and which has an entry **comes back**: its disk is opened, it is counted as available when deciding whether the array can start, and before the array devices are served `bring_back` goes through every unit where a returning member is out of date:
+
+1. **Rebuild:** the returning members out of date in the unit are reconstructed from the others (the returning members not out of date there count as sources).
+2. **Accept:** if too many are out of date there at once to reconstruct them (a controller failed under load), the data disks are taken as they are and parity recomputed from them, as after a crash. Anything written there to a member while it was missing is lost; the user is told.
+3. If parity cannot be recomputed either (a data disk is still missing), the unit is left, and the member stays missing.
+
+Members with no units left become active again. A member found again without an entry is stale, as before: it must be replaced (rebuilt in full) or accepted with `paritas trust` (§7.6).
 
 ## 7. Member operations
 
