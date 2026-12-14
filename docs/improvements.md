@@ -114,6 +114,27 @@ it is done (the commit that does it should say so).
   (as in Unraid); serving a new slot while running would avoid that.
   Removing a data disk (fold-out, design doc §7.3) and adding a parity
   disk are not possible yet.
+- **Only one array** (roadmap, not the default). Paritas serves one array
+  per machine; `create` is refused while one exists, and the server, the
+  control socket, the web page, the ublk ids (slot numbers) and mount
+  points (`/mnt/disk<N>`) all assume one. One array stays the default and
+  the setup most people want, but several would serve, for example, an
+  SSD array beside a hard disk one, arrays with different parity levels,
+  or a second set of disks kept apart. Needed:
+  - Each array named, as well as identified by its UUID (the on-disk
+    format and `--array` already tell arrays apart).
+  - Start, stop, add, replace and check per array; one array failing to
+    start does not hold up the others.
+  - ublk ids chosen free across arrays, not taken from slot numbers.
+  - Mount points that cannot collide, such as `/mnt/<array>/disk<N>`,
+    with the single-array layout kept when there is only one.
+  - Each share bound to one array, so a share's files keep one array's
+    protection; shares named uniquely across arrays.
+  - The web page's Storage section showing an array switcher only when
+    there is more than one, and a create flow that adds a second array
+    without touching the first.
+  - Background work (parity builds, checks) spread across arrays without
+    starving each other, and alerts that name the array.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -255,8 +276,30 @@ it is done (the commit that does it should say so).
   start (or after formatting) stays unmounted, with the error in status,
   until the server restarts.
 - **Fixed mount points and options.** Disks are mounted at
-  `<root>/disk<N>` with `noatime` only. Per-disk options, and encrypted
-  disks (LUKS under the filesystem, as Unraid offers), are not supported.
+  `<root>/disk<N>` with `noatime` only. Per-disk options are not
+  supported; for encrypted disks, see the next entry.
+- **No array encryption** (roadmap). A disk pulled out, sent back under
+  warranty or stolen gives up its files. Wanted: encryption of the data
+  disks with LUKS2, as Unraid offers, chosen when formatting a disk (or
+  for every disk when creating the array):
+  - LUKS sits on each data slot's served device, under the filesystem, so
+    parity is computed over the encrypted data. Parity then gives nothing
+    away, and rebuilds, checks, adding and replacing disks work without
+    the key. The design doc's promise that a data disk can be mounted
+    elsewhere still holds, with `cryptsetup open` first.
+  - The key is asked for when the array starts (on the web page, or
+    `paritas start` from a terminal), and the array waits locked until
+    it is given; it is kept only in memory. Optional unattended start
+    from a key file or a TPM, with the trade-off stated: a key on the USB
+    stick protects nothing if the stick goes with the disks.
+  - One passphrase for the array, with a key slot per disk, changing it
+    and adding a recovery key from the web page, and a warning that a
+    lost passphrase loses the data.
+  - Encrypting a disk that already has files means emptying it first:
+    move the files to other disks, encrypt, then move them back. Paritas
+    could guide that, one disk at a time.
+  - AES with hardware acceleration (AES-NI, ARMv8 crypto) where there is
+    some; status showing whether each disk is encrypted and unlocked.
 - **Formatting holds a control request.** `format` answers when `mkfs`
   finishes, and a client gives up after 120 seconds. XFS, Btrfs and ext4
   (with lazy initialisation) format large disks in seconds, but a slow disk
