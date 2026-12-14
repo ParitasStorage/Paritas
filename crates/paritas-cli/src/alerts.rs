@@ -590,6 +590,9 @@ fn print_detail(d: &DiskDetail) {
                 .unwrap_or_default()
         );
     }
+    if let Some(h) = &d.health {
+        print_attributes(&h.attributes);
+    }
     if d.history.is_empty() {
         println!("history: none yet (kept per disk by serial number)");
         return;
@@ -612,5 +615,38 @@ fn print_detail(d: &DiskDetail) {
             }
         }
         println!("  {}  {}", notify::format_time(r.time), facts.join(", "));
+    }
+}
+
+/// The SMART attribute table, as smartctl -A shows it.
+fn print_attributes(attributes: &[paritasd::health::SmartAttribute]) {
+    if attributes.is_empty() {
+        return;
+    }
+    let n = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+    println!("attributes:");
+    if attributes.iter().any(|a| a.id.is_some()) {
+        println!(
+            "  {:>3}  {:<26} {:>5} {:>5} {:>6}  raw",
+            "id", "name", "value", "worst", "thresh"
+        );
+    }
+    for a in attributes {
+        let failed = match a.failed.as_deref() {
+            Some("now") => "  FAILING NOW",
+            Some(_) => "  failed in the past",
+            None => "",
+        };
+        match a.id {
+            Some(id) => println!(
+                "  {id:>3}  {:<26} {:>5} {:>5} {:>6}  {}{failed}",
+                a.name,
+                n(a.value),
+                n(a.worst),
+                n(a.threshold),
+                a.raw
+            ),
+            None => println!("  {:<32} {}", a.name, a.raw),
+        }
     }
 }

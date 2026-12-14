@@ -588,6 +588,82 @@ function filterMenu() {
     }
   }
   applySide();
+  findSettings(words);
+}
+
+// Pages whose settings are searched, and the settings on them: each
+// field's label and each panel's heading, read from the page itself.
+const SEARCHED_PAGES = ['storage', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system'];
+
+function settingsIndex() {
+  const found = [];
+  for (const route of SEARCHED_PAGES) {
+    const page = document.querySelector(`.page[data-page="${route}"]`);
+    if (!page) continue;
+    // Named as the menu names it: "Settings › System".
+    const link = document.querySelector(`#menu a[data-route="${route}"]`);
+    const group = link && link.closest('.group');
+    const title = link ? link.querySelector('.side-text').textContent.trim() : route;
+    const where = group ? `${group.querySelector('.group-button .side-text').textContent.trim()} › ${title}` : title;
+    for (const node of page.querySelectorAll('label[for], .field-label, section.panel h2, h3.subhead')) {
+      const name = node.textContent.replace(/\s+/g, ' ').trim();
+      if (!name || name.length > 60) continue;
+      const target = node.htmlFor ? $(node.htmlFor) : node.closest('section') || node;
+      found.push({ name, where, route, node, target });
+    }
+  }
+  return found;
+}
+
+function findSettings(words) {
+  const list = $('side-results');
+  if (!words.length) {
+    list.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  const seen = new Set();
+  const hits = settingsIndex()
+    .filter((s) => {
+      const text = `${s.name} ${s.where}`.toLowerCase();
+      return words.every((w) => text.includes(w)) && words.some((w) => s.name.toLowerCase().includes(w));
+    })
+    .filter((s) => {
+      const key = `${s.route} ${s.name}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 6);
+  list.hidden = !hits.length;
+  list.replaceChildren(
+    ...hits.map((hit) => {
+      const button = el('button', { type: 'button' }, el('span', {}, hit.name), el('small', {}, hit.where));
+      button.addEventListener('click', () => openSetting(hit));
+      return el('li', {}, button);
+    }),
+  );
+  lastSettingHits = hits;
+}
+
+let lastSettingHits = [];
+
+// Opens the page a setting is on, then shows it.
+function openSetting(hit) {
+  $('side-search').value = '';
+  filterMenu();
+  location.hash = `#/${hit.route}`;
+  setTimeout(() => {
+    const target = hit.target;
+    if (!target || !target.isConnected) return;
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const shown = target.closest('.field-grid > div') || target;
+    shown.classList.remove('found');
+    void shown.offsetWidth;
+    shown.classList.add('found');
+    if (target.matches('input, select, textarea') && !target.disabled) target.focus({ preventScroll: true });
+  }, 80);
+  if (NARROW.matches) closeSide();
 }
 
 $('side-toggle').addEventListener('click', () => {
@@ -620,7 +696,10 @@ $('side-search').addEventListener('input', filterMenu);
 $('side-search').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     const first = [...document.querySelectorAll('#menu a')].find((a) => !a.closest('.filtered-out'));
-    if (first) {
+    if (!first && lastSettingHits.length) {
+      event.preventDefault();
+      openSetting(lastSettingHits[0]);
+    } else if (first) {
       event.preventDefault();
       $('side-search').value = '';
       filterMenu();
@@ -693,6 +772,7 @@ function renderLocks() {
     closeBell();
     setMark('notes', '', '');
     setMark('unassigned', '', '');
+    setMark('users', '', '');
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
@@ -1602,6 +1682,7 @@ function renderShares(body) {
   if (key === lastSharesKey) return;
   lastSharesKey = key;
   lastShares = body.shares || [];
+  setMark('shares', lastShares.length ? String(lastShares.length) : '', '');
   $('share-new').hidden = !(session.logged_in && body.running);
   if (!lastShares.length) {
     const hint = body.running === false
@@ -1832,6 +1913,7 @@ function renderUsers(users) {
   const key = JSON.stringify([users, lastShares.map((s) => c0(s).smb)]);
   $('users-panel').hidden = false;
   lastUsers = users;
+  setMark('users', users.length ? String(users.length) : '', '');
   if (key === lastUsersKey) return;
   lastUsersKey = key;
   if (!users.length) {
@@ -3004,10 +3086,15 @@ function renderDisk(d) {
     }),
   );
 
+  renderAttributes((d.health && d.health.attributes) || []);
+  renderHealthCharts(d.history);
   const history = [...d.history].reverse();
+  const shown = diskHistoryAll ? 100 : 10;
+  $('disk-history-more').hidden = history.length <= 10;
+  $('disk-history-more').textContent = diskHistoryAll ? 'Show the latest 10' : `Show all ${Math.min(history.length, 100)}`;
   $('disk-history').replaceChildren(
     ...(history.length
-      ? history.slice(0, 100).map((r) => {
+      ? history.slice(0, shown).map((r) => {
           const info = HEALTH[r.state] || { label: capitalise(r.state), tone: 'off' };
           const n = (v) => el('td', { className: v > 0 ? 'num warn-text' : 'num' }, v == null ? '—' : v.toLocaleString());
           const link = r.crc_errors != null || r.media_errors != null ? (r.crc_errors || 0) + (r.media_errors || 0) : null;
@@ -3026,6 +3113,129 @@ function renderDisk(d) {
       : [el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, 'None yet: readings are kept from the first one on.'))]),
   );
 }
+
+// Every SMART attribute: ATA's id, value, worst and threshold, or NVMe's
+// raw values. The ones judged in the health are marked.
+const JUDGED = new Set([5, 197, 198, 199, 9, 194, 190]);
+function renderAttributes(attrs) {
+  $('disk-attributes-panel').hidden = !attrs.length;
+  if (!attrs.length) return;
+  const ata = attrs.some((a) => a.id != null);
+  const failing = attrs.filter((a) => a.failed).length;
+  $('disk-attributes-count').textContent = ` · ${plural(attrs.length, 'attribute', 'attributes')}${failing ? `, ${failing} failed` : ''}`;
+  const th = (t, num) => el('th', { scope: 'col', className: num ? 'num' : '' }, t);
+  $('disk-attributes-head').replaceChildren(
+    el('tr', {}, ...(ata ? [th('ID', true), th('Name'), th('Value', true), th('Worst', true), th('Threshold', true), th('Raw')] : [th('Name'), th('Value')])),
+  );
+  const n = (v) => el('td', { className: 'num' }, v == null ? '—' : String(v));
+  $('disk-attributes').replaceChildren(
+    ...attrs.map((a) => {
+      const name = el('td', {}, a.name.replaceAll('_', ' '));
+      if (a.failed) name.append(' ', el('span', { className: 'badge crit' }, a.failed === 'now' ? 'Failing now' : 'Failed in the past'));
+      const row = ata
+        ? el('tr', {}, n(a.id), name, n(a.value), n(a.worst), n(a.threshold), el('td', { className: 'mono' }, a.raw))
+        : el('tr', {}, name, el('td', { className: 'mono' }, a.raw));
+      if (a.id != null && JUDGED.has(a.id)) row.classList.add('judged');
+      return row;
+    }),
+  );
+}
+
+// The health history as two charts, oldest to newest: temperature, and the
+// sectors that are reallocated, pending or unreadable. Each its own axis.
+function renderHealthCharts(history) {
+  const points = history.filter((r) => r.time);
+  $('disk-charts').hidden = points.length < 2;
+  if (points.length < 2) return;
+  lineChart($('chart-temp'), points, (r) => r.temperature, 'Temperature', (v) => `${v} °C`);
+  lineChart(
+    $('chart-sectors'),
+    points,
+    (r) => (r.reallocated == null && r.pending == null && r.uncorrectable == null ? null : (r.reallocated || 0) + (r.pending || 0) + (r.uncorrectable || 0)),
+    'Problem sectors (reallocated, pending, unreadable)',
+    (v) => v.toLocaleString(),
+    true,
+  );
+}
+
+const SVG = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs, ...children) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+  node.append(...children);
+  return node;
+}
+
+// One series over time: a 2px line, a recessive grid, the last value
+// labelled, and a crosshair with the reading under the pointer.
+function lineChart(figure, points, value, title, format, stepped) {
+  const data = points.map((r) => ({ t: r.time, v: value(r) })).filter((p) => p.v != null);
+  figure.replaceChildren(el('figcaption', {}, title));
+  if (data.length < 2) {
+    figure.append(el('p', { className: 'muted chart-empty' }, 'Not read often enough to draw.'));
+    return;
+  }
+  const W = 560, H = 150, L = 44, R = 14, T = 10, B = 24;
+  const t0 = data[0].t, t1 = data[data.length - 1].t;
+  let lo = Math.min(...data.map((p) => p.v)), hi = Math.max(...data.map((p) => p.v));
+  if (hi === lo) { hi += 1; lo = Math.max(0, lo - 1); }
+  const pad = (hi - lo) * 0.15;
+  lo = Math.max(0, Math.floor(lo - pad)); hi = Math.ceil(hi + pad);
+  const x = (t) => L + ((t - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+  const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const chart = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${title}: from ${format(data[0].v)} to ${format(data[data.length - 1].v)}` });
+  for (const v of [lo, (lo + hi) / 2, hi]) {
+    const rounded = Math.round(v);
+    chart.append(
+      svg('line', { x1: L, x2: W - R, y1: y(rounded), y2: y(rounded), class: 'grid' }),
+      svg('text', { x: L - 6, y: y(rounded) + 4, 'text-anchor': 'end', class: 'tick' }, format(rounded)),
+    );
+  }
+  const day = (t) => new Date(t * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  chart.append(
+    svg('text', { x: L, y: H - 6, class: 'tick' }, day(t0)),
+    svg('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'tick' }, day(t1)),
+  );
+  // A count holds until the next reading: drawn in steps.
+  const path = data
+    .map((p, i) => {
+      const at = `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`;
+      if (!i) return `M${at}`;
+      return stepped ? `H${x(p.t).toFixed(1)}V${y(p.v).toFixed(1)}` : `L${at}`;
+    })
+    .join('');
+  chart.append(svg('path', { d: path, class: 'series' }));
+  const last = data[data.length - 1];
+  chart.append(svg('circle', { cx: x(last.t), cy: y(last.v), r: 4, class: 'dot' }));
+  const cross = svg('line', { y1: T, y2: H - B, class: 'cross', visibility: 'hidden' });
+  const mark = svg('circle', { r: 4.5, class: 'dot', visibility: 'hidden' });
+  const hit = svg('rect', { x: L, y: 0, width: W - L - R, height: H, class: 'hit' });
+  chart.append(cross, mark, hit);
+  const tip = el('div', { className: 'chart-tip', hidden: true });
+  const hide = () => { cross.setAttribute('visibility', 'hidden'); mark.setAttribute('visibility', 'hidden'); tip.hidden = true; };
+  hit.addEventListener('pointermove', (event) => {
+    const box = chart.getBoundingClientRect();
+    const px = ((event.clientX - box.left) / box.width) * W;
+    const near = data.reduce((a, b) => (Math.abs(x(b.t) - px) < Math.abs(x(a.t) - px) ? b : a));
+    const cx = x(near.t), cy = y(near.v);
+    cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
+    mark.setAttribute('cx', cx); mark.setAttribute('cy', cy); mark.setAttribute('visibility', 'visible');
+    tip.replaceChildren(el('strong', {}, format(near.v)), el('span', {}, new Date(near.t * 1000).toLocaleString()));
+    tip.hidden = false;
+    const left = (cx / W) * box.width;
+    tip.style.left = `${Math.min(Math.max(left, 70), box.width - 70)}px`;
+    tip.style.top = `${(cy / H) * box.height}px`;
+  });
+  hit.addEventListener('pointerleave', hide);
+  figure.append(el('div', { className: 'chart-plot' }, chart, tip));
+}
+
+let diskHistoryAll = false;
+$('disk-history-more').addEventListener('click', () => {
+  diskHistoryAll = !diskHistoryAll;
+  lastDiskKey = '';
+  if (lastDisk) renderDisk(lastDisk);
+});
 
 async function selfTest(test) {
   const name = lastDisk ? lastDisk.name : routeArg;

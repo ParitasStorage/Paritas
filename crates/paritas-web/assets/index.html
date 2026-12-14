@@ -60,6 +60,7 @@
     <input type="search" id="side-search" placeholder="Find a page" autocomplete="off">
     <kbd aria-hidden="true">/</kbd>
   </label>
+  <ul class="side-results side-text" id="side-results" aria-label="Settings found" hidden></ul>
   <ul class="side-menu" id="menu">
     <li><a href="#/dashboard" data-route="dashboard" title="Dashboard" data-keywords="home overview getting started"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-6H3zM13 9h8V3h-8z"/></svg><span class="side-text">Dashboard</span></a></li>
     <li class="group" data-group="storage">
@@ -70,8 +71,8 @@
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
     </li>
-    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span></a></li>
-    <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span></a></li>
+    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
+    <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
@@ -508,8 +509,26 @@
           disk and takes hours. The disk keeps working meanwhile, a little slower.
           A notification tells how each ends.</p>
       </section>
+      <section class="panel" id="disk-attributes-panel" hidden>
+        <details class="attributes">
+          <summary><h2>SMART attributes</h2><span class="muted" id="disk-attributes-count"></span></summary>
+          <div class="table-wrap">
+            <table>
+              <thead id="disk-attributes-head"></thead>
+              <tbody id="disk-attributes"></tbody>
+            </table>
+          </div>
+          <p class="note">As the disk reports them. For ATA disks, the normalised value counts
+            down towards the threshold: at or below it, the attribute has failed. The
+            raw values that matter most are judged in the health above.</p>
+        </details>
+      </section>
       <section class="panel">
         <h2>Health history</h2>
+        <div class="history-charts" id="disk-charts" hidden>
+          <figure class="chart" id="chart-temp"></figure>
+          <figure class="chart" id="chart-sectors"></figure>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -526,6 +545,7 @@
             <tbody id="disk-history"></tbody>
           </table>
         </div>
+        <button type="button" class="button small ghost" id="disk-history-more" hidden>Show all</button>
         <p class="note">Newest first. A reading is kept when the health or a count
           changes, and otherwise once a day. The history follows the disk (by its
           serial number), not its place in the array.</p>

@@ -294,6 +294,88 @@ fn initial_system() -> SystemSettings {
     }
 }
 
+/// A made-up ATA attribute table matching a disk's health.
+fn demo_attributes(h: &DiskHealth) -> Vec<paritasd::health::SmartAttribute> {
+    let row = |id: u64, name: &str, value: u64, worst: u64, threshold: u64, raw: String| {
+        paritasd::health::SmartAttribute {
+            id: Some(id),
+            name: name.into(),
+            value: Some(value),
+            worst: Some(worst),
+            threshold: Some(threshold),
+            raw,
+            failed: None,
+        }
+    };
+    let n = |v: Option<u64>| v.unwrap_or(0);
+    let temp = h.temperature.unwrap_or(35) as u64;
+    vec![
+        row(1, "Raw_Read_Error_Rate", 100, 100, 44, "0".into()),
+        row(3, "Spin_Up_Time", 95, 93, 0, "0".into()),
+        row(4, "Start_Stop_Count", 100, 100, 20, "1284".into()),
+        row(
+            5,
+            "Reallocated_Sector_Ct",
+            100 - n(h.reallocated).min(90),
+            100 - n(h.reallocated).min(90),
+            10,
+            n(h.reallocated).to_string(),
+        ),
+        row(7, "Seek_Error_Rate", 88, 60, 45, "671290815".into()),
+        row(
+            9,
+            "Power_On_Hours",
+            57,
+            57,
+            0,
+            n(h.power_on_hours).to_string(),
+        ),
+        row(10, "Spin_Retry_Count", 100, 100, 97, "0".into()),
+        row(12, "Power_Cycle_Count", 100, 100, 20, "212".into()),
+        row(
+            190,
+            "Airflow_Temperature_Cel",
+            100 - temp,
+            55,
+            40,
+            format!("{temp} (Min/Max 22/{})", temp + 6),
+        ),
+        row(193, "Load_Cycle_Count", 98, 98, 0, "4410".into()),
+        row(
+            194,
+            "Temperature_Celsius",
+            temp,
+            45,
+            0,
+            format!("{temp} (0 18 0 0 0)"),
+        ),
+        row(
+            197,
+            "Current_Pending_Sector",
+            100,
+            100,
+            0,
+            n(h.pending).to_string(),
+        ),
+        row(
+            198,
+            "Offline_Uncorrectable",
+            100,
+            100,
+            0,
+            n(h.uncorrectable).to_string(),
+        ),
+        row(
+            199,
+            "UDMA_CRC_Error_Count",
+            200,
+            200,
+            0,
+            n(h.crc_errors).to_string(),
+        ),
+    ]
+}
+
 /// A disk in a USB enclosure whose bridge hides SMART.
 fn usb_disk() -> Option<DiskHealth> {
     Some(DiskHealth {
@@ -1295,10 +1377,16 @@ impl Backend for Demo {
                 }
             }
         };
+        let health = m.health.map(|mut h| {
+            if h.smart_passed.is_some() {
+                h.attributes = demo_attributes(&h);
+            }
+            h
+        });
         Ok(DiskDetail {
             name,
             disk: m.disk,
-            health: m.health,
+            health,
             history,
             self_tests,
         })

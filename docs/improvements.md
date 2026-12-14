@@ -341,10 +341,10 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   Unraid users often run an extended test monthly. A schedule per disk (or
   all disks, one at a time) would catch failing sectors before a rebuild
   needs them.
-- **Health history is a table only.** The disk page lists the readings; a
-  chart of temperature and of the counts over time would show a trend at a
-  glance. Readings only show when the state or a count changed, or once a
-  day, so temperatures in between are not kept.
+- **Temperatures between health readings are not kept.** The disk page
+  charts temperature and the problem sector counts over time, but a
+  reading is only kept when the state or a count changes, or once a day,
+  so the temperature chart shows one point a day.
 - **Health is only read every 30 minutes.** A disk getting worse is told
   at the next reading, and nothing reads the disks of a stopped array
   unless asked (`paritas health`), so none are told then.
@@ -683,9 +683,9 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   resync covers the whole array and cannot be stopped part-way.
 - **`scan` and `status` need root.** Run as a normal user, every disk is
   reported as unusable (permission denied). Say "run as root" instead.
-- **A disk's page shows no SMART attributes.** It shows the counts that
-  matter and the health judged from them, but not the full attribute table
-  Unraid shows, nor per-disk settings (spin-down, temperature limits).
+- **No per-disk settings.** A disk's page shows its full SMART attribute
+  table, but not settings of its own as Unraid has (spin-down delay,
+  temperature limits); the limits are the same for every disk.
 - **States between two looks are not notified.** The server compares the
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
@@ -773,17 +773,16 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   DHCP server on the server for such direct links (as some appliances
   offer), or announcing the IPv4 link-local address over mDNS only, would
   help.
-- **Finding a page searches names, not settings.** The side menu's
-  *Find a page* box matches page names and a few keywords each (typing
-  "ssh" finds Settings › System), but not the settings on the pages, and
-  opens the page rather than the setting. Indexing each setting, and
-  scrolling to and highlighting it, would make it a real settings search
-  (as macOS and UniFi have).
-- **Menu markers show what the status poll knows.** The side menu shows
-  the array's state, a parity check's progress and unread notifications,
-  but the count of unassigned disks only once that page has been opened
-  (listing the disks reads them, so it is not polled from other pages), and
-  nothing for the Shares or Users pages.
+- **Finding a setting knows only labelled ones.** *Find a page* also
+  lists the settings on the pages (each field's label and each panel's
+  heading) and opens one, scrolled to and highlighted; a setting with no
+  label of its own, such as a share's options inside its dialog, is not
+  found.
+- **The unassigned disk count shows once its page has been opened.** The
+  side menu counts shares and users and shows the array's state, a parity
+  check's progress and unread notifications, but the count of unassigned
+  disks only once that page has been opened (listing the disks reads
+  them, so it is not polled from other pages).
 - **Getting started comes back only from the Dashboard.** Its steps can
   be skipped and the panel hidden, kept on the server for every computer;
   *Show Getting started* is a button on the Dashboard only, not also

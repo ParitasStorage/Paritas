@@ -514,7 +514,11 @@ impl Shared<'_> {
         }
         let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
-            m.health = health.get(&m.name).cloned();
+            // The attribute table is for the disk's page only.
+            m.health = health.get(&m.name).map(|h| crate::health::DiskHealth {
+                attributes: Vec::new(),
+                ..h.clone()
+            });
         }
         status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();

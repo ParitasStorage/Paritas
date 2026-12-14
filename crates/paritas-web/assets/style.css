@@ -1145,3 +1145,39 @@ dialog::backdrop { background: rgb(8 10 18 / 0.45); -webkit-backdrop-filter: blu
 .settings-form .field-grid > span:not(.field-label) { padding-top: 0.5rem; }
 .apply-bar:not(.changed) { position: static; box-shadow: none; background: transparent; border-style: dashed; }
 .op-eta { font-size: 0.8rem; margin-top: 0.2rem; }
+
+/* Settings found by Find a page */
+.side-results { list-style: none; margin: 0 0.75rem 0.6rem; padding: 0.3rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); box-shadow: var(--shadow-sm); }
+.side-results button { display: flex; flex-direction: column; align-items: flex-start; width: 100%; padding: 0.4rem 0.55rem; border: 0; border-radius: 8px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.side-results button:hover, .side-results button:focus-visible { background: var(--accent-soft); outline: none; }
+.side-results span { font-size: 0.88rem; font-weight: 550; }
+.side-results small { color: var(--muted); font-size: 0.75rem; }
+.side.collapsed .side-results { display: none; }
+@keyframes found { from { box-shadow: 0 0 0 4px var(--accent-soft), 0 0 0 1px var(--accent); } to { box-shadow: 0 0 0 4px transparent, 0 0 0 1px transparent; } }
+.found { animation: found 2.4s ease-out; border-radius: var(--radius-sm); }
+
+/* Health history charts */
+.history-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin: 0.4rem 0 1rem; }
+.chart { margin: 0; }
+.chart figcaption { font-size: 0.82rem; font-weight: 600; color: var(--muted); margin-bottom: 0.3rem; }
+.chart-plot { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .grid { stroke: var(--border); stroke-width: 1; }
+.chart .tick { fill: var(--muted); font-size: 11px; font-family: var(--font); }
+.chart .series { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.chart .cross { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .hit { fill: transparent; cursor: crosshair; }
+.chart-tip { position: absolute; transform: translate(-50%, calc(-100% - 10px)); pointer-events: none; display: flex; flex-direction: column; gap: 0.1rem; padding: 0.35rem 0.55rem; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow-md); font-size: 0.78rem; white-space: nowrap; color: var(--text); }
+.chart-tip span { color: var(--muted); }
+.chart-empty { font-size: 0.85rem; }
+
+/* SMART attributes, folded by default */
+.attributes > summary { display: flex; align-items: baseline; gap: 0.3rem; cursor: pointer; list-style: none; }
+.attributes > summary::-webkit-details-marker { display: none; }
+.attributes > summary::before { content: '›'; display: inline-block; width: 1rem; color: var(--muted); transition: transform 0.15s; }
+.attributes[open] > summary::before { transform: rotate(90deg); }
+.attributes > summary h2 { margin: 0; }
+.attributes[open] > summary { margin-bottom: 0.6rem; }
+tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
+.attributes td.mono, .attributes thead th:last-child { padding-left: 1.5rem; }

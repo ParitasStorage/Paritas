@@ -438,8 +438,9 @@ Logged in, it can also:
   Passwords and tokens are never shown, only that they are set.
 - **See a disk's page** (logged in): its health in full, SMART self-tests
   (*Short test*, *Extended test*, *Stop test*, with the progress and the
-  disk's own log of past tests) and its health history, as `paritas smart`
-  does.
+  disk's own log of past tests), its SMART attributes (folded away until
+  opened) and its health history, charted (temperature, and the sectors
+  reallocated, pending or unreadable) and listed, as `paritas smart` does.
 - **Stop the array** from the Array operation panel on the Array page, as `paritas stop` does (ending network sharing,
   unmounting its shares and filesystems, and refused while one is in use).
 - **Start the array** again, as `paritas start` does. With a member not
@@ -595,7 +596,7 @@ as for `replace`: `disk2`, `P`, `parity Q`, ….
 
 | Command | What it does |
 | --- | --- |
-| `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), and its health history. |
+| `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), every SMART attribute the disk reports (as `smartctl -A`: for ATA disks the normalised value, worst and threshold besides the raw value, and which have failed), and its health history. |
 | `test <MEMBER>` | Start a short self-test (a couple of minutes). |
 | `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
 | `test <MEMBER> --abort` | Stop the test running. |

@@ -116,6 +116,87 @@ pub struct DiskHealth {
     /// NVMe: percentage of its rated endurance used.
     #[serde(default)]
     pub percentage_used: Option<u64>,
+    /// Every SMART attribute the disk reports, as read: for the disk's
+    /// page. Left out of the array's status, which every page polls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<SmartAttribute>,
+}
+
+/// One SMART attribute. ATA disks report normalised values (higher is
+/// better, worst seen, and the threshold at or below which it fails)
+/// besides the raw one; NVMe disks report raw values only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartAttribute {
+    /// The ATA attribute number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Its name, such as `Reallocated_Sector_Ct`.
+    pub name: String,
+    /// The normalised value: higher is better.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    /// The lowest normalised value seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst: Option<u64>,
+    /// At or below it, the attribute has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u64>,
+    /// The raw value, as smartctl writes it.
+    pub raw: String,
+    /// When it failed, if it has (`now` or `past`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// The attributes in smartctl's JSON answer: the ATA table, or NVMe's
+/// health log.
+pub fn attributes(json: &Value) -> Vec<SmartAttribute> {
+    if let Some(table) = json["ata_smart_attributes"]["table"].as_array() {
+        return table
+            .iter()
+            .map(|a| SmartAttribute {
+                id: a["id"].as_u64(),
+                name: a["name"].as_str().unwrap_or("?").to_owned(),
+                value: a["value"].as_u64(),
+                worst: a["worst"].as_u64(),
+                threshold: a["thresh"].as_u64(),
+                raw: a["raw"]["string"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| a["raw"]["value"].as_u64().map(|v| v.to_string()))
+                    .unwrap_or_default(),
+                failed: a["when_failed"]
+                    .as_str()
+                    .filter(|w| !w.is_empty() && *w != "-")
+                    .map(|w| if w == "In_the_past" { "past" } else { "now" }.to_owned()),
+            })
+            .collect();
+    }
+    let Some(log) = json["nvme_smart_health_information_log"].as_object() else {
+        return Vec::new();
+    };
+    log.iter()
+        .filter_map(|(key, v)| {
+            let raw = match v {
+                Value::Number(n) => n.to_string(),
+                Value::Array(a) => a
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => return None,
+            };
+            let mut name = key.replace('_', " ");
+            if let Some(f) = name.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            Some(SmartAttribute {
+                name,
+                raw,
+                ..SmartAttribute::default()
+            })
+        })
+        .collect()
 }
 
 impl DiskHealth {
@@ -206,6 +287,7 @@ pub fn assess(json: &Value, limits: &Limits) -> DiskHealth {
         None => None,
     };
     h.smart_passed = json["smart_status"]["passed"].as_bool();
+    h.attributes = attributes(json);
     h.temperature = json["temperature"]["current"]
         .as_i64()
         .or(nvme["temperature"].as_i64());
@@ -877,6 +959,36 @@ mod tests {
         assert_eq!(h.temperature, Some(41));
         assert_eq!(h.state, HealthState::Warning);
         assert_eq!(h.problems, ["93% of its rated endurance used"]);
+    }
+
+    #[test]
+    fn attribute_tables() {
+        let json = json!({
+            "ata_smart_attributes": { "table": [
+                { "id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "worst": 100,
+                  "thresh": 10, "when_failed": "", "raw": { "value": 3, "string": "3" } },
+                { "id": 3, "name": "Spin_Up_Time", "value": 20, "worst": 18, "thresh": 21,
+                  "when_failed": "In_the_past", "raw": { "value": 9000, "string": "9000 (avg 8000)" } }
+            ]}
+        });
+        let a = attributes(&json);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].id, Some(5));
+        assert_eq!(
+            (a[0].value, a[0].worst, a[0].threshold),
+            (Some(100), Some(100), Some(10))
+        );
+        assert_eq!(a[0].failed, None);
+        assert_eq!(a[1].raw, "9000 (avg 8000)");
+        assert_eq!(a[1].failed.as_deref(), Some("past"));
+
+        let nvme = json!({ "nvme_smart_health_information_log": {
+            "media_errors": 0, "temperature_sensors": [40, 45], "note": "x"
+        }});
+        let a = attributes(&nvme);
+        let names: Vec<&str> = a.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Media errors", "Temperature sensors"]);
+        assert_eq!(a[1].raw, "40, 45");
     }
 
     #[test]
