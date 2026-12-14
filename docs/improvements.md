@@ -221,6 +221,13 @@ it is done (the commit that does it should say so).
   recovery (`UBLK_F_USER_RECOVERY`, with `_REISSUE`) would keep the
   devices and queue their I/O while a new server attaches to them, so
   filesystems and shares stay mounted and only stall.
+- **Every start repeats its notifications.** Each start of an array that
+  is not fully protected adds "The array started", "The array is
+  unprotected" and "rebuild started" again: a server restarted three
+  times in an hour (as in the crash tests) leaves nine, and a restart loop
+  would bury anything else. Repeats of an unresolved condition could be
+  folded into the earlier notification (with a count), and a restart
+  after a crash could say so in one.
 - **No parity check while the array is served.** `paritas check` needs the
   server ended (`paritas stop --exit`), so shares go away for the hours a
   check takes, and nothing runs one on a schedule. Unraid checks monthly

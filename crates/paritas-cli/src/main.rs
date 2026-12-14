@@ -977,17 +977,20 @@ fn start_array_with(
             .into());
         }
     }
-    start_found(parse_array(array)?, devices, write_mode, wait)
+    start_found(parse_array(array)?, devices, write_mode, wait).map(|(started, _)| started)
 }
 
 /// Starts the array found on `devices` (every disk if empty), waiting up to
 /// `wait` for its members, and reports what happened.
+/// Starts the array found on `devices`, resyncing it if it was not
+/// stopped cleanly. Returns it, and then what the resync did, as a
+/// notification's body.
 fn start_found(
     array: Option<Uuid>,
     devices: Vec<PathBuf>,
     write_mode: WriteMode,
     wait: Duration,
-) -> Result<Array, Box<dyn std::error::Error>> {
+) -> Result<(Array, Option<String>), Box<dyn std::error::Error>> {
     let options = StartOptions { array, write_mode };
     if !wait.is_zero() {
         wait_for_members(options.array, &devices, wait)?;
@@ -1017,6 +1020,7 @@ fn start_found(
             path.display()
         );
     }
+    let mut recovery = None;
     if !report.was_clean {
         if report.bitmap_lost {
             println!(
@@ -1030,17 +1034,30 @@ fn start_found(
         }
         let mut meter = Meter::new("resync");
         let fixed = started.resync(|done, total| meter.update(done, total, 0, false))?;
+        let skipped = if fixed.skipped.is_empty() {
+            String::new()
+        } else {
+            format!(", {} range(s) could not be checked", fixed.skipped.len())
+        };
         println!(
-            "resync done: {} parity byte(s) corrected{}",
-            fixed.mismatched,
-            if fixed.skipped.is_empty() {
-                String::new()
-            } else {
-                format!(", {} range(s) could not be checked", fixed.skipped.len())
-            }
+            "resync done: {} parity byte(s) corrected{skipped}",
+            fixed.mismatched
         );
+        let what = if report.bitmap_lost {
+            "No record of the writes survived, so all parity was checked".to_string()
+        } else {
+            format!(
+                "The {} region(s) being written were checked",
+                report.dirty_regions
+            )
+        };
+        recovery = Some(format!(
+            "Power was lost, the system crashed, or the server ended without stopping \
+             the array. {what}: {} parity byte(s) corrected{skipped}.",
+            fixed.mismatched
+        ));
     }
-    Ok(started)
+    Ok((started, recovery))
 }
 
 fn stop_array(array: Array) -> CmdResult {
@@ -1248,14 +1265,22 @@ fn serve(
     if let Some(q) = queues {
         options.queues = q;
     }
+    let notifier = options.notifier.clone();
     let start = |first: bool, devices: &[PathBuf]| {
-        let started = start_found(
+        let (started, recovery) = start_found(
             array,
             devices.to_vec(),
             mode,
             if first { wait } else { Duration::ZERO },
         )
         .map_err(|e| e.to_string())?;
+        if let Some(body) = recovery {
+            notifier.notify(
+                paritasd::notify::Level::Warning,
+                "The array was not stopped cleanly",
+                body,
+            );
+        }
         report_health(&started);
         Ok(started)
     };
