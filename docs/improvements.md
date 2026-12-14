@@ -19,21 +19,17 @@ unseen.
 1. *Writing to a member's partition directly bypasses parity.* The boot
    path is fixed; anything else that mounts a member while the array is
    stopped still makes parity silently wrong.
-2. *A crash while a data disk is missing leaves parity unresynced.* The
-   hub tests show disks do go missing together; a power cut then makes
-   the disk wrong when it is brought back or rebuilt, and nothing says
-   so.
-3. *Real power-loss testing.* Pull the plug under load, the failure most
+2. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-4. *One unrecoverable operation blocks the others.* One unreadable
+3. *One unrecoverable operation blocks the others.* One unreadable
    sector during a rebuild stops every other rebuild and fold, leaving
    the array unprotected; skip, record and go on.
-5. *Write errors and timeouts fail a member at once.* Less costly now
+4. *Write errors and timeouts fail a member at once.* Less costly now
    that a disk that comes back rebuilds only what changed, but one USB
    timeout still drops protection until the next start.
-6. *The stick is not watched or backed up.* Losing the stick loses the
+5. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
-7. *The boot start does not ask about missing disks*, and *`--wait`
+6. *The boot start does not ask about missing disks*, and *`--wait`
    waits for disks that will never come.* A disk slow to appear at boot
    becomes missing; a dead one delays every boot.
 
@@ -73,7 +69,8 @@ unseen.
 
 **3. Soon after:** expected features, and polish.
 
-- Disks: *A data disk cannot be emptied onto the others*, then *Disks
+- Disks: *Parity in doubt is recomputed only at a start*, *A data disk
+  cannot be emptied onto the others*, then *Disks
   are added only with the array stopped, and none can be taken out*
   (emptying a disk and folding it out together retire a disk), *A
   replacement disk's extra space is unused*, *Array disks do not show
@@ -212,13 +209,18 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   parity disk is present (or with 16 already tracked), and any missing
   disk after software that does not keep the record ran the array, is
   out of date everywhere and must be rebuilt in full or accepted.
-- **A crash while a data disk is missing leaves parity unresynced.** At
-  an unclean start, dirty regions are resynced from the data, but where a
-  data disk is missing that is impossible: the region is skipped and its
-  dirty bit cleared anyway. If parity there was mid-update, it stays
-  wrong, and the missing disk, rebuilt or brought back, may be wrong
-  there. Keeping such regions in the record until the disk is back would
-  let them be resynced then.
+- **Parity in doubt is recomputed only at a start.** After a crash while
+  a data disk is missing, the places parity could not be recomputed are
+  kept (the parity disks' entries in the out-of-date record) and
+  recomputed at the first start with every data disk back. Not yet:
+  - A replaced disk is rebuilt from that parity without a word about
+    those places; the rebuild should name them (and, where the
+    filesystem allows, the files there) as possibly wrong.
+  - A parity check that corrects parity there, or a disk brought back
+    while served, does not clear them; they wait for the next start.
+  - With two parity disks and one data disk missing, P and Q could be
+    compared to tell whether parity there is actually torn, rather than
+    treating all of it as in doubt.
 - **Health does not mention a disk being folded in.** While a new disk
   is folded into parity, status and the page say the array "can survive
   1 more disk failure", which is true for the other disks, but the new

@@ -1097,6 +1097,19 @@ fn start_found(
     if !report.returning.is_empty() {
         notices.extend(bring_back(&started, &report)?);
     }
+    let doubted = started.parity_in_doubt();
+    if report.was_clean && doubted > 0 {
+        let mut meter = Meter::new("resync");
+        let fixed = started.resync(|done, total| meter.update(done, total, 0, false))?;
+        let left = started.parity_in_doubt();
+        if left < doubted {
+            println!(
+                "parity left in doubt by an earlier crash recomputed in {}: {} byte(s) corrected",
+                human(doubted - left),
+                fixed.mismatched
+            );
+        }
+    }
     if !report.was_clean {
         if report.bitmap_lost {
             println!(
@@ -1135,6 +1148,34 @@ fn start_found(
                  the array. {what}: {} parity byte(s) corrected{skipped}.",
                 fixed.mismatched
             ),
+        ));
+    }
+    let left = started.parity_in_doubt();
+    if left > 0 && !started.health().unavailable_data.is_empty() {
+        let missing: Vec<String> = started
+            .health()
+            .unavailable_data
+            .iter()
+            .map(|&slot| member_name(Member::Data(slot)))
+            .collect();
+        let list = paritasd::names::list(&missing);
+        let text = format!(
+            "The array crashed while {list} {} missing, so parity could not be recomputed in \
+             {}: a write may have been under way there. Until {} back, {list}'s data there, \
+             read from parity, may be wrong; when {} back it is put right. Replacing {} \
+             instead rebuilds {} as parity has it.",
+            if missing.len() == 1 { "was" } else { "were" },
+            human(left),
+            if missing.len() == 1 { "its disk is" } else { "their disks are" },
+            if missing.len() == 1 { "it is" } else { "they are" },
+            if missing.len() == 1 { "it" } else { "them" },
+            if missing.len() == 1 { "it" } else { "them" },
+        );
+        println!("{text}");
+        notices.push((
+            paritasd::notify::Level::Warning,
+            "Parity is in doubt after a crash".to_string(),
+            text,
         ));
     }
     Ok((started, notices))
@@ -2446,6 +2487,13 @@ fn print_live(s: &ArrayStatus) {
     println!("running    served by process {}", s.pid);
     println!("region     {}", human(s.region_size));
     println!("dirty      {} region(s)", s.dirty_regions);
+    if s.parity_in_doubt > 0 {
+        println!(
+            "doubt      parity in {} may be wrong (a crash while a disk was missing); \
+             recomputed when every data disk is back",
+            human(s.parity_in_doubt)
+        );
+    }
     print_check(&s.parity_check);
     println!();
     for m in &s.members {

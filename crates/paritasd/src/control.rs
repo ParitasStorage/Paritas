@@ -304,6 +304,10 @@ pub struct ArrayStatus {
     pub rebuilding: Vec<String>,
     /// Regions marked dirty (being written, or not yet resynchronised).
     pub dirty_regions: u64,
+    /// Bytes where parity is in doubt after a crash while a data disk was
+    /// missing (see [`Array::parity_in_doubt`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub parity_in_doubt: u64,
     /// Parity checks: the one in progress, the schedule and the history.
     #[serde(default)]
     pub parity_check: CheckInfo,
@@ -535,6 +539,7 @@ impl ArrayStatus {
             spare_redundancy: health.spare_redundancy,
             rebuilding: health.rebuilding.into_iter().map(member_name).collect(),
             dirty_regions: array.dirty_regions(),
+            parity_in_doubt: array.parity_in_doubt(),
             parity_check: CheckInfo::default(),
         }
     }
@@ -761,6 +766,10 @@ mod unix {
             let _ = std::fs::remove_dir(&dir);
         }
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]

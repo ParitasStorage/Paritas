@@ -81,7 +81,8 @@ it.
 While `paritas serve` runs, shows its live state: every member with its
 state, disk, size, rebuild progress, last health reading (see `paritas
 health`) and corrected read errors; the number of
-dirty regions; health; and each array device, marked if it is emulated from
+dirty regions; how much parity is in doubt after a crash while a data disk
+was missing (the `doubt` line, shown only then); health; and each array device, marked if it is emulated from
 parity, with its filesystem: where it is mounted and the space free, or
 why it is not mounted, or that it has none yet (`paritas format`).
 `--array` and `DEVICES` are then ignored, unless `--array` names another
@@ -118,7 +119,12 @@ Starts the array, then:
 
 1. brings back disks that were missing and are found again (see *Disks
    that come back* above); after an unclean stop, resynchronises parity in
-   the regions the dirty bitmap marks (all of them if the bitmap was lost);
+   the regions the dirty bitmap marks (all of them if the bitmap was lost).
+   Where a data disk is missing, parity there cannot be recomputed: those
+   places are kept as *parity in doubt*, recomputed at the first start
+   that has every data disk back, with a warning (and a notification)
+   until then, since the missing disk's data there, read from parity, may
+   be wrong;
 2. runs pending operations (parity builds, rebuilds, folds) to completion,
    showing progress and speed;
 3. stops the array cleanly.

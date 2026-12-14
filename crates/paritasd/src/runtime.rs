@@ -63,6 +63,18 @@
 //! full, as before. A write that failed after some of its writes were issued is retried
 //! as a reconstruct-write, which recomputes parity from the data rather than
 //! from old (possibly already overwritten) contents.
+//!
+//! # Parity in doubt
+//!
+//! After an unclean stop, parity is recomputed from the data in the dirty
+//! regions ([`Array::resync`]). Where a data disk in parity there is
+//! unreadable (missing), that cannot be done: a write may have been under
+//! way, so parity there, and the missing disk's data read from it, may be
+//! wrong. Such places are marked in the parity disks' own entries of the
+//! out-of-date record (kept while they are in use, not only while they
+//! are missing), so the record survives the dirty bitmap being cleared,
+//! and are recomputed by the next [`Array::resync`] that can read every
+//! data disk there ([`Array::parity_in_doubt`] says how much is left).
 
 use crate::array::{inspect, write_superblocks};
 use crate::chunkio::ChunkIo;
@@ -429,15 +441,9 @@ impl State {
         self.sb.generation += 1;
         self.view = ArrayView::new(&self.sb);
         self.write_superblock()?;
-        let missing: BTreeSet<Uuid> = self
-            .sb
-            .members
-            .iter()
-            .filter(|e| e.state == MemberState::Missing)
-            .map(|e| e.uuid)
-            .collect();
+        let keep = kept_in_record(&self.sb);
         let mut record = self.record.lock().unwrap();
-        let gone: Vec<Uuid> = record.members().filter(|u| !missing.contains(u)).collect();
+        let gone: Vec<Uuid> = record.members().filter(|u| !keep.contains(u)).collect();
         for u in gone {
             record.forget(u);
         }
@@ -706,6 +712,27 @@ fn find_unreadable(
     Ok(bad)
 }
 
+/// The UUIDs of parity members that are not missing: their entries in the
+/// out-of-date record hold where parity is in doubt (a missing one's entry
+/// says where it is out of date, as for any missing member).
+fn parity_uuids(sb: &Superblock) -> Vec<Uuid> {
+    sb.members
+        .iter()
+        .filter(|e| matches!(e.member, Member::Parity(_)) && !e.state.is_missing())
+        .map(|e| e.uuid)
+        .collect()
+}
+
+/// Members whose entries the out-of-date record keeps: missing members,
+/// and parity members (whose entries hold where parity is in doubt).
+fn kept_in_record(sb: &Superblock) -> BTreeSet<Uuid> {
+    sb.members
+        .iter()
+        .filter(|e| e.state == MemberState::Missing || matches!(e.member, Member::Parity(_)))
+        .map(|e| e.uuid)
+        .collect()
+}
+
 /// The stale members of an assembled array that a start would bring back
 /// (see [`Array::bring_back`]): those the out-of-date record on the parity
 /// disks tracks. Reads the record; opens nothing for writing.
@@ -922,13 +949,8 @@ impl Array {
                 }
             }
         }
-        let missing: BTreeSet<Uuid> = next
-            .members
-            .iter()
-            .filter(|e| e.state == MemberState::Missing)
-            .map(|e| e.uuid)
-            .collect();
-        let gone: Vec<Uuid> = record.members().filter(|u| !missing.contains(u)).collect();
+        let keep = kept_in_record(&next);
+        let gone: Vec<Uuid> = record.members().filter(|u| !keep.contains(u)).collect();
         for u in gone {
             record.forget(u);
         }
@@ -1662,24 +1684,90 @@ impl Array {
         Ok(report)
     }
 
-    /// Recomputes parity in every dirty region, from the data. `progress` is
-    /// called with (regions done, regions in total).
+    /// Recomputes parity from the data in every dirty region, and where
+    /// parity is in doubt (see the module documentation). Where a data disk
+    /// is unreadable, parity cannot be recomputed: those ranges are in the
+    /// report's `skipped`, and stay (or become) in doubt. `progress` is
+    /// called with (regions or units done, in total).
     pub fn resync(&self, mut progress: impl FnMut(u64, u64)) -> Result<CheckReport> {
         let regions: Vec<u64> = self.tracker().bitmap.dirty_regions().collect();
-        let total = regions.len() as u64;
+        let (unit, doubted) = {
+            let state = self.state();
+            let record = state.record.lock().unwrap();
+            let units: BTreeSet<u64> = parity_uuids(&state.sb)
+                .into_iter()
+                .flat_map(|u| record.out_of_date(u))
+                .collect();
+            (record.unit(), units)
+        };
+        let total = (regions.len() + doubted.len()) as u64;
         let mut report = CheckReport::default();
-        for (done, &region) in regions.iter().enumerate() {
+        let mut done = 0;
+        for &u in &doubted {
+            let range = u * unit..((u + 1) * unit).min(self.covered);
+            let _lock = self.locks.lock(range.clone());
+            let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
+            if found.skipped.is_empty() {
+                self.tolerant(|state| {
+                    let mut record = state.record.lock().unwrap();
+                    for uuid in parity_uuids(&state.sb) {
+                        record.clear(uuid, u);
+                    }
+                    state.write_record(&mut record)
+                })?;
+            }
+            report.merge(found);
+            done += 1;
+            progress(done, total);
+        }
+        for &region in &regions {
             let range = self.region_range(region);
             let _lock = self.locks.lock(range.clone());
-            report.merge(self.check_region(range.clone(), CheckPolicy::RewriteParity)?);
+            let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
+            if !found.skipped.is_empty() {
+                // Persisted before the region's bit can be cleared.
+                self.tolerant(|state| {
+                    let mut record = state.record.lock().unwrap();
+                    let mut changed = false;
+                    for uuid in parity_uuids(&state.sb) {
+                        if record.track(uuid) {
+                            for r in &found.skipped {
+                                changed |= record.mark(uuid, r.start, r.end - r.start);
+                            }
+                        }
+                    }
+                    if changed {
+                        state.write_record(&mut record)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            report.merge(found);
             self.clear_covered(&range);
-            progress(done as u64 + 1, total);
+            done += 1;
+            progress(done, total);
         }
-        if total > 0 {
+        if !regions.is_empty() {
             let mut t = self.tracker();
             self.tolerant(|state| self.persist(&mut t, state))?;
         }
         Ok(report)
+    }
+
+    /// Bytes where parity is in doubt: a crash came while a data disk there
+    /// was unreadable, so parity, and that disk's data read from it, may be
+    /// wrong until a [`resync`](Self::resync) can read every data disk.
+    pub fn parity_in_doubt(&self) -> u64 {
+        let state = self.state();
+        let record = state.record.lock().unwrap();
+        let unit = record.unit();
+        parity_uuids(&state.sb)
+            .into_iter()
+            .flat_map(|u| record.out_of_date(u))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .map(|u| ((u + 1) * unit).min(self.covered) - u * unit)
+            .sum()
     }
 
     /// Bytes of parity a check covers: the largest data region.
@@ -2276,6 +2364,55 @@ mod tests {
         assert_eq!(array.dirty_regions(), 0);
         array.stop().unwrap();
         rig.assert_parity();
+    }
+
+    /// A crash while a data disk is missing: parity where a write was under
+    /// way cannot be recomputed then. It stays in doubt, across a clean
+    /// stop, until the disk is back, and is recomputed then.
+    #[test]
+    fn crash_while_a_data_disk_is_missing() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 5 * MIB + 8192);
+        rig.corrupt_parity(1, 5 * MIB);
+
+        let (array, report) = rig.start(&[3]);
+        assert!(!report.was_clean);
+        let fixed = array.resync(|_, _| {}).unwrap();
+        assert_eq!(fixed.mismatched, 0);
+        assert!(!fixed.skipped.is_empty());
+        assert_eq!(array.dirty_regions(), 0);
+        let doubt = array.parity_in_doubt();
+        assert!(doubt >= MIB, "{doubt}");
+        array.stop().unwrap();
+
+        // Still in doubt after a clean stop, with the disk still missing.
+        let (array, report) = rig.start(&[3]);
+        assert!(report.was_clean);
+        assert_eq!(array.parity_in_doubt(), doubt);
+        let fixed = array.resync(|_, _| {}).unwrap();
+        assert_eq!(fixed.mismatched, 0);
+        assert_eq!(array.parity_in_doubt(), doubt);
+        array.stop().unwrap();
+
+        // Back: recomputed from the data, the disk taken as it is.
+        let (array, report) = rig.start(&[]);
+        assert_eq!(report.returning.len(), 1);
+        array.bring_back(|_, _| {}).unwrap();
+        assert_eq!(array.parity_in_doubt(), doubt);
+        let fixed = array.resync(|_, _| {}).unwrap();
+        assert_eq!(fixed.mismatched, 8192);
+        assert_eq!(array.parity_in_doubt(), 0);
+        array.stop().unwrap();
+        rig.assert_parity();
+        let (array, _) = rig.start(&[]);
+        assert_eq!(array.parity_in_doubt(), 0);
+        array.stop().unwrap();
     }
 
     #[test]

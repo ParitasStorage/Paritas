@@ -845,7 +845,11 @@ function render(body) {
   $('array').hidden = false;
   $('meta').textContent =
     `Array ${s.array_uuid} · generation ${s.generation} · ` +
-    `${plural(s.dirty_regions, 'dirty region', 'dirty regions')}`;
+    `${plural(s.dirty_regions, 'dirty region', 'dirty regions')}` +
+    (s.parity_in_doubt
+      ? ` · parity in doubt in ${human(s.parity_in_doubt)} (a crash while a disk was missing; ` +
+        'recomputed when every data disk is back)'
+      : '');
   setBanner(...withDiskHealth(health(s), s.members));
 
   const parity = s.members.filter((m) => m.name.startsWith('parity'));
