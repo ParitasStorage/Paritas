@@ -4,6 +4,7 @@
 use paritasd::control::{ArrayStatus, DiskDetail, DiskInfo, StoppedStatus};
 use paritasd::health::SelfTest;
 use paritasd::notify::{NotificationList, NotifyInfo, Settings};
+use paritasd::prefs::WebPrefs;
 use paritasd::shares::{ShareConfig, ShareStatus};
 use paritasd::system::{SystemInfo, SystemSettings};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,14 @@ pub trait Backend: Send + Sync {
     fn test_notify(&self, _settings: Option<Settings>) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// The web page's preferences kept on the server.
+    fn web_prefs(&self) -> Result<WebPrefs, String> {
+        Err("needs Linux".into())
+    }
+    /// Replaces the web page's preferences.
+    fn set_web_prefs(&self, _prefs: WebPrefs) -> Result<WebPrefs, String> {
+        Err("needs Linux".into())
+    }
     /// A member's disk in detail.
     fn disk_detail(&self, _member: &str) -> Result<DiskDetail, String> {
         Err("needs Linux".into())
@@ -159,6 +168,15 @@ mod socket {
                 Ok(r) => Ok(Some(r)),
                 Err(ClientError::NotRunning) => Ok(None),
                 Err(e) => Err(e.to_string()),
+            }
+        }
+
+        fn prefs_answer(&self, req: &Request) -> Result<WebPrefs, String> {
+            match self.ask(req)? {
+                Some(Response::WebPrefs(p)) => Ok(p),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
             }
         }
 
@@ -371,6 +389,14 @@ mod socket {
 
         fn test_notify(&self, settings: Option<Settings>) -> Result<String, String> {
             self.done(&Request::TestNotify { settings })
+        }
+
+        fn web_prefs(&self) -> Result<WebPrefs, String> {
+            self.prefs_answer(&Request::WebPrefs)
+        }
+
+        fn set_web_prefs(&self, prefs: WebPrefs) -> Result<WebPrefs, String> {
+            self.prefs_answer(&Request::SetWebPrefs { prefs })
         }
 
         fn disk_detail(&self, member: &str) -> Result<DiskDetail, String> {

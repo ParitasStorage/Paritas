@@ -58,6 +58,8 @@
 //! | `POST /api/notifications/clear` | Empties the history. Logged in. |
 //! | `GET /api/notify` | `{"notify":{…}}` ([`NotifyInfo`](paritasd::notify::NotifyInfo)): where notifications go, secrets shown as `********`, and how the last sending to each went. Logged in. |
 //! | `POST /api/notify` | A [`Settings`](paritasd::notify::Settings), all of it; secrets sent as `********` are kept. Logged in. |
+//! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
+//! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
 //! | `GET /api/disk/<member>` | `{"disk":{…}}` ([`DiskDetail`](paritasd::control::DiskDetail)): a member's disk with its health, history and self-tests; `<member>` as `disk2` or `P`. Logged in. |
 //! | `POST /api/disk/self-test` | `{"member":"disk2","test":"short"}` (`long`, `abort`): starts a SMART self-test, or stops it. Logged in. |
@@ -86,6 +88,7 @@ pub use server::Web;
 
 const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
+const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
 
@@ -263,6 +266,7 @@ impl<'a> App<'a> {
         match path {
             "/" | "/index.html" => Reply::new(200, "text/html; charset=utf-8", INDEX),
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
+            "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
             // Nothing about the system is shown without a login: only the
@@ -304,6 +308,13 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.notifications() {
                     Ok(list) => Reply::json(200, json!(list)),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/prefs" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.web_prefs() {
+                    Ok(p) => Reply::json(200, json!({ "prefs": p })),
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -438,6 +449,7 @@ impl<'a> App<'a> {
                 | "/api/notifications/clear"
                 | "/api/notify"
                 | "/api/notify/test"
+                | "/api/prefs"
                 | "/api/disk/self-test"
         ) {
             return Reply::error(404, "not found");
@@ -655,6 +667,16 @@ impl<'a> App<'a> {
                     };
                 log(req, "change the notification settings");
                 Reply::done(self.backend.set_notify_settings(settings))
+            }
+            "/api/prefs" => {
+                let prefs: paritasd::prefs::WebPrefs = match serde_json::from_value(body.clone()) {
+                    Ok(p) => p,
+                    Err(e) => return Reply::error(400, &format!("bad preferences: {e}")),
+                };
+                match self.backend.set_web_prefs(prefs) {
+                    Ok(p) => Reply::json(200, json!({ "prefs": p })),
+                    Err(why) => Reply::error(400, &why),
+                }
             }
             "/api/notify/test" => {
                 let settings = match &body["settings"] {

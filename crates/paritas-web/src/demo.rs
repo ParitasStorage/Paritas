@@ -44,6 +44,14 @@ const TB: u64 = 1_000_000_000_000;
 #[derive(Clone, Debug, Default)]
 struct State {
     stopped: bool,
+    /// A parity check started in the demo: its policy, when it started
+    /// (made-up Unix time and real instant), the time spent paused, and
+    /// when it was paused if it is.
+    check: Option<DemoCheck>,
+    /// The demo's check schedule, once changed (days).
+    check_every: Option<u32>,
+    /// Checks ended in the demo, newest last.
+    checks_done: Vec<paritasd::check::Record>,
     /// The disk that replaced disk 3, and when.
     replaced: Option<(PathBuf, Instant)>,
     /// Disks detached.
@@ -337,10 +345,48 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
     ]
 }
 
+/// A parity check in the demo: it goes at [`DEMO_CHECK_RATE`].
+#[derive(Clone, Debug)]
+struct DemoCheck {
+    policy: paritasd::check::Policy,
+    started: u64,
+    at: Instant,
+    paused_for: std::time::Duration,
+    paused_at: Option<Instant>,
+}
+
+/// How fast the demo's check goes: a hard disk's speed.
+const DEMO_CHECK_RATE: u64 = 180_000_000;
+
+/// What the demo checks: its largest data disk.
+const DEMO_CHECK_TOTAL: u64 = 8 * TB;
+
+impl DemoCheck {
+    fn running(&self) -> paritasd::check::Running {
+        let now = self.paused_at.unwrap_or_else(Instant::now);
+        let ran = now.duration_since(self.at).saturating_sub(self.paused_for);
+        paritasd::check::Running {
+            array_uuid: DEMO_UUID.into(),
+            started: self.started,
+            scheduled: false,
+            policy: self.policy,
+            position: (ran.as_millis() as u64 * DEMO_CHECK_RATE / 1000).min(DEMO_CHECK_TOTAL),
+            total: DEMO_CHECK_TOTAL,
+            paused: self.paused_at.is_some(),
+            millis: ran.as_millis() as u64,
+            found: Default::default(),
+        }
+    }
+}
+
+/// The demo array's UUID.
+const DEMO_UUID: &str = "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71";
+
 /// The demo array.
 #[derive(Debug, Default)]
 pub struct Demo {
     state: Mutex<State>,
+    prefs: paritasd::prefs::Prefs,
 }
 
 impl Demo {
@@ -368,6 +414,8 @@ impl Demo {
             bytes: tb * TB,
             model: Some(model.into()),
             contents,
+            // The demo's members are whole terabytes: a disk gives its size.
+            data_bytes: Some(tb * TB),
         };
         let mut disks = vec![
             disk(
@@ -413,7 +461,116 @@ impl Demo {
     }
 }
 
+impl Demo {
+    fn check_info(state: &State) -> paritasd::control::CheckInfo {
+        let now = paritasd::notify::now();
+        let mut history = state.checks_done.clone();
+        history.reverse();
+        history.push(paritasd::check::Record {
+            array_uuid: DEMO_UUID.into(),
+            started: now - 12 * 86400 - 11 * 3600,
+            ended: now - 12 * 86400,
+            scheduled: true,
+            policy: paritasd::check::Policy::Report,
+            outcome: paritasd::check::Outcome::Finished,
+            error: None,
+            seconds: 11 * 3600 + 7 * 60,
+            found: paritasd::check::Found {
+                checked: DEMO_CHECK_TOTAL,
+                ..Default::default()
+            },
+        });
+        let every = state
+            .check_every
+            .unwrap_or(paritasd::check::DEFAULT_EVERY_DAYS);
+        let running = state.check.as_ref().map(DemoCheck::running);
+        let seconds_left = running
+            .as_ref()
+            .filter(|r| !r.paused)
+            .map(|r| (r.total - r.position) / DEMO_CHECK_RATE);
+        paritasd::control::CheckInfo {
+            running,
+            waiting: false,
+            waiting_for: None,
+            seconds_left,
+            every_days: every,
+            next_due: (every > 0).then(|| now - 12 * 86400 + u64::from(every) * 86400),
+            history,
+        }
+    }
+}
+
 impl Backend for Demo {
+    fn parity_check(
+        &self,
+        action: &str,
+        policy: Option<String>,
+        every_days: Option<u32>,
+    ) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err("the array is not running".into());
+        }
+        let now = paritasd::notify::now();
+        match action {
+            "start" => {
+                if state.check.is_some() {
+                    return Err("a parity check is already running".into());
+                }
+                let policy = paritasd::check::Policy::parse(policy.as_deref().unwrap_or("report"))?;
+                state.check = Some(DemoCheck {
+                    policy,
+                    started: now,
+                    at: Instant::now(),
+                    paused_for: Default::default(),
+                    paused_at: None,
+                });
+                Ok("parity check started".into())
+            }
+            "pause" | "resume" => {
+                let c = state.check.as_mut().ok_or("no parity check is running")?;
+                match (action, c.paused_at) {
+                    ("pause", None) => c.paused_at = Some(Instant::now()),
+                    ("resume", Some(at)) => {
+                        c.paused_for += at.elapsed();
+                        c.paused_at = None;
+                    }
+                    _ => {}
+                }
+                Ok(format!("parity check {action}d"))
+            }
+            "cancel" => {
+                let c = state.check.take().ok_or("no parity check is running")?;
+                let r = c.running();
+                state.checks_done.push(paritasd::check::Record {
+                    array_uuid: DEMO_UUID.into(),
+                    started: r.started,
+                    ended: now,
+                    scheduled: false,
+                    policy: r.policy,
+                    outcome: paritasd::check::Outcome::Cancelled,
+                    error: None,
+                    seconds: r.millis / 1000,
+                    found: paritasd::check::Found {
+                        checked: r.position,
+                        ..Default::default()
+                    },
+                });
+                Ok("parity check cancelled".into())
+            }
+            "schedule" => {
+                let days = every_days.ok_or("give the days between checks")?;
+                state.check_every = Some(days);
+                Ok(if days == 0 {
+                    "no scheduled checks".into()
+                } else {
+                    format!("a check every {days} day(s)")
+                })
+            }
+            other => Err(format!("{other:?} is not a parity check action")),
+        }
+    }
+
     fn status(&self) -> StatusResult {
         let state = self.state.lock().unwrap();
         if state.stopped {
@@ -551,7 +708,7 @@ impl Backend for Demo {
             .collect();
         Ok(Some(ArrayStatus {
             pid: std::process::id(),
-            array_uuid: "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71".into(),
+            array_uuid: DEMO_UUID.into(),
             generation: 214,
             region_size: 64 << 20,
             members,
@@ -560,7 +717,12 @@ impl Backend for Demo {
             rebuilding,
             dirty_regions: 2,
             parity_in_doubt: 0,
-            parity_check: paritasd::control::CheckInfo::default(),
+            parity_check: Demo::check_info(&state),
+            summary: Default::default(),
+        })
+        .map(|mut s| {
+            s.summary = paritasd::control::HealthSummary::of(&s);
+            s
         }))
     }
 
@@ -622,6 +784,7 @@ impl Backend for Demo {
                 stopped: false,
                 ..state
             }),
+            prefs: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -986,6 +1149,17 @@ impl Backend for Demo {
             "{n} notification{} cleared",
             if n == 1 { "" } else { "s" }
         ))
+    }
+
+    fn web_prefs(&self) -> Result<paritasd::prefs::WebPrefs, String> {
+        Ok(self.prefs.get())
+    }
+
+    fn set_web_prefs(
+        &self,
+        prefs: paritasd::prefs::WebPrefs,
+    ) -> Result<paritasd::prefs::WebPrefs, String> {
+        self.prefs.set(prefs)
     }
 
     fn notify_settings(&self) -> Result<NotifyInfo, String> {

@@ -100,7 +100,10 @@ While `paritas serve` runs, shows its live state: every member with its
 state, disk, size, rebuild progress, last health reading (see `paritas
 health`) and corrected read errors; the number of
 dirty regions; how much parity is in doubt after a crash while a data disk
-was missing (the `doubt` line, shown only then); health; and each array device, marked if it is emulated from
+was missing (the `doubt` line, shown only then); health, as the server
+sums it up for every client (the web page's banner says the same): a
+headline such as `Degraded: can survive 1 more disk failure`, then what
+it means and what to do; and each array device, marked if it is emulated from
 parity, with its filesystem: where it is mounted and the space free, or
 why it is not mounted, or that it has none yet (`paritas format`).
 `--array` and `DEVICES` are then ignored, unless `--array` names another
@@ -109,8 +112,9 @@ array.
 Otherwise, shows an array as recorded on its disks, without starting it: every
 member with its state (active, missing, rebuilding and how far, folding in
 or out), size and device, whether the array was stopped cleanly, and its
-health — how many more disk failures it can survive, or which data is
-unprotected or lost. A missing member whose disk is found again is shown
+health — how many more disk failures it can survive, or that data is
+unprotected or unavailable (more disks missing than parity covers: put
+them back to read what they hold). A missing member whose disk is found again is shown
 `(back)` if starting will bring it up to date (see *Disks that come back*
 below), or `(stale)` if it is out of date everywhere and must be replaced
 or accepted with `trust`; health counts the ones coming back. Read-only.
@@ -362,7 +366,8 @@ unreadable. *Look for new disks* asks the controllers to look again, as
 no array yet, too.
 
 Pages refresh every 2 seconds. **Storage** shows the array's health (protected,
-rebuilding, degraded, unprotected or data lost, with what to do), usable
+rebuilding, degraded, unprotected or data unavailable, with what to do, in
+the words `paritas status` uses), usable
 capacity, every disk with its state, rebuild progress, health
 (temperature and SMART, with what is wrong) and corrected read errors, and each data disk's array device, marked if it is emulated from
 parity. While `paritas serve` runs with the array stopped, it shows the
@@ -764,7 +769,9 @@ background, one region at a time between rebuild steps and file I/O, so
 the shares stay available (`--array` and `DEVICES` are ignored). `check`
 returns at once; `paritas status` shows its progress, speed and the
 mismatches found so far (`check      42.0% of 57.7 GiB, 31.5 MiB/s, 0
-mismatched byte(s)`), or the last check and when the next is due. One
+mismatched byte(s), about 2 h 10 min left`; the time left follows the
+speed of the last few minutes, and reads `estimating the time left` for
+the first minute or so), or the last check and when the next is due. One
 check runs at a time, and it waits (`(waiting: disk 2 is not in use)`)
 while a rebuild or fold runs or a disk is missing or out of date: it
 goes on once every disk is in use again, so no region is skipped. Its

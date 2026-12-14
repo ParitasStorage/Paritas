@@ -80,6 +80,7 @@ function progressCell(m) {
     'td',
     {},
     el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}%`)),
+    opTime(m) ? el('div', { className: 'muted op-eta' }, opTime(m)) : null,
     m.set_aside ? el('div', { className: 'problem crit-text' }, `Set aside: ${m.set_aside}`) : null,
   );
 }
@@ -481,10 +482,87 @@ function markArray(body) {
   const [tone] = health(body.status);
   const word = { crit: 'At risk', warn: 'Degraded', busy: 'Rebuilding' }[tone] || '';
   setMark('array', word, tone);
-  const run = body.status.parity_check?.running;
+  const check = body.status.parity_check || {};
+  const run = check.running;
   if (!run) setMark('check', '', '');
   else if (run.paused) setMark('check', 'Paused', 'warn');
   else setMark('check', `${Math.floor(run.total ? (100 * run.position) / run.total : 100)}%`, 'busy');
+  $('mark-check').title = run ? checkTime(check) : '';
+}
+
+// "2 h 10 min", "45 min", "under a minute".
+function span(secs) {
+  if (secs >= 86400) {
+    const hours = Math.round(secs / 3600);
+    return `${Math.floor(hours / 24)} d ${hours % 24} h`;
+  }
+  if (secs >= 3600) {
+    const minutes = Math.round(secs / 60);
+    return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+  if (secs >= 60) return `${Math.round(secs / 60)} min`;
+  return 'under a minute';
+}
+
+// "about 2 h 10 min left, done around 23:40".
+function timeLeft(secs) {
+  const end = new Date(Date.now() + secs * 1000);
+  const sameDay = end.toDateString() === new Date().toDateString();
+  const at = end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const day = sameDay ? '' : `${end.toLocaleDateString([], { weekday: 'short' })} `;
+  return `About ${span(secs)} left, done around ${day}${at}`;
+}
+
+// When a check in progress will be done, or why that cannot be told.
+function checkTime(c) {
+  const run = c.running;
+  if (!run) return '';
+  if (run.paused) return 'Paused: no estimate until it goes on';
+  if (c.waiting) return 'Waiting: no estimate until it goes on';
+  if (c.seconds_left == null) return 'Estimating the time left…';
+  return timeLeft(c.seconds_left);
+}
+
+// The pace of each rebuild and fold, from one status to the next: a rate
+// smoothed over a few minutes, as the server does for checks. A gap
+// between two looks (the page hidden, the server busy) is not counted.
+const paces = new Map();
+const PACE_WINDOW = 180;
+const PACE_GAP = 30;
+const PACE_SURE = 20;
+
+function trackPace(members) {
+  const now = Date.now() / 1000;
+  const seen = new Set();
+  for (const m of members) {
+    if (m.checkpoint == null || !m.bytes) continue;
+    const key = `${m.name} ${m.state}`;
+    seen.add(key);
+    const p = paces.get(key);
+    if (!p || m.checkpoint < p.at) {
+      paces.set(key, { at: m.checkpoint, last: now, rate: 0, measured: 0 });
+      continue;
+    }
+    const dt = now - p.last;
+    const moved = m.checkpoint - p.at;
+    p.at = m.checkpoint;
+    p.last = now;
+    if (dt <= 0 || dt > PACE_GAP) continue;
+    const r = moved / dt;
+    const w = Math.min(1, dt / Math.min(PACE_WINDOW, p.measured + dt));
+    p.rate = p.measured ? p.rate + w * (r - p.rate) : r;
+    p.measured += dt;
+  }
+  for (const key of paces.keys()) if (!seen.has(key)) paces.delete(key);
+}
+
+// How long a member's rebuild or fold has left, in words, or ''.
+function opTime(m) {
+  const p = paces.get(`${m.name} ${m.state}`);
+  if (!p || m.set_aside) return '';
+  if (p.measured < PACE_SURE) return 'Estimating the time left…';
+  if (p.rate <= 0) return 'Not moving';
+  return timeLeft((m.bytes - m.checkpoint) / p.rate);
 }
 
 // Finding a page: entries whose name or keywords match stay; Enter opens
@@ -631,7 +709,25 @@ window.addEventListener('hashchange', () => {
   window.scrollTo(0, 0);
 });
 
+// The array's health as [tone, title, detail]: the server's summary (the
+// same words `paritas status` prints), with where to act on this page.
 function health(s) {
+  if (s.summary && s.summary.title) {
+    let detail = s.summary.detail;
+    const missing = s.members.find((m) => m.state.startsWith('missing'));
+    if (missing) {
+      const where = session.logged_in
+        ? 'with its Replace… button on the Array page (Storage › Array)'
+        : `from a shell: paritas replace ${cliName(missing.name)} <new disk>`;
+      detail = detail.replace(/Replace (it|them), or put/, (_, it) => `Replace ${it} ${where}, or put`);
+    }
+    return [s.summary.tone, s.summary.title, detail];
+  }
+  return healthHere(s);
+}
+
+// For a server too old to send a summary.
+function healthHere(s) {
   const rebuilding = s.members.filter((m) => s.rebuilding.includes(m.name));
   const until = rebuilding.length
     ? `Full protection returns when ${rebuilding
@@ -668,7 +764,9 @@ function health(s) {
 }
 
 // Adds disks whose health needs attention to the banner.
-function withDiskHealth([tone, title, detail], members) {
+function withDiskHealth([tone, title, detail], members, summarised) {
+  // The server's summary already names them.
+  if (summarised) return [tone, title, detail];
   const sick = members.filter((m) => m.health && ['warning', 'failing'].includes(m.health.state));
   if (!sick.length) return [tone, title, detail];
   const failing = sick.some((m) => m.health.state === 'failing');
@@ -727,6 +825,7 @@ function renderCheck(c) {
       (run.policy === 'report' ? 'reporting only' : run.policy === 'rewrite' ? 'rewriting parity' : 'repairing');
     $('check-progress').replaceChildren(
       el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}% of ${human(run.total)}${rate ? ` · ${rate}` : ''}`)),
+      el('p', { className: 'check-eta' }, checkTime(c)),
       el(
         'p',
         { className: run.found.mismatched ? 'crit-text' : 'note' },
@@ -829,6 +928,7 @@ let lastRendered = '';
 function render(body) {
   document.body.classList.remove('stale');
   lastStatus = body;
+  trackPace(body.running && body.status ? body.status.members : []);
   // Re-render only on change, so that buttons are not replaced under the
   // pointer.
   const key = JSON.stringify([body, session.logged_in]);
@@ -855,7 +955,7 @@ function render(body) {
       ? ` · parity in doubt in ${human(s.parity_in_doubt)} (a crash while a disk was missing; ` +
         'recomputed when every data disk is back)'
       : '');
-  setBanner(...withDiskHealth(health(s), s.members));
+  setBanner(...withDiskHealth(health(s), s.members, Boolean(s.summary && s.summary.title)));
 
   const parity = s.members.filter((m) => m.name.startsWith('parity'));
   const data = s.members.filter((m) => !m.name.startsWith('parity'));
@@ -1026,13 +1126,6 @@ async function submitLogin(event) {
   refresh();
 }
 
-// A button that opens the dialog choosing the first password.
-function setupButton(className, label) {
-  const button = el('button', { type: 'button', className }, label);
-  button.dataset.setupOpen = '';
-  return button;
-}
-
 function openSetup() {
   showGate();
 }
@@ -1069,6 +1162,9 @@ async function logout() {
 // notification settings (for "Getting started") and the system (its clock).
 let dashNotify = null;
 let dashSystem = null;
+// The page's preferences kept on the server: Getting started hidden,
+// optional steps skipped.
+let dashPrefs = null;
 let dashReadAt = 0;
 const DASH_EVERY_MS = 60000;
 
@@ -1077,12 +1173,14 @@ async function refreshDashboard(force) {
   if (!force && Date.now() - dashReadAt < DASH_EVERY_MS) return;
   dashReadAt = Date.now();
   try {
-    const [notify, system] = await Promise.all([
+    const [notify, system, prefs] = await Promise.all([
       fetch('/api/notify', { cache: 'no-store' }),
       fetch('/api/system', { cache: 'no-store' }),
+      fetch('/api/prefs', { cache: 'no-store' }),
     ]);
     if (!session.logged_in) return;
     dashNotify = notify.ok ? (await notify.json()).notify : null;
+    dashPrefs = prefs.ok ? (await prefs.json()).prefs : { getting_started_hidden: false, skipped_steps: [] };
     dashSystem = system.ok ? (await system.json()).system : null;
     if (dashSystem) $('side-host').textContent = dashSystem.hostname;
     if (dashSystem) dashSystem.readAt = Date.now();
@@ -1175,47 +1273,81 @@ function renderDashboard() {
 }
 
 // The first steps on a new system, until all are done.
+async function savePrefs(change) {
+  const prefs = { getting_started_hidden: false, skipped_steps: [], ...(dashPrefs || {}) };
+  change(prefs);
+  const [ok, body] = await post('/api/prefs', prefs);
+  if (!ok) {
+    showNotice('crit', body.error || 'The change was not kept.');
+    return;
+  }
+  dashPrefs = body.prefs;
+  renderDashboard();
+}
+
 function renderChecklist(body) {
   const s = body && body.running ? body.status : null;
   const arrayExists = Boolean(s || (body && body.stopped && body.stopped.array_uuid));
   const formatted = Boolean(s && s.devices.some((d) => d.filesystem || d.pending));
   const n = dashNotify && dashNotify.settings;
+  const skipped = new Set((dashPrefs && dashPrefs.skipped_steps) || []);
   const steps = [
-    {
-      done: session.password_set,
-      text: 'Choose the administrator password',
-      action: session.login_allowed && !session.password_set,
-    },
     {
       done: arrayExists,
       text: 'Create the array from the disks',
       link: ['#/storage', 'Storage ›'],
     },
     { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
-    { done: lastShares.length > 0, text: 'Create a share', link: ['#/shares', 'Shares ›'] },
-  ];
-  if (session.logged_in) {
-    steps.push({
+    {
+      key: 'share',
+      done: lastShares.length > 0,
+      text: 'Create a share',
+      note: 'Skip it if the disks are only used over SSH.',
+      link: ['#/shares', 'Shares ›'],
+    },
+    {
+      key: 'notifications',
       done: Boolean(n && (n.email || n.push.length)),
       text: 'Choose where notifications are sent',
+      note: 'Skip it to see them only here, under Notifications.',
       link: ['#/settings/notifications', 'Notifications ›'],
-    });
-  }
-  const left = steps.filter((st) => !st.done).length;
-  // Shown on a new system only: once it all is done, it goes for good.
-  $('dash-start').hidden = left === 0 || session.demo;
+    },
+  ];
+  for (const st of steps) st.skipped = !st.done && st.key && skipped.has(st.key);
+  const left = steps.filter((st) => !st.done && !st.skipped).length;
+  const hidden = Boolean(dashPrefs && dashPrefs.getting_started_hidden);
+  // Shown on a new system only: once it all is done (or skipped), or it is
+  // hidden, it goes; hidden, it can be brought back from the page's head.
+  $('dash-start').hidden = left === 0 || hidden || !dashPrefs;
+  $('dash-start-show').hidden = !(hidden && left > 0);
   $('dash-start-count').textContent = `${steps.length - left} of ${steps.length} done`;
   $('dash-checklist').replaceChildren(
     ...steps.map((st) => {
+      const finished = st.done || st.skipped;
       const item = el(
         'li',
-        { className: st.done ? 'done' : '' },
-        el('span', { className: 'check', ariaHidden: 'true' }, st.done ? '✓' : ''),
-        el('span', { className: 'step' }, st.text, st.done ? el('span', { className: 'visually-hidden' }, ' (done)') : null),
+        { className: st.done ? 'done' : st.skipped ? 'skipped' : '' },
+        el('span', { className: 'check', ariaHidden: 'true' }, st.done ? '✓' : st.skipped ? '–' : ''),
+        el(
+          'span',
+          { className: 'step' },
+          st.text,
+          st.done ? el('span', { className: 'visually-hidden' }, ' (done)') : null,
+          st.skipped ? el('span', { className: 'muted step-skipped' }, ' · skipped') : null,
+        ),
       );
-      if (!st.done && st.note) item.append(el('span', { className: 'muted step-note' }, st.note));
-      if (!st.done && st.link) item.append(el('a', { href: st.link[0], className: 'button small' }, st.link[1]));
-      if (!st.done && st.action) item.append(setupButton('button small primary', 'Choose…'));
+      if (!finished && st.link) item.append(el('a', { href: st.link[0], className: 'button small' }, st.link[1]));
+      if (!finished && st.key) {
+        const skip = el('button', { type: 'button', className: 'button small ghost' }, 'Skip');
+        skip.title = st.note;
+        skip.addEventListener('click', () => savePrefs((p) => (p.skipped_steps = [...new Set([...p.skipped_steps, st.key])])));
+        item.append(skip);
+      }
+      if (st.skipped) {
+        const undo = el('button', { type: 'button', className: 'button small ghost' }, 'Undo');
+        undo.addEventListener('click', () => savePrefs((p) => (p.skipped_steps = p.skipped_steps.filter((k) => k !== st.key))));
+        item.append(undo);
+      }
       return item;
     }),
   );
@@ -1229,7 +1361,12 @@ function diskChoice(disk, member) {
   let what;
   if (c.kind === 'blank') {
     what = 'blank';
-    if (disk.bytes < member.bytes) why = `too small: ${member.name} needs ${human(member.bytes)}`;
+    // The data region it would hold, which the server works out (the disk
+    // also holds the partition table and metadata).
+    const room = disk.data_bytes ?? disk.bytes;
+    if (room < member.bytes) {
+      why = `too small: ${member.name} needs ${human(member.bytes)} of data space, this disk gives ${human(room)}`;
+    }
   } else if (c.kind === 'this_array') {
     what = `${c.member} of this array`;
     if (c.member !== member.name) why = `it is ${c.member}, not ${member.name}`;
@@ -2104,6 +2241,7 @@ async function refreshSystem(force) {
     $('system-panel').hidden = true;
     lastSystem = null;
     lastSystemKey = '';
+    systemSaved = null;
     return;
   }
   if (route !== 'settings/system') return;
@@ -2130,29 +2268,23 @@ function renderSystem(info) {
   if (key === lastSystemKey) return;
   lastSystemKey = key;
   const s = info.settings;
-  for (const button of document.querySelectorAll('[data-system-edit]')) button.hidden = !info.managed;
   $('root-open').hidden = !info.managed;
   $('system-unmanaged').hidden = info.managed;
   $('system-root-warning').hidden = !info.managed || info.root_password_set;
   $('system-note').hidden = !info.managed;
-  const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
-  const none = (text) => el('span', { className: 'muted' }, text);
+  $('system-actions').hidden = !info.managed;
+  for (const f of systemFields()) f.disabled = !info.managed;
+  $('system-version-label').hidden = $('system-version').hidden = !info.version;
+  $('system-version').textContent = info.version || '';
+  $('system-clock-label').hidden = $('system-clock').hidden = !info.time;
+  if (info.time) {
+    $('system-clock').replaceChildren(
+      new Date(info.time * 1000).toLocaleString(),
+      el('span', { className: 'muted' }, info.clock_synced ? ' · kept right by NTP' : ' · not kept by NTP'),
+    );
+  }
   // How far the server's clock is from this computer's, as just read.
   const skew = info.time ? info.time - Math.round(Date.now() / 1000) : 0;
-  $('system-general').replaceChildren(
-    ...(info.version ? [row('Paritas OS', info.version)] : []),
-    row('Host name', s.hostname, el('span', { className: 'muted' }, ` · also ${s.hostname}.local`)),
-    row('Time zone', s.timezone.replaceAll('_', ' ')),
-    ...(info.time
-      ? [
-          row(
-            'Clock',
-            new Date(info.time * 1000).toLocaleString(),
-            el('span', { className: 'muted' }, info.clock_synced ? ' · kept right by NTP' : ' · not kept by NTP'),
-          ),
-        ]
-      : []),
-  );
   const wrong = info.managed && !info.clock_synced && Math.abs(skew) > 120;
   $('system-clock-warning').hidden = !wrong;
   if (wrong) {
@@ -2161,28 +2293,9 @@ function renderSystem(info) {
       'computer’s, so notifications and health readings get the wrong times. Without internet ' +
       'access it cannot set itself.';
   }
-  const net = s.network;
-  $('system-network-summary').replaceChildren(
-    row('Addresses', net.mode === 'static' ? `Fixed, on ${net.interface}` : 'DHCP on every wired interface'),
-    ...(net.mode === 'static'
-      ? [
-          row('Address', el('code', {}, net.address)),
-          row('Gateway', net.gateway ? el('code', {}, net.gateway) : none('None')),
-          row('DNS servers', net.dns.length ? net.dns.join(', ') : none('None')),
-        ]
-      : []),
-  );
-  const keys = s.ssh_keys.map((k) => {
-    const parts = k.split(/\s+/);
-    return el('div', {}, el('code', {}, parts[0]), parts.length > 2 ? ` ${parts.slice(2).join(' ')}` : '');
-  });
-  $('system-root').replaceChildren(
-    row(
-      'Root password',
-      info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
-      el('span', { className: 'muted' }, ' · for the console only'),
-    ),
-    row('SSH keys', ...(keys.length ? keys : [none('None: SSH logins are not possible')])),
+  $('system-root-state').replaceChildren(
+    info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
+    el('span', { className: 'muted' }, ' · for the console only'),
   );
   $('system-interfaces').replaceChildren(
     ...(info.interfaces.length
@@ -2198,6 +2311,66 @@ function renderSystem(info) {
         )
       : [el('tr', {}, el('td', { colSpan: 4, className: 'muted' }, 'No wired interfaces found.'))]),
   );
+  $('side-host').textContent = s.hostname;
+  // What is set, as the form would send it: edits in progress are kept
+  // unless what is set changed under them.
+  const was = systemSaved;
+  systemSaved = JSON.stringify(systemSettingsOf(s));
+  if (!systemChanged() || was !== systemSaved) fillSystem(info);
+  syncSystemActions();
+}
+
+function systemFields() {
+  return ['system-hostname', 'system-timezone', 'system-network', 'system-interface', 'system-address', 'system-gateway', 'system-dns', 'system-keys'].map($);
+}
+
+// The settings as saved, in the form's terms.
+function systemSettingsOf(s) {
+  return {
+    hostname: s.hostname,
+    timezone: s.timezone,
+    network:
+      s.network.mode === 'static'
+        ? { mode: 'static', interface: s.network.interface, address: s.network.address, gateway: s.network.gateway || null, dns: s.network.dns }
+        : { mode: 'dhcp' },
+    ssh_keys: s.ssh_keys,
+  };
+}
+
+// The settings as the form has them.
+function systemForm() {
+  const network =
+    $('system-network').value === 'static'
+      ? {
+          mode: 'static',
+          interface: $('system-interface').value,
+          address: $('system-address').value.trim(),
+          gateway: $('system-gateway').value.trim() || null,
+          dns: $('system-dns').value.split(',').map((d) => d.trim()).filter(Boolean),
+        }
+      : { mode: 'dhcp' };
+  return {
+    hostname: $('system-hostname').value.trim(),
+    timezone: $('system-timezone').value,
+    network,
+    ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
+  };
+}
+
+let systemSaved = null;
+
+function systemChanged() {
+  return systemSaved !== null && JSON.stringify(systemForm()) !== systemSaved;
+}
+
+function syncSystemActions() {
+  const changed = systemChanged();
+  $('system-submit').disabled = !changed;
+  $('system-reset').disabled = !changed;
+  $('system-state').textContent = changed ? 'Not applied yet' : 'No changes';
+  $('system-state').className = `apply-state ${changed ? 'warn-text' : 'muted'}`;
+  $('system-actions').classList.toggle('changed', changed);
+  $('system-mdns').textContent = `${$('system-hostname').value.trim() || '<name>'}.local`;
 }
 
 // "about 8 months", "3 minutes": a rough length of time.
@@ -2227,12 +2400,9 @@ function syncNetwork() {
   $('system-static').hidden = $('system-network').value !== 'static';
 }
 
-function openSystem(focus) {
-  const info = lastSystem;
-  if (!info) return;
+function fillSystem(info) {
   const s = info.settings;
   $('system-hostname').value = s.hostname;
-  $('side-host').textContent = s.hostname;
   const zones = info.timezones.includes(s.timezone) ? info.timezones : [s.timezone, ...info.timezones];
   $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
   $('system-timezone').value = s.timezone;
@@ -2255,38 +2425,30 @@ function openSystem(focus) {
   $('system-keys').value = s.ssh_keys.join('\n');
   $('system-error').textContent = '';
   syncNetwork();
-  $('system-dialog').showModal();
-  $(focus || 'system-hostname').focus();
 }
 
 async function submitSystem(event) {
   event.preventDefault();
-  const network =
-    $('system-network').value === 'static'
-      ? {
-          mode: 'static',
-          interface: $('system-interface').value,
-          address: $('system-address').value.trim(),
-          gateway: $('system-gateway').value.trim() || null,
-          dns: $('system-dns').value.split(',').map((d) => d.trim()).filter(Boolean),
-        }
-      : { mode: 'dhcp' };
-  const settings = {
-    hostname: $('system-hostname').value.trim(),
-    timezone: $('system-timezone').value,
-    network,
-    ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
-  };
+  if (!systemChanged()) return;
+  const settings = systemForm();
   $('system-submit').disabled = true;
+  $('system-error').textContent = '';
   const [ok, body] = await post('/api/system', settings);
-  $('system-submit').disabled = false;
   if (!ok) {
     $('system-error').textContent = body.error || 'That did not work.';
+    syncSystemActions();
     return;
   }
-  $('system-dialog').close();
+  // Applied: what is set is now what the form has.
+  systemSaved = JSON.stringify(settings);
+  syncSystemActions();
   showNotice('ok', capitalise(body.done));
   refreshSystem(true);
+}
+
+function resetSystem() {
+  if (lastSystem) fillSystem(lastSystem);
+  syncSystemActions();
 }
 
 function openRoot() {
@@ -2945,7 +3107,6 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.userPassword) openUser(target.dataset.userPassword);
   else if (target.dataset.userRemove) removeUser(target.dataset.userRemove);
   else if (target.id === 'user-new') openUser(null);
-  else if (target.dataset.systemEdit) openSystem(target.dataset.systemEdit);
   else if (target.dataset.selfTest) selfTest(target.dataset.selfTest);
   else if (target.dataset.noteRead) markNotesRead([Number(target.dataset.noteRead)]);
   else if (target.id === 'notes-read') markNotesRead(null);
@@ -3003,7 +3164,10 @@ $('share-form').addEventListener('submit', submitShare);
 $('share-all').addEventListener('change', syncDiskPicks);
 $('share-smb').addEventListener('change', syncSmb);
 $('user-form').addEventListener('submit', submitUser);
-$('system-form').addEventListener('submit', submitSystem);
+$('system-panel').addEventListener('submit', submitSystem);
+$('system-panel').addEventListener('input', syncSystemActions);
+$('system-panel').addEventListener('change', syncSystemActions);
+$('system-reset').addEventListener('click', resetSystem);
 $('root-form').addEventListener('submit', submitRoot);
 $('system-network').addEventListener('change', syncNetwork);
 $('notify-form').addEventListener('submit', applyNotify);
@@ -3089,3 +3253,39 @@ document.addEventListener('keydown', (event) => {
     $('side-search').focus();
   }
 });
+
+// The theme switch: as the system, light, dark, in turn.
+const THEMES = {
+  system: {
+    next: 'light',
+    label: 'Theme: as the system',
+    icon: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  },
+  light: {
+    next: 'dark',
+    label: 'Theme: light',
+    icon: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  },
+  dark: {
+    next: 'system',
+    label: 'Theme: dark',
+    icon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/>',
+  },
+};
+function renderThemeSwitch() {
+  const button = $('theme-switch');
+  if (!button || !window.paritasTheme) return;
+  const t = THEMES[window.paritasTheme.choice()] || THEMES.system;
+  $('theme-icon').innerHTML = t.icon;
+  button.title = `${t.label} (click for ${THEMES[t.next].label.slice(7)})`;
+  button.setAttribute('aria-label', t.label);
+}
+$('theme-switch')?.addEventListener('click', () => {
+  const t = THEMES[window.paritasTheme.choice()] || THEMES.system;
+  window.paritasTheme.set(t.next);
+  renderThemeSwitch();
+});
+renderThemeSwitch();
+
+$('dash-start-hide').addEventListener('click', () => savePrefs((p) => (p.getting_started_hidden = true)));
+$('dash-start-show').addEventListener('click', () => savePrefs((p) => (p.getting_started_hidden = false)));

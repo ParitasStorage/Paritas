@@ -79,12 +79,11 @@ unseen.
   browsed from the web page*, *No high-water allocation*, *Keeping
   folders together is all or nothing*, *Removing a share needs it empty*,
   *Shares cannot be renamed*, *SMB permissions are share-wide*.
-- Checks: *A parity check gives no time estimate*, *A parity check's
-  findings name bytes, not files*, *Corrections trust parity*.
+- Checks: *A parity check's findings name bytes, not files*,
+  *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
-  self-signed*, *The web interface polls*, *Settings are changed in
-  dialogs*, *Getting started cannot be dismissed*, *The web interface's
-  script has no automated tests*.
+  self-signed*, *The web interface polls*, *The web interface's script
+  has no automated tests*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
@@ -420,21 +419,13 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   region being checked wait for it (seconds on USB disks), and the reads
   compete with file I/O. md and Unraid lower a check's speed while there
   is other I/O; a check could also be limited to quiet hours.
-- **A parity check gives no time estimate.** Status and the web page show
-  a check's percentage and its average speed, but not when it will
-  finish, so the administrator cannot tell whether it ends tonight or
-  next week (Unraid and md show one). Wanted: the time left and the
-  expected end ("about 2 h 10 min left, done around 23:40"), in `paritas
-  status`, on Storage › Parity check and in the side menu's tooltip, and
-  in the notification a scheduled check sends when it starts. The
-  average since the start misleads: the speed changes with file I/O,
-  with outer and inner tracks on hard disks, and with pauses and waits
-  for a rebuild (which must not count). Base it on the recent speed (for
-  example the last few minutes, smoothed), say "waiting" rather than an
-  estimate while it waits or is paused, and say how sure it is until
-  enough has been read. The same estimate would serve rebuilds and folds,
-  whose progress shows no time either; the history could then compare a
-  check's duration with the last ones.
+- **A check's estimate is not in its notifications.** `paritas status`,
+  Storage › Parity check and the side menu's tooltip show the time left
+  and when a check should end, from its recent speed (smoothed over a few
+  minutes, not counting pauses and waits). The notification a scheduled
+  check sends when it starts cannot say yet, and none follows once it is
+  known; the history could also compare a check's duration with the
+  last ones.
 - **A parity check's findings name bytes, not files.** A mismatch is
   reported by count and disk; mapping its offsets to the files there
   (as the design doc says for resync) would tell the user what to check.
@@ -658,10 +649,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   devices and eMMC boot areas, and shows serial numbers and connections,
   but not SMART health (see also "Disks outside the array are not
   watched").
-- **Replace sizes are checked approximately in the page.** It disables
-  disks smaller than the member's data region, but the new disk also needs
-  room for the metadata and partition table; a disk only slightly larger
-  can still be refused by the server, with a clear error.
 - **The web interface polls.** Every open page asks for status every 2
   seconds, and each request opens a connection to the control socket. Fine
   for a few viewers; events (server-sent events fed by the control API)
@@ -671,9 +658,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   stop, log out) with a script kept outside the repository, and by
   screenshots. A browser test in the repository (with its own dependency
   on a browser) would keep it checked.
-- **Health wording is in two places.** The CLI and the page each turn
-  `spare_redundancy` and member states into words. The server could send
-  the summary, so they cannot drift apart.
 - **The control API has no events.** A client sees progress only by asking
   for status again; the web UI will want a stream of events (failures,
   progress, rebuild done). Requests that take time (none yet) would also
@@ -699,14 +683,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   resync covers the whole array and cannot be stopped part-way.
 - **`scan` and `status` need root.** Run as a normal user, every disk is
   reported as unusable (permission denied). Say "run as root" instead.
-- **"DATA LOST" wording for a new array.** If a data disk is missing before
-  parity was ever built, status says data is lost. True, but a new array
-  usually has nothing on it yet; the message should say what is lost and how
-  to recover (for example, re-add the disk).
-- **Settings are changed in dialogs.** Settings › System shows each group
-  read-only, with an *Edit…* button that opens a form. Editing in place,
-  with *Apply* and *Reset* buttons as Unraid's settings pages have, would
-  save a click and show what is being changed beside what is set.
 - **A disk's page shows no SMART attributes.** It shows the counts that
   matter and the health judged from them, but not the full attribute table
   Unraid shows, nor per-disk settings (spin-down, temperature limits).
@@ -808,17 +784,10 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   but the count of unassigned disks only once that page has been opened
   (listing the disks reads them, so it is not polled from other pages), and
   nothing for the Shares or Users pages.
-- **Getting started cannot be dismissed.** The Dashboard's *Getting
-  started* panel stays until every step is done: an administrator who
-  wants no notifications sent, or no shares (using the disks over SSH
-  only), sees it for good. Wanted: a *Dismiss* button on the panel, and
-  *Skip* on each step that is optional (notifications, a share), each
-  asking nothing more. Kept on the server, not in the browser, so it
-  stays gone on every computer, and with a way back (*Show Getting
-  started* on the Dashboard, or under Settings › System). Its first step,
-  choosing the password, is now always done by the time the Dashboard
-  can be seen (nothing shows before logging in), so it can go from the
-  list.
+- **Getting started comes back only from the Dashboard.** Its steps can
+  be skipped and the panel hidden, kept on the server for every computer;
+  *Show Getting started* is a button on the Dashboard only, not also
+  under Settings.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

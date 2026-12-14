@@ -25,6 +25,7 @@ pub mod hotplug;
 pub mod member;
 pub mod names;
 pub mod notify;
+pub mod prefs;
 pub mod runtime;
 pub mod scan;
 #[cfg(target_os = "linux")]

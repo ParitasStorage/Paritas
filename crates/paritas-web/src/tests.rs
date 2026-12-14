@@ -76,6 +76,7 @@ fn nothing_without_a_login() {
         "/api/system",
         "/api/notifications",
         "/api/notify",
+        "/api/prefs",
         "/api/disk/disk2",
     ] {
         assert_eq!(app.respond(&get(url)).status, 401, "{url}");
@@ -96,6 +97,39 @@ fn nothing_without_a_login() {
     );
     assert_eq!(session["csrf"], Value::Null);
     assert_eq!(get_in(&app, "/api/status").status, 200);
+}
+
+/// The page's preferences are kept by the backend, and checked.
+#[test]
+fn web_prefs() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/prefs", body)
+        })
+    };
+    let r = send(r#"{"getting_started_hidden":true,"skipped_steps":["share"]}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let got = json(&app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..get("/api/prefs")
+    }));
+    assert_eq!(got["prefs"]["getting_started_hidden"], true);
+    assert_eq!(got["prefs"]["skipped_steps"][0], "share");
+    let r = send(r#"{"skipped_steps":["array"]}"#);
+    assert_eq!(r.status, 400);
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be skipped")
+    );
+    let r = app.respond(&post("/api/prefs", "{}"));
+    assert_eq!(r.status, 401);
 }
 
 #[test]
@@ -513,7 +547,13 @@ fn actions_need_session_csrf_origin_and_json() {
     };
     assert_eq!(authed(check(r#"{"policy":"report"}"#)).status, 400);
     assert_eq!(authed(check(r#"{"action":"schedule"}"#)).status, 400);
-    assert_eq!(authed(check(r#"{"action":"start"}"#)).status, 409);
+    assert_eq!(authed(check(r#"{"action":"start"}"#)).status, 200);
+    assert_eq!(
+        authed(check(r#"{"action":"start"}"#)).status,
+        409,
+        "one at a time"
+    );
+    assert_eq!(authed(check(r#"{"action":"cancel"}"#)).status, 200);
     let ok = authed(replace(r#"{"member":"disk3","disk":"/dev/sdg"}"#));
     assert_eq!(ok.status, 200, "{:?}", json(&ok));
     assert_eq!(

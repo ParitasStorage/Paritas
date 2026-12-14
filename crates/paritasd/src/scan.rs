@@ -77,6 +77,7 @@ pub fn inventory(
         path,
         bytes,
         contents,
+        data_bytes: None,
     };
     let mut out = Vec::new();
     for path in candidates()? {
@@ -93,8 +94,16 @@ pub fn inventory(
             out.push(info(path, bytes, DiskContents::InUse { why }));
             continue;
         }
-        let bytes = match crate::device::BlockDevice::open(&path, false) {
-            Ok(dev) => dev.size(),
+        let (bytes, data_bytes) = match crate::device::BlockDevice::open(&path, false) {
+            Ok(dev) => (
+                dev.size(),
+                crate::member::Layout::plan(
+                    dev.size(),
+                    dev.logical_block_size(),
+                    crate::member::Role::Data,
+                )
+                .map_or(0, |l| l.data_bytes),
+            ),
             Err(e) => {
                 out.push(info(
                     path,
@@ -123,7 +132,10 @@ pub fn inventory(
                 Err(e) => DiskContents::Unreadable { why: e.to_string() },
             },
         };
-        out.push(info(path, bytes, contents));
+        out.push(DiskInfo {
+            data_bytes: Some(data_bytes),
+            ..info(path, bytes, contents)
+        });
     }
     Ok(out)
 }

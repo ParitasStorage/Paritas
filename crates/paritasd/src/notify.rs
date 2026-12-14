@@ -1274,8 +1274,11 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// "2 h 5 min", "3 min", "40 s".
-fn duration(seconds: u64) -> String {
+/// "2 h 5 min", "3 min", "40 s"; "1 d 4 h" from a day.
+pub fn duration(seconds: u64) -> String {
+    if seconds >= 86400 {
+        return format!("{} d {} h", seconds / 86400, seconds % 86400 / 3600);
+    }
     match seconds {
         s if s >= 3600 => format!("{} h {} min", s / 3600, s % 3600 / 60),
         s if s >= 60 => format!("{} min", s / 60),

@@ -647,6 +647,7 @@ fn done(response: Response) -> CmdResult {
         | Response::System(_)
         | Response::Notifications(_)
         | Response::NotifySettings(_)
+        | Response::WebPrefs(_)
         | Response::DiskDetail(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -654,7 +655,7 @@ fn done(response: Response) -> CmdResult {
 /// The live status, if `paritas serve` runs with the array started.
 fn server_status() -> Result<Option<ArrayStatus>, Box<dyn std::error::Error>> {
     Ok(match server_state()? {
-        ServerState::Running(s) => Some(s),
+        ServerState::Running(s) => Some(*s),
         _ => None,
     })
 }
@@ -664,7 +665,7 @@ enum ServerState {
     /// It is not running.
     Absent,
     /// It serves the array.
-    Running(ArrayStatus),
+    Running(Box<ArrayStatus>),
     /// It runs with the array stopped.
     Stopped(paritasd::control::StoppedStatus),
 }
@@ -672,7 +673,7 @@ enum ServerState {
 fn server_state() -> Result<ServerState, Box<dyn std::error::Error>> {
     match ask_server(&Request::Status)? {
         None => Ok(ServerState::Absent),
-        Some(Response::Status(s)) => Ok(ServerState::Running(s)),
+        Some(Response::Status(s)) => Ok(ServerState::Running(Box::new(s))),
         Some(Response::Stopped(s)) => Ok(ServerState::Stopped(s)),
         Some(other) => done(other).map(|()| ServerState::Absent),
     }
@@ -1502,16 +1503,17 @@ fn serve(
         "reconstruct" => WriteMode::ReconstructWrite,
         _ => WriteMode::ReadModifyWrite,
     };
-    match server_state()? {
-        ServerState::Absent => {}
-        ServerState::Running(ArrayStatus { pid, .. })
-        | ServerState::Stopped(paritasd::control::StoppedStatus { pid, .. }) => {
-            return Err(format!(
-                "paritas serve is already running (process {pid}): stop it first with \
-                 `paritas stop --exit`"
-            )
-            .into());
-        }
+    let running = match server_state()? {
+        ServerState::Absent => None,
+        ServerState::Running(s) => Some(s.pid),
+        ServerState::Stopped(s) => Some(s.pid),
+    };
+    if let Some(pid) = running {
+        return Err(format!(
+            "paritas serve is already running (process {pid}): stop it first with \
+             `paritas stop --exit`"
+        )
+        .into());
     }
     let exit = interrupt_flag()?;
     let array = parse_array(array)?;
@@ -1533,6 +1535,9 @@ fn serve(
         ),
         checks: Arc::new(paritasd::check::Checks::new(Some(
             state_dir.join("parity-checks.json"),
+        ))),
+        prefs: Arc::new(paritasd::prefs::Prefs::new(Some(
+            state_dir.join("web-ui.json"),
         ))),
         ..ServeOptions::default()
     };
@@ -1642,7 +1647,10 @@ fn serve(
 fn report_health(array: &Array) {
     let h = array.health();
     match h.spare_redundancy {
-        None => println!("health: DATA LOST: more disks are unavailable than parity can cover"),
+        None => println!(
+            "health: data unavailable: more disks are missing than parity can cover \
+             (put them back to read what they hold)"
+        ),
         Some(0) => println!("health: unprotected: another failure loses data"),
         Some(n) => println!("health: can survive {n} more disk failure(s)"),
     }
@@ -1781,7 +1789,7 @@ fn start_cmd(force: bool) -> CmdResult {
         match server_state()? {
             ServerState::Running(s) => {
                 println!("started array {}", s.array_uuid);
-                print_health(s.spare_redundancy, &s.rebuilding);
+                print_summary(&s.summary);
                 return Ok(());
             }
             ServerState::Stopped(s) => {
@@ -2399,9 +2407,31 @@ fn web_password(path: &Path, stdin: bool) -> CmdResult {
     println!("password set in {}", path.display());
     Ok(())
 }
+/// The server's health summary: its headline, then what it means, wrapped.
+fn print_summary(s: &paritasd::control::HealthSummary) {
+    println!("health     {}", s.title);
+    let mut line = String::new();
+    for word in s.detail.split_whitespace() {
+        if !line.is_empty() && line.len() + word.len() > 66 {
+            println!("           {line}");
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        println!("           {line}");
+    }
+}
+
 fn print_health(spare_redundancy: Option<usize>, rebuilding: &[String]) {
     match spare_redundancy {
-        None => println!("health     DATA LOST: more disks are unavailable than parity can cover"),
+        None => println!(
+            "health     data unavailable: more disks are missing than parity can cover \
+             (put them back to read what they hold)"
+        ),
         Some(0) => println!("health     unprotected: another failure loses data"),
         Some(n) => println!("health     can survive {n} more disk failure(s)"),
     }
@@ -2447,8 +2477,10 @@ fn print_check(c: &paritasd::control::CheckInfo) {
                     " (waiting: {})",
                     c.waiting_for.as_deref().unwrap_or("a rebuild is running")
                 )
+            } else if let Some(left) = c.seconds_left {
+                format!(", about {} left", paritasd::notify::duration(left))
             } else {
-                String::new()
+                ", estimating the time left".to_string()
             }
         );
     } else if let Some(last) = c.history.first() {
@@ -2536,7 +2568,7 @@ fn print_live(s: &ArrayStatus) {
         );
     }
     println!();
-    print_health(s.spare_redundancy, &s.rebuilding);
+    print_summary(&s.summary);
     println!();
     for d in &s.devices {
         let fs = match (&d.filesystem, &d.mount_point, &d.space) {

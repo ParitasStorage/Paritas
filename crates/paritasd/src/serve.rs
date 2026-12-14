@@ -98,6 +98,8 @@ pub struct ServeOptions {
     pub self_tests: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
     /// Parity checks run while serving: kept nowhere unless set.
     pub checks: Arc<crate::check::Checks>,
+    /// The web page's preferences: kept nowhere unless set.
+    pub prefs: Arc<crate::prefs::Prefs>,
 }
 
 /// The last health reading of each member, by name.
@@ -121,6 +123,7 @@ impl Default for ServeOptions {
             notifier: crate::notify::Notifier::in_memory(),
             self_tests: Arc::default(),
             checks: Arc::new(crate::check::Checks::new(None)),
+            prefs: Arc::default(),
         }
     }
 }
@@ -173,6 +176,16 @@ fn answer_common(
     let req = match crate::notify::answer(&options.notifier, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
+    };
+    let req = match req {
+        Request::WebPrefs => return Ok(Response::WebPrefs(options.prefs.get())),
+        Request::SetWebPrefs { prefs } => {
+            return Ok(match options.prefs.set(prefs) {
+                Ok(p) => Response::WebPrefs(p),
+                Err(e) => Response::Error(e),
+            });
+        }
+        req => req,
     };
     let disk_of = |member: &str| -> std::result::Result<(String, Option<PathBuf>), String> {
         let m = crate::names::parse_member(member)?;
@@ -495,11 +508,15 @@ impl Shared<'_> {
         if status.parity_check.running.is_some() {
             status.parity_check.waiting_for = self.array.check_blocked();
             status.parity_check.waiting = status.parity_check.waiting_for.is_some();
+            if !status.parity_check.waiting {
+                status.parity_check.seconds_left = self.options.checks.seconds_left();
+            }
         }
         let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
             m.health = health.get(&m.name).cloned();
         }
+        status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
             device.pending = !filesystems.contains_key(slot);

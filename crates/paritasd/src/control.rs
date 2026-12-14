@@ -192,6 +192,13 @@ pub enum Request {
     },
     /// Where notifications are sent (secrets hidden).
     NotifySettings,
+    /// The web page's preferences kept on the server (see [`crate::prefs`]).
+    WebPrefs,
+    /// Replace the web page's preferences.
+    SetWebPrefs {
+        /// The new preferences.
+        prefs: crate::prefs::WebPrefs,
+    },
     /// Change where notifications are sent. Secrets given as
     /// [`crate::notify::KEPT`] keep their value.
     SetNotifySettings {
@@ -232,6 +239,7 @@ impl Request {
                 | Request::System
                 | Request::Notifications
                 | Request::NotifySettings
+                | Request::WebPrefs
                 | Request::DiskDetail { .. }
         )
     }
@@ -255,6 +263,8 @@ pub enum Response {
     Notifications(crate::notify::NotificationList),
     /// The answer to [`Request::NotifySettings`].
     NotifySettings(crate::notify::NotifyInfo),
+    /// The answer to [`Request::WebPrefs`] and [`Request::SetWebPrefs`].
+    WebPrefs(crate::prefs::WebPrefs),
     /// The answer to [`Request::DiskDetail`].
     DiskDetail(DiskDetail),
     /// The answer to [`Request::Status`] while the server runs with the
@@ -308,9 +318,200 @@ pub struct ArrayStatus {
     /// missing (see [`Array::parity_in_doubt`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub parity_in_doubt: u64,
+    /// The array's health in words, as every client shows it (see
+    /// [`HealthSummary::of`]).
+    #[serde(default)]
+    pub summary: HealthSummary,
     /// Parity checks: the one in progress, the schedule and the history.
     #[serde(default)]
     pub parity_check: CheckInfo,
+}
+
+/// The array's health in words: what the web page's banner and `paritas
+/// status` say, so that they agree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthSummary {
+    /// How it looks: `ok`, `busy` (rebuilding), `warn` or `crit`.
+    pub tone: String,
+    /// The headline: "Protected: can survive 2 more disk failures".
+    pub title: String,
+    /// What it means and what to do; may be empty.
+    pub detail: String,
+}
+
+impl HealthSummary {
+    /// The summary of `s`, its members' health readings included.
+    pub fn of(s: &ArrayStatus) -> HealthSummary {
+        HealthSummary::from_parts(s.spare_redundancy, &s.members, &s.rebuilding)
+    }
+
+    fn from_parts(
+        spare_redundancy: Option<usize>,
+        members: &[MemberStatus],
+        rebuilding: &[String],
+    ) -> HealthSummary {
+        let cap = |t: &str| -> String {
+            let mut c = t.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        };
+        let list = |names: &[&str]| -> String {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            crate::names::list(&names)
+        };
+        let failures = |n: usize| {
+            format!(
+                "can survive {n} more disk failure{}",
+                if n == 1 { "" } else { "s" }
+            )
+        };
+        let rebuilding: Vec<&MemberStatus> = members
+            .iter()
+            .filter(|m| rebuilding.contains(&m.name))
+            .collect();
+        let until = if rebuilding.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = rebuilding
+                .iter()
+                .map(|m| {
+                    let pct = match (m.checkpoint, m.bytes) {
+                        (Some(c), b) if b > 0 => 100.0 * c as f64 / b as f64,
+                        _ => 0.0,
+                    };
+                    format!("{} finishes rebuilding ({pct:.1}%)", m.name)
+                })
+                .collect();
+            format!("Full protection returns when {}.", parts.join(" and "))
+        };
+        let missing: Vec<&str> = members
+            .iter()
+            .filter(|m| m.state.starts_with("missing"))
+            .map(|m| m.name.as_str())
+            .collect();
+        let (one, it, is) = if missing.len() == 1 {
+            (true, "it", "is")
+        } else {
+            (false, "them", "are")
+        };
+        let mut sum = match spare_redundancy {
+            None => {
+                let lost: Vec<&str> = missing
+                    .iter()
+                    .copied()
+                    .filter(|n| !n.starts_with("parity"))
+                    .collect();
+                let built = members
+                    .iter()
+                    .any(|m| m.name.starts_with("parity") && m.state == "active");
+                let names = cap(&list(&lost));
+                let what = if lost.len() == 1 {
+                    "what it holds"
+                } else {
+                    "what they hold"
+                };
+                if built {
+                    HealthSummary {
+                        tone: "crit".into(),
+                        title: "Data unavailable: more disks are missing than parity can cover"
+                            .into(),
+                        detail: format!(
+                            "{names} {is} missing, so {what} cannot be read; the other disks \
+                             are served. Put {it} back: a disk that comes back is brought up \
+                             to date. Replacing {it} instead would lose {what}."
+                        ),
+                    }
+                } else {
+                    HealthSummary {
+                        tone: "crit".into(),
+                        title: format!("{names} {is} missing before parity was built"),
+                        detail: format!(
+                            "Parity was still being built, so {what} cannot be rebuilt from \
+                             it. Put {it} back: {} taken back as {}. On a new array {} may \
+                             hold nothing yet.",
+                            if one { "it is" } else { "they are" },
+                            if one { "it is" } else { "they are" },
+                            if one { "it" } else { "they" }
+                        ),
+                    }
+                }
+            }
+            Some(0) => HealthSummary {
+                tone: "warn".into(),
+                title: "Unprotected".into(),
+                detail: format!("Another disk failure loses data. {until}")
+                    .trim()
+                    .to_string(),
+            },
+            Some(n) if !missing.is_empty() => HealthSummary {
+                tone: "warn".into(),
+                title: format!("Degraded: {}", failures(n)),
+                detail: format!(
+                    "{} {is} missing; {} emulated from parity. Replace {it}, or put {it} back.",
+                    cap(&list(&missing)),
+                    if missing.iter().all(|n| n.starts_with("parity")) {
+                        "the data disks are not affected, but parity is not kept up to date there"
+                    } else {
+                        "data disks are"
+                    }
+                ),
+            },
+            Some(n) if !rebuilding.is_empty() => HealthSummary {
+                tone: "busy".into(),
+                title: format!("Rebuilding: {}", failures(n)),
+                detail: until,
+            },
+            Some(n) => HealthSummary {
+                tone: "ok".into(),
+                title: format!("Protected: {}", failures(n)),
+                detail: String::new(),
+            },
+        };
+        // Disks whose health needs attention raise the tone, and are named.
+        use crate::health::HealthState;
+        let sick: Vec<&MemberStatus> = members
+            .iter()
+            .filter(|m| {
+                m.health
+                    .as_ref()
+                    .is_some_and(|h| matches!(h.state, HealthState::Warning | HealthState::Failing))
+            })
+            .collect();
+        if !sick.is_empty() {
+            let rank = |t: &str| match t {
+                "crit" => 3,
+                "warn" => 2,
+                "busy" => 1,
+                _ => 0,
+            };
+            let failing = sick
+                .iter()
+                .any(|m| m.health.as_ref().unwrap().state == HealthState::Failing);
+            let wanted = if failing { "crit" } else { "warn" };
+            if rank(&sum.tone) < rank(wanted) {
+                sum.tone = wanted.into();
+            }
+            for m in sick {
+                let h = m.health.as_ref().unwrap();
+                let note = format!(
+                    "{} {}{}.",
+                    cap(&m.name),
+                    if h.state == HealthState::Failing {
+                        "is failing"
+                    } else {
+                        "needs attention"
+                    },
+                    h.problems
+                        .first()
+                        .map(|p| format!(": {p}"))
+                        .unwrap_or_default()
+                );
+                sum.detail = format!("{} {note}", sum.detail).trim().to_string();
+            }
+        }
+        sum
+    }
 }
 
 /// Parity checks, as the status shows them.
@@ -325,6 +526,10 @@ pub struct CheckInfo {
     /// Why it waits ("disk 2 is not in use").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    /// Seconds left at the check's recent speed: none while it waits or is
+    /// paused, or before it has gone long enough to tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u64>,
     /// Days between scheduled checks; 0 for none.
     pub every_days: u32,
     /// When the next scheduled check starts (Unix seconds).
@@ -340,6 +545,7 @@ impl CheckInfo {
             running: book.running,
             waiting: false,
             waiting_for: None,
+            seconds_left: None,
             every_days: book.every_days,
             next_due: book.next_due,
             history: book.history.into_iter().rev().take(20).collect(),
@@ -455,6 +661,11 @@ pub struct DiskInfo {
     pub link_mbps: Option<u32>,
     /// What is on it.
     pub contents: DiskContents,
+    /// The data region it would hold as a member: what replacing a member
+    /// needs (that member's size, with room for the partition table and
+    /// metadata besides). `None` if it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_bytes: Option<u64>,
 }
 
 /// What is on a disk.
@@ -536,7 +747,7 @@ impl ArrayStatus {
                 })
             })
             .collect();
-        ArrayStatus {
+        let mut status = ArrayStatus {
             pid: std::process::id(),
             array_uuid: sb.array_uuid.to_string(),
             generation: sb.generation,
@@ -547,8 +758,11 @@ impl ArrayStatus {
             rebuilding: health.rebuilding.into_iter().map(member_name).collect(),
             dirty_regions: array.dirty_regions(),
             parity_in_doubt: array.parity_in_doubt(),
+            summary: HealthSummary::default(),
             parity_check: CheckInfo::default(),
-        }
+        };
+        status.summary = HealthSummary::of(&status);
+        status
     }
 }
 
@@ -782,6 +996,91 @@ fn is_zero(n: &u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn member(name: &str, state: &str) -> MemberStatus {
+        MemberStatus {
+            name: name.into(),
+            state: state.into(),
+            disk: None,
+            bytes: 1000,
+            checkpoint: None,
+            read_errors: 0,
+            set_aside: None,
+            health: None,
+        }
+    }
+
+    #[test]
+    fn health_in_words() {
+        let all = |m: &[(&str, &str)]| m.iter().map(|(n, s)| member(n, s)).collect::<Vec<_>>();
+        let ok = HealthSummary::from_parts(
+            Some(2),
+            &all(&[
+                ("disk 1", "active"),
+                ("parity P", "active"),
+                ("parity Q", "active"),
+            ]),
+            &[],
+        );
+        assert_eq!(
+            (ok.tone.as_str(), ok.title.as_str()),
+            ("ok", "Protected: can survive 2 more disk failures")
+        );
+        let degraded = HealthSummary::from_parts(
+            Some(1),
+            &all(&[
+                ("disk 1", "missing"),
+                ("parity P", "active"),
+                ("parity Q", "active"),
+            ]),
+            &[],
+        );
+        assert_eq!(degraded.title, "Degraded: can survive 1 more disk failure");
+        assert!(
+            degraded
+                .detail
+                .starts_with("Disk 1 is missing; data disks are emulated"),
+            "{}",
+            degraded.detail
+        );
+        // Lost before parity was built: what to do, not "data lost".
+        let new = HealthSummary::from_parts(
+            None,
+            &all(&[
+                ("disk 1", "missing"),
+                ("disk 2", "active"),
+                ("parity P", "rebuilding"),
+            ]),
+            &[],
+        );
+        assert_eq!(new.tone, "crit");
+        assert_eq!(new.title, "Disk 1 is missing before parity was built");
+        assert!(new.detail.contains("Put it back"), "{}", new.detail);
+        let lost = HealthSummary::from_parts(
+            None,
+            &all(&[
+                ("disk 1", "missing"),
+                ("disk 2", "missing"),
+                ("parity P", "active"),
+            ]),
+            &[],
+        );
+        assert!(lost.title.starts_with("Data unavailable"), "{}", lost.title);
+        assert!(
+            lost.detail.starts_with("Disks 1 and 2 are missing"),
+            "{}",
+            lost.detail
+        );
+        let mut rebuilding = all(&[("disk 1", "rebuilding"), ("parity P", "active")]);
+        rebuilding[0].checkpoint = Some(250);
+        let r = HealthSummary::from_parts(Some(0), &rebuilding, &["disk 1".into()]);
+        assert_eq!(r.title, "Unprotected");
+        assert!(
+            r.detail.contains("disk 1 finishes rebuilding (25.0%)"),
+            "{}",
+            r.detail
+        );
+    }
 
     #[test]
     fn wire_format() {

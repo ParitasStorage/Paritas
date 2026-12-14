@@ -7,6 +7,7 @@
 <title>Paritas</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 <script src="/app.js" defer></script>
 </head>
 <body class="gated">
@@ -92,6 +93,9 @@
     <a class="status-pill" id="status-pill" href="#/storage" title="Array health">
       <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
     </a>
+    <button type="button" class="theme-switch" id="theme-switch" title="Theme: as the system" aria-label="Theme: as the system">
+      <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" id="theme-icon"></svg>
+    </button>
     <div class="bell-wrap">
     <button type="button" class="bell" id="bell" aria-haspopup="true" aria-expanded="false"
       aria-controls="bell-menu" hidden>
@@ -123,6 +127,7 @@
   <div class="page" data-page="dashboard" hidden>
     <div class="page-head">
       <h1>Dashboard</h1>
+      <button type="button" class="button small" id="dash-start-show" hidden>Show Getting started</button>
     </div>
     <a class="dash-health" id="dash-health" href="#/storage">
       <span class="banner-mark" aria-hidden="true"></span>
@@ -139,7 +144,10 @@
     <section class="panel" id="dash-start" hidden>
       <div class="panel-head">
         <h2>Getting started</h2>
-        <span class="muted" id="dash-start-count"></span>
+        <span class="panel-head-end">
+          <span class="muted" id="dash-start-count"></span>
+          <button type="button" class="button small ghost" id="dash-start-hide" title="Hide this list; Show Getting started, above, brings it back">Hide</button>
+        </span>
       </div>
       <ol class="checklist" id="dash-checklist"></ol>
     </section>
@@ -646,16 +654,24 @@
     <section class="panel locked" data-locked hidden>
       <p>Log in to see and change the system’s settings.</p>
     </section>
-    <div id="system-panel" class="stack" hidden>
+    <form id="system-panel" class="stack settings-form" hidden novalidate>
       <p class="callout info" id="system-unmanaged" hidden>This system is not running the
         Paritas OS: its settings are shown here, but are changed with its own tools.</p>
       <section class="panel">
-        <div class="panel-head">
-          <h2>General</h2>
-          <button type="button" class="button small" data-system-edit="system-hostname" hidden>Edit…</button>
-        </div>
-        <div class="table-wrap">
-          <table class="settings"><tbody id="system-general"></tbody></table>
+        <h2>General</h2>
+        <div class="field-grid">
+          <span class="field-label" id="system-version-label" hidden>Paritas OS</span>
+          <span id="system-version" hidden></span>
+          <label for="system-hostname">Host name</label>
+          <div>
+            <input type="text" id="system-hostname" autocomplete="off" spellcheck="false" maxlength="63" required>
+            <p class="field-note">Letters, digits and <code>-</code>. The server is also found as
+              <code id="system-mdns">&lt;name&gt;.local</code>.</p>
+          </div>
+          <label for="system-timezone">Time zone</label>
+          <select id="system-timezone"></select>
+          <span class="field-label" id="system-clock-label" hidden>Clock</span>
+          <span id="system-clock" hidden></span>
         </div>
         <div class="callout warn with-action" id="system-clock-warning" hidden>
           <p id="system-clock-text"></p>
@@ -663,12 +679,31 @@
         </div>
       </section>
       <section class="panel">
-        <div class="panel-head">
-          <h2>Network</h2>
-          <button type="button" class="button small" data-system-edit="system-network" hidden>Edit…</button>
+        <h2>Network</h2>
+        <div class="field-grid">
+          <label for="system-network">Addresses</label>
+          <select id="system-network">
+            <option value="dhcp">DHCP: from the router, on every wired interface</option>
+            <option value="static">A fixed address, on one interface</option>
+          </select>
         </div>
-        <div class="table-wrap">
-          <table class="settings"><tbody id="system-network-summary"></tbody></table>
+        <div class="field-grid" id="system-static" hidden>
+          <label for="system-interface">Interface</label>
+          <select id="system-interface"></select>
+          <label for="system-address">Address</label>
+          <div>
+            <input type="text" id="system-address" autocomplete="off" spellcheck="false" placeholder="192.168.1.10/24">
+            <p class="field-note">With its prefix length. Other interfaces keep using DHCP.</p>
+          </div>
+          <label for="system-gateway">Gateway (router)</label>
+          <input type="text" id="system-gateway" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+          <label for="system-dns">DNS servers</label>
+          <div>
+            <input type="text" id="system-dns" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+            <p class="field-note">Separated by commas.</p>
+          </div>
+          <p class="callout warn field-wide">If this changes the address you reached this page at,
+            the page stops answering here: open it at the new address.</p>
         </div>
         <h3 class="subhead">Interfaces</h3>
         <div class="table-wrap">
@@ -688,20 +723,30 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Root access</h2>
-          <div class="panel-actions">
-            <button type="button" class="button small" id="root-open" hidden>Root password…</button>
-            <button type="button" class="button small" data-system-edit="system-keys" hidden>SSH keys…</button>
-          </div>
+          <button type="button" class="button small" id="root-open" hidden>Root password…</button>
         </div>
         <p class="callout warn" id="system-root-warning" hidden>Root has no password:
           anyone at the server’s keyboard can log in on its console. Set one with
           <strong>Root password…</strong></p>
-        <div class="table-wrap">
-          <table class="settings"><tbody id="system-root"></tbody></table>
+        <div class="field-grid">
+          <span class="field-label">Root password</span>
+          <span id="system-root-state"></span>
+          <label for="system-keys">SSH keys</label>
+          <div>
+            <textarea id="system-keys" rows="4" spellcheck="false" placeholder="ssh-ed25519 AAAA… name@computer"></textarea>
+            <p class="field-note">Keys that may log in as root, one per line. SSH accepts keys
+              only, never passwords.</p>
+          </div>
         </div>
         <p class="note" id="system-note">Kept on the USB stick, in its <code>config</code> folder.</p>
       </section>
-    </div>
+      <div class="apply-bar" id="system-actions" hidden>
+        <p class="form-error" id="system-error" role="alert"></p>
+        <span class="apply-state muted" id="system-state">No changes</span>
+        <button type="button" class="button secondary" id="system-reset" disabled>Reset</button>
+        <button type="submit" class="button primary" id="system-submit" disabled>Apply</button>
+      </div>
+    </form>
   </div>
 </main>
 
@@ -957,41 +1002,6 @@
   </form>
 </dialog>
 
-<dialog id="system-dialog" aria-labelledby="system-title">
-  <form id="system-form">
-    <h2 id="system-title">System settings</h2>
-    <label for="system-hostname">Host name</label>
-    <input type="text" id="system-hostname" autocomplete="off" spellcheck="false" maxlength="63" required>
-    <p class="dialog-note">Letters, digits and <code>-</code>. The server is also found as <code>&lt;name&gt;.local</code>.</p>
-    <label for="system-timezone">Time zone</label>
-    <select id="system-timezone"></select>
-    <label for="system-network">Network</label>
-    <select id="system-network">
-      <option value="dhcp">DHCP: get an address from the router, on every wired interface</option>
-      <option value="static">A fixed address, on one interface</option>
-    </select>
-    <div id="system-static" hidden>
-      <label for="system-interface">Interface</label>
-      <select id="system-interface"></select>
-      <label for="system-address">Address, with its prefix length</label>
-      <input type="text" id="system-address" autocomplete="off" spellcheck="false" placeholder="192.168.1.10/24">
-      <label for="system-gateway">Gateway (router)</label>
-      <input type="text" id="system-gateway" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
-      <label for="system-dns">DNS servers, separated by commas</label>
-      <input type="text" id="system-dns" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
-      <p class="dialog-note">Other interfaces keep using DHCP. If this changes the address you
-        reached this page at, the page stops answering here: open it at the new address.</p>
-    </div>
-    <label for="system-keys">SSH keys that may log in as root</label>
-    <textarea id="system-keys" rows="4" spellcheck="false" placeholder="ssh-ed25519 AAAA… name@computer"></textarea>
-    <p class="dialog-note">One public key per line. SSH accepts keys only, never passwords.</p>
-    <p class="form-error" id="system-error" role="alert"></p>
-    <div class="dialog-actions">
-      <button type="button" class="button secondary" data-close>Cancel</button>
-      <button type="submit" class="button primary" id="system-submit">Save</button>
-    </div>
-  </form>
-</dialog>
 
 <dialog id="root-dialog" aria-labelledby="root-title">
   <form id="root-form">
