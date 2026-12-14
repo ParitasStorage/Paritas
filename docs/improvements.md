@@ -6,10 +6,12 @@ it is done (the commit that does it should say so).
 
 ## Priorities
 
-A first pass (2026-12-14), ranked by what it costs a user who trusts
-Paritas with their files. Entries are named by their titles below;
-anything not listed here is later. Revisit as the stress tests on real
-hardware go on.
+Ranked by what it costs a user who trusts Paritas with their files.
+Entries are named by their titles below; anything not listed here is
+later. First pass 2026-12-14; revised the same day after the hub failure
+tests on the hardware board, where a disk that drops out and comes back,
+more disks lost than parity covers, and parity checks while served were
+done. Revisit as the tests on real hardware go on.
 
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
@@ -17,17 +19,23 @@ unseen.
 1. *Writing to a member's partition directly bypasses parity.* The boot
    path is fixed; anything else that mounts a member while the array is
    stopped still makes parity silently wrong.
-2. *Real power-loss testing.* Pull the plug under load, the failure most
+2. *A crash while a data disk is missing leaves parity unresynced.* The
+   hub tests show disks do go missing together; a power cut then makes
+   the disk wrong when it is brought back or rebuilt, and nothing says
+   so.
+3. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-3. *Write errors and timeouts fail a member at once.* On USB and on
-   flaky cables, one timeout fails a disk and forces a full rebuild,
-   unprotected meanwhile. Retrying, and telling a slow disk from a dead
-   one, matters most on the cheap hardware Paritas targets.
-4. *The boot start does not ask about missing disks*, and *A disk that
-   comes back is taken back only at a start.* A disk slow to appear at
-   boot becomes missing until the array is restarted.
-5. *The stick is not watched or backed up.* Losing the stick loses the
+4. *One unrecoverable operation blocks the others.* One unreadable
+   sector during a rebuild stops every other rebuild and fold, leaving
+   the array unprotected; skip, record and go on.
+5. *Write errors and timeouts fail a member at once.* Less costly now
+   that a disk that comes back rebuilds only what changed, but one USB
+   timeout still drops protection until the next start.
+6. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
+7. *The boot start does not ask about missing disks*, and *`--wait`
+   waits for disks that will never come.* A disk slow to appear at boot
+   becomes missing; a dead one delays every boot.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
@@ -35,48 +43,60 @@ unseen.
    published*, and *The stick's partition holds only two systems.*
    Security fixes must reach users, and an update must keep the old
    system to fall back to.
-2. *Disks cannot be set to spin down.* Power, heat and noise; the main
-   reason to choose an Unraid-style array over RAID.
-3. *Starting the array blocks the control socket.* After a crash, a
+2. *A disk that comes back is taken back only at a start*, and *Bringing
+   disks back delays the start.* After a loose cable or a hub reset the
+   shares must go away for a restart today, and stay away while the disks
+   are brought up to date; md re-adds them at once, in the background.
+3. *Disks cannot be set to spin down*, with *Detaching has not been tried
+   on real hardware.* Power, heat and noise; the main reason to choose an
+   Unraid-style array over RAID.
+4. *Starting the array blocks the control socket.* After a crash, a
    resync can take hours with the web page unanswered.
-4. *Notifications are sent once*, and *Every start repeats its
+5. *A parity check is not throttled behind file I/O.* A monthly check
+   now runs by default; on the board, two short runs wrote at 60 and 80%
+   of the speed with the check paused (USB 2, to be measured properly).
+6. *Notifications are sent once*, and *Every start repeats its
    notifications.* Alerts must arrive, and must not drown.
-5. *Logs are lost at reboot.* After a crash there is nothing to look at.
-6. *Notifications and health history are written to the USB stick.*
-   Wear on the one device the system boots from.
-7. *The console logs in as root without a password until one is set*,
+7. *Logs are lost at reboot.* After a crash there is nothing to look at.
+8. *Notifications and health history are written to the USB stick.*
+   Wear on the one device the system boots from (parity check records
+   too, every 10 seconds while one runs).
+9. *The console logs in as root without a password until one is set*,
    *No HSTS*, and *The login rate limit is global.* Cheap security
    basics.
-8. *A server that dies takes the shares with it.* It now recovers by
-   itself within a minute; ublk recovery would make it invisible.
-9. *A network change cannot lock you out safely.* A wrong address on a
-   headless box needs a monitor and keyboard to fix.
-10. *Firmware is limited.* Common server NICs and HBAs must work out of
+10. *A server that dies takes the shares with it.* It now recovers by
+    itself within a minute; ublk recovery would make it invisible.
+11. *A network change cannot lock you out safely.* A wrong address on a
+    headless box needs a monitor and keyboard to fix.
+12. *Firmware is limited.* Common server NICs and HBAs must work out of
     the box.
 
 **3. Soon after:** expected features, and polish.
 
+- Disks: *A data disk cannot be emptied onto the others*, then *Disks
+  are added only with the array stopped, and none can be taken out*
+  (emptying a disk and folding it out together retire a disk), *A
+  replacement disk's extra space is unused*, *Array disks do not show
+  their connection or serial*, *No schedule for SMART self-tests*, *Disks
+  outside the array are not watched*, *Some missing disks are not
+  tracked*.
 - Shares: *A share's used space is not shown*, *A share's files cannot be
   browsed from the web page*, *No high-water allocation*, *Keeping
   folders together is all or nothing*, *Removing a share needs it empty*,
   *Shares cannot be renamed*, *SMB permissions are share-wide*.
-- Disks: *Disks are added only with the array stopped, and none can be
-  taken out*, *A replacement disk's extra space is unused*, *Array disks
-  do not show their connection or serial*, *No schedule for SMART
-  self-tests*, *Disks outside the array are not watched*.
+- Checks: *A parity check's findings name bytes, not files*, *Corrections
+  trust parity*.
 - Web: *One web password, no users*, *The web certificate is
-  self-signed*, *The web interface polls*, *The side menu is still to
-  come*, *Settings are changed in dialogs*.
+  self-signed*, *The web interface polls*, *Settings are changed in
+  dialogs*, *The web interface's script has no automated tests*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
-*Points of failure are not shown*; *A data disk cannot be emptied onto
-the others*; *No backup of removable media*; *Only one array*; cache
-pools (the
-eMMC on the test board); containers and VMs; *Wi-Fi cannot be used*;
-*UGREEN front-panel LEDs, fans and bay numbers*; *No legacy BIOS boot, no
-arm64*.
+*Points of failure are not shown*; *No backup of removable media*; *Only
+one array*; cache pools (the eMMC on the test board); containers and VMs;
+*Wi-Fi cannot be used*; *UGREEN front-panel LEDs, fans and bay numbers*;
+*No legacy BIOS boot, no arm64*.
 
 ## Performance
 
