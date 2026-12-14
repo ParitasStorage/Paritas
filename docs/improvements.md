@@ -212,6 +212,22 @@ it is done (the commit that does it should say so).
   the wait, marking it missing. Unraid refuses to start then until
   confirmed; a `--start-complete-only` (or the reverse) choice would allow
   that, with the web page then offering the forced start.
+- **A server that dies takes the shares with it.** When `paritas serve`
+  is killed or crashes, its ublk devices go, the filesystems on them shut
+  down and the shares drop; writes in flight fail. systemd restarts it
+  (`Restart=on-failure`), and it takes off the dead mounts, resyncs and
+  mounts again, all within about a minute (tested with `kill -9` under
+  load on the test board), but clients see an outage. ublk's user
+  recovery (`UBLK_F_USER_RECOVERY`, with `_REISSUE`) would keep the
+  devices and queue their I/O while a new server attaches to them, so
+  filesystems and shares stay mounted and only stall.
+- **No parity check while the array is served.** `paritas check` needs the
+  server ended (`paritas stop --exit`), so shares go away for the hours a
+  check takes, and nothing runs one on a schedule. Unraid checks monthly
+  with the array in use. Wanted: a check run by the server in the
+  background like a rebuild, throttled behind file I/O, pausable and
+  resumable across restarts, started from the web page or on a schedule,
+  with its result (and any mismatch) as a notification and in a history.
 - **Nothing but replacing needs the array stopped yet.** A stopped server
   could take requests that need the array offline (a parity check with the
   array stopped, replacing a disk before the start so that the rebuild
@@ -623,6 +639,15 @@ it is done (the commit that does it should say so).
   virtualization, so the boot test runs QEMU without KVM (still under a
   minute per boot). Boot problems specific to real firmware (USB hubs,
   slow sticks, Secure Boot with enrolled keys) need the hardware tests.
+- **The stick's partition holds only two systems.** The image's FAT
+  partition is sized for twice the system files plus 256 MiB (896 MiB
+  today), whatever the stick's size: on the 15 GB test stick, the running
+  system, the previous one kept as a fallback and a new one (416 MiB
+  each) do not fit, so an update must delete the fallback first, and
+  stays without one until it is done. The USB tool could make the
+  partition fill the stick (or a few GiB), as Unraid's tool formats the
+  whole stick, or first boot could grow it; the updater should check for
+  room before downloading.
 
 ## Code
 

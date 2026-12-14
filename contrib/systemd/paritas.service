@@ -23,6 +23,8 @@ Description=Paritas parity array
 # is marked missing, and must then be rebuilt. --wait gives slow disks time.
 Wants=systemd-udev-settle.service
 After=systemd-udev-settle.service systemd-modules-load.service
+StartLimitIntervalSec=10min
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -33,7 +35,13 @@ ExecStop=/usr/local/sbin/paritas stop --exit
 # (a device in use) after this long, systemd kills the server: the array is
 # then left unclean, and resynced at the next start.
 TimeoutStopSec=5min
-Restart=no
+# If the server dies (killed, crashed, out of memory), start it again: it
+# takes off the mounts the dead one left, resyncs the regions that were
+# being written, and serves the array again. A clean exit (`paritas stop
+# --exit`) is not restarted. Five failures within ten minutes give up
+# (StartLimit… above).
+Restart=on-failure
+RestartSec=10s
 
 [Install]
 WantedBy=multi-user.target

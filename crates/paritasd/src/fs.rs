@@ -87,6 +87,44 @@ pub fn mount_points_in(mountinfo: &str, dev: &str, source: &Path) -> Vec<PathBuf
         .collect()
 }
 
+/// A mount an array server makes: a data slot's filesystem, or a share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrayMount {
+    /// Where it is mounted.
+    pub point: PathBuf,
+    /// For a data slot's filesystem, the device's name (`ublkb0`); `None`
+    /// for a share.
+    pub device: Option<String>,
+}
+
+/// The mounts in a `mountinfo` listing that an array server makes: any
+/// filesystem on a ublk device (`/dev/ublkbN`), and the shares' mergerfs
+/// mounts (`share:<name>`). Deepest first, so they can be taken off in
+/// order.
+pub fn array_mounts_in(mountinfo: &str) -> Vec<ArrayMount> {
+    let mut found: Vec<ArrayMount> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let point: PathBuf = unescape(before.split(' ').nth(4)?).into();
+            let mut after = after.split(' ');
+            let fstype = after.next()?;
+            let source = unescape(after.next()?);
+            let device = source
+                .strip_prefix("/dev/")
+                .filter(|n| {
+                    n.strip_prefix("ublkb")
+                        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .map(str::to_owned);
+            let share = fstype == "fuse.mergerfs" && source.starts_with("share:");
+            (device.is_some() || share).then_some(ArrayMount { point, device })
+        })
+        .collect();
+    found.sort_by_key(|m| std::cmp::Reverse(m.point.components().count()));
+    found
+}
+
 /// Whether `path` is `point` or inside it.
 #[cfg(any(target_os = "linux", test))]
 fn within(path: &Path, point: &Path) -> bool {
@@ -218,6 +256,60 @@ mod sys {
         run(&mut cmd, "umount").map(drop)
     }
 
+    /// Takes off, in this process's own mount namespace, every mount an
+    /// array server makes (see [`array_mounts_in`]). A server's private
+    /// namespace starts as a copy of the system's: if an earlier server
+    /// died without stopping, the copy holds its filesystems, which pin its
+    /// devices, and the kernel never finishes deleting them, so the new
+    /// devices (with the same numbers) cannot be made. The server mounts
+    /// nothing in its own namespace, so it needs none of them.
+    pub fn detach_copied_mounts() {
+        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return;
+        };
+        for m in array_mounts_in(&info) {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c) = std::ffi::CString::new(m.point.as_os_str().as_bytes()) {
+                // SAFETY: a valid C string; MNT_DETACH needs nothing else.
+                unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+    }
+
+    /// Takes off, in the system's mount namespace, the mounts left by an
+    /// array server that ended without stopping (killed, or crashed): a
+    /// filesystem whose ublk device is gone, and a share whose mergerfs
+    /// process is gone ("transport endpoint is not connected"). Their
+    /// files cannot be reached anyway, and they would stop the array being
+    /// mounted there again. Returns what was taken off. Only call it
+    /// before this server makes its own devices.
+    pub fn detach_dead_mounts() -> Vec<PathBuf> {
+        let Ok(info) = std::fs::read_to_string("/proc/1/mountinfo") else {
+            return Vec::new();
+        };
+        let mut gone = Vec::new();
+        for m in array_mounts_in(&info) {
+            let dead = match &m.device {
+                Some(name) => !Path::new("/sys/block").join(name).exists(),
+                None => {
+                    let path = Path::new("/proc/1/root")
+                        .join(m.point.strip_prefix("/").unwrap_or(&m.point));
+                    std::fs::metadata(&path)
+                        .is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+                }
+            };
+            if !dead {
+                continue;
+            }
+            let detached = host_command("umount")
+                .and_then(|mut cmd| run(cmd.arg("--lazy").arg(&m.point), "umount").map(drop));
+            if detached.is_ok() {
+                gone.push(m.point);
+            }
+        }
+        gone
+    }
+
     /// Where the device `/dev/<name>` is mounted in the system's mount
     /// namespace.
     pub fn mount_points(name: &str) -> Vec<PathBuf> {
@@ -308,6 +400,31 @@ mod tests {
             "btrfs"
         );
         assert!(points("259:3", "ublkb3").is_empty());
+    }
+
+    #[test]
+    fn array_mounts() {
+        let info = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 259:0 / /mnt/disk1 rw,noatime shared:20 - xfs /dev/ublkb0 rw
+41 22 259:1 / /mnt/disk2 rw,noatime shared:21 - xfs /dev/ublkb12 rw
+44 22 0:50 / /mnt/user/my\\040films rw shared:30 - fuse.mergerfs share:My__Films rw
+45 22 0:51 / /mnt/other rw shared:31 - fuse.mergerfs pool rw
+46 22 8:17 / /mnt/usb rw shared:32 - xfs /dev/sdb1 rw
+47 22 259:9 / /mnt/x rw shared:33 - xfs /dev/ublkbx rw";
+        let found = array_mounts_in(info);
+        let points: Vec<&Path> = found.iter().map(|m| m.point.as_path()).collect();
+        assert_eq!(
+            points,
+            [
+                Path::new("/mnt/user/my films"),
+                Path::new("/mnt/disk1"),
+                Path::new("/mnt/disk2")
+            ],
+            "deepest first; not other mergerfs pools, other disks or other names"
+        );
+        assert_eq!(found[0].device, None);
+        assert_eq!(found[2].device.as_deref(), Some("ublkb12"));
     }
 
     #[test]

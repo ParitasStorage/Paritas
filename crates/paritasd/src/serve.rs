@@ -2067,6 +2067,17 @@ pub fn daemon(
 ) -> Result<()> {
     let server = options.socket.as_deref().map(Server::bind).transpose()?;
     private_mounts()?;
+    // An earlier server that died without stopping leaves its mounts
+    // behind: in the copy this namespace started with (where they pin its
+    // devices, so new ones cannot be made), and in the system's (where they
+    // block mounting again). The socket is bound, so no other server runs.
+    crate::fs::detach_copied_mounts();
+    for point in crate::fs::detach_dead_mounts() {
+        eprintln!(
+            "{} was left mounted by a server that ended without stopping: taken off",
+            point.display()
+        );
+    }
     let idle = Idle {
         find: Mutex::new(find.clone()),
         stopped: DiskCache::new(),
