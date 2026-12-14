@@ -172,6 +172,16 @@ pub fn unknown_usb_bridge(json: &Value) -> bool {
         .any(|m| m.contains("Unknown USB bridge"))
 }
 
+/// Whether smartctl's I/O report (`-r ioctl`) shows the ATA pass-through
+/// itself was refused: then the device does not speak ATA through its USB
+/// bridge, and smartctl's "SLEEP mode" is the empty reply misread.
+pub fn passthrough_refused(report: &str) -> bool {
+    report.contains("unsupported scsi opcode")
+        || report
+            .lines()
+            .any(|l| l.contains("CHECK POWER MODE returned -1"))
+}
+
 /// Judges smartctl's JSON answer (`smartctl -j -a`).
 pub fn assess(json: &Value, limits: &Limits) -> DiskHealth {
     let mut h = DiskHealth {
@@ -677,12 +687,35 @@ mod sys {
         serde_json::from_slice(&out.stdout).map_err(|e| format!("smartctl's answer: {e}"))
     }
 
+    /// Whether `disk` refuses ATA pass-through as SATA (see
+    /// [`passthrough_refused`]). Sends only the power-mode query.
+    fn sat_refused(disk: &Path) -> bool {
+        Command::new("smartctl")
+            .args(["-d", "sat", "-n", "standby", "-r", "ioctl,1", "-i"])
+            .arg(disk)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| passthrough_refused(&String::from_utf8_lossy(&out.stdout)))
+    }
+
     /// Runs smartctl with `args`, again as SATA behind a USB bridge if it
     /// did not recognise the bridge.
     fn smartctl_any(disk: &Path, args: &[&str]) -> Result<Value, String> {
         let json = smartctl(disk, args, false)?;
         if unknown_usb_bridge(&json) {
             if let Ok(sat) = smartctl(disk, args, true) {
+                // A device that refuses ATA pass-through (a USB stick)
+                // reads as asleep; ask again, with the same power-mode
+                // query only (it wakes nothing), to tell.
+                if in_standby(&sat) && sat_refused(disk) {
+                    return Ok(serde_json::json!({
+                        "smartctl": { "messages": [{
+                            "string": "its USB connection does not pass health data (SMART) through",
+                            "severity": "information"
+                        }]}
+                    }));
+                }
                 return Ok(sat);
             }
         }
@@ -860,6 +893,16 @@ mod tests {
             ]}
         });
         assert!(unknown_usb_bridge(&usb));
+        // A USB stick that refuses ATA pass-through, and a sleeping disk
+        // that answers it.
+        assert!(passthrough_refused(
+            "REPORT-IOCTL: Device=/dev/sda Command=CHECK POWER MODE returned -1 errno=5 \
+             [scsi error unsupported scsi opcode]\nDevice is in SLEEP mode, exit(2)"
+        ));
+        assert!(!passthrough_refused(
+            "REPORT-IOCTL: Device=/dev/sdb Command=CHECK POWER MODE returned 0\n\
+             Device is in STANDBY mode, exit(2)"
+        ));
         assert_eq!(assess(&usb, &l).state, HealthState::Unavailable);
 
         // A SAS disk: grown defects count as reallocated sectors.
