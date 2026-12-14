@@ -96,9 +96,9 @@ unseen.
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
 *Points of failure are not shown*; *No backup of removable media*; *No
 SNMP monitoring*; *Only one array*; cache pools (the eMMC on the test
-board); containers and VMs; *No clustering*;
-*Wi-Fi cannot be used*; *UGREEN front-panel LEDs, fans and bay numbers*;
-*No legacy BIOS boot, no arm64*.
+board); containers and VMs; *No replication to another server*; *Wi-Fi
+cannot be used*; *UGREEN front-panel LEDs, fans and bay numbers*; *No
+legacy BIOS boot, no arm64*; and last, *No scale-out*.
 
 ## Performance
 
@@ -255,33 +255,36 @@ board); containers and VMs; *No clustering*;
     without touching the first.
   - Background work (parity builds, checks) spread across arrays without
     starving each other, and alerts that name the array.
-- **No clustering** (roadmap). Each Paritas server stands alone: nothing
-  joins several into one service, copies data between them, or takes
-  over from one that fails. "Clustering" covers several things, each a
-  project of its own, best taken in this order:
-  - *Managing several servers from one page*: a server lists others it
-    has been paired with (by a token exchanged over HTTPS), and shows
-    their health, notifications and parity checks, as UniFi and
-    TrueNAS's fleet views do. No data moves; the most useful step for
-    someone with two boxes.
-  - *Replication*: a share, or a folder of it, copied to another Paritas
-    server on a schedule (rsync over SSH, or snapshots sent once
-    filesystems support them), with its history and a restore. This is
-    the off-box backup a parity array is not.
-  - *Failover* (high availability): a standby server that takes over a
-    share's address when the primary stops answering. A Paritas array's
-    disks live in one machine, so the standby serves a replica, not the
-    same disks; it needs fencing so both never serve at once, and is
-    only as current as the last replication.
-  - *Scale-out*: one namespace spread over several servers (GlusterFS,
-    Ceph, or mergerfs over network mounts). It changes what Paritas is
-    (per-disk filesystems with parity, local to one box) and is the last
-    to consider; being compatible with such clusters, as a client or a
-    storage node exported to them, comes before building one.
+- **No replication to another server** (roadmap). A parity array survives
+  a failed disk, not a lost server (fire, theft, a power surge, a mistake
+  deleting files), and nothing copies a Paritas server's data to another.
+  Wanted: a share, or a folder of it, replicated to another Paritas
+  server on a schedule:
+  - The two servers paired once, from the web page, by exchanging keys
+    over HTTPS (not the web password); the copy runs over SSH with that
+    key, limited to receiving replicas.
+  - Each replication: which share or folder, to which server and share,
+    how often (hourly, nightly, weekly, or a time window so it runs at
+    night), and how much bandwidth it may use.
+  - Incremental: only what changed is sent (rsync today; snapshots sent
+    once the disks' filesystems offer them, as btrfs and ZFS do), with
+    deletions either copied or kept on the other side for a chosen time,
+    so a file deleted by mistake, or encrypted by ransomware, is not lost
+    on both at once. Versions kept on the receiving side for a chosen
+    number of days.
+  - A history (when, how much, how long, what failed) and a notification
+    when one fails or has not run for too long; status in `paritas
+    status`, the web page and SNMP.
+  - Restoring: a folder, a file or the whole share, from any kept version,
+    back to the first server or to a new one.
+  - Either direction, and one server receiving from several (a
+    friend's box as each other's off-site copy).
 
-  Each needs the servers to trust each other (paired keys, not the web
-  password), to agree on time (*No time servers setting*), and to tell a
-  slow link from a dead peer.
+  Built on it later: managing several paired servers from one page
+  (their health, notifications and checks), and failover, a standby
+  serving the replica at the primary's address when it stops answering
+  (with fencing, and only as current as the last replication). The
+  servers must agree on time (*No time servers setting*).
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -914,3 +917,11 @@ board); containers and VMs; *No clustering*;
   is tested on the VM only.
 - **UUID parsing** lives in the CLI; it belongs in `paritas-core` as
   `FromStr` for `Uuid`.
+
+## Far off
+
+- **No scale-out** (the last on the roadmap). One storage pool spread
+  over several servers (GlusterFS, Ceph, or mergerfs over network
+  mounts). It would change what Paritas is: per-disk filesystems with
+  parity, in one box. Working with such a cluster (as a client, or as a
+  storage node exported to it) would come before building one.
