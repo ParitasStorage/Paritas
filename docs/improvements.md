@@ -341,6 +341,10 @@ arm64*.
   background like a rebuild, throttled behind file I/O, pausable and
   resumable across restarts, started from the web page or on a schedule,
   with its result (and any mismatch) as a notification and in a history.
+  Today the web page does not show a check at all: an offline check is a
+  separate process the page cannot see, so on the test board it showed
+  only "the last start failed" (the disks were held by the check), with
+  no progress and no word of the check.
 - **Nothing but replacing needs the array stopped yet.** A stopped server
   could take requests that need the array offline (a parity check with the
   array stopped, replacing a disk before the start so that the rebuild
