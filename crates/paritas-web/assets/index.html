@@ -142,6 +142,7 @@
       <div class="panel-head">
         <h2 id="stopped-title">The array is not running</h2>
         <button type="button" class="button primary" id="start-array" hidden>Start array</button>
+        <button type="button" class="button primary" id="create-open" hidden>Create array…</button>
       </div>
       <p id="stopped-text"></p>
       <div id="stopped-problems"></div>
@@ -238,6 +239,39 @@
         </div>
       </section>
     </div>
+
+    <section class="panel" id="unassigned-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Unassigned disks</h2>
+          <p class="note">Disks attached to the server that are not in the array.</p>
+          <p class="note" id="unassigned-add-note" hidden>To add one to the array as a data
+            disk, stop the array (Array operation, above): each disk then has an
+            <em>Add to array…</em> button, and the array starts again by itself.</p>
+        </div>
+        <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
+      </div>
+      <p class="step-result" id="unassigned-result" role="status"></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Device</th>
+              <th scope="col">Model</th>
+              <th scope="col">Serial</th>
+              <th scope="col" class="num">Size</th>
+              <th scope="col">Connection</th>
+              <th scope="col">Contents</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="unassigned"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="panel locked" id="unassigned-locked" hidden>
+      <p>Log in to see the disks that are not in the array.</p>
+    </section>
   </div>
 
   <!-- Shares -->
@@ -630,6 +664,68 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="replace-submit">Replace and rebuild</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="create-dialog" class="wide" aria-labelledby="create-title">
+  <form id="create-form">
+    <h2 id="create-title">Create the array</h2>
+    <p>Give each disk a role. <strong>Data</strong> disks hold your files, each
+      with its own filesystem. <strong>Parity</strong> disks protect them: with
+      one, the array survives any one disk failing; with two, any two. A parity
+      disk must be at least as large as the largest data disk. More data
+      disks can be added later (with the array stopped); none can be taken
+      out yet.</p>
+    <div class="table-wrap">
+      <table class="create-table">
+        <thead>
+          <tr>
+            <th scope="col">Disk</th>
+            <th scope="col" class="num">Size</th>
+            <th scope="col">Connection</th>
+            <th scope="col">Contents</th>
+            <th scope="col">Role</th>
+          </tr>
+        </thead>
+        <tbody id="create-disks"></tbody>
+      </table>
+    </div>
+    <p class="create-summary" id="create-summary" role="status"></p>
+    <p class="callout warn" id="create-slow" hidden></p>
+    <label class="confirm" id="create-erase-label" hidden>
+      <input type="checkbox" id="create-erase">
+      <span id="create-erase-text"></span>
+    </label>
+    <p class="dialog-note">Parity is computed when the array starts, in the
+      background, reading every data disk; the array can be used meanwhile, but
+      is not protected until it is done. Then format the data disks (Format…,
+      on this page) and make a share.</p>
+    <p class="form-error" id="create-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="create-submit" disabled>Create array</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="add-dialog" aria-labelledby="add-title">
+  <form id="add-form">
+    <h2 id="add-title">Add a disk to the array</h2>
+    <p id="add-intro"></p>
+    <p>It becomes the next data disk, and is folded into parity in the
+      background: each part of it is added to parity in turn. It can be
+      formatted and used at once, but its files are protected only once the
+      fold is done; the other disks stay protected throughout. The array
+      starts again by itself.</p>
+    <label class="confirm" id="add-erase-label" hidden>
+      <input type="checkbox" id="add-erase">
+      <span id="add-erase-text"></span>
+    </label>
+    <p class="form-error" id="add-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="add-submit">Add disk</button>
     </div>
   </form>
 </dialog>

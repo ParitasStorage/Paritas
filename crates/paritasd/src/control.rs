@@ -39,6 +39,29 @@ pub enum Request {
         /// Allow a disk that is not blank.
         force: bool,
     },
+    /// Create an array on unassigned disks and start it: only while no
+    /// array is found. Disks that are not blank are refused unless `erase`
+    /// is set, and disks in use always are.
+    Create {
+        /// The parity disks, in row order (P, then Q).
+        parity: Vec<PathBuf>,
+        /// The data disks, in slot order.
+        data: Vec<PathBuf>,
+        /// Erase disks that are not blank.
+        #[serde(default)]
+        erase: bool,
+    },
+    /// Add a disk to the stopped array as a new data disk, then start the
+    /// array; the disk is folded into parity in the background. Refused
+    /// while the array runs, and for disks that are not blank unless
+    /// `erase` is set.
+    AddDisk {
+        /// The disk.
+        disk: PathBuf,
+        /// Erase it if it is not blank.
+        #[serde(default)]
+        erase: bool,
+    },
     /// Stop serving and stop the array cleanly. Refused while an array
     /// device is in use. The server keeps running, ready to start the
     /// array again, unless `exit` is set.
@@ -174,6 +197,24 @@ pub enum Request {
         /// Which test, or `abort`.
         test: crate::health::SelfTest,
     },
+}
+
+impl Request {
+    /// Whether answering it changes nothing (on the disks or in the
+    /// settings), so what was read from the disks can be reused.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Request::Status
+                | Request::Disks
+                | Request::Shares
+                | Request::Users
+                | Request::System
+                | Request::Notifications
+                | Request::NotifySettings
+                | Request::DiskDetail { .. }
+        )
+    }
 }
 
 /// The server's answer.
@@ -328,6 +369,17 @@ pub struct DiskInfo {
     pub bytes: u64,
     /// Its model, or for a device-mapper device its name, if known.
     pub model: Option<String>,
+    /// Its serial number, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// How it is attached, if known: `usb`, `sata`, `sas`, `nvme`, `mmc` or
+    /// `virtio`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// For a USB disk, the speed of its USB link in Mbit/s: 480 is USB 2,
+    /// 5000 and more USB 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_mbps: Option<u32>,
     /// What is on it.
     pub contents: DiskContents,
 }

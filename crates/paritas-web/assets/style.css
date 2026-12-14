@@ -735,3 +735,15 @@ button.bell { border: none; background: none; cursor: pointer; font: inherit; }
 .bell-menu .notes { margin: 0.2rem 0; }
 .bell-all { display: block; text-align: center; padding-top: 0.5rem; border-top: 1px solid var(--border); color: var(--accent); font-weight: 600; font-size: 0.9rem; text-decoration: none; }
 .bell-all:hover { text-decoration: underline; }
+
+/* Creating the array */
+dialog.wide { width: min(860px, calc(100vw - 2rem)); }
+.create-table td { vertical-align: middle; }
+.create-table tr.disabled td { color: var(--muted); }
+.create-table select { margin: 0; width: auto; min-width: 7rem; padding: 0.25rem 0.4rem; }
+.create-table th, .create-table td { padding-left: 0.4rem; padding-right: 0.4rem; }
+.create-table td.wrap { min-width: 7rem; max-width: 13rem; }
+.create-table .badge { margin-left: 0.35rem; }
+.block { display: block; font-size: 0.85rem; }
+.create-summary { margin-top: 0.9rem; font-weight: 600; }
+.create-summary.ok { color: var(--ok); }

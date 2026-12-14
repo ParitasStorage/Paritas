@@ -22,6 +22,21 @@ pub trait Backend: Send + Sync {
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
     /// Stops the array.
     fn stop(&self) -> Result<String, String>;
+    /// Adds a disk to the stopped array as a new data disk and starts the
+    /// array, erasing the disk if it is not blank and `erase`.
+    fn add_disk(&self, _disk: &Path, _erase: bool) -> Result<String, String> {
+        Err("adding a disk is not possible here".into())
+    }
+    /// Creates an array on unassigned disks and starts it, erasing disks
+    /// that are not blank if `erase`.
+    fn create(
+        &self,
+        _parity: Vec<PathBuf>,
+        _data: Vec<PathBuf>,
+        _erase: bool,
+    ) -> Result<String, String> {
+        Err("creating an array is not possible here".into())
+    }
     /// The array as found on the disks, if the server runs with it
     /// stopped; `None` otherwise.
     fn stopped(&self) -> Result<Option<StoppedStatus>, String> {
@@ -176,6 +191,26 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+
+        fn add_disk(&self, disk: &Path, erase: bool) -> Result<String, String> {
+            self.done(&Request::AddDisk {
+                disk: disk.into(),
+                erase,
+            })
+        }
+
+        fn create(
+            &self,
+            parity: Vec<PathBuf>,
+            data: Vec<PathBuf>,
+            erase: bool,
+        ) -> Result<String, String> {
+            self.done(&Request::Create {
+                parity,
+                data,
+                erase,
+            })
         }
 
         fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {

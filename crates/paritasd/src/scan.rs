@@ -69,29 +69,38 @@ pub fn inventory(
     use crate::names::member_name;
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let in_use: Vec<PathBuf> = in_use.iter().map(|p| canonical(p)).collect();
+    let info = |path: PathBuf, bytes: u64, contents: DiskContents| DiskInfo {
+        model: sys::model(&path),
+        serial: sys::serial(&path),
+        transport: sys::transport(&path),
+        link_mbps: sys::link_mbps(&path),
+        path,
+        bytes,
+        contents,
+    };
     let mut out = Vec::new();
     for path in candidates()? {
         if in_use.contains(&canonical(&path)) {
             continue;
         }
         if let Some(why) = sys::busy(&path) {
-            out.push(DiskInfo {
-                model: sys::model(&path),
-                bytes: crate::device::BlockDevice::open(&path, false).map_or(0, |d| d.size()),
-                path,
-                contents: DiskContents::InUse { why },
-            });
+            // A read-only loop device in use is the system's own (such as
+            // its root file system image), not a disk that was attached.
+            if sys::is_read_only_loop(&path) {
+                continue;
+            }
+            let bytes = crate::device::BlockDevice::open(&path, false).map_or(0, |d| d.size());
+            out.push(info(path, bytes, DiskContents::InUse { why }));
             continue;
         }
         let bytes = match crate::device::BlockDevice::open(&path, false) {
             Ok(dev) => dev.size(),
             Err(e) => {
-                out.push(DiskInfo {
-                    model: sys::model(&path),
+                out.push(info(
                     path,
-                    bytes: 0,
-                    contents: DiskContents::Unreadable { why: e.to_string() },
-                });
+                    0,
+                    DiskContents::Unreadable { why: e.to_string() },
+                ));
                 continue;
             }
         };
@@ -114,12 +123,7 @@ pub fn inventory(
                 Err(e) => DiskContents::Unreadable { why: e.to_string() },
             },
         };
-        out.push(DiskInfo {
-            model: sys::model(&path),
-            path,
-            bytes,
-            contents,
-        });
+        out.push(info(path, bytes, contents));
     }
     Ok(out)
 }
@@ -138,7 +142,10 @@ mod sys {
             let entry = entry.map_err(Error::io(class, "list block devices"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let sys = entry.path();
-            if SKIP_PREFIXES.iter().any(|p| name.starts_with(p)) || sys.join("partition").exists() {
+            if SKIP_PREFIXES.iter().any(|p| name.starts_with(p))
+                || sys.join("partition").exists()
+                || super::is_mmc_hardware_area(&name)
+            {
                 continue;
             }
             let sectors: u64 = std::fs::read_to_string(sys.join("size"))
@@ -168,6 +175,13 @@ mod sys {
             _ => return None,
         }
         let name = path.file_name()?.to_str()?;
+        let mounts = mount_points(name);
+        if mounts.iter().any(|m| m == "/boot") {
+            return Some("the boot stick: mounted at /boot".into());
+        }
+        if !mounts.is_empty() {
+            return Some(format!("mounted at {}", mounts.join(", ")));
+        }
         let holders: Vec<String> =
             std::fs::read_dir(Path::new("/sys/class/block").join(name).join("holders"))
                 .into_iter()
@@ -186,15 +200,130 @@ mod sys {
     }
 
     /// A disk's model, or a device-mapper device's name.
-    pub(super) fn model(path: &Path) -> Option<String> {
-        let name = path.file_name()?.to_str()?;
+    /// Where the disk `name` or its partitions are mounted.
+    fn mount_points(name: &str) -> Vec<String> {
         let sys = Path::new("/sys/class/block").join(name);
-        [sys.join("device/model"), sys.join("dm/name")]
-            .iter()
-            .find_map(|p| std::fs::read_to_string(p).ok())
+        let read = |p: &Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
+        let mut devs: Vec<String> = read(&sys.join("dev")).into_iter().collect();
+        for entry in std::fs::read_dir(&sys).into_iter().flatten().flatten() {
+            if entry.path().join("partition").exists() {
+                devs.extend(read(&entry.path().join("dev")));
+            }
+        }
+        let mut out = Vec::new();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for line in mountinfo.lines() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            if fields.len() > 4 && devs.iter().any(|d| d == fields[2]) {
+                let point = fields[4].replace("\\040", " ");
+                if !out.contains(&point) {
+                    out.push(point);
+                }
+            }
+        }
+        out
+    }
+
+    /// The first non-empty line of a sysfs or udev file.
+    fn read_trimmed(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path)
+            .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     }
+
+    /// The disk's serial number: from udev's record (as lsblk shows it),
+    /// or the device's own (NVMe, SD and eMMC).
+    pub(super) fn serial(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let sys = Path::new("/sys/class/block").join(name);
+        if let Some(dev) = read_trimmed(&sys.join("dev")) {
+            let db = std::fs::read_to_string(format!("/run/udev/data/b{dev}")).unwrap_or_default();
+            for key in ["E:ID_SERIAL_SHORT=", "E:ID_SCSI_SERIAL="] {
+                if let Some(v) = db.lines().find_map(|l| l.strip_prefix(key)) {
+                    if !v.trim().is_empty() {
+                        return Some(v.trim().to_owned());
+                    }
+                }
+            }
+        }
+        [sys.join("device/serial"), sys.join("device/device/serial")]
+            .iter()
+            .find_map(|p| read_trimmed(p))
+    }
+
+    /// How the disk is attached, from where it sits in /sys/devices.
+    pub(super) fn transport(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let real = std::fs::canonicalize(Path::new("/sys/class/block").join(name)).ok()?;
+        Some(super::transport_of(&real.to_string_lossy())?.into())
+    }
+
+    /// The speed of the USB link of the device under `/sys/class/block`,
+    /// in Mbit/s.
+    pub(super) fn link_mbps(path: &Path) -> Option<u32> {
+        let name = path.file_name()?.to_str()?;
+        let real = std::fs::canonicalize(Path::new("/sys/class/block").join(name)).ok()?;
+        real.ancestors()
+            .find(|dir| dir.join("idVendor").exists() && dir.join("speed").exists())
+            .and_then(|dir| read_trimmed(&dir.join("speed")))
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|mbps| mbps.round() as u32)
+    }
+
+    pub(super) fn is_read_only_loop(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.starts_with("loop")
+                    && read_trimmed(&Path::new("/sys/class/block").join(name).join("ro")).as_deref()
+                        == Some("1")
+            })
+    }
+
+    pub(super) fn model(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        let sys = Path::new("/sys/class/block").join(name);
+        [
+            sys.join("device/model"),
+            sys.join("device/name"),
+            sys.join("dm/name"),
+        ]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    }
+}
+
+/// Whether `name` is one of an eMMC's hardware boot or replay-protected
+/// areas (`mmcblk0boot0`, `mmcblk0rpmb`): small, and not for data.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_mmc_hardware_area(name: &str) -> bool {
+    name.strip_prefix("mmcblk").is_some_and(|rest| {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.starts_with("boot") || rest.starts_with("rpmb")
+    })
+}
+
+/// How a block device whose /sys/devices path is `real` is attached.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn transport_of(real: &str) -> Option<&'static str> {
+    Some(if real.contains("/usb") {
+        "usb"
+    } else if real.contains("/nvme") {
+        "nvme"
+    } else if real.contains("/mmc_host/") {
+        "mmc"
+    } else if real.contains("/virtio") {
+        "virtio"
+    } else if real.contains("/end_device-") || real.contains("/sas_") {
+        "sas"
+    } else if real.contains("/ata") {
+        "sata"
+    } else {
+        return None;
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -212,7 +341,71 @@ mod sys {
         None
     }
 
+    pub(super) fn is_read_only_loop(_path: &std::path::Path) -> bool {
+        false
+    }
+
+    pub(super) fn serial(_path: &std::path::Path) -> Option<String> {
+        None
+    }
+
+    pub(super) fn transport(_path: &std::path::Path) -> Option<String> {
+        None
+    }
+
+    pub(super) fn link_mbps(_path: &std::path::Path) -> Option<u32> {
+        None
+    }
+
     pub(super) fn busy(_path: &std::path::Path) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_mmc_hardware_area, transport_of};
+
+    #[test]
+    fn mmc_hardware_areas() {
+        assert!(is_mmc_hardware_area("mmcblk0boot0"));
+        assert!(is_mmc_hardware_area("mmcblk1boot1"));
+        assert!(is_mmc_hardware_area("mmcblk0rpmb"));
+        assert!(!is_mmc_hardware_area("mmcblk0"));
+        assert!(!is_mmc_hardware_area("sda"));
+    }
+
+    #[test]
+    fn transports() {
+        let cases = [
+            (
+                "/sys/devices/pci0000:00/0000:00:15.0/usb1/1-1/1-1.3/1-1.3:1.0/host2/target2:0:0/2:0:0:0/block/sdb",
+                Some("usb"),
+            ),
+            (
+                "/sys/devices/pci0000:00/0000:00:12.0/ata1/host0/target0:0:0/0:0:0:0/block/sda",
+                Some("sata"),
+            ),
+            (
+                "/sys/devices/pci0000:00/0000:00:1d.0/0000:02:00.0/nvme/nvme0/nvme0n1",
+                Some("nvme"),
+            ),
+            (
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/host0/port-0:0/end_device-0:0/target0:0:0/0:0:0:0/block/sdc",
+                Some("sas"),
+            ),
+            (
+                "/sys/devices/pci0000:00/0000:00:1c.0/mmc_host/mmc0/mmc0:0001/block/mmcblk0",
+                Some("mmc"),
+            ),
+            (
+                "/sys/devices/pci0000:00/0000:00:04.0/virtio1/block/vda",
+                Some("virtio"),
+            ),
+            ("/sys/devices/virtual/block/dm-0", None),
+        ];
+        for (path, want) in cases {
+            assert_eq!(transport_of(path), want, "{path}");
+        }
     }
 }

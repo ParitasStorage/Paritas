@@ -109,6 +109,11 @@ it is done (the commit that does it should say so).
 - **A replacement disk's extra space is unused.** A larger disk gets a data
   region of the old size (design doc §7.1). Growing a data disk (§7.4) and
   swapping in a larger parity disk (§7.5) are not implemented yet.
+- **Disks are added only with the array stopped, and none can be taken
+  out.** Adding a data disk stops the shares while the array restarts
+  (as in Unraid); serving a new slot while running would avoid that.
+  Removing a data disk (fold-out, design doc §7.3) and adding a parity
+  disk are not possible yet.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -390,6 +395,17 @@ it is done (the commit that does it should say so).
   the time lost while the server was off is not regained. Writing the RTC
   (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
   the LAN, or the browser at each visit), would keep it right.
+- **Array disks do not show their connection or serial.** The Unassigned
+  disks list shows each disk's serial number and connection, marking USB 2
+  links as slow; the array's own disks (Storage, and each disk's page) do
+  not yet, though a slow link matters most there: a parity check or
+  rebuild runs at the speed of the slowest disk. A warning on the
+  Dashboard when an array disk is on a USB 2 link would help.
+- **Disks cannot be set to spin down.** Nothing sets a spin-down time
+  (`hdparm -S`) or shows whether a disk is spun down; the server no longer
+  reads the disks every 2 seconds while the array is stopped (it reuses
+  what it read until a disk changes), but a setting per disk, as Unraid
+  has, would save power on servers that sit idle.
 - **UGREEN front-panel LEDs, fans and bay numbers.** On the DXP models
   the disk and network LEDs are driven over SMBus (I2C address 0x3a on the
   Intel i801 bus) and the fans by an ITE IT8613E. Paritas leaves both as the
@@ -440,10 +456,6 @@ it is done (the commit that does it should say so).
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).
-- **"Getting started" cannot create the array.** Creating the array still
-  needs the console or SSH (`paritas create`); a web page choosing parity
-  and data disks from those found would let a server be set up entirely
-  from the browser.
 - **A disk with another OS on it is only "has data".** The ZimaBoard's
   eMMC holds Home Assistant OS; it is refused as an array disk without
   `--force` like any disk with data, but naming what is on it (an OS, by

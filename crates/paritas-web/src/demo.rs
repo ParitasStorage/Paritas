@@ -351,6 +351,19 @@ impl Demo {
 
     fn spares(state: &State) -> Vec<DiskInfo> {
         let disk = |path: &str, tb: u64, model: &str, contents| DiskInfo {
+            serial: Some(format!(
+                "DEMO{}{tb}",
+                path.trim_start_matches("/dev/").to_uppercase()
+            )),
+            transport: Some(
+                if path.contains("nvme") {
+                    "nvme"
+                } else {
+                    "sata"
+                }
+                .into(),
+            ),
+            link_mbps: None,
             path: path.into(),
             bytes: tb * TB,
             model: Some(model.into()),
@@ -386,6 +399,11 @@ impl Demo {
                 },
             ),
         ];
+        // A USB disk on a USB 2 hub, as small boards often have.
+        let mut usb = disk("/dev/sdl", 2, "Demo USB HDD 2TB", DiskContents::Blank);
+        usb.transport = Some("usb".into());
+        usb.link_mbps = Some(480);
+        disks.push(usb);
         if state.inserted {
             disks.push(disk("/dev/sdk", 8, "Demo HDD 8TB", DiskContents::Blank));
         }

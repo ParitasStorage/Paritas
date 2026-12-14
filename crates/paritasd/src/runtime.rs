@@ -63,7 +63,7 @@ use paritas_core::engine::exec::{
 use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
     CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
-    rebuild_step, start_rebuild,
+    rebuild_step, start_fold_in, start_rebuild,
 };
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
@@ -1080,6 +1080,110 @@ impl Array {
         Ok(())
     }
 
+    /// Adds a disk to the array as a new data disk, in the lowest free data
+    /// slot, destroying its contents, and returns its member. It is folded
+    /// into parity in [`step`](Self::step) (design doc §7.2): until the fold
+    /// passes an offset, writes there do not update parity for it, but the
+    /// disk can be used, and formatted, at once.
+    ///
+    /// Every member must be active: a rebuild or another fold finishes
+    /// first, and missing disks are replaced first. Its data region is the
+    /// whole disk, which must not be larger than the smallest parity disk's.
+    /// Its logical block size must not exceed the array's.
+    pub fn add_data_disk(&self, dev: BlockDevice) -> Result<Member> {
+        let path = dev.path().to_path_buf();
+        let (slot, smallest_parity) = {
+            let state = self.state();
+            if let Some(e) = state
+                .sb
+                .members
+                .iter()
+                .find(|e| e.state != MemberState::Active)
+            {
+                return Err(Error::State(format!(
+                    "{} is {:?}: a disk can be added only when every member is active",
+                    e.member, e.state
+                )));
+            }
+            let canonical = path.canonicalize().ok();
+            for (m, d) in &state.disks {
+                let same_number = d
+                    .device()
+                    .device_number()
+                    .is_some_and(|n| dev.device_number() == Some(n));
+                let same_path = canonical.is_some() && d.path().canonicalize().ok() == canonical;
+                if same_number || same_path {
+                    return Err(Error::State(format!(
+                        "{} is {m} of this array",
+                        path.display()
+                    )));
+                }
+            }
+            let used: Vec<usize> = state
+                .sb
+                .members
+                .iter()
+                .filter_map(|e| match e.member {
+                    Member::Data(s) => Some(s),
+                    Member::Parity(_) => None,
+                })
+                .collect();
+            let slot = (0..paritas_core::coefficients::MAX_DATA_SLOTS)
+                .find(|s| !used.contains(s))
+                .ok_or_else(|| Error::State("the array has no free data slot".into()))?;
+            let smallest_parity = state
+                .sb
+                .members
+                .iter()
+                .filter(|e| matches!(e.member, Member::Parity(_)))
+                .map(|e| e.data_region_bytes)
+                .min()
+                .unwrap_or(0);
+            (slot, smallest_parity)
+        };
+        if dev.logical_block_size() > self.block_size {
+            return Err(Error::Invalid(format!(
+                "{} has {}-byte logical blocks, but the array uses {}-byte blocks; \
+                 its filesystems might not mount on the larger size",
+                path.display(),
+                dev.logical_block_size(),
+                self.block_size
+            )));
+        }
+        let member = Member::Data(slot);
+        let layout = crate::member::Layout::plan(dev.size(), dev.logical_block_size(), Role::Data)
+            .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
+        if layout.data_bytes > smallest_parity {
+            return Err(Error::Invalid(format!(
+                "{} is larger than the smallest parity disk ({} bytes of data region, parity has {}): \
+                 a parity disk must be at least as large as every data disk; replace parity with a \
+                 larger disk first",
+                path.display(),
+                layout.data_bytes,
+                smallest_parity
+            )));
+        }
+        let disk = MemberDisk::initialise(dev, Role::Data)?;
+        let bytes = disk.layout().data_bytes;
+        let mut t = self.tracker();
+        {
+            let mut state = self.state.write().unwrap();
+            start_fold_in(&mut state.sb, slot, uuid_v4(), bytes)
+                .map_err(|e| Error::State(e.to_string()))?;
+            state.faults.clear(member);
+            state.disks.insert(member, disk);
+            state.commit_dropping_failed()?;
+        }
+        self.tolerant(|state| self.persist(&mut t, state))?;
+        drop(t);
+        if let Some(d) = self.state().disks.get(&member) {
+            if let Err(e) = d.device().reread_partitions() {
+                eprintln!("paritasd: {e}");
+            }
+        }
+        Ok(member)
+    }
+
     /// Makes every request to `member` fail, as if its disk had failed. For tests.
     #[doc(hidden)]
     pub fn inject_fault(&self, member: Member) {
@@ -1500,7 +1604,7 @@ mod tests {
             let q = self.read(1);
             let mut want_p = vec![0u8; p.len()];
             let mut want_q = vec![0u8; q.len()];
-            for slot in 0..3 {
+            for slot in 0..self.disks.len() - 2 {
                 let d = self.read(2 + slot);
                 let c = (0..slot).fold(1u8, |c, _| gf_mul(c, 2));
                 for (i, &b) in d.iter().enumerate() {
@@ -2131,6 +2235,93 @@ mod tests {
         // Nothing changed.
         assert_eq!(array.superblock().generation, generation);
         assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
+        array.stop().unwrap();
+    }
+
+    /// A data disk is added and folded into parity while it is written to,
+    /// on both sides of the fold's checkpoint; parity is right at the end,
+    /// and the disk is a full member at the next start.
+    #[test]
+    fn add_data_disk_and_fold_in() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let new = TempDisk::new(25 * MIB);
+        let member = array.add_data_disk(new.open(true)).unwrap();
+        assert_eq!(member, Member::Data(3));
+        assert_eq!(member_state(&array, member), MemberState::FoldingIn);
+        // Usable at once: written before the fold reaches it.
+        let len = array.data_slots()[3].bytes as usize;
+        let mut model = vec![0u8; len];
+        array.write(3, 4 * MIB, &[0xA7; 8192], false).unwrap();
+        model[(4 * MIB) as usize..][..8192].fill(0xA7);
+        array.set_step_bytes(MIB);
+        for _ in 0..6 {
+            let s = array.step().unwrap().unwrap();
+            assert_eq!(s.members, vec![member]);
+        }
+        // Behind the checkpoint, and across it.
+        array.write(3, MIB, &[0x19; 4096], false).unwrap();
+        model[MIB as usize..][..4096].fill(0x19);
+        array
+            .write(3, 6 * MIB - 4096, &[0x6E; 8192], false)
+            .unwrap();
+        model[(6 * MIB - 4096) as usize..][..8192].fill(0x6E);
+        assert!(read_slot(&array, 3, len) == model, "mid-fold");
+        run_to_completion(&array);
+        assert_eq!(member_state(&array, member), MemberState::Active);
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+
+        rig.disks.push(new);
+        assert!(rig.read(5) == model, "the new disk's contents");
+        rig.assert_parity();
+        let (array, report) = rig.start(&[]);
+        assert!(report.was_clean && report.stale.is_empty());
+        assert_eq!(array.data_slots().len(), 4);
+        let check = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(check.mismatched, 0);
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn add_data_disk_refusals() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        let refused = |array: &Array, dev: BlockDevice, why: &str| {
+            let e = array.add_data_disk(dev).unwrap_err().to_string();
+            assert!(e.contains(why), "expected '{why}', got '{e}'");
+        };
+        // Parity is still being computed.
+        refused(
+            &array,
+            TempDisk::new(20 * MIB).open(true),
+            "every member is active",
+        );
+        run_to_completion(&array);
+        let generation = array.superblock().generation;
+        refused(&array, rig.disks[2].open(true), "of this array");
+        refused(
+            &array,
+            TempDisk::new(60 * MIB).open(true),
+            "larger than the smallest parity",
+        );
+        refused(
+            &array,
+            TempDisk::new(20 * MIB)
+                .open(true)
+                .with_file_block_size(4096),
+            "logical blocks",
+        );
+        assert_eq!(array.superblock().generation, generation);
+        array.stop().unwrap();
+        // A missing member is replaced first.
+        let (array, _) = rig.start(&[3]);
+        refused(
+            &array,
+            TempDisk::new(20 * MIB).open(true),
+            "every member is active",
+        );
         array.stop().unwrap();
     }
 

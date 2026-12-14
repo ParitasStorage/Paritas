@@ -183,6 +183,31 @@ If the server is killed instead, the devices disappear (mounted filesystems
 get I/O errors) and the array is left unclean; the next start resyncs the
 regions that were being written.
 
+### `paritas add <DISK> [--erase] [--array <UUID>] [DEVICES]...`
+
+Adds a disk to the array as a new data disk, in the lowest free slot
+(disk 4 after disks 1–3), and folds it into parity: each region of the
+disk is added to parity in turn. The disk can be formatted and used at
+once; its own files are protected once the fold is done, and the other
+disks stay protected throughout.
+
+- The disk must be blank, or `--erase` given: it is partitioned as a
+  member, which destroys what is on it. Whatever data lies in its data
+  region is folded in, so no slow zeroing pass is needed first.
+- It must not be larger than the smallest parity disk (replace parity
+  with a larger disk first), nor have larger logical blocks than the
+  array.
+- Every member must be active: missing disks are replaced, and a rebuild
+  or another fold finishes, first.
+
+While `paritas serve` runs, the array must be stopped (`paritas stop`, or
+*Stop array* on the web page), as in Unraid: the server adds the disk,
+starts the array again, and folds the disk in the background, shown by
+`paritas status`. Without a server, it starts the array, adds the disk,
+folds it in with progress, and stops cleanly; Ctrl-C stops after the
+current step, and `run` or `serve` finishes the fold. Disks cannot yet be
+taken out of an array.
+
 ### `paritas replace <MEMBER> <DISK> [--force] [--array <UUID>] [DEVICES]...`
 
 Replaces a missing member with a new disk and rebuilds it. **Destroys
@@ -242,6 +267,15 @@ system it lists the first steps (choose the password, create the array,
 format a disk, make a share, choose where notifications go) until all are
 done, and it warns when the server's clock is far from the browser's.
 
+Below the array, logged in, **Storage** lists the **unassigned disks**:
+every disk attached that is not in the array, with its model, serial
+number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
+speed, marked *Slow* at USB 2 speed) and what is on it: blank, data, a
+member of this or another array, in use (such as the boot stick), or
+unreadable. *Look for new disks* asks the controllers to look again, as
+`paritas rescan` does. The list is shown with the array stopped, or with
+no array yet, too.
+
 Pages refresh every 2 seconds. **Storage** shows the array's health (protected,
 rebuilding, degraded, unprotected or data lost, with what to do), usable
 capacity, every disk with its state, rebuild progress, health
@@ -260,6 +294,22 @@ could.
 
 Logged in, it can also:
 
+- **Create the array**, while there is none: *Create array…* on Storage
+  lists the unassigned disks and gives each a role, *Data*, *Parity* or
+  *Not used*, as `paritas create` does. It shows the space for files and
+  how many disks may fail, refuses more than 2 parity disks or a parity
+  disk smaller than the largest data disk, warns of disks on USB 2 links,
+  and asks before erasing disks that are not blank (each disk's first
+  18 MiB and last 1 MiB are zeroed and it is partitioned, so no old
+  partition table or filesystem shows through). Disks in use,
+  such as the boot stick, cannot be chosen. The array then starts by
+  itself, computing parity in the background. More data disks can be
+  added later; none can be taken out yet.
+- **Add a data disk**, with the array stopped: each unassigned disk has
+  an *Add to array…* button, as `paritas add` does. It asks before
+  erasing a disk that is not blank; the array then starts by itself and
+  folds the disk into parity in the background. While the array runs, the
+  Unassigned disks list says to stop it first.
 - **Replace a missing disk.** A *Replace…* button next to the missing
   member lists the disks not in the array, with what is on each. Only a
   blank disk at least as large as the member, or the member's own disk

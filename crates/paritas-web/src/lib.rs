@@ -33,6 +33,8 @@
 //! | `POST /api/logout` | Ends the session. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
+//! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false}`: adds a data disk to the stopped array, then starts it. Logged in. |
+//! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists. Logged in. |
 //! | `POST /api/stop` | Stops the array (the server keeps running). Logged in. |
 //! | `POST /api/start` | `{"force":false}`: starts the stopped array; `force` starts it with members not found. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
@@ -66,7 +68,7 @@
 
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub mod auth;
 pub mod backend;
@@ -324,6 +326,8 @@ impl<'a> App<'a> {
             | "/api/system/clock"
             | "/api/logout"
             | "/api/replace"
+            | "/api/create"
+            | "/api/add"
             | "/api/stop"
             | "/api/start"
             | "/api/detach"
@@ -403,6 +407,8 @@ impl<'a> App<'a> {
             path,
             "/api/logout"
                 | "/api/replace"
+                | "/api/create"
+                | "/api/add"
                 | "/api/stop"
                 | "/api/start"
                 | "/api/detach"
@@ -445,6 +451,53 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("replace {member} with {disk}"));
                 Reply::done(self.backend.replace(member, Path::new(disk)))
+            }
+            "/api/create" => {
+                let paths = |key: &str| -> Option<Vec<PathBuf>> {
+                    body[key]
+                        .as_array()?
+                        .iter()
+                        .map(|v| v.as_str().map(PathBuf::from))
+                        .collect()
+                };
+                let (Some(parity), Some(data)) = (paths("parity"), paths("data")) else {
+                    return Reply::error(400, "give parity and data as lists of disks");
+                };
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                let list = |v: &[PathBuf]| {
+                    v.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                log(
+                    req,
+                    &format!(
+                        "create an array: parity {}, data {}{}",
+                        list(&parity),
+                        list(&data),
+                        if erase {
+                            ", erasing disks not blank"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                Reply::done(self.backend.create(parity, data, erase))
+            }
+            "/api/add" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "add {disk} to the array{}",
+                        if erase { ", erasing it" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.add_disk(Path::new(disk), erase))
             }
             "/api/stop" => {
                 log(req, "stop the array");

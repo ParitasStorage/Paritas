@@ -183,6 +183,7 @@ function memberRow(m, device) {
 // server at all (`null`).
 function renderStopped(stopped) {
   $('start-array').hidden = true;
+  $('create-open').hidden = true;
   $('stopped-problems').replaceChildren();
   if (!stopped) {
     $('meta').textContent = '';
@@ -205,14 +206,14 @@ function renderStopped(stopped) {
     // A new system: no array has been made yet, which is no fault.
     setBanner('off', 'No array yet', 'No array disks were found: create the array from the disks (see Getting started on the Dashboard).');
     $('stopped-title').textContent = 'No array yet';
+    $('create-open').hidden = !session.logged_in;
     $('stopped-text').replaceChildren(
-      'Create it on the console or over SSH: ',
-      el('code', {}, 'paritas scan'),
-      ' lists the disks, then ',
+      session.logged_in
+        ? 'Choose which disks hold your files and which protect them with parity: Create array…. '
+        : 'Log in to create it from the disks below. ',
+      'From a shell, ',
       el('code', {}, 'paritas create --parity <disk> --data <disk> …'),
-      ' makes it, and ',
-      el('code', {}, 'paritas start'),
-      ' (or Start array, here) starts it.',
+      ' does the same.',
     );
     $('stopped-table').hidden = true;
     return;
@@ -346,6 +347,8 @@ function showRoute() {
   }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
+  if (route === 'storage') refreshUnassigned(true);
+  else refreshUnassigned(false);
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
   if (route === 'disk') {
@@ -765,7 +768,7 @@ function renderChecklist(body) {
     {
       done: arrayExists,
       text: 'Create the array from the disks',
-      note: arrayExists ? null : 'on the console or over SSH: paritas scan, then paritas create',
+      link: ['#/storage', 'Storage ›'],
     },
     { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
     { done: lastShares.length > 0, text: 'Create a share', link: ['#/shares', 'Shares ›'] },
@@ -1360,6 +1363,319 @@ let lastSystem = null;
 let lastSystemKey = '';
 let systemReadAt = 0;
 const SYSTEM_EVERY_MS = 30000;
+
+// Creating the array: a role for each unassigned disk.
+let createDisks = [];
+
+async function openCreate() {
+  $('create-error').textContent = '';
+  $('create-erase').checked = false;
+  $('create-disks').replaceChildren(el('tr', {}, el('td', { colSpan: 5, className: 'muted' }, 'Looking for disks…')));
+  $('create-dialog').showModal();
+  let body = {};
+  try {
+    const response = await fetch('/api/disks', { cache: 'no-store' });
+    body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || 'Cannot list the disks.');
+  } catch (e) {
+    $('create-disks').replaceChildren(el('tr', {}, el('td', { colSpan: 5, className: 'form-error' }, e.message)));
+    return;
+  }
+  createDisks = body.disks;
+  $('create-disks').replaceChildren(
+    ...createDisks.map((d, i) => {
+      const [link, slow] = connection(d);
+      const [what, tone] = contentsText(d.contents);
+      const short = d.contents.kind === 'data' ? 'Has data' : what;
+      const usable = d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable';
+      const select = el(
+        'select',
+        { id: `create-role-${i}`, disabled: !usable, ariaLabel: `Role of ${d.path}` },
+        el('option', { value: '' }, usable ? 'Not used' : 'Cannot be used'),
+        el('option', { value: 'data' }, 'Data'),
+        el('option', { value: 'parity' }, 'Parity'),
+      );
+      select.dataset.createRole = String(i);
+      return el(
+        'tr',
+        { className: usable ? '' : 'disabled' },
+        el(
+          'td',
+          {},
+          el('span', { className: 'mono' }, d.path),
+          el('span', { className: 'muted block' }, [d.model, d.serial].filter(Boolean).join(' · ')),
+        ),
+        el('td', { className: 'num' }, d.bytes ? human(d.bytes) : '—'),
+        el('td', {}, link, slow && usable ? el('span', { className: 'badge warn', title: slow }, 'Slow') : null),
+        el('td', { className: 'wrap' }, tone ? el('span', { className: `badge ${tone}` }, short) : short),
+        el('td', {}, select),
+      );
+    }),
+  );
+  updateCreate();
+}
+
+// The chosen roles, and what is wrong with them (null if nothing).
+function createPlan() {
+  const parity = [];
+  const data = [];
+  createDisks.forEach((d, i) => {
+    const role = $(`create-role-${i}`)?.value;
+    if (role === 'parity') parity.push(d);
+    if (role === 'data') data.push(d);
+  });
+  const chosen = [...parity, ...data];
+  let problem = null;
+  const largestData = Math.max(0, ...data.map((d) => d.bytes));
+  const small = parity.filter((d) => d.bytes < largestData);
+  if (!parity.length && !data.length) problem = 'Give each disk you want in the array a role.';
+  else if (!parity.length) problem = 'Choose a parity disk.';
+  else if (parity.length > 2) problem = 'Choose at most 2 parity disks.';
+  else if (!data.length) problem = 'Choose at least one data disk.';
+  else if (small.length) {
+    problem =
+      `${small.map((d) => d.path).join(' and ')} cannot be parity: smaller than ` +
+      `the largest data disk (${human(largestData)}). Make the largest disk parity.`;
+  }
+  return { parity, data, chosen, problem };
+}
+
+function updateCreate() {
+  const plan = createPlan();
+  const usable = plan.data.reduce((sum, d) => sum + d.bytes, 0);
+  $('create-summary').className = `create-summary ${plan.problem ? 'muted' : 'ok'}`;
+  $('create-summary').textContent = plan.problem
+    ? plan.problem
+    : `${plural(plan.data.length, 'data disk', 'data disks')} and ` +
+      `${plural(plan.parity.length, 'parity disk', 'parity disks')}: ${human(usable)} for files, ` +
+      `surviving any ${plan.parity.length === 1 ? 'one disk' : 'two disks'} failing.`;
+  const slow = plan.chosen.filter((d) => connection(d)[1]);
+  $('create-slow').hidden = !slow.length;
+  $('create-slow').textContent = slow.length
+    ? `${slow.map((d) => d.path).join(', ')} ${slow.length === 1 ? 'is' : 'are'} on a USB 2 link: computing ` +
+      'parity, checks and rebuilds will be slow (about 35 MB/s, shared by the disks on one hub). ' +
+      'A USB 3 port or hub is much faster.'
+    : '';
+  const dirty = plan.chosen.filter((d) => d.contents.kind !== 'blank');
+  $('create-erase-label').hidden = !dirty.length;
+  $('create-erase-text').textContent = dirty.length
+    ? `Erase ${dirty.map((d) => `${d.path}${d.model ? ` (${d.model})` : ''}`).join(', ')}: ` +
+      `${dirty.length === 1 ? 'it is not blank, and everything on it' : 'they are not blank, and everything on them'} is lost.`
+    : '';
+  $('create-submit').disabled = !!plan.problem || (dirty.length > 0 && !$('create-erase').checked);
+}
+
+async function submitCreate(event) {
+  event.preventDefault();
+  const plan = createPlan();
+  if (plan.problem) return;
+  $('create-error').textContent = '';
+  $('create-submit').disabled = true;
+  $('create-submit').textContent = 'Creating…';
+  const [ok, body] = await post('/api/create', {
+    parity: plan.parity.map((d) => d.path),
+    data: plan.data.map((d) => d.path),
+    erase: $('create-erase').checked,
+  });
+  $('create-submit').textContent = 'Create array';
+  if (!ok) {
+    $('create-error').textContent = body.error || 'The array could not be created.';
+    updateCreate();
+    return;
+  }
+  $('create-dialog').close();
+  showNotice('ok', `${capitalise(body.done)}.`);
+  lastUnassignedKey = '';
+  refreshUnassigned(true);
+}
+
+// The Storage page's list of disks not in the array. The server reuses
+// what it read from the disks until one changes, so asking is cheap.
+const UNASSIGNED_EVERY_MS = 15000;
+let unassignedReadAt = 0;
+let lastUnassignedKey = '';
+let unassignedDisks = [];
+
+function connection(d) {
+  const names = { sata: 'SATA', sas: 'SAS', nvme: 'NVMe', mmc: 'eMMC/SD', virtio: 'Virtual' };
+  if (d.transport !== 'usb') return [names[d.transport] || '—', null];
+  const mbps = d.link_mbps;
+  if (!mbps) return ['USB', null];
+  if (mbps >= 5000) return [`USB 3 (${mbps / 1000} Gbit/s)`, null];
+  return [
+    mbps >= 480 ? 'USB 2 (480 Mbit/s)' : `USB 1 (${mbps} Mbit/s)`,
+    'Slow link: about 35 MB/s at most, shared with the other disks on the same hub. ' +
+      'Plug it (or its hub) into a USB 3 port.',
+  ];
+}
+
+function contentsText(c) {
+  switch (c.kind) {
+    case 'blank':
+      return ['Blank', 'ok'];
+    case 'this_array':
+      return [`${capitalise(c.member)} of this array, not in use`, 'warn'];
+    case 'other_array':
+      return [`${capitalise(c.member)} of another array`, 'warn'];
+    case 'data':
+      return ['Has data (partitions or a filesystem)', null];
+    case 'in_use':
+      return [capitalise(c.why || 'in use'), null];
+    default:
+      return [`Unreadable: ${c.why || 'it cannot be read'}`, 'crit'];
+  }
+}
+
+// Whether a disk can be added now: an array exists, and it is stopped.
+function canAddDisks() {
+  return !!(session.logged_in && lastStatus && !lastStatus.running && lastStatus.stopped?.array_uuid);
+}
+
+function renderUnassigned(disks) {
+  const canAdd = canAddDisks();
+  const usableCount = disks.filter((d) => d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable').length;
+  $('unassigned-add-note').hidden = !(lastStatus?.running && usableCount);
+  const key = JSON.stringify([disks, canAdd]);
+  if (key === lastUnassignedKey) return;
+  lastUnassignedKey = key;
+  if (!disks.length) {
+    $('unassigned').replaceChildren(
+      el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, 'Every disk attached is in the array.')),
+    );
+    return;
+  }
+  $('unassigned').replaceChildren(
+    ...disks.map((d) => {
+      const [link, slow] = connection(d);
+      const [what, tone] = contentsText(d.contents);
+      const linkCell = el('td', {}, el('span', {}, link));
+      // A disk in use by the system (the boot stick) is read only at boot.
+      if (slow && d.contents.kind !== 'in_use') {
+        linkCell.append(' ', el('span', { className: 'badge warn', title: slow }, 'Slow'));
+        linkCell.title = slow;
+      }
+      return el(
+        'tr',
+        {},
+        el('td', { className: 'mono' }, d.path),
+        d.model ? el('td', {}, d.model) : el('td', { className: 'muted' }, '—'),
+        d.serial ? el('td', { className: 'mono' }, d.serial) : el('td', { className: 'muted' }, '—'),
+        el('td', { className: 'num' }, d.bytes ? human(d.bytes) : '—'),
+        linkCell,
+        el('td', {}, tone ? el('span', { className: `badge ${tone}` }, what) : what),
+        el('td', { className: 'actions' }, canAdd && usable(d) ? addButton(d) : null),
+      );
+    }),
+  );
+}
+
+function usable(d) {
+  return d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable';
+}
+
+function addButton(d) {
+  const button = el('button', { type: 'button', className: 'button secondary small' }, 'Add to array…');
+  button.dataset.addDisk = d.path;
+  return button;
+}
+
+let adding = null;
+
+function openAdd(path) {
+  adding = unassignedDisks.find((d) => d.path === path);
+  if (!adding) return;
+  const d = adding;
+  $('add-title').textContent = `Add ${d.path} to the array`;
+  $('add-intro').textContent =
+    `${[d.model, d.serial].filter(Boolean).join(' · ') || d.path}, ${human(d.bytes)}` +
+    `${connection(d)[1] ? ', on a USB 2 link (folding it in will be slow)' : ''}. ` +
+    'It must not be larger than the parity disks.';
+  const dirty = d.contents.kind !== 'blank';
+  $('add-erase').checked = false;
+  $('add-erase-label').hidden = !dirty;
+  $('add-erase-text').textContent = dirty
+    ? `Erase ${d.path}: it is not blank (${contentsText(d.contents)[0].toLowerCase()}), and everything on it is lost.`
+    : '';
+  $('add-error').textContent = '';
+  $('add-submit').disabled = dirty;
+  $('add-submit').textContent = 'Add disk';
+  $('add-dialog').showModal();
+}
+
+async function submitAdd(event) {
+  event.preventDefault();
+  if (!adding) return;
+  $('add-error').textContent = '';
+  $('add-submit').disabled = true;
+  $('add-submit').textContent = 'Adding…';
+  const [ok, body] = await post('/api/add', { disk: adding.path, erase: $('add-erase').checked });
+  $('add-submit').textContent = 'Add disk';
+  if (!ok) {
+    $('add-error').textContent = body.error || 'The disk could not be added.';
+    $('add-submit').disabled = false;
+    return;
+  }
+  $('add-dialog').close();
+  showNotice('ok', `${capitalise(body.done)}.`);
+  lastUnassignedKey = '';
+  refreshUnassigned(true);
+}
+
+async function refreshUnassigned(force) {
+  const show = session.logged_in && route === 'storage';
+  $('unassigned-panel').hidden = !session.logged_in || !lastUnassignedKey;
+  $('unassigned-locked').hidden = session.logged_in;
+  if (!session.logged_in) {
+    lastUnassignedKey = '';
+    $('unassigned').replaceChildren();
+    return;
+  }
+  if (!show) return;
+  if (!force && Date.now() - unassignedReadAt < UNASSIGNED_EVERY_MS) {
+    // The array may have stopped or started since: that changes the
+    // buttons, not the disks.
+    if (lastUnassignedKey) renderUnassigned(unassignedDisks);
+    return;
+  }
+  unassignedReadAt = Date.now();
+  try {
+    const response = await fetch('/api/disks', { cache: 'no-store' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      setStepResult('unassigned-result', 'crit', body.error || 'Cannot list the disks.');
+      $('unassigned-panel').hidden = false;
+      return;
+    }
+    unassignedDisks = body.disks;
+    renderUnassigned(body.disks);
+    $('unassigned-panel').hidden = false;
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+async function rescanUnassigned(button) {
+  const before = new Set([...$('unassigned').querySelectorAll('td.mono:first-child')].map((td) => td.textContent));
+  button.disabled = true;
+  button.textContent = 'Looking…';
+  const [ok, body] = await post('/api/rescan');
+  if (ok) await new Promise((resolve) => setTimeout(resolve, 2000));
+  await refreshUnassigned(true);
+  button.disabled = false;
+  button.textContent = 'Look for new disks';
+  if (!ok) {
+    setStepResult('unassigned-result', 'crit', body.error || 'Could not look for new disks.');
+    return;
+  }
+  const found = [...$('unassigned').querySelectorAll('td.mono:first-child')]
+    .map((td) => td.textContent)
+    .filter((p) => !before.has(p));
+  setStepResult(
+    'unassigned-result',
+    found.length ? 'ok' : 'off',
+    found.length ? `Found ${found.join(', ')}.` : 'No new disk found. Some take a few seconds after going in: look again.',
+  );
+}
 
 async function refreshSystem(force) {
   if (!session.logged_in) {
@@ -2213,6 +2529,9 @@ document.addEventListener('click', (event) => {
   else if (target.id === 'root-open') openRoot();
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
+  else if (target.id === 'unassigned-rescan') rescanUnassigned(target);
+  else if (target.id === 'create-open') openCreate();
+  else if (target.dataset.addDisk) openAdd(target.dataset.addDisk);
   else if (target.id === 'login-open') openLogin();
   else if (target.id === 'bell') {
     if ($('bell-menu').hidden) openBell();
@@ -2235,6 +2554,12 @@ $('hotswap').addEventListener('change', () => {
 $('login-form').addEventListener('submit', submitLogin);
 $('setup-form').addEventListener('submit', submitSetup);
 $('replace-form').addEventListener('submit', submitReplace);
+$('create-form').addEventListener('submit', submitCreate);
+$('add-form').addEventListener('submit', submitAdd);
+$('add-erase').addEventListener('change', () => {
+  $('add-submit').disabled = !$('add-erase').checked;
+});
+$('create-form').addEventListener('change', updateCreate);
 $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
 $('share-form').addEventListener('submit', submitShare);
@@ -2280,6 +2605,7 @@ async function refresh() {
       await refreshShares();
       await refreshUsers();
       await refreshSystem(false);
+      await refreshUnassigned(false);
       await refreshNotes(false);
       await refreshDisk(false);
       await refreshDashboard(false);

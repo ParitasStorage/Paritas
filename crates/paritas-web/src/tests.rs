@@ -432,6 +432,30 @@ fn actions_need_session_csrf_origin_and_json() {
             .contains("not blank")
     );
     assert_eq!(authed(replace(r#"{"member":"disk3"}"#)).status, 400);
+    // Creating an array: the lists are checked here, the rest by the server
+    // (the demo has an array already).
+    let create = |body: &'static str| HttpRequest {
+        csrf: Some(csrf),
+        ..post("/api/create", body)
+    };
+    assert_eq!(authed(create(r#"{"parity":"/dev/sdg"}"#)).status, 400);
+    assert_eq!(
+        authed(create(r#"{"parity":["/dev/sdg"],"data":[1]}"#)).status,
+        400
+    );
+    let refused = authed(create(r#"{"parity":["/dev/sdg"],"data":["/dev/sdh"]}"#));
+    assert_eq!(refused.status, 409, "{:?}", json(&refused));
+    assert_eq!(
+        app.respond(&post("/api/create", "{}")).status,
+        401,
+        "needs a login"
+    );
+    let add = |body: &'static str| HttpRequest {
+        csrf: Some(csrf),
+        ..post("/api/add", body)
+    };
+    assert_eq!(authed(add(r#"{"erase":true}"#)).status, 400);
+    assert_eq!(authed(add(r#"{"disk":"/dev/sdg"}"#)).status, 409);
     let ok = authed(replace(r#"{"member":"disk3","disk":"/dev/sdg"}"#));
     assert_eq!(ok.status, 200, "{:?}", json(&ok));
     assert_eq!(

@@ -300,6 +300,8 @@ fn watch_self_test(options: &ServeOptions, name: String, disk: PathBuf) {
 /// What the maintenance loop and the control requests share.
 struct Shared<'a> {
     array: &'a Array,
+    /// The disks not in the array, as last found.
+    disks: DiskCache<std::result::Result<Vec<crate::control::DiskInfo>, String>>,
     /// How the server was started; also what lasts across starts.
     options: &'a ServeOptions,
     /// Set to ask for a stop; cleared by the maintenance loop if refused.
@@ -355,6 +357,9 @@ impl Shared<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        if !req.only_reads() {
+            self.disks.forget();
+        }
         let result = match req {
             Request::Status => return Response::Status(self.status()),
             Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
@@ -386,6 +391,15 @@ impl Shared<'_> {
             } => self.replace(&member, &disk, force),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
+            Request::Create { .. } => Err(
+                "an array is running: Paritas serves one array, so a new one cannot be created"
+                    .into(),
+            ),
+            Request::AddDisk { .. } => Err(
+                "disks are added while the array is stopped: stop it first, then add the disk \
+                 (the array starts again by itself)"
+                    .into(),
+            ),
             Request::CheckHealth => {
                 read_health(&self.array.devices(), self.options);
                 return Response::Status(self.status());
@@ -406,9 +420,13 @@ impl Shared<'_> {
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
-                return match crate::scan::inventory(self.array.superblock().array_uuid, &in_use) {
+                let uuid = self.array.superblock().array_uuid;
+                return match self
+                    .disks
+                    .get(|| crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string()))
+                {
                     Ok(disks) => Response::Disks(disks),
-                    Err(e) => Response::Error(e.to_string()),
+                    Err(e) => Response::Error(e),
                 };
             }
         };
@@ -1478,6 +1496,7 @@ pub fn serve(
     if failure.is_none() {
         let shared = Shared {
             array: &array,
+            disks: DiskCache::new(),
             options,
             stop,
             exit,
@@ -1649,10 +1668,65 @@ impl Find {
 }
 
 /// The server while the array is stopped.
+/// How long a look at the disks is reused at most, while nothing changes.
+const DISK_CACHE_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// What reading the disks found, reused while no disk changed: the web
+/// page asks for the state every 2 seconds, and reading every disk that
+/// often would keep hard disks from ever spinning down.
+struct DiskCache<T> {
+    found: Mutex<Option<(DiskKey, Instant, T)>>,
+}
+
+/// What changes when a disk is added, removed or written to: the kernel's
+/// count of device events (udev makes one when a disk opened for writing is
+/// closed) and the list of disks.
+#[derive(PartialEq)]
+struct DiskKey(u64, Vec<PathBuf>);
+
+impl DiskKey {
+    fn now() -> DiskKey {
+        let events = std::fs::read_to_string("/sys/kernel/uevent_seqnum")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        DiskKey(events, crate::scan::candidates().unwrap_or_default())
+    }
+}
+
+impl<T: Clone> DiskCache<T> {
+    fn new() -> DiskCache<T> {
+        DiskCache {
+            found: Mutex::new(None),
+        }
+    }
+
+    /// The value found last if nothing changed since, or a new one.
+    fn get(&self, look: impl FnOnce() -> T) -> T {
+        let key = DiskKey::now();
+        if let Some((k, at, value)) = &*self.found.lock().unwrap() {
+            if *k == key && at.elapsed() < DISK_CACHE_AGE {
+                return value.clone();
+            }
+        }
+        let value = look();
+        *self.found.lock().unwrap() = Some((key, Instant::now(), value.clone()));
+        value
+    }
+
+    fn forget(&self) {
+        *self.found.lock().unwrap() = None;
+    }
+}
+
 struct Idle<'a> {
     /// Where the array is looked for: grows with the disks it last used,
     /// when given as a list.
     find: Mutex<Find>,
+    /// The array as last found on the disks.
+    stopped: DiskCache<StoppedStatus>,
+    /// The disks not in the array, as last found.
+    disks: DiskCache<std::result::Result<Vec<crate::control::DiskInfo>, String>>,
     options: &'a ServeOptions,
     exit: &'a AtomicBool,
     /// A start asked for, and whether forced.
@@ -1670,15 +1744,27 @@ impl Idle<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        if !req.only_reads() {
+            // Anything else may change the disks or where they are looked
+            // for: look again next time.
+            self.stopped.forget();
+            self.disks.forget();
+        }
         let result = match req {
             Request::Status => {
                 let find = self.find.lock().unwrap().clone();
-                let mut status = find.stopped_status();
+                let mut status = self.stopped.get(|| find.stopped_status());
                 status.last_error = self.last_error.lock().unwrap().clone();
                 with_health(&mut status, &self.options.health);
                 return Response::Stopped(status);
             }
             Request::Start { force } => self.start(force),
+            Request::Create {
+                parity,
+                data,
+                erase,
+            } => self.create(parity, data, erase),
+            Request::AddDisk { disk, erase } => self.add_disk(disk, erase),
             Request::Stop { exit: true } => {
                 self.exit.store(true, Ordering::SeqCst);
                 Ok("the array is stopped; the server is ending".into())
@@ -1686,10 +1772,13 @@ impl Idle<'_> {
             Request::Stop { exit: false } => Err("the array is already stopped".into()),
             Request::Disks => {
                 let find = self.find.lock().unwrap().clone();
-                let (uuid, in_use) = find.array_disks();
-                return match crate::scan::inventory(uuid.unwrap_or_default(), &in_use) {
+                return match self.disks.get(|| {
+                    let (uuid, in_use) = find.array_disks();
+                    crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
+                        .map_err(|e| e.to_string())
+                }) {
                     Ok(disks) => Response::Disks(disks),
-                    Err(e) => Response::Error(e.to_string()),
+                    Err(e) => Response::Error(e),
                 };
             }
             Request::Rescan => crate::hotplug::rescan()
@@ -1744,6 +1833,145 @@ impl Idle<'_> {
             Ok(message) => Response::Done(message),
             Err(why) => Response::Error(why),
         }
+    }
+
+    /// Creates an array on unassigned disks, erasing those that are not
+    /// blank if `erase`, and starts it.
+    fn create(
+        &self,
+        parity: Vec<PathBuf>,
+        data: Vec<PathBuf>,
+        erase: bool,
+    ) -> std::result::Result<String, String> {
+        let find = self.find.lock().unwrap().clone();
+        if let Some(uuid) = find.stopped_status().array_uuid {
+            return Err(format!(
+                "an array ({uuid}) is already on the disks: start it, or remove its disks first"
+            ));
+        }
+        if self.wanted.lock().unwrap().is_some() {
+            return Err("the array is starting".into());
+        }
+        if parity.is_empty() || data.is_empty() {
+            return Err("choose at least one parity disk and one data disk".into());
+        }
+        // Any name of a disk (/dev/disk/by-id/…) is its /dev name; making
+        // each disk a member wipes the start and end of it, so `erase` is
+        // the administrator's consent to that for disks that are not blank.
+        let check = |v: Vec<PathBuf>| -> std::result::Result<Vec<PathBuf>, String> {
+            v.iter().map(|p| self.usable_disk(p, erase)).collect()
+        };
+        let (parity, data) = (check(parity)?, check(data)?);
+        self.stopped.forget();
+        self.disks.forget();
+        let sb = crate::array::create(&crate::array::CreateSpec {
+            parity,
+            data,
+            region_size: paritas_core::format::DEFAULT_REGION_SIZE,
+        })
+        .map_err(|e| e.to_string())?;
+        self.stopped.forget();
+        self.disks.forget();
+        Ok(match self.start(false) {
+            Ok(_) => format!(
+                "array {} created and starting; parity is computed in the background, \
+                 and the array is unprotected until it is done",
+                sb.array_uuid
+            ),
+            Err(e) => format!("array {} created, but it did not start: {e}", sb.array_uuid),
+        })
+    }
+
+    /// Checks that `path` (any name of it) is an unassigned disk that may be
+    /// used: blank, or not blank with `erase`. Returns its /dev name.
+    fn usable_disk(&self, path: &Path, erase: bool) -> std::result::Result<PathBuf, String> {
+        use crate::control::DiskContents;
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, &[])
+            .map_err(|e| e.to_string())?;
+        let Some(disk) = disks.iter().find(|d| d.path == path) else {
+            return Err(format!("{} is not an unassigned disk", path.display()));
+        };
+        match &disk.contents {
+            DiskContents::Blank => {}
+            DiskContents::InUse { why } => {
+                return Err(format!("{} is in use: {why}", path.display()));
+            }
+            DiskContents::Unreadable { why } => {
+                return Err(format!("{} cannot be read: {why}", path.display()));
+            }
+            DiskContents::Data
+            | DiskContents::ThisArray { .. }
+            | DiskContents::OtherArray { .. }
+                if !erase =>
+            {
+                return Err(format!(
+                    "{} is not blank: choose to erase it, or pick another disk",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
+        Ok(path)
+    }
+
+    /// Adds a disk to the stopped array as a new data disk, then starts it.
+    fn add_disk(&self, disk: PathBuf, erase: bool) -> std::result::Result<String, String> {
+        let find = self.find.lock().unwrap().clone();
+        let status = find.stopped_status();
+        if status.array_uuid.is_none() {
+            return Err("there is no array yet: create one".into());
+        }
+        if let Some(problem) = status.problem {
+            return Err(format!("the array cannot be started: {problem}"));
+        }
+        if !status.not_found.is_empty() {
+            return Err(format!(
+                "{} not found: put the array's disks back, or replace them, before adding one",
+                status.not_found.join(" and ")
+            ));
+        }
+        if self.wanted.lock().unwrap().is_some() {
+            return Err("the array is starting".into());
+        }
+        let (array_uuid, members) = find.array_disks();
+        let ours: Vec<PathBuf> = members
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        let disk = self.usable_disk(&disk, erase)?;
+        if ours.contains(&disk) {
+            return Err(format!("{} is already in the array", disk.display()));
+        }
+        self.stopped.forget();
+        self.disks.forget();
+        let options = crate::runtime::StartOptions {
+            array: array_uuid.or(find.array),
+            ..Default::default()
+        };
+        let (array, _) = Array::start(crate::scan::probe_all(&members), &options)
+            .map_err(|e| format!("cannot open the array: {e}"))?;
+        let added = BlockDevice::open(&disk, true)
+            .map_err(|e| e.to_string())
+            .and_then(|dev| array.add_data_disk(dev).map_err(|e| e.to_string()));
+        array
+            .stop()
+            .map_err(|e| format!("stopping the array: {e}"))?;
+        self.stopped.forget();
+        self.disks.forget();
+        let member = added?;
+        let name = member_name(member);
+        Ok(match self.start(false) {
+            Ok(_) => format!(
+                "{} added as {name}; the array is starting, and {name} is folded into parity in \
+                 the background (it can be formatted and used meanwhile)",
+                disk.display()
+            ),
+            Err(e) => format!(
+                "{} added as {name}, but the array did not start: {e}",
+                disk.display()
+            ),
+        })
     }
 
     fn start(&self, force: bool) -> std::result::Result<String, String> {
@@ -1841,6 +2069,8 @@ pub fn daemon(
     private_mounts()?;
     let idle = Idle {
         find: Mutex::new(find.clone()),
+        stopped: DiskCache::new(),
+        disks: DiskCache::new(),
         options,
         exit,
         wanted: Mutex::new(autostart.then_some(true)),

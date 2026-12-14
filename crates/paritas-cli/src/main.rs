@@ -214,6 +214,25 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
+    /// Add a disk to the array as a new data disk (destroying its contents),
+    /// folding it into parity. The disk can be used at once. While `serve`
+    /// runs, the array must be stopped (`paritas stop`): the server adds the
+    /// disk and starts the array again, folding in the background.
+    /// Otherwise this starts the array, adds the disk, folds it in, and
+    /// stops cleanly; Ctrl-C stops after the current step, and `run` or
+    /// `serve` resumes the fold.
+    Add {
+        /// The new disk.
+        disk: PathBuf,
+        /// Allow a disk that is not blank (has a partition table or other data).
+        #[arg(long)]
+        erase: bool,
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        devices: Vec<PathBuf>,
+    },
     /// Start the array, check its parity, and stop it cleanly.
     Check {
         /// What to do about mismatches: report, rewrite (parity) or repair
@@ -470,6 +489,12 @@ fn main() -> ExitCode {
             force,
         } => create_cmd(parity, data, region_size, force),
         Command::Status { array, devices } => status(array, devices),
+        Command::Add {
+            disk,
+            erase,
+            array,
+            devices,
+        } => add(disk, erase, array, devices),
         Command::Run { array, devices } => run(array, devices),
         Command::Replace {
             member,
@@ -1089,6 +1114,42 @@ fn replace(
         "{} replaced by {}; rebuilding",
         member_name(member),
         disk.display()
+    );
+    run_operations(&started, &stop)?;
+    report_health(&started);
+    stop_array(started)
+}
+
+fn add(disk: PathBuf, erase: bool, array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+    let request = Request::AddDisk {
+        disk: std::path::absolute(&disk)?,
+        erase,
+    };
+    if let Some(response) = ask_server(&request)? {
+        done(response)?;
+        println!("`paritas status` shows its progress");
+        return Ok(());
+    }
+    if !erase && !is_blank(&disk)? {
+        return Err(format!(
+            "{} is not blank (it has a partition table or other data); pass --erase to destroy its contents",
+            disk.display()
+        )
+        .into());
+    }
+    let stop = interrupt_flag()?;
+    let started = start_array(array, devices)?;
+    let member = match BlockDevice::open(&disk, true).and_then(|dev| started.add_data_disk(dev)) {
+        Ok(member) => member,
+        Err(e) => {
+            stop_array(started)?;
+            return Err(e.into());
+        }
+    };
+    println!(
+        "{} added as {}; folding it into parity",
+        disk.display(),
+        member_name(member)
     );
     run_operations(&started, &stop)?;
     report_health(&started);
