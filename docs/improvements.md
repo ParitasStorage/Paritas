@@ -94,8 +94,9 @@ unseen.
   measuring on hard disks and SATA, not USB 2 sticks.
 
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
-*Points of failure are not shown*; *No backup of removable media*; *Only
-one array*; cache pools (the eMMC on the test board); containers and VMs;
+*Points of failure are not shown*; *No backup of removable media*; *No
+SNMP monitoring*; *Only one array*; cache pools (the eMMC on the test
+board); containers and VMs; *No clustering*;
 *Wi-Fi cannot be used*; *UGREEN front-panel LEDs, fans and bay numbers*;
 *No legacy BIOS boot, no arm64*.
 
@@ -254,6 +255,33 @@ one array*; cache pools (the eMMC on the test board); containers and VMs;
     without touching the first.
   - Background work (parity builds, checks) spread across arrays without
     starving each other, and alerts that name the array.
+- **No clustering** (roadmap). Each Paritas server stands alone: nothing
+  joins several into one service, copies data between them, or takes
+  over from one that fails. "Clustering" covers several things, each a
+  project of its own, best taken in this order:
+  - *Managing several servers from one page*: a server lists others it
+    has been paired with (by a token exchanged over HTTPS), and shows
+    their health, notifications and parity checks, as UniFi and
+    TrueNAS's fleet views do. No data moves; the most useful step for
+    someone with two boxes.
+  - *Replication*: a share, or a folder of it, copied to another Paritas
+    server on a schedule (rsync over SSH, or snapshots sent once
+    filesystems support them), with its history and a restore. This is
+    the off-box backup a parity array is not.
+  - *Failover* (high availability): a standby server that takes over a
+    share's address when the primary stops answering. A Paritas array's
+    disks live in one machine, so the standby serves a replica, not the
+    same disks; it needs fencing so both never serve at once, and is
+    only as current as the last replication.
+  - *Scale-out*: one namespace spread over several servers (GlusterFS,
+    Ceph, or mergerfs over network mounts). It changes what Paritas is
+    (per-disk filesystems with parity, local to one box) and is the last
+    to consider; being compatible with such clusters, as a client or a
+    storage node exported to them, comes before building one.
+
+  Each needs the servers to trust each other (paired keys, not the web
+  password), to agree on time (*No time servers setting*), and to tell a
+  slow link from a dead peer.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -316,6 +344,33 @@ one array*; cache pools (the eMMC on the test board); containers and VMs;
 - **Disks outside the array are not watched.** Spares, unassigned disks and
   the boot drive are only read by `paritas health <disk>`; the web page's
   disk list does not show their health.
+- **No SNMP monitoring** (roadmap). Monitoring systems (LibreNMS,
+  Zabbix, PRTG, Observium, Nagios) read servers over SNMP; Paritas offers nothing to them, only its own page and
+  notifications. Wanted:
+  - `snmpd` (net-snmp) shipped and off by default, turned on under
+    Settings › System › Monitoring, read-only: SNMPv3 with a user,
+    authentication and privacy (SHA, AES) by default; v2c with a
+    community only if chosen, and limited to listed addresses.
+  - The standard MIBs it already gives: HOST-RESOURCES-MIB (CPU, memory,
+    `hrStorage` with each mounted array disk and share, `hrDisk`),
+    IF-MIB (network), UCD-SNMP-MIB (load, disk space).
+  - Paritas's own MIB for what those cannot say, served by the server as
+    an AgentX subagent (so `snmpd` needs no privileges of its own): the
+    array's state and how many disks can fail; each member's name,
+    device, size, state (active, missing, rebuilding, emulated), rebuild
+    progress, health verdict, temperature, power-on hours and the SMART
+    counts Paritas watches (reallocated, pending, uncorrectable sectors,
+    CRC errors); corrected read errors; the parity check in progress and
+    the last one's result; and the shares' free space. Drive status from
+    SMART is not in any standard MIB, so a Paritas MIB file (with a
+    private enterprise number from IANA, free to request) would be
+    published for monitoring systems to load.
+  - Traps (SNMPv3 informs) as a notification destination, beside email
+    and push: a disk missing, a parity check's mismatches, and so on,
+    each with the level Paritas gives it.
+  - Reading a UPS over SNMP (its network card), to shut down cleanly on
+    battery, is the other direction: NUT does that, with the UPS support
+    *Points of failure are not shown* mentions.
 - **USB bridges vary.** Disks behind USB are tried as `sat`; bridges that
   need another type (`-d usbjmicron`, `usbcypress`, …) show as
   unavailable. A per-disk override, or trying the known types, would help.
