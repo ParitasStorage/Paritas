@@ -1309,7 +1309,11 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
             } else if m.state == "active" && o.state.contains("folding") {
                 out.push((
                     Level::Info,
-                    format!("{name}: change of parity finished"),
+                    if o.state.ends_with("foldingin") {
+                        format!("{name} is folded in: its files are protected")
+                    } else {
+                        format!("{name}: change of parity finished")
+                    },
                     String::new(),
                 ));
             }
@@ -1479,6 +1483,23 @@ mod tests {
                 "alert: The array is unprotected",
                 "alert: Disk 2 is missing"
             ]
+        );
+    }
+
+    #[test]
+    fn fold_in_finished() {
+        let mut folding = snap();
+        folding.members.push(member("disk 3", "foldingin"));
+        let mut done = folding.clone();
+        done.members[3].state = "active".into();
+        assert_eq!(
+            subjects(&changes(Some(&folding), &done, &Settings::default())),
+            ["info: Disk 3 is folded in: its files are protected"]
+        );
+        folding.members[3].state = "foldingout".into();
+        assert_eq!(
+            subjects(&changes(Some(&folding), &done, &Settings::default())),
+            ["info: Disk 3: change of parity finished"]
         );
     }
 

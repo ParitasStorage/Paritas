@@ -30,7 +30,10 @@ StartLimitBurst=5
 Type=simple
 ExecStartPre=-/sbin/modprobe ublk_drv
 ExecStart=/usr/local/sbin/paritas serve --wait 120
-ExecStop=/usr/local/sbin/paritas stop --exit
+# "-": when the server has already ended (`paritas stop --exit` from a
+# shell), this finds none and fails; that must not count as the service
+# failing, or Restart= below would start it again.
+ExecStop=-/usr/local/sbin/paritas stop --exit
 # Stopping waits for the array to be marked clean. If it is still refused
 # (a device in use) after this long, systemd kills the server: the array is
 # then left unclean, and resynced at the next start.
