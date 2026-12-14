@@ -234,14 +234,19 @@ function renderStopped(stopped) {
     notes.push([
       'warn',
       `${stopped.not_found.join(' and ')} not found. Put ${stopped.not_found.length === 1 ? 'it' : 'them'} back ` +
-        'before starting; starting without marks it missing, emulated from parity until rebuilt.',
+        'before starting; starting without marks it missing, emulated from parity until it is back.',
     ]);
   }
   $('stopped-problems').replaceChildren(
     ...notes.map(([tone, text]) => el('p', { className: tone === 'crit' ? 'crit-text' : 'warn-text' }, text)),
   );
+  // More disks unavailable than parity covers: it can still be started,
+  // serving the other disks.
+  const lost = stopped.problem && stopped.array_uuid && stopped.spare_redundancy == null;
+  $('start-array').textContent = lost ? 'Start without them…' : 'Start array';
   if (stopped.problem) {
     $('stopped-text').textContent = '';
+    $('start-array').hidden = !(lost && session.logged_in);
   } else if (session.logged_in) {
     $('stopped-text').textContent = stopped.clean
       ? 'It was stopped cleanly.'
@@ -251,7 +256,9 @@ function renderStopped(stopped) {
     $('stopped-text').replaceChildren('Log in to start it, or run ', el('code', {}, 'paritas start'), '.');
   }
   // Out of date: marked missing, but its disk was found.
-  trusting = stopped.members.filter((m) => m.name.startsWith('disk') && m.state === 'missing' && m.disk);
+  trusting = stopped.members.filter(
+    (m) => m.name.startsWith('disk') && m.state === 'missing' && m.disk && !(stopped.returning || []).includes(m.name),
+  );
   $('trust-open').hidden = !(session.logged_in && stopped.problem && trusting.length);
   $('stopped-table').hidden = !stopped.members.length;
   $('stopped-members').replaceChildren(
@@ -312,9 +319,26 @@ async function startArray() {
   const stopped = lastStatus && lastStatus.stopped;
   if (!stopped) return;
   let force = false;
-  if (stopped.not_found.length) {
+  const lost = stopped.problem && stopped.spare_redundancy == null;
+  if (lost) {
+    const gone = stopped.members
+      .filter((m) => m.name.startsWith('disk') && m.state === 'missing' && !(stopped.returning || []).includes(m.name))
+      .map((m) => m.name);
+    const which = gone.length ? gone.join(' and ') : 'the lost disks';
+    if (
+      !window.confirm(
+        `Start without ${which}? More disks are unavailable than parity covers: the other disks and ` +
+          `their files are served, but the files on ${which} cannot be read until ` +
+          `${gone.length === 1 ? 'it is' : 'they are'} back. Putting ${gone.length === 1 ? 'it' : 'them'} ` +
+          'back and starting again brings them up to date.',
+      )
+    ) {
+      return;
+    }
+    force = true;
+  } else if (stopped.not_found.length) {
     const which = stopped.not_found.join(' and ');
-    if (!window.confirm(`Start without ${which}? It is marked missing and emulated from parity, and must be rebuilt.`)) {
+    if (!window.confirm(`Start without ${which}? It is marked missing and emulated from parity until it is back.`)) {
       return;
     }
     force = true;
@@ -323,7 +347,7 @@ async function startArray() {
   $('start-array').textContent = 'Starting…';
   const [ok, body] = await post('/api/start', { force });
   $('start-array').disabled = false;
-  $('start-array').textContent = 'Start array';
+  $('start-array').textContent = lost ? 'Start without them…' : 'Start array';
   showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The array could not be started.'));
   refresh();
 }

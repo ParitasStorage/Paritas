@@ -14,27 +14,24 @@ hardware go on.
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
 
-1. *More disks lost than parity covers stops the whole array.* Found by
-   unplugging disks on the test board: while a failed hub or controller
-   is out, the whole array is offline, healthy disks included.
-2. *No parity check while the array is served.* Parity going wrong (a
+1. *No parity check while the array is served.* Parity going wrong (a
    bug, a bad cable, a disk returning bad data) is only found by a check,
    and today a check takes the shares away for hours, so none will be
    run. A background check, and a monthly schedule, is the basic safety
    net of any parity NAS.
-3. *Writing to a member's partition directly bypasses parity.* The boot
+2. *Writing to a member's partition directly bypasses parity.* The boot
    path is fixed; anything else that mounts a member while the array is
    stopped still makes parity silently wrong.
-4. *Real power-loss testing.* Pull the plug under load, the failure most
+3. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-5. *Write errors and timeouts fail a member at once.* On USB and on
+4. *Write errors and timeouts fail a member at once.* On USB and on
    flaky cables, one timeout fails a disk and forces a full rebuild,
    unprotected meanwhile. Retrying, and telling a slow disk from a dead
    one, matters most on the cheap hardware Paritas targets.
-6. *The boot start does not ask about missing disks*, and *A disk that
+5. *The boot start does not ask about missing disks*, and *A disk that
    comes back is taken back only at a start.* A disk slow to appear at
    boot becomes missing until the array is restarted.
-7. *The stick is not watched or backed up.* Losing the stick loses the
+6. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
@@ -209,12 +206,6 @@ arm64*.
   disk's own files are not protected until the fold finishes (40
   minutes for the test board's 29 GB eMMC). Health should name it, as it
   names a rebuild.
-- **More disks lost than parity covers stops the whole array.** The
-  array refuses to start, so the data disks that are fine cannot be read
-  either; an Unraid-style array's promise is that only the lost disks'
-  data is gone. A forced start that serves the present data disks, and
-  leaves the lost slots unreadable, would keep the rest available while
-  disks are found or replaced.
 - **A replacement disk's extra space is unused.** A larger disk gets a data
   region of the old size (design doc §7.1). Growing a data disk (§7.4) and
   swapping in a larger parity disk (§7.5) are not implemented yet.

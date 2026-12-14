@@ -117,6 +117,10 @@ pub struct StartOptions {
     /// How writes update parity. [`WriteMode::Auto`] (the default) means
     /// read-modify-write, which touches only the target and parity disks.
     pub write_mode: WriteMode,
+    /// Start even if more disks are unavailable than parity covers: the
+    /// other data disks are served, the lost ones cannot be read (see
+    /// [`SlotInfo::readable`]) until their disks are back.
+    pub allow_lost: bool,
 }
 
 /// What happened at start-up.
@@ -186,6 +190,9 @@ pub struct SlotInfo {
     pub bytes: u64,
     /// Whether its disk is present (otherwise it is emulated from parity).
     pub present: bool,
+    /// Whether it can be read: present, or emulated from parity. False
+    /// when more disks are lost than parity covers.
+    pub readable: bool,
 }
 
 /// Superblock, view and open disks.
@@ -844,14 +851,15 @@ impl Array {
             }
         }
         let health = health_of_sb(&hoped);
-        if health.spare_redundancy.is_none() {
+        if health.spare_redundancy.is_none() && !options.allow_lost {
             let names: Vec<String> = health
                 .unavailable_data
                 .iter()
                 .map(|&slot| crate::names::member_name(Member::Data(slot)))
                 .collect();
             return Err(Error::State(format!(
-                "not starting: {} {} unavailable, and parity cannot cover {}",
+                "not starting: {} {} unavailable, and parity cannot cover {}; \
+                 starting anyway (paritas start --force) serves the other disks",
                 crate::names::list(&names),
                 if names.len() == 1 { "is" } else { "are" },
                 if names.len() == 1 { "it" } else { "them" }
@@ -1158,6 +1166,13 @@ impl Array {
                     slot,
                     bytes: e.data_region_bytes,
                     present: state.in_use(e.member),
+                    readable: state.in_use(e.member)
+                        || state
+                            .view
+                            .plan_read(slot, 0..e.data_region_bytes.min(4096))
+                            .is_ok_and(|plan| {
+                                plan.iter().all(|s| s.source != ReadSource::Unavailable)
+                            }),
                 }),
                 Member::Parity(_) => None,
             })
@@ -2792,6 +2807,37 @@ mod tests {
         let (array, report) = rig.start(&[]);
         assert!(report.returning.is_empty() && report.stale.is_empty());
         array.stop().unwrap();
+    }
+
+    /// More data disks than parity covers are not found: the array starts
+    /// only when asked to, serving nothing it cannot read, and the disks
+    /// come back cheaply.
+    #[test]
+    fn forced_start_with_lost_disks() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let probes = || probe_all(&rig.paths(&[2, 3, 4]));
+        let e = Array::start(probes(), &StartOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("paritas start --force"), "{e}");
+        let forced = StartOptions {
+            allow_lost: true,
+            ..StartOptions::default()
+        };
+        let (array, report) = Array::start(probes(), &forced).unwrap();
+        assert_eq!(report.health.spare_redundancy, None);
+        assert!(array.data_slots().iter().all(|s| !s.readable && !s.present));
+        assert!(array.write(0, 0, &[1; 4096], false).is_err());
+        array.stop().unwrap();
+
+        let (array, report) = rig.start(&[]);
+        assert_eq!(report.returning.len(), 3);
+        let back = array.bring_back(|_, _| {}).unwrap();
+        assert_eq!((back.members.len(), back.rebuilt, back.accepted), (3, 0, 0));
+        assert!(array.data_slots().iter().all(|s| s.readable && s.present));
+        array.stop().unwrap();
+        rig.assert_parity();
     }
 
     /// A parity disk drops out while the array runs, and comes back.

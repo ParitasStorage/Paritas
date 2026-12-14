@@ -573,13 +573,22 @@ Asks `paritas serve`, running with the array stopped, to start it, and
 waits until it is served. The array is found on the disks as at the
 server's start. Refused while a member is not found, naming it: put the
 disk back, or pass `--force` to start without it, which marks it missing
-(emulated from parity, and to be rebuilt). Refused if more disks are
-missing than parity covers. If starting fails, says why; the server stays
-up.
+(emulated from parity until it is back; see *Disks that come back* under
+`status`).
+
+Refused if more disks are unavailable than parity covers, unless
+`--force` is given: the array then starts without them, serving the other
+data disks and their files as usual, while the lost disks get no device
+(`/dev/ublkb<slot>` is not made, so nothing mounts or writes there) and
+their files cannot be read. Their shares show only the other disks'
+files. Once the disks are back, stopping and starting brings them up to
+date, usually without rebuilding anything. The start at the server's
+launch never does this by itself; the web page offers it as *Start
+without them…*. If starting fails, says why; the server stays up.
 
 | Option | Meaning |
 | --- | --- |
-| `--force` | Start even with members not found. |
+| `--force` | Start even with members not found, or with more disks lost than parity covers. |
 
 ### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--yes]`
 

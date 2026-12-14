@@ -164,6 +164,8 @@ A read error in an operation step can leave the step part-done. A rebuild step c
 | **Parity disk missing** | Unaffected. | The remaining parity is updated; the missing parity is ignored. |
 | **More failures than parity** | Surviving data disks remain readable. Failed disks are lost; their array devices return errors. | Writes to surviving data disks continue, with whatever parity remains. |
 
+An array in that state starts only when asked to explicitly (`StartOptions::allow_lost`; `paritas start --force`, never the automatic start): the lost slots get no array device, and the others are served. Writes to them update parity by read-modify-write, which needs neither the lost disks nor their contents, so parity stays right for the lost disks as they were; when they come back they are brought up to date as in §6.1, usually with nothing to rebuild.
+
 Device *k* while emulated is labelled `emulated` in the UI and API, so users know its data is being reconstructed and the array is unprotected against further failures.
 
 ### 6.1 Members coming back

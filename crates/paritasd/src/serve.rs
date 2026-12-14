@@ -1467,7 +1467,13 @@ pub fn serve(
     let stop = &AtomicBool::new(false);
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
-    let slots = array.data_slots();
+    // A slot lost with more disks than parity covers gets no device: it
+    // cannot be read, and nothing is to be written to it.
+    let slots: Vec<SlotInfo> = array
+        .data_slots()
+        .into_iter()
+        .filter(|s| s.readable)
+        .collect();
 
     let (ready_tx, ready_rx) = mpsc::channel();
     let mut threads = Vec::new();
@@ -1648,7 +1654,9 @@ impl Find {
                 .map(|&m| member_name(m))
                 .collect();
             status.problem = Some(if stale.is_empty() {
-                "more disks are unavailable than parity can cover: find the missing disks".into()
+                "more disks are unavailable than parity can cover: find the missing disks, \
+                 or start without them (paritas start --force) to serve the others"
+                    .into()
             } else {
                 format!(
                     "more disks are unavailable than parity can cover. {} {} back but out of \
@@ -1772,7 +1780,8 @@ struct Idle<'a> {
     disks: DiskCache<std::result::Result<Vec<crate::control::DiskInfo>, String>>,
     options: &'a ServeOptions,
     exit: &'a AtomicBool,
-    /// A start asked for, and whether forced.
+    /// A start asked for, and whether forced (which also allows starting
+    /// with more disks lost than parity covers).
     wanted: Mutex<Option<bool>>,
     /// Why the last start failed, or serving ended.
     last_error: Mutex<Option<String>>,
@@ -2059,8 +2068,19 @@ impl Idle<'_> {
     fn start(&self, force: bool) -> std::result::Result<String, String> {
         let find = self.find.lock().unwrap().clone();
         let status = find.stopped_status();
+        let lost = status.array_uuid.is_some() && status.spare_redundancy.is_none();
         if let Some(problem) = status.problem {
-            return Err(format!("cannot start: {problem}"));
+            if !(lost && force) {
+                return Err(format!(
+                    "cannot start: {problem}{}",
+                    if lost {
+                        "; or start anyway (paritas start --force): the other disks are \
+                         served, and the lost ones' files cannot be read until they are back"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         if !status.not_found.is_empty() && !force {
             return Err(format!(
@@ -2143,7 +2163,7 @@ pub fn daemon(
     options: &ServeOptions,
     exit: &AtomicBool,
     autostart: bool,
-    mut start: impl FnMut(bool, &[PathBuf]) -> std::result::Result<Array, String>,
+    mut start: impl FnMut(bool, bool, &[PathBuf]) -> std::result::Result<Array, String>,
     mut stopped: impl FnMut(Array) -> std::result::Result<(), String>,
     mut events: impl FnMut(Event),
 ) -> Result<()> {
@@ -2166,7 +2186,9 @@ pub fn daemon(
         disks: DiskCache::new(),
         options,
         exit,
-        wanted: Mutex::new(autostart.then_some(true)),
+        // The start at launch never starts with lost disks: only a person
+        // asking for it (paritas start --force) does.
+        wanted: Mutex::new(autostart.then_some(false)),
         last_error: Mutex::new(None),
         finished: AtomicBool::new(false),
     };
@@ -2193,7 +2215,8 @@ pub fn daemon(
         let devices = idle.find.lock().unwrap().devices.clone();
         let notifier = &options.notifier;
         let mut started = false;
-        let outcome = start(first, &devices).and_then(|array| {
+        let force = idle.wanted.lock().unwrap().unwrap_or(false);
+        let outcome = start(first, force, &devices).and_then(|array| {
             started = true;
             notifier.notify(crate::notify::Level::Info, "The array started", "");
             let served = serve(array, options, server.as_ref(), exit, &mut events)

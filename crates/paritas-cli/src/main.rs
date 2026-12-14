@@ -1013,7 +1013,7 @@ fn start_array_with(
             .into());
         }
     }
-    start_found(parse_array(array)?, devices, write_mode, wait).map(|(started, _)| started)
+    start_found(parse_array(array)?, devices, write_mode, wait, false).map(|(started, _)| started)
 }
 
 /// Starts the array found on `devices` (every disk if empty), waiting up to
@@ -1029,8 +1029,13 @@ fn start_found(
     devices: Vec<PathBuf>,
     write_mode: WriteMode,
     wait: Duration,
+    allow_lost: bool,
 ) -> Result<(Array, Vec<Notice>), Box<dyn std::error::Error>> {
-    let options = StartOptions { array, write_mode };
+    let options = StartOptions {
+        array,
+        write_mode,
+        allow_lost,
+    };
     if !wait.is_zero() {
         wait_for_members(options.array, &devices, wait)?;
     }
@@ -1443,12 +1448,13 @@ fn serve(
         options.queues = q;
     }
     let notifier = options.notifier.clone();
-    let start = |first: bool, devices: &[PathBuf]| {
+    let start = |first: bool, force: bool, devices: &[PathBuf]| {
         let (started, notices) = start_found(
             array,
             devices.to_vec(),
             mode,
             if first { wait } else { Duration::ZERO },
+            force,
         )
         .map_err(|e| e.to_string())?;
         for (level, subject, body) in notices {
