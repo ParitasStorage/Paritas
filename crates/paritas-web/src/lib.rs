@@ -34,6 +34,7 @@
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
 //! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false}`: adds a data disk to the stopped array, then starts it. Logged in. |
+//! | `POST /api/check` | `{"action":"start","policy":"report"}`: starts a parity check while the array is served (`policy`: `report`, `rewrite` or `repair`); `{"action":"pause"}`, `resume`, `cancel`; `{"action":"schedule","every_days":30}` (0: never). Logged in. |
 //! | `POST /api/trust` | `{"members":["disk 2"]}`: accepts out-of-date data disks as they are, rebuilding parity, and starts the stopped array. Logged in. |
 //! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists. Logged in. |
 //! | `POST /api/stop` | Stops the array (the server keeps running). Logged in. |
@@ -330,6 +331,7 @@ impl<'a> App<'a> {
             | "/api/create"
             | "/api/add"
             | "/api/trust"
+            | "/api/check"
             | "/api/stop"
             | "/api/start"
             | "/api/detach"
@@ -412,6 +414,7 @@ impl<'a> App<'a> {
                 | "/api/create"
                 | "/api/add"
                 | "/api/trust"
+                | "/api/check"
                 | "/api/stop"
                 | "/api/start"
                 | "/api/detach"
@@ -501,6 +504,21 @@ impl<'a> App<'a> {
                     ),
                 );
                 Reply::done(self.backend.add_disk(Path::new(disk), erase))
+            }
+            "/api/check" => {
+                let Some(action) = body["action"].as_str() else {
+                    return Reply::error(
+                        400,
+                        "give an action: start, pause, resume, cancel or schedule",
+                    );
+                };
+                let policy = body["policy"].as_str().map(str::to_owned);
+                let every_days = body["every_days"].as_u64().map(|d| d.min(3650) as u32);
+                if action == "schedule" && every_days.is_none() {
+                    return Reply::error(400, "give every_days, a number of days (0: never)");
+                }
+                log(req, &format!("parity check: {action}"));
+                Reply::done(self.backend.parity_check(action, policy, every_days))
             }
             "/api/trust" => {
                 let Some(members) = body["members"].as_array().and_then(|v| {

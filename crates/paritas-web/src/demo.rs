@@ -556,6 +556,7 @@ impl Backend for Demo {
             spare_redundancy: spare,
             rebuilding,
             dirty_regions: 2,
+            parity_check: paritasd::control::CheckInfo::default(),
         }))
     }
 

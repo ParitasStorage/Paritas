@@ -717,10 +717,36 @@ system is set up with its own tools.
   input with `--stdin`). At least 8 characters. Only its hash is kept on
   the stick. Until it is set, the console logs in as root without one.
 
-### `paritas check [--policy <POLICY>] [--array <UUID>] [DEVICES]...`
+### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
 
-Starts the array, compares every data region against its parity, reports
-the mismatches, and stops it cleanly.
+Compares every data region against its parity.
+
+While `paritas serve` runs the array, the server does it in the
+background, one region at a time between rebuild steps and file I/O, so
+the shares stay available (`--array` and `DEVICES` are ignored). `check`
+returns at once; `paritas status` shows its progress, speed and the
+mismatches found so far (`check      42.0% of 57.7 GiB, 31.5 MiB/s, 0
+mismatched byte(s)`), or the last check and when the next is due. One
+check runs at a time, and it waits while a rebuild or fold runs. Its
+position is saved every 10 seconds in the state folder
+(`parity-checks.json`), so after a restart it goes on where it was. When
+it ends, a notification says what it found: an alert if parity
+disagreed with the data. The last 50 checks are kept.
+
+| Option | Meaning |
+| --- | --- |
+| `--pause` | Pause the check in progress. |
+| `--resume` | Resume it. |
+| `--cancel` | Cancel it; what it found so far is kept in the history. |
+| `--every <DAYS>` | Run a check every `DAYS` days, counted from the last one that finished (`0`: never). The default is every 30 days. Scheduled checks only report. |
+
+The web page's *Parity check* panel (on the array page) shows the same,
+with *Check parity* (report only, or repair), *Pause*, *Resume*,
+*Cancel*, the history and the schedule.
+
+Without a server, `check` starts the array itself, checks it in the
+foreground, and stops it cleanly; `--pause`, `--resume`, `--cancel` and
+`--every` need the server.
 
 | `--policy` | On a mismatch |
 | --- | --- |

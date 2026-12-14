@@ -99,6 +99,18 @@ pub enum Request {
     /// Read the health of the array's disks now (see [`crate::health`]),
     /// and answer with the status.
     CheckHealth,
+    /// Start, pause, resume or cancel a parity check run while the array
+    /// is served (see [`crate::check`]), or set how often one is run.
+    ParityCheck {
+        /// `start`, `pause`, `resume`, `cancel` or `schedule`.
+        action: String,
+        /// For `start`: `report` (the default), `rewrite` or `repair`.
+        #[serde(default)]
+        policy: Option<String>,
+        /// For `schedule`: days between checks, 0 for none.
+        #[serde(default)]
+        every_days: Option<u32>,
+    },
     /// Make a filesystem on a data disk's array device, which must have
     /// none, and mount it.
     Format {
@@ -292,6 +304,38 @@ pub struct ArrayStatus {
     pub rebuilding: Vec<String>,
     /// Regions marked dirty (being written, or not yet resynchronised).
     pub dirty_regions: u64,
+    /// Parity checks: the one in progress, the schedule and the history.
+    #[serde(default)]
+    pub parity_check: CheckInfo,
+}
+
+/// Parity checks, as the status shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckInfo {
+    /// The check in progress.
+    pub running: Option<crate::check::Running>,
+    /// Whether it waits for a rebuild or fold to finish first.
+    #[serde(default)]
+    pub waiting: bool,
+    /// Days between scheduled checks; 0 for none.
+    pub every_days: u32,
+    /// When the next scheduled check starts (Unix seconds).
+    pub next_due: Option<u64>,
+    /// Past checks, newest first (at most 20).
+    pub history: Vec<crate::check::Record>,
+}
+
+impl CheckInfo {
+    /// From the books.
+    pub fn of(book: crate::check::Book) -> CheckInfo {
+        CheckInfo {
+            running: book.running,
+            waiting: false,
+            every_days: book.every_days,
+            next_due: book.next_due,
+            history: book.history.into_iter().rev().take(20).collect(),
+        }
+    }
 }
 
 /// The array as found on the disks while the server runs with it stopped.
@@ -481,6 +525,7 @@ impl ArrayStatus {
             spare_redundancy: health.spare_redundancy,
             rebuilding: health.rebuilding.into_iter().map(member_name).collect(),
             dirty_regions: array.dirty_regions(),
+            parity_check: CheckInfo::default(),
         }
     }
 }

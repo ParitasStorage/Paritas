@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 
 pub mod array;
+pub mod check;
 pub mod control;
 pub mod device;
 pub mod error;

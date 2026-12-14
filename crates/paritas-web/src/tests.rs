@@ -462,6 +462,13 @@ fn actions_need_session_csrf_origin_and_json() {
     };
     assert_eq!(authed(trust(r#"{"members":"disk 2"}"#)).status, 400);
     assert_eq!(authed(trust(r#"{"members":["disk 2"]}"#)).status, 409);
+    let check = |body: &'static str| HttpRequest {
+        csrf: Some(csrf),
+        ..post("/api/check", body)
+    };
+    assert_eq!(authed(check(r#"{"policy":"report"}"#)).status, 400);
+    assert_eq!(authed(check(r#"{"action":"schedule"}"#)).status, 400);
+    assert_eq!(authed(check(r#"{"action":"start"}"#)).status, 409);
     let ok = authed(replace(r#"{"member":"disk3","disk":"/dev/sdg"}"#));
     assert_eq!(ok.status, 200, "{:?}", json(&ok));
     assert_eq!(

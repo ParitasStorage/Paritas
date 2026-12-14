@@ -1,0 +1,393 @@
+//! Parity checks run by the server while the array is served (design doc
+//! §8): the one in progress, its schedule, and the history of past checks,
+//! kept in a file so a check resumes after a restart.
+//!
+//! The server checks one region at a time between other work (see
+//! [`crate::serve`]); this module only keeps the books.
+
+use paritas_core::engine::ops::{CheckPolicy, CheckReport};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Checks kept in the history.
+const HISTORY: usize = 50;
+
+/// Days between scheduled checks unless set otherwise.
+pub const DEFAULT_EVERY_DAYS: u32 = 30;
+
+/// What a check does about mismatches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    /// Count and attribute them; change nothing.
+    #[default]
+    Report,
+    /// Rewrite parity to match the data.
+    Rewrite,
+    /// Fix the member identified as corrupt, data or parity; elsewhere
+    /// rewrite parity.
+    Repair,
+}
+
+impl Policy {
+    /// The engine's policy.
+    pub fn engine(self) -> CheckPolicy {
+        match self {
+            Policy::Report => CheckPolicy::Report,
+            Policy::Rewrite => CheckPolicy::RewriteParity,
+            Policy::Repair => CheckPolicy::Repair,
+        }
+    }
+
+    /// Parses `report`, `rewrite` or `repair`.
+    pub fn parse(s: &str) -> Result<Policy, String> {
+        match s {
+            "report" => Ok(Policy::Report),
+            "rewrite" => Ok(Policy::Rewrite),
+            "repair" => Ok(Policy::Repair),
+            _ => Err(format!(
+                "{s:?} is not a check policy: report, rewrite or repair"
+            )),
+        }
+    }
+}
+
+/// A check in progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running {
+    /// The array checked.
+    pub array_uuid: String,
+    /// When it started (Unix seconds).
+    pub started: u64,
+    /// Whether the schedule started it (otherwise a person did).
+    pub scheduled: bool,
+    /// What it does about mismatches.
+    pub policy: Policy,
+    /// Bytes checked so far: it goes on from here.
+    pub position: u64,
+    /// Bytes to check.
+    pub total: u64,
+    /// Whether it is paused.
+    pub paused: bool,
+    /// Milliseconds spent checking so far (not counting pauses).
+    pub millis: u64,
+    /// What it found so far.
+    pub found: Found,
+}
+
+/// What a check found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    /// Bytes compared against at least one parity disk.
+    pub checked: u64,
+    /// Bytes where parity disagreed with the data.
+    pub mismatched: u64,
+    /// Mismatched bytes put down to one disk, by name.
+    pub attributed: BTreeMap<String, u64>,
+    /// Mismatched bytes not put down to one disk.
+    pub unattributed: u64,
+    /// Bytes that could not be checked (data disks there unavailable).
+    pub skipped: u64,
+}
+
+impl Found {
+    /// Adds a region's report.
+    pub fn add(&mut self, r: &CheckReport) {
+        self.checked += r.checked;
+        self.mismatched += r.mismatched;
+        self.unattributed += r.unattributed;
+        for (m, n) in &r.attributed {
+            *self
+                .attributed
+                .entry(crate::names::member_name(*m))
+                .or_default() += n;
+        }
+        self.skipped += r.skipped.iter().map(|s| s.end - s.start).sum::<u64>();
+    }
+}
+
+/// How a check ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// It went through the whole array.
+    Finished,
+    /// It was cancelled.
+    Cancelled,
+    /// It stopped on an error.
+    Failed,
+}
+
+/// A past check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The array checked.
+    pub array_uuid: String,
+    /// When it started and ended (Unix seconds).
+    pub started: u64,
+    /// When it ended.
+    pub ended: u64,
+    /// Whether the schedule started it.
+    pub scheduled: bool,
+    /// What it did about mismatches.
+    pub policy: Policy,
+    /// How it ended.
+    pub outcome: Outcome,
+    /// Why it failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Seconds spent checking.
+    pub seconds: u64,
+    /// What it found.
+    pub found: Found,
+}
+
+/// Everything kept in the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Book {
+    /// The check in progress.
+    #[serde(default)]
+    pub running: Option<Running>,
+    /// Days between scheduled checks; 0 for none.
+    #[serde(default = "default_every")]
+    pub every_days: u32,
+    /// When the schedule starts the next check (Unix seconds), if it does:
+    /// `every_days` after the last check ended, or after the server first
+    /// ran with none.
+    #[serde(default)]
+    pub next_due: Option<u64>,
+    /// Past checks, oldest first.
+    #[serde(default)]
+    pub history: Vec<Record>,
+}
+
+fn default_every() -> u32 {
+    DEFAULT_EVERY_DAYS
+}
+
+impl Default for Book {
+    fn default() -> Book {
+        Book {
+            running: None,
+            every_days: DEFAULT_EVERY_DAYS,
+            next_due: None,
+            history: Vec::new(),
+        }
+    }
+}
+
+/// The check books, kept in a file (or only in memory).
+#[derive(Debug)]
+pub struct Checks {
+    file: Option<PathBuf>,
+    book: Mutex<Book>,
+    saved: Mutex<Option<std::time::Instant>>,
+}
+
+/// How often a check's progress is saved: losing a little of it to a crash
+/// only means checking a few regions again.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Unix seconds now.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Checks {
+    /// Books kept in `file` (read now if it exists), or in memory only.
+    pub fn new(file: Option<PathBuf>) -> Checks {
+        let book = file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Checks {
+            file,
+            book: Mutex::new(book),
+            saved: Mutex::new(None),
+        }
+    }
+
+    /// A copy of the books.
+    pub fn book(&self) -> Book {
+        self.book.lock().unwrap().clone()
+    }
+
+    /// Changes the books and saves them.
+    pub fn change<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
+        let mut book = self.book.lock().unwrap();
+        let out = f(&mut book);
+        self.save(&book);
+        out
+    }
+
+    /// Changes the books, saving them only if they were not saved lately:
+    /// for a check's progress.
+    pub fn progress<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
+        let mut book = self.book.lock().unwrap();
+        let out = f(&mut book);
+        let lately = self
+            .saved
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < SAVE_EVERY);
+        if !lately {
+            self.save(&book);
+        }
+        out
+    }
+
+    fn save(&self, book: &Book) {
+        *self.saved.lock().unwrap() = Some(std::time::Instant::now());
+        let Some(file) = &self.file else { return };
+        let tmp = file.with_extension("json.tmp");
+        let r = serde_json::to_vec_pretty(book)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+        if let Err(e) = r {
+            eprintln!("paritasd: cannot keep the parity check record: {e}");
+        }
+    }
+
+    /// Starts a check of `array_uuid`, `total` bytes. Refused if one is in
+    /// progress.
+    pub fn start(
+        &self,
+        array_uuid: &str,
+        total: u64,
+        policy: Policy,
+        scheduled: bool,
+    ) -> Result<(), String> {
+        self.change(|b| {
+            if b.running.is_some() {
+                return Err("a parity check is already in progress".to_string());
+            }
+            b.running = Some(Running {
+                array_uuid: array_uuid.to_string(),
+                started: now(),
+                scheduled,
+                policy,
+                total,
+                ..Running::default()
+            });
+            Ok(())
+        })
+    }
+
+    /// Pauses (`true`) or resumes the check in progress.
+    pub fn pause(&self, paused: bool) -> Result<(), String> {
+        self.change(|b| match &mut b.running {
+            None => Err("no parity check is in progress".to_string()),
+            Some(r) if r.paused == paused => Err(format!(
+                "the parity check is already {}",
+                if paused { "paused" } else { "running" }
+            )),
+            Some(r) => {
+                r.paused = paused;
+                Ok(())
+            }
+        })
+    }
+
+    /// Ends the check in progress, keeping it in the history; returns it.
+    pub fn end(&self, outcome: Outcome, error: Option<String>) -> Option<Record> {
+        self.change(|b| {
+            let r = b.running.take()?;
+            let record = Record {
+                array_uuid: r.array_uuid,
+                started: r.started,
+                ended: now(),
+                scheduled: r.scheduled,
+                policy: r.policy,
+                outcome,
+                error,
+                seconds: r.millis / 1000,
+                found: r.found,
+            };
+            b.history.push(record.clone());
+            if b.history.len() > HISTORY {
+                b.history.remove(0);
+            }
+            if outcome == Outcome::Finished && b.every_days > 0 {
+                b.next_due = Some(record.ended + u64::from(b.every_days) * 86_400);
+            }
+            Some(record)
+        })
+    }
+
+    /// Sets the days between scheduled checks (0 for none); the next is
+    /// due that long after the last finished check, or from now.
+    pub fn set_every(&self, days: u32) {
+        self.change(|b| {
+            b.every_days = days;
+            let last = b
+                .history
+                .iter()
+                .rev()
+                .find(|r| r.outcome == Outcome::Finished)
+                .map_or_else(now, |r| r.ended);
+            b.next_due = (days > 0).then(|| last + u64::from(days) * 86_400);
+        });
+    }
+
+    /// Whether the schedule wants a check started now. Without a due date
+    /// yet (the first time), sets one.
+    pub fn due(&self) -> bool {
+        self.change(|b| {
+            if b.running.is_some() || b.every_days == 0 {
+                return false;
+            }
+            match b.next_due {
+                Some(t) => t <= now(),
+                None => {
+                    b.next_due = Some(now() + u64::from(b.every_days) * 86_400);
+                    false
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_runs_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!("paritas-checks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("checks.json");
+        let _ = std::fs::remove_file(&file);
+        let checks = Checks::new(Some(file.clone()));
+        assert!(!checks.due(), "the first time sets a due date");
+        assert!(checks.book().next_due.is_some());
+        checks.start("a", 100, Policy::Report, false).unwrap();
+        assert!(checks.start("a", 100, Policy::Report, false).is_err());
+        checks.pause(true).unwrap();
+        assert!(checks.pause(true).is_err());
+        checks.change(|b| {
+            let r = b.running.as_mut().unwrap();
+            r.position = 40;
+            r.found.mismatched = 3;
+        });
+        // Kept across a restart.
+        let again = Checks::new(Some(file.clone()));
+        let r = again.book().running.unwrap();
+        assert_eq!((r.position, r.paused, r.found.mismatched), (40, true, 3));
+        let done = again.end(Outcome::Finished, None).unwrap();
+        assert_eq!(done.found.mismatched, 3);
+        let book = again.book();
+        assert!(book.running.is_none());
+        assert_eq!(book.history.len(), 1);
+        assert!(book.next_due.unwrap() >= done.ended + 29 * 86_400);
+        again.set_every(0);
+        assert!(again.book().next_due.is_none());
+        assert!(!again.due());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

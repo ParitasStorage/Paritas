@@ -506,6 +506,145 @@ function withDiskHealth([tone, title, detail], members) {
   return [(rank[tone] ?? 0) >= rank[wanted] ? tone : wanted, title, `${detail} ${note}`.trim()];
 }
 
+// ----- Parity check -----
+
+function when(t) {
+  return new Date(t * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function took(seconds) {
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+  if (seconds >= 60) return `${Math.floor(seconds / 60)} min`;
+  return `${seconds} s`;
+}
+
+const CHECK_OUTCOME = { finished: 'Finished', cancelled: 'Cancelled', failed: 'Failed' };
+
+function renderCheck(c) {
+  const run = c.running;
+  const button = (label, action, cls = 'secondary') => {
+    const b = el('button', { type: 'button', className: `button ${cls}` }, label);
+    b.dataset.checkAction = action;
+    return b;
+  };
+  const actions = [];
+  if (session.logged_in) {
+    if (run) {
+      actions.push(run.paused ? button('Resume', 'resume', 'primary') : button('Pause', 'pause'));
+      actions.push(button('Cancel', 'cancel', 'danger-outline'));
+    } else {
+      actions.push(button('Check parity', 'start', 'primary'));
+    }
+  }
+  $('check-actions').replaceChildren(...actions);
+
+  if (run) {
+    const pct = run.total ? (100 * run.position) / run.total : 100;
+    const rate = run.millis ? `${human((run.position * 1000) / run.millis)}/s` : '';
+    const bar = el('progress', { max: 100, value: pct });
+    bar.setAttribute('aria-label', 'Parity check progress');
+    const state = run.paused ? 'Paused' : c.waiting ? 'Waiting for the rebuild to finish' : 'Checking';
+    $('check-summary').textContent =
+      `${state} · started ${when(run.started)}${run.scheduled ? ' by the schedule' : ''} · ` +
+      (run.policy === 'report' ? 'reporting only' : run.policy === 'rewrite' ? 'rewriting parity' : 'repairing');
+    $('check-progress').replaceChildren(
+      el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}% of ${human(run.total)}${rate ? ` · ${rate}` : ''}`)),
+      el(
+        'p',
+        { className: run.found.mismatched ? 'crit-text' : 'note' },
+        run.found.mismatched
+          ? `${run.found.mismatched} mismatched byte(s) so far.`
+          : 'No mismatches so far. The shares stay available while it runs.',
+      ),
+    );
+    $('check-progress').hidden = false;
+  } else {
+    $('check-progress').hidden = true;
+    const last = (c.history || [])[0];
+    $('check-summary').textContent = last
+      ? `Last check: ${CHECK_OUTCOME[last.outcome].toLowerCase()} ${when(last.ended)}, ` +
+        `${last.found.mismatched ? `${last.found.mismatched} mismatched byte(s)` : 'no errors'}.`
+      : 'Parity has not been checked yet. A check reads every disk and compares parity with the data; ' +
+        'the shares stay available meanwhile.';
+  }
+
+  const history = c.history || [];
+  $('check-history-wrap').hidden = !history.length;
+  $('check-history').replaceChildren(
+    ...history.map((r) =>
+      el(
+        'tr',
+        { className: r.found.mismatched || r.outcome === 'failed' ? 'row-crit' : '' },
+        el('td', {}, when(r.ended)),
+        el('td', {}, r.scheduled ? 'Schedule' : 'Someone'),
+        el('td', {}, CHECK_OUTCOME[r.outcome] + (r.error ? `: ${r.error}` : '')),
+        el('td', { className: 'num' }, String(r.found.mismatched)),
+        el('td', { className: 'num' }, took(r.seconds)),
+      ),
+    ),
+  );
+
+  const schedule = c.every_days
+    ? `Parity is checked every ${c.every_days} days${c.next_due ? `; the next check starts around ${when(c.next_due)}` : ''}.`
+    : 'No checks are scheduled.';
+  const change = session.logged_in ? el('button', { type: 'button', className: 'button small', id: 'check-every' }, 'Change…') : null;
+  $('check-schedule').replaceChildren(schedule, change || '');
+}
+
+async function checkAction(action) {
+  if (action === 'start') {
+    $('check-error').textContent = '';
+    $('check-form').querySelector('input[value="report"]').checked = true;
+    $('check-dialog').showModal();
+    return;
+  }
+  if (action === 'schedule') {
+    const days = String(lastStatus?.status?.parity_check?.every_days ?? 30);
+    const select = $('schedule-days');
+    if (![...select.options].some((o) => o.value === days)) {
+      select.append(el('option', { value: days }, `${days} days`));
+    }
+    select.value = days;
+    $('schedule-error').textContent = '';
+    $('schedule-dialog').showModal();
+    return;
+  }
+  if (action === 'cancel' && !window.confirm('Cancel the parity check? What it found so far is kept in the history.')) {
+    return;
+  }
+  const [ok, reply] = await post('/api/check', { action });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? reply.done : reply.error || 'The parity check request failed.'));
+  refresh();
+}
+
+async function submitCheck(event) {
+  event.preventDefault();
+  const policy = $('check-form').querySelector('input[name="check-policy"]:checked').value;
+  $('check-submit').disabled = true;
+  const [ok, reply] = await post('/api/check', { action: 'start', policy });
+  $('check-submit').disabled = false;
+  if (!ok) {
+    $('check-error').textContent = capitalise(reply.error || 'The check could not be started.');
+    return;
+  }
+  $('check-dialog').close();
+  showNotice('ok', `${capitalise(reply.done)}.`);
+  refresh();
+}
+
+async function submitSchedule(event) {
+  event.preventDefault();
+  const every_days = Number.parseInt($('schedule-days').value, 10);
+  const [ok, reply] = await post('/api/check', { action: 'schedule', every_days });
+  if (!ok) {
+    $('schedule-error').textContent = capitalise(reply.error || 'The schedule could not be saved.');
+    return;
+  }
+  $('schedule-dialog').close();
+  showNotice('ok', `${capitalise(reply.done)}.`);
+  refresh();
+}
+
 let lastStatus = null;
 let lastRendered = '';
 
@@ -538,6 +677,8 @@ function render(body) {
   const devices = new Map(s.devices.map((d) => [d.name, d]));
   $('parity').replaceChildren(...parity.map((m) => memberRow(m)));
   $('data').replaceChildren(...data.map((m) => memberRow(m, devices.get(m.name) || null)));
+
+  renderCheck(s.parity_check || {});
 
   const capacity = s.devices.reduce((sum, d) => sum + d.bytes, 0);
   const emulated = s.devices.filter((d) => d.emulated).length;
@@ -2612,6 +2753,8 @@ document.addEventListener('click', (event) => {
   else if (target.id === 'logout') logout();
   else if (target.id === 'notice-close') $('notice').hidden = true;
   else if (target.id === 'start-array') startArray();
+  else if (target.dataset?.checkAction) checkAction(target.dataset.checkAction);
+  else if (target.id === 'check-every') checkAction('schedule');
   else if (target.id === 'stop-open') {
     $('stop-error').textContent = '';
     $('stop-dialog').showModal();
@@ -2626,6 +2769,8 @@ $('replace-form').addEventListener('submit', submitReplace);
 $('create-form').addEventListener('submit', submitCreate);
 $('add-form').addEventListener('submit', submitAdd);
 $('trust-form').addEventListener('submit', submitTrust);
+$('check-form').addEventListener('submit', submitCheck);
+$('schedule-form').addEventListener('submit', submitSchedule);
 $('trust-consent').addEventListener('change', () => {
   $('trust-submit').disabled = !$('trust-consent').checked;
 });

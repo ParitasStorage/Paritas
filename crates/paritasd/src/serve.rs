@@ -96,6 +96,8 @@ pub struct ServeOptions {
     pub notifier: Arc<crate::notify::Notifier>,
     /// The disks whose self-test is being watched, to tell when it ends.
     pub self_tests: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
+    /// Parity checks run while serving: kept nowhere unless set.
+    pub checks: Arc<crate::check::Checks>,
 }
 
 /// The last health reading of each member, by name.
@@ -118,6 +120,7 @@ impl Default for ServeOptions {
             health_log: Arc::new(crate::health::HealthLog::new(None)),
             notifier: crate::notify::Notifier::in_memory(),
             self_tests: Arc::default(),
+            checks: Arc::new(crate::check::Checks::new(None)),
         }
     }
 }
@@ -363,6 +366,11 @@ impl Shared<'_> {
         let result = match req {
             Request::Status => return Response::Status(self.status()),
             Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
+            Request::ParityCheck {
+                action,
+                policy,
+                every_days,
+            } => self.parity_check(&action, policy.as_deref(), every_days),
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
             Request::RemoveShare { name } => self.remove_share(&name),
@@ -439,8 +447,53 @@ impl Shared<'_> {
         }
     }
 
+    /// Starts, pauses, resumes or cancels a parity check, or sets their
+    /// schedule.
+    fn parity_check(
+        &self,
+        action: &str,
+        policy: Option<&str>,
+        every_days: Option<u32>,
+    ) -> std::result::Result<String, String> {
+        use crate::check::{Outcome, Policy};
+        let checks = &self.options.checks;
+        match action {
+            "start" => {
+                let policy = policy.map(Policy::parse).transpose()?.unwrap_or_default();
+                let uuid = self.array.superblock().array_uuid.to_string();
+                checks.start(&uuid, self.array.check_bytes(), policy, false)?;
+                Ok(format!(
+                    "parity check started ({}), in the background: the shares stay available{}",
+                    match policy {
+                        Policy::Report => "reporting mismatches, changing nothing",
+                        Policy::Rewrite => "rewriting parity where it is wrong",
+                        Policy::Repair => "repairing the disk found wrong",
+                    },
+                    if self.array.has_operations() {
+                        "; it begins once the rebuild finishes"
+                    } else {
+                        ""
+                    }
+                ))
+            }
+            "pause" => checks.pause(true).map(|()| "parity check paused".into()),
+            "resume" => checks.pause(false).map(|()| "parity check resumed".into()),
+            "cancel" => checks
+                .end(Outcome::Cancelled, None)
+                .map(|_| "parity check cancelled".into())
+                .ok_or_else(|| "no parity check is in progress".into()),
+            "schedule" => schedule_checks(checks, every_days),
+            other => Err(format!(
+                "{other:?} is not a parity check action: start, pause, resume, cancel or schedule"
+            )),
+        }
+    }
+
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
+        status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
+        status.parity_check.waiting =
+            status.parity_check.running.is_some() && self.array.has_operations();
         let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
             m.health = health.get(&m.name).cloned();
@@ -1876,8 +1929,12 @@ impl Idle<'_> {
             | Request::TestNotify { .. }
             | Request::DiskDetail { .. }
             | Request::SelfTest { .. } => unreachable!("answered by answer_common"),
+            Request::ParityCheck {
+                action, every_days, ..
+            } if action == "schedule" => schedule_checks(&self.options.checks, every_days),
             Request::Replace { .. }
             | Request::Format { .. }
+            | Request::ParityCheck { .. }
             | Request::Shares
             | Request::SaveShare { .. }
             | Request::RemoveShare { .. } => Err(ARRAY_STOPPED.into()),
@@ -2283,6 +2340,87 @@ fn watch(shared: &Shared<'_>) {
     }
 }
 
+/// Sets how often parity checks are run.
+fn schedule_checks(
+    checks: &crate::check::Checks,
+    every_days: Option<u32>,
+) -> std::result::Result<String, String> {
+    let days = every_days.ok_or("say how many days apart (0 for never)")?;
+    checks.set_every(days);
+    Ok(if days == 0 {
+        "parity checks are no longer scheduled".into()
+    } else {
+        format!("parity is checked every {days} days")
+    })
+}
+
+/// Pauses between check regions, so file I/O gets its turn.
+const CHECK_PAUSE: Duration = Duration::from_millis(20);
+
+/// Runs one region of the parity check in progress, if any (or starts a
+/// scheduled one), and ends it at the end of the array. Returns whether
+/// it did any checking.
+fn check_step(shared: &Shared<'_>) -> bool {
+    use crate::check::{Outcome, Policy};
+    use crate::notify::Level;
+    let array = shared.array;
+    let checks = &shared.options.checks;
+    let notifier = &shared.options.notifier;
+    let uuid = array.superblock().array_uuid.to_string();
+    if checks.due()
+        && checks
+            .start(&uuid, array.check_bytes(), Policy::Report, true)
+            .is_ok()
+    {
+        notifier.notify(
+            Level::Info,
+            "A scheduled parity check started",
+            "It runs in the background while the array is in use; the shares stay available.",
+        );
+    }
+    let Some(run) = checks.book().running else {
+        return false;
+    };
+    if run.array_uuid != uuid {
+        checks.end(Outcome::Failed, Some("the array changed".into()));
+        return false;
+    }
+    if run.paused {
+        return false;
+    }
+    if run.position < run.total {
+        let began = Instant::now();
+        match array.check_at(run.position, run.policy.engine()) {
+            Ok((report, next)) => checks.progress(|b| {
+                if let Some(r) = &mut b.running {
+                    r.position = next.min(r.total);
+                    r.found.add(&report);
+                    r.millis += began.elapsed().as_millis() as u64;
+                }
+            }),
+            Err(e) => {
+                let e = e.to_string();
+                checks.end(Outcome::Failed, Some(e.clone()));
+                notifier.notify(
+                    Level::Warning,
+                    "The parity check stopped on an error",
+                    format!("{e}. Start it again once the cause is dealt with."),
+                );
+                return false;
+            }
+        }
+        thread::sleep(CHECK_PAUSE);
+    }
+    let done = checks.book().running.is_some_and(|r| r.position >= r.total);
+    if done {
+        if let Some(record) = checks.end(Outcome::Finished, None) {
+            let (level, subject, body) = crate::notify::check_finished(&record);
+            notifier.notify(level, subject, body);
+        }
+    }
+    true
+}
+
 /// Runs operations and cleaning until a stop is asked for and allowed.
 fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let (array, stop, exit) = (shared.array, shared.stop, shared.exit);
@@ -2359,6 +2497,10 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 events(Event::Error(format!("operation step failed: {e}")));
                 thread::sleep(Duration::from_secs(5));
             }
+        }
+        // A parity check runs only while no rebuild or fold does.
+        if !worked && !array.has_operations() {
+            worked = check_step(shared);
         }
         if last_clean.elapsed() >= CLEAN_INTERVAL {
             if let Err(e) = array.clean_idle() {

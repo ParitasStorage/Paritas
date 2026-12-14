@@ -261,6 +261,18 @@ enum Command {
         /// (fix the member identified as corrupt, data or parity).
         #[arg(long, value_parser = ["report", "rewrite", "repair"], default_value = "report")]
         policy: String,
+        /// Pause the check `paritas serve` is running.
+        #[arg(long, conflicts_with_all = ["resume", "cancel", "every"])]
+        pause: bool,
+        /// Resume a paused check.
+        #[arg(long, conflicts_with_all = ["cancel", "every"])]
+        resume: bool,
+        /// Cancel the check in progress.
+        #[arg(long, conflicts_with = "every")]
+        cancel: bool,
+        /// Run a check every this many days (0: never), from the last one.
+        #[arg(long, value_name = "DAYS")]
+        every: Option<u32>,
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
@@ -567,9 +579,26 @@ fn main() -> ExitCode {
         ),
         Command::Check {
             policy,
+            pause,
+            resume,
+            cancel,
+            every,
             array,
             devices,
-        } => check(&policy, array, devices),
+        } => {
+            let action = if pause {
+                Some("pause")
+            } else if resume {
+                Some("resume")
+            } else if cancel {
+                Some("cancel")
+            } else if every.is_some() {
+                Some("schedule")
+            } else {
+                None
+            };
+            check(&policy, action, every, array, devices)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1442,6 +1471,9 @@ fn serve(
             notify_file,
             state_dir.join("notifications.json"),
         ),
+        checks: Arc::new(paritasd::check::Checks::new(Some(
+            state_dir.join("parity-checks.json"),
+        ))),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -1561,7 +1593,28 @@ fn report_health(array: &Array) {
     }
 }
 
-fn check(policy: &str, array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+fn check(
+    policy: &str,
+    action: Option<&str>,
+    every: Option<u32>,
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> CmdResult {
+    let request = Request::ParityCheck {
+        action: action.unwrap_or("start").into(),
+        policy: Some(policy.into()),
+        every_days: every,
+    };
+    if let Some(response) = ask_server(&request)? {
+        done(response)?;
+        if action.is_none() {
+            println!("`paritas status` shows its progress");
+        }
+        return Ok(());
+    }
+    if action.is_some() {
+        return Err("paritas serve is not running: only it runs checks in the background".into());
+    }
     let policy = match policy {
         "report" => CheckPolicy::Report,
         "rewrite" => CheckPolicy::RewriteParity,
@@ -2311,12 +2364,80 @@ fn progress(checkpoint: Option<u64>, bytes: u64) -> String {
 }
 
 /// Shows the live status from `paritas serve`.
+/// The parity check lines of the live status.
+fn print_check(c: &paritasd::control::CheckInfo) {
+    if let Some(r) = &c.running {
+        let pct = if r.total == 0 {
+            100.0
+        } else {
+            100.0 * r.position as f64 / r.total as f64
+        };
+        let rate = (r.position * 1000)
+            .checked_div(r.millis)
+            .map_or_else(String::new, |b| format!(", {}/s", human(b)));
+        println!(
+            "check      {pct:.1}% of {}{rate}, {} mismatched byte(s){}",
+            human(r.total),
+            r.found.mismatched,
+            if r.paused {
+                " (paused: `paritas check --resume`)"
+            } else if c.waiting {
+                " (waits for the rebuild to finish)"
+            } else {
+                ""
+            }
+        );
+    } else if let Some(last) = c.history.first() {
+        println!(
+            "check      last {} {}: {} mismatched byte(s){}",
+            match last.outcome {
+                paritasd::check::Outcome::Finished => "finished",
+                paritasd::check::Outcome::Cancelled => "cancelled",
+                paritasd::check::Outcome::Failed => "failed",
+            },
+            ago(last.ended),
+            last.found.mismatched,
+            next_check(c)
+        );
+    } else {
+        println!("check      never run{}", next_check(c));
+    }
+}
+
+/// "; next in 12 days", or nothing.
+fn next_check(c: &paritasd::control::CheckInfo) -> String {
+    match c.next_due {
+        Some(t) if c.every_days > 0 => {
+            let now = paritasd::check::now();
+            let days = t.saturating_sub(now).div_ceil(86_400);
+            if days == 0 {
+                "; next one soon".into()
+            } else {
+                format!("; next in {days} day(s)")
+            }
+        }
+        _ => "; none scheduled".into(),
+    }
+}
+
+/// "3 hours ago", "2 days ago".
+fn ago(t: u64) -> String {
+    let s = paritasd::check::now().saturating_sub(t);
+    match s {
+        s if s >= 2 * 86_400 => format!("{} days ago", s / 86_400),
+        s if s >= 2 * 3600 => format!("{} hours ago", s / 3600),
+        s if s >= 120 => format!("{} minutes ago", s / 60),
+        _ => "just now".into(),
+    }
+}
+
 fn print_live(s: &ArrayStatus) {
     println!("array      {}", s.array_uuid);
     println!("generation {}", s.generation);
     println!("running    served by process {}", s.pid);
     println!("region     {}", human(s.region_size));
     println!("dirty      {} region(s)", s.dirty_regions);
+    print_check(&s.parity_check);
     println!();
     for m in &s.members {
         let disk = m

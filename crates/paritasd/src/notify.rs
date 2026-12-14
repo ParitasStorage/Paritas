@@ -1201,6 +1201,88 @@ fn usage_level(pct: u8, s: &Settings) -> u8 {
 /// A notification to make: level, subject and body.
 pub type Change = (Level, String, String);
 
+/// The notification for a parity check that went through the whole array.
+pub fn check_finished(r: &crate::check::Record) -> (Level, String, String) {
+    use crate::check::Policy;
+    let f = &r.found;
+    let took = duration(r.seconds);
+    let skipped = if f.skipped > 0 {
+        format!(
+            " {} could not be checked, because data disks there were unavailable.",
+            human_bytes(f.skipped)
+        )
+    } else {
+        String::new()
+    };
+    if f.mismatched == 0 {
+        return (
+            if f.skipped > 0 {
+                Level::Warning
+            } else {
+                Level::Info
+            },
+            "Parity check finished: no errors".into(),
+            format!("Parity matched the data everywhere it was checked ({took}).{skipped}"),
+        );
+    }
+    let mut whose: Vec<String> = f
+        .attributed
+        .iter()
+        .map(|(name, n)| format!("{n} byte(s) on {name}"))
+        .collect();
+    if f.unattributed > 0 {
+        whose.push(format!(
+            "{} byte(s) that could not be put down to one disk",
+            f.unattributed
+        ));
+    }
+    let done = match r.policy {
+        Policy::Report => {
+            "Nothing was changed. Check the disks' health and cables; a check with \
+             `paritas check --policy repair` (or Repair on the web page) fixes them."
+        }
+        Policy::Rewrite => "Parity was rewritten to match the data.",
+        Policy::Repair => {
+            "The disk found wrong was repaired where it could be told; elsewhere \
+             parity was rewritten to match the data."
+        }
+    };
+    (
+        Level::Alert,
+        format!("Parity check found {} mismatched byte(s)", f.mismatched),
+        format!(
+            "Parity disagreed with the data in {} byte(s) ({took}): {}. {done}{skipped}",
+            f.mismatched,
+            whose.join(", ")
+        ),
+    )
+}
+
+/// "1.5 GiB", "64.0 MiB", "512 B".
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// "2 h 5 min", "3 min", "40 s".
+fn duration(seconds: u64) -> String {
+    match seconds {
+        s if s >= 3600 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        s if s >= 60 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
+}
+
 /// What changed from `old` (the first snapshot if `None`) to `new` that is
 /// worth telling.
 pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> Vec<Change> {

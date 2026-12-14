@@ -27,6 +27,16 @@ pub trait Backend: Send + Sync {
     fn trust(&self, _members: Vec<String>) -> Result<String, String> {
         Err("accepting disks is not possible here".into())
     }
+    /// Starts, pauses, resumes or cancels a parity check, or sets how
+    /// often one runs (see [`paritasd::control::Request::ParityCheck`]).
+    fn parity_check(
+        &self,
+        _action: &str,
+        _policy: Option<String>,
+        _every_days: Option<u32>,
+    ) -> Result<String, String> {
+        Err("parity checks are not possible here".into())
+    }
     /// Adds a disk to the stopped array as a new data disk and starts the
     /// array, erasing the disk if it is not blank and `erase`.
     fn add_disk(&self, _disk: &Path, _erase: bool) -> Result<String, String> {
@@ -200,6 +210,19 @@ mod socket {
 
         fn trust(&self, members: Vec<String>) -> Result<String, String> {
             self.done(&Request::Trust { members })
+        }
+
+        fn parity_check(
+            &self,
+            action: &str,
+            policy: Option<String>,
+            every_days: Option<u32>,
+        ) -> Result<String, String> {
+            self.done(&Request::ParityCheck {
+                action: action.into(),
+                policy,
+                every_days,
+            })
         }
 
         fn add_disk(&self, disk: &Path, erase: bool) -> Result<String, String> {

@@ -267,6 +267,40 @@ if command -v smbd > /dev/null && command -v exportfs > /dev/null \
   expect_refused "and can no longer sign in" "LOGON_FAILURE\|ACCESS_DENIED" \
     smbclient -U 'ftuser%ft pass 2' //127.0.0.1/backup -c ls
 fi
+# Parity checks while serving: start, refuse a second, pause, resume from
+# the web, and finish, told; then one finds parity corrupted behind the
+# array's back, and one rewriting parity fixes it.
+check_done() {
+  for i in $(seq 1 120); do
+    paritas status > $out 2>&1
+    grep -q "^check      last finished" $out && return 0
+    sleep 1
+  done
+  return 1
+}
+expect_ok "a parity check starts while serving" "parity check started" paritas check
+expect_refused "a second check is refused" "already in progress" paritas check
+expect_ok "the check pauses" "parity check paused" paritas check --pause
+expect_ok "status shows it paused" "check .*(paused" paritas status
+expect_ok "and resumes from the web" "parity check resumed" api /api/check '{"action":"resume"}'
+check_done && pass "the check finishes with the shares up" || fail "the check did not finish"
+grep -q "0 mismatched" $out && pass "and finds nothing wrong" || fail "mismatches on a sound array"
+told "Parity check finished: no errors" && pass "a finished check is told" || fail "no check notification"
+dd if=/dev/urandom of=/dev/mapper/ftp1 bs=4096 count=1 seek=$((17 * 256 + 100)) \
+  oflag=direct conv=notrunc status=none
+expect_ok "a reporting check starts" "parity check started" paritas check
+check_done && grep -q " [1-9][0-9]* mismatched" $out && pass "it finds the corrupted parity" \
+  || fail "the corruption was not found"
+told "Parity check found" && pass "and it is an alert" || fail "no mismatch alert"
+expect_ok "a check rewriting parity starts from the web" "rewriting parity" \
+  api /api/check '{"action":"start","policy":"rewrite"}'
+check_done || fail "the rewriting check did not finish"
+expect_ok "a third check" "parity check started" paritas check
+check_done && grep -q " 0 mismatched" $out && pass "parity is right again" || fail "parity still wrong"
+expect_ok "checks are scheduled" "every 7 days" paritas check --every 7
+expect_ok "and status says when" "next in 7 day" paritas status
+expect_ok "the web lists the checks" '"outcome":"finished"' api /api/status
+
 # A mount Paritas did not make blocks stopping.
 mkdir -p /mnt/ft0
 mount /dev/ublkb0 /mnt/ft0

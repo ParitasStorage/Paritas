@@ -1682,6 +1682,28 @@ impl Array {
         Ok(report)
     }
 
+    /// Bytes of parity a check covers: the largest data region.
+    pub fn check_bytes(&self) -> u64 {
+        self.covered
+    }
+
+    /// Checks the region containing `offset` (a step of a check run while
+    /// the array is served), and returns the report and where the next
+    /// region starts. Unless `policy` only reports, the region is marked
+    /// dirty before it may be written.
+    pub fn check_at(&self, offset: u64, policy: CheckPolicy) -> Result<(CheckReport, u64)> {
+        let range = self.region_range(offset / self.region_size);
+        let _lock = self.locks.lock(range.clone());
+        if policy != CheckPolicy::Report {
+            self.mark(&range)?;
+        }
+        let report = self.check_region(range.clone(), policy)?;
+        if policy != CheckPolicy::Report {
+            self.clear_covered(&range);
+        }
+        Ok((report, range.end))
+    }
+
     /// Checks parity over the whole array. Unless `policy` only reports,
     /// each region is marked dirty before it may be written. `progress` is
     /// called with (bytes done, bytes in total).

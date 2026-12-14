@@ -14,24 +14,19 @@ hardware go on.
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
 
-1. *No parity check while the array is served.* Parity going wrong (a
-   bug, a bad cable, a disk returning bad data) is only found by a check,
-   and today a check takes the shares away for hours, so none will be
-   run. A background check, and a monthly schedule, is the basic safety
-   net of any parity NAS.
-2. *Writing to a member's partition directly bypasses parity.* The boot
+1. *Writing to a member's partition directly bypasses parity.* The boot
    path is fixed; anything else that mounts a member while the array is
    stopped still makes parity silently wrong.
-3. *Real power-loss testing.* Pull the plug under load, the failure most
+2. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-4. *Write errors and timeouts fail a member at once.* On USB and on
+3. *Write errors and timeouts fail a member at once.* On USB and on
    flaky cables, one timeout fails a disk and forces a full rebuild,
    unprotected meanwhile. Retrying, and telling a slow disk from a dead
    one, matters most on the cheap hardware Paritas targets.
-5. *The boot start does not ask about missing disks*, and *A disk that
+4. *The boot start does not ask about missing disks*, and *A disk that
    comes back is taken back only at a start.* A disk slow to appear at
    boot becomes missing until the array is restarted.
-6. *The stick is not watched or backed up.* Losing the stick loses the
+5. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
@@ -330,21 +325,19 @@ arm64*.
   would bury anything else. Repeats of an unresolved condition could be
   folded into the earlier notification (with a count), and a restart
   after a crash could say so in one.
-- **No parity check while the array is served.** `paritas check` needs the
-  server ended (`paritas stop --exit`), so shares go away for the hours a
-  check takes, and nothing runs one on a schedule. Unraid checks monthly
-  with the array in use. Wanted: a check run by the server in the
-  background like a rebuild, throttled behind file I/O, pausable and
-  resumable across restarts, started from the web page or on a schedule,
-  with its result (and any mismatch) as a notification and in a history.
-  Today the web page does not show a check at all: an offline check is a
-  separate process the page cannot see, so on the test board it showed
-  only "the last start failed" (the disks were held by the check), with
-  no progress and no word of the check.
+- **A parity check is not throttled behind file I/O.** The check run by
+  the server takes one region at a time with a short pause between them,
+  but does not slow down while the shares are busy: requests to the
+  region being checked wait for it (seconds on USB disks), and the reads
+  compete with file I/O. md and Unraid lower a check's speed while there
+  is other I/O; a check could also be limited to quiet hours.
+- **A parity check's findings name bytes, not files.** A mismatch is
+  reported by count and disk; mapping its offsets to the files there
+  (as the design doc says for resync) would tell the user what to check.
 - **Nothing but replacing needs the array stopped yet.** A stopped server
-  could take requests that need the array offline (a parity check with the
-  array stopped, replacing a disk before the start so that the rebuild
-  starts at once, changing the array's members); they still need the
+  could take requests that need the array offline (replacing a disk
+  before the start so that the rebuild starts at once, changing the
+  array's members); they still need the
   server ended (`paritas stop --exit`).
 - **Without a server, the web page cannot start one.** It is sandboxed, so
   it shows how to start `paritas serve` instead. With the systemd unit the
