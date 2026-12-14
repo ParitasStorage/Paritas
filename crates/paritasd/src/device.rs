@@ -8,6 +8,11 @@
 //!
 //! Buffers that are not aligned for direct I/O are bounced through an aligned
 //! copy, so callers need not care.
+//!
+//! A member disk's partitions are made read-only ([`BlockDevice::protect_partitions`]):
+//! writing to one directly (mounting its filesystem is enough) would change
+//! the data under parity without updating it. Paritas writes through the
+//! whole disk, which the flag does not affect.
 
 use crate::aligned::{AlignedBuf, is_aligned};
 use crate::{Error, Result};
@@ -167,6 +172,21 @@ impl BlockDevice {
         }
     }
 
+    /// Makes the device's partitions read-only in the kernel (`blockdev
+    /// --setro`), so that nothing writes to them directly: a filesystem on
+    /// one then mounts read-only, or not at all if its journal needs
+    /// replaying. The whole device stays writable. The flag lasts until the
+    /// partitions are created again (a re-read of the partition table), and
+    /// the udev rule Paritas ships sets it again then. Does nothing for
+    /// plain files or outside Linux. Returns how many partitions it set.
+    pub fn protect_partitions(&self) -> Result<usize> {
+        match self.device_number() {
+            Some(number) if self.is_block_device => sys::protect_partitions(number)
+                .map_err(Error::io(&self.path, "make its partitions read-only")),
+            _ => Ok(0),
+        }
+    }
+
     /// The device number (major, minor) of a block device.
     pub fn device_number(&self) -> Option<(u32, u32)> {
         if self.is_block_device {
@@ -233,6 +253,32 @@ mod sys {
         Some((libc::major(rdev), libc::minor(rdev)))
     }
 
+    const BLKROSET: libc::c_ulong = 0x125d;
+
+    pub(super) fn protect_partitions((major, minor): (u32, u32)) -> io::Result<usize> {
+        let dir = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+        let mut set = 0;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.path().join("partition").exists() {
+                continue;
+            }
+            let node = Path::new("/dev").join(entry.file_name());
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&node)?;
+            let on: libc::c_int = 1;
+            // SAFETY: BLKROSET reads one int through the pointer, which is valid.
+            let r = unsafe { libc::ioctl(file.as_raw_fd(), BLKROSET, &on) };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            set += 1;
+        }
+        Ok(set)
+    }
+
     pub(super) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
         file.read_exact_at(buf, offset)
     }
@@ -264,6 +310,10 @@ mod sys {
 
     pub(super) fn device_number(_file: &File) -> Option<(u32, u32)> {
         None
+    }
+
+    pub(super) fn protect_partitions(_number: (u32, u32)) -> io::Result<usize> {
+        Ok(0)
     }
 
     #[cfg(unix)]

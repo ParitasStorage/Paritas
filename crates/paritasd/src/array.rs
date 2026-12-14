@@ -160,7 +160,7 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
     let refs: Vec<(&MemberDisk, Uuid)> = disks.iter().map(|(d, u)| (d, *u)).collect();
     write_superblocks(&refs, &sb)?;
     for (disk, _) in &disks {
-        disk.device().reread_partitions()?;
+        disk.reread_partitions()?;
     }
     Ok(sb)
 }

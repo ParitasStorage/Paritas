@@ -1499,7 +1499,7 @@ impl Array {
         // The replacement is committed; a stale partition list only matters
         // to other tools, so this is not worth failing over.
         if let Some(d) = self.state().disks.get(&member) {
-            if let Err(e) = d.device().reread_partitions() {
+            if let Err(e) = d.reread_partitions() {
                 eprintln!("paritasd: {e}");
             }
         }
@@ -1603,7 +1603,7 @@ impl Array {
         self.tolerant(|state| self.persist(&mut t, state))?;
         drop(t);
         if let Some(d) = self.state().disks.get(&member) {
-            if let Err(e) = d.device().reread_partitions() {
+            if let Err(e) = d.reread_partitions() {
                 eprintln!("paritasd: {e}");
             }
         }

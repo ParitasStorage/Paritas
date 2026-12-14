@@ -167,7 +167,27 @@ pub struct MemberDisk {
 impl MemberDisk {
     /// Opens a disk and finds its member layout.
     pub fn open(path: &Path, writable: bool) -> Result<MemberDisk> {
-        MemberDisk::from_device(BlockDevice::open(path, writable)?)
+        let disk = MemberDisk::from_device(BlockDevice::open(path, writable)?)?;
+        if writable {
+            disk.protect_partitions();
+        }
+        Ok(disk)
+    }
+
+    /// Makes the disk's partitions read-only, so nothing writes under parity
+    /// (see [`BlockDevice::protect_partitions`]). Only warns if it cannot.
+    pub fn protect_partitions(&self) {
+        if let Err(e) = self.dev.protect_partitions() {
+            eprintln!("paritasd: warning: {e}");
+        }
+    }
+
+    /// Has the kernel re-read the partition table, then makes the
+    /// partitions read-only again.
+    pub fn reread_partitions(&self) -> Result<()> {
+        self.dev.reread_partitions()?;
+        self.protect_partitions();
+        Ok(())
     }
 
     /// Finds the member layout on an open device.
@@ -257,7 +277,7 @@ impl MemberDisk {
     pub fn repair_gpt(&mut self) -> Result<()> {
         gpt::write(&self.dev, self.table.disk_guid, &self.table.partitions)?;
         self.dev.flush()?;
-        self.dev.reread_partitions()?;
+        self.reread_partitions()?;
         self.table.primary_valid = true;
         Ok(())
     }

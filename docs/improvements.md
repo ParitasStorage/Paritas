@@ -16,20 +16,17 @@ done. Revisit as the tests on real hardware go on.
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
 
-1. *Writing to a member's partition directly bypasses parity.* The boot
-   path is fixed; anything else that mounts a member while the array is
-   stopped still makes parity silently wrong.
-2. *Real power-loss testing.* Pull the plug under load, the failure most
+1. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-3. *Write errors and timeouts fail a member at once.* Less costly now
+2. *Write errors and timeouts fail a member at once.* Less costly now
    that a disk that comes back rebuilds only what changed, but one USB
    timeout still drops protection until the next start.
-4. *The stick is not watched or backed up.* Losing the stick loses the
+3. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
-5. *The boot start does not ask about missing disks*, and *`--wait`
+4. *The boot start does not ask about missing disks*, and *`--wait`
    waits for disks that will never come.* A disk slow to appear at boot
    becomes missing; a dead one delays every boot.
-6. *A rebuild cannot skip unreadable bytes.* One bad sector no longer
+5. *A rebuild cannot skip unreadable bytes.* One bad sector no longer
    stops the other operations, but the rebuild that meets it stays
    stopped there; a bad-block record would let it skip and go on.
 
@@ -69,9 +66,10 @@ unseen.
 
 **3. Soon after:** expected features, and polish.
 
-- Disks: *Parity in doubt is recomputed only at a start*, *A data disk
-  cannot be emptied onto the others*, then *Disks are added only with the
-  array stopped, and none can be taken out*
+- Disks: *A member written to elsewhere is not noticed*, *Parity in doubt
+  is recomputed only at a start*, *A data disk cannot be emptied onto the
+  others*, then *Disks are added only with the array stopped, and none can
+  be taken out*
   (emptying a disk and folding it out together retire a disk), *A
   replacement disk's extra space is unused*, *Array disks do not show
   their connection or serial*, *No schedule for SMART self-tests*, *Disks
@@ -137,16 +135,16 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 
 ## Reliability and data safety
 
-- **Writing to a member's partition directly bypasses parity.** Each data
-  disk's filesystem partition (for example `/dev/sdb2`) is visible to the
-  system and can be mounted or written directly, which silently invalidates
-  parity (mounting is enough, after an unclean stop: the filesystem
-  replays its journal). Early boot no longer does it (live-boot only
-  mounts the stick), and while the array runs Paritas holds the members
-  exclusively (`O_EXCL`). When it is stopped, nothing stops udev rules,
-  automounters or an administrator mounting them: Paritas could warn, or
-  hide member partitions from them. Related: design doc §11, open
-  question 3.
+- **A member written to elsewhere is not noticed.** Member partitions
+  are now read-only in the kernel (a udev rule while the disks are
+  present, and Paritas whenever it opens them), so nothing on the server
+  writes under parity by mistake. Not covered: a disk taken to another
+  computer and mounted there, or an administrator who clears the flag
+  (`blockdev --setrw`). Paritas could notice at start: keep each data
+  disk's filesystem identity at a clean stop (XFS's and ext4's superblock
+  fields that a mount changes: mount count and time, log position) and,
+  if one differs, resync that disk's parity in full, as when the dirty
+  bitmap is lost, saying why. Related: design doc §11, open question 3.
 - **A damaged primary GPT hides the partitions.** The Linux kernel does not
   fall back to the backup GPT, so a disk with a damaged primary table has no
   partition devices until Paritas repairs it at array start. Consider

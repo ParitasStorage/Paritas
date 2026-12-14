@@ -1,0 +1,25 @@
+# Paritas array disks: nothing may write to their partitions directly.
+#
+# A data disk's filesystem partition ("paritas-data") is covered by parity;
+# writing to it outside Paritas (mounting it is enough: the filesystem
+# replays its journal) changes the data without updating parity, so a
+# later rebuild would restore the wrong bytes. Paritas writes through the
+# whole disk, which stays writable: only the partitions are made
+# read-only, and hidden from desktop automounters.
+#
+# Needs ID_PART_ENTRY_NAME from 60-persistent-storage.rules, so it comes
+# after it. To mount a data disk's filesystem by hand while the array is
+# stopped, mount it read-only (with "norecovery" for XFS, "noload" for
+# ext4, if its journal is dirty); to write to it anyway, "blockdev --setrw"
+# first, then run "paritas check --policy rewrite" before relying on parity.
+
+ACTION!="add|change", GOTO="paritas_end"
+SUBSYSTEM!="block", GOTO="paritas_end"
+ENV{DEVTYPE}!="partition", GOTO="paritas_end"
+ENV{ID_PART_ENTRY_NAME}!="paritas-data|paritas-parity|paritas-metadata", GOTO="paritas_end"
+
+ENV{UDISKS_IGNORE}="1"
+ENV{UDISKS_AUTO}="0"
+RUN+="/usr/sbin/blockdev --setro $devnode"
+
+LABEL="paritas_end"

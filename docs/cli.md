@@ -49,6 +49,17 @@ stick, is described in [the OS guide](os.md#writing-a-stick-paritas-usb).
   fail, so check its SMART data. A disk is failed (marked missing) after
   20 corrected read errors, or on any write error or sector that stays
   unreadable after being rewritten.
+- **Array disks' partitions are read-only.** Writing to a member's
+  partition directly (mounting a data disk's filesystem is enough, since
+  it replays its journal) would change data under parity without updating
+  it. Commands that open members for writing make their partitions
+  read-only in the kernel (`blockdev --setro`); Paritas itself writes
+  through the whole disk, which stays writable. `contrib/udev/61-paritas.rules`
+  (installed in Paritas OS) does the same as soon as the disks appear, and
+  hides them from desktop automounters, so they are protected while the
+  array is stopped too. A data disk's filesystem can still be mounted
+  read-only by hand; to write to it anyway, `blockdev --setrw` it first,
+  then run `paritas check --policy rewrite` before relying on parity.
 - **Operations that cannot go on.** A rebuild or fold that meets
   something it cannot get past (a sector nothing can reconstruct, or too
   many disks missing there) is *set aside*, with why, and the other
