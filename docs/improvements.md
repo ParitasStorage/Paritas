@@ -4,6 +4,84 @@ A running list of things noticed during development that should be improved
 later. Each entry says what was seen and why it matters. Remove an entry when
 it is done (the commit that does it should say so).
 
+## Priorities
+
+A first pass (2026-12-14), ranked by what it costs a user who trusts
+Paritas with their files. Entries are named by their titles below;
+anything not listed here is later. Revisit as the stress tests on real
+hardware go on.
+
+**1. Now: data safety.** Without these, data can be lost or damage go
+unseen.
+
+1. *No parity check while the array is served.* Parity going wrong (a
+   bug, a bad cable, a disk returning bad data) is only found by a check,
+   and today a check takes the shares away for hours, so none will be
+   run. A background check, and a monthly schedule, is the basic safety
+   net of any parity NAS.
+2. *Writing to a member's partition directly bypasses parity.* The boot
+   path is fixed; anything else that mounts a member while the array is
+   stopped still makes parity silently wrong.
+3. *Real power-loss testing.* Pull the plug under load, the failure most
+   home servers meet; resets and kills pass, power cuts are untested.
+4. *Write errors and timeouts fail a member at once.* On USB and on
+   flaky cables, one timeout fails a disk and forces a full rebuild,
+   unprotected meanwhile. Retrying, and telling a slow disk from a dead
+   one, matters most on the cheap hardware Paritas targets.
+5. *The boot start does not ask about missing disks*, and *Re-adding a
+   stale disk rebuilds all of it.* A disk slow to appear at boot becomes
+   missing, and coming back costs a full rebuild; together they turn a
+   loose cable into a day without protection.
+6. *The stick is not watched or backed up.* Losing the stick loses the
+   array's settings; Unraid's flash backup is the model.
+
+**2. Before a first release:** what a user expects of any NAS on day one.
+
+1. *No update from the running system*, *Releases are not checked, or
+   published*, and *The stick's partition holds only two systems.*
+   Security fixes must reach users, and an update must keep the old
+   system to fall back to.
+2. *Disks cannot be set to spin down.* Power, heat and noise; the main
+   reason to choose an Unraid-style array over RAID.
+3. *Starting the array blocks the control socket.* After a crash, a
+   resync can take hours with the web page unanswered.
+4. *Notifications are sent once*, and *Every start repeats its
+   notifications.* Alerts must arrive, and must not drown.
+5. *Logs are lost at reboot.* After a crash there is nothing to look at.
+6. *Notifications and health history are written to the USB stick.*
+   Wear on the one device the system boots from.
+7. *The console logs in as root without a password until one is set*,
+   *No HSTS*, and *The login rate limit is global.* Cheap security
+   basics.
+8. *A server that dies takes the shares with it.* It now recovers by
+   itself within a minute; ublk recovery would make it invisible.
+9. *A network change cannot lock you out safely.* A wrong address on a
+   headless box needs a monitor and keyboard to fix.
+10. *Firmware is limited.* Common server NICs and HBAs must work out of
+    the box.
+
+**3. Soon after:** expected features, and polish.
+
+- Shares: *A share's used space is not shown*, *A share's files cannot be
+  browsed from the web page*, *No high-water allocation*, *Keeping
+  folders together is all or nothing*, *Removing a share needs it empty*,
+  *Shares cannot be renamed*, *SMB permissions are share-wide*.
+- Disks: *Disks are added only with the array stopped, and none can be
+  taken out*, *A replacement disk's extra space is unused*, *Array disks
+  do not show their connection or serial*, *No schedule for SMART
+  self-tests*, *Disks outside the array are not watched*.
+- Web: *One web password, no users*, *The web certificate is
+  self-signed*, *The web interface polls*, *The side menu is still to
+  come*, *Settings are changed in dialogs*.
+- Performance, after *Measuring on real disks*: no point tuning before
+  measuring on hard disks and SATA, not USB 2 sticks.
+
+**4. Roadmap:** larger features, in rough order. *No array encryption*;
+*Points of failure are not shown*; *Only one array*; cache pools (the
+eMMC on the test board); containers and VMs; *Wi-Fi cannot be used*;
+*UGREEN front-panel LEDs, fans and bay numbers*; *No legacy BIOS boot, no
+arm64*.
+
 ## Performance
 
 - **Measuring on real disks.** On the development VM, parity builds are
@@ -47,10 +125,13 @@ it is done (the commit that does it should say so).
 - **Writing to a member's partition directly bypasses parity.** Each data
   disk's filesystem partition (for example `/dev/sdb2`) is visible to the
   system and can be mounted or written directly, which silently invalidates
-  parity. While the array is started, Paritas should keep exclusive access to
-  member disks (it does while running, via `O_EXCL`), and when it is stopped,
-  should warn about, or stop udev and automounters from using, member
-  partitions. Related: design doc §11, open question 3.
+  parity (mounting is enough, after an unclean stop: the filesystem
+  replays its journal). Early boot no longer does it (live-boot only
+  mounts the stick), and while the array runs Paritas holds the members
+  exclusively (`O_EXCL`). When it is stopped, nothing stops udev rules,
+  automounters or an administrator mounting them: Paritas could warn, or
+  hide member partitions from them. Related: design doc §11, open
+  question 3.
 - **A damaged primary GPT hides the partitions.** The Linux kernel does not
   fall back to the backup GPT, so a disk with a damaged primary table has no
   partition devices until Paritas repairs it at array start. Consider
@@ -76,11 +157,6 @@ it is done (the commit that does it should say so).
   In a region still waiting for its resync after a crash, parity may be
   stale and the rebuilt block wrong (the same risk as design doc §5). Only
   the unreadable blocks are rewritten, so readable data is never put at risk.
-- **The daemon's death takes the devices with it.** If `paritas serve` is
-  killed, its ublk devices disappear and mounted filesystems get I/O errors
-  (parity stays consistent: the dirty bitmap covers it). ublk's user
-  recovery (`UBLK_F_USER_RECOVERY`) would let a restarted daemon take over
-  the devices with I/O queued meanwhile.
 - **Stop checks only mounts, holders and exclusive opens.** A process that
   has an array device open without `O_EXCL` (`dd`, a VM's disk image) is not
   detected, and its I/O fails when the devices stop. Check open handles
@@ -138,9 +214,11 @@ it is done (the commit that does it should say so).
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
-- **Real power-loss testing.** Crash recovery has been tested with `SIGKILL`
-  and simulated crashes, but not with an abrupt VM power-off or hard reset,
-  which also loses the disks' unflushed write caches.
+- **Real power-loss testing.** Crash recovery has been tested with
+  `SIGKILL`, simulated crashes, and immediate resets (sysrq `b`) under
+  load on the test board, but not with power actually cut, which also
+  loses the disks' unflushed write caches: pull the plug on the test board
+  while writing, and on a VM with its host's caches off.
 - **Points of failure are not shown** (roadmap). Parity covers disks
   failing, but not what the disks share: a controller, a USB hub, a SAS
   expander or enclosure, a power supply, the boot stick. Wanted: a
@@ -388,10 +466,6 @@ it is done (the commit that does it should say so).
 - **The login rate limit is global.** Five failures a minute, from anyone,
   block logging in for everyone for that minute. Per-address limits matter
   once logging in over the network is possible.
-- **The web interface cannot start the array.** It can stop it, but
-  starting needs `systemctl start paritas`; the control API exists only
-  while the server runs. A small privileged helper, or systemd's D-Bus API,
-  could start it.
 - **Detaching has not been tried on real hardware.** Spinning down and
   detaching uses SCSI commands through `SG_IO` and the kernel's
   `device/delete`. It has been tested on the dev VM's virtual SCSI disk
@@ -416,9 +490,10 @@ it is done (the commit that does it should say so).
 - **"In use" is detected by an exclusive open.** The disk list marks a disk
   in use when the kernel refuses to open it exclusively; it names the
   devices built on it, but not the mount point of a mounted partition.
-- **The disk list shows every disk.** Loop devices and the like are listed
-  with the rest (as "in use" or "blank"). It could hide devices that cannot
-  be real disks, and show more about each (serial number, SMART health).
+- **Unassigned disks show no health.** The disk list hides read-only loop
+  devices and eMMC boot areas, and shows serial numbers and connections,
+  but not SMART health (see also "Disks outside the array are not
+  watched").
 - **Replace sizes are checked approximately in the page.** It disables
   disks smaller than the member's data region, but the new disk also needs
   room for the metadata and partition table; a disk only slightly larger
@@ -449,11 +524,6 @@ it is done (the commit that does it should say so).
   the array marked unclean (harmless for `--policy report`, which writes
   nothing, but the next start must look at the bitmap). It should stop
   cleanly between regions, as `run` does between steps.
-- **A server started right after a killed one can fail.** The killed
-  server's ublk devices take a moment to be removed. Creating a device now
-  retries for five seconds while its id is taken (`EEXIST`/`EBUSY`), and
-  failures name the system error, but this was seen only once and not
-  reproduced, so whether the retry covers it is unconfirmed.
 - **Stopping `serve` needs a second request after unmounting.** A refused
   stop (Ctrl-C or `paritas stop`) is forgotten; it could instead wait for
   the devices to be unmounted. The first Ctrl-C also prints a message meant
@@ -580,9 +650,6 @@ it is done (the commit that does it should say so).
   macOS) build, ideally with a simple window, matters most here. It should
   also offer the releases published on GitHub (downloading and checking
   the chosen one), besides a zip or folder already downloaded.
-- **The raw image's partition is only as large as the image** (about
-  900 MB), however large the stick. Growing the partition to fill the
-  stick at first boot, or in `paritas-usb`, would leave room for updates.
 - **No update from the running system.** `paritas-usb update` refuses a
   mounted stick, so updating means shutting down and moving the stick to
   another computer. Planned: the web interface's update page lists the
@@ -639,9 +706,10 @@ it is done (the commit that does it should say so).
   root-only by mount options, so no service other than root can own a file
   there. Fine for now; a service running as another user would need its own
   place.
-- **Firmware is limited** to `firmware-linux-free` and Realtek's. Common
-  NICs and HBAs need more (`firmware-misc-nonfree`, `firmware-bnx2x`,
-  `firmware-qlogic`, Intel's), at some cost in image size.
+- **Firmware is limited** to `firmware-linux-free`, Realtek's and the
+  graphics firmware (Intel, AMD, NVIDIA). Common NICs and HBAs need more
+  (`firmware-misc-nonfree`, `firmware-bnx2x`, `firmware-qlogic`), at some
+  cost in image size.
 - **Software emulation only in tests.** The dev VM has no nested
   virtualization, so the boot test runs QEMU without KVM (still under a
   minute per boot). Boot problems specific to real firmware (USB hubs,
