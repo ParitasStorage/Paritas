@@ -389,7 +389,7 @@ arm64*.
   before stopping would help.
 - **A data disk cannot be emptied onto the others** (roadmap). To retire
   a disk, or free it for another use, the administrator must move its
-  files by hand over SSH, bypassing nothing but easy to get wrong (Unraid
+  files by hand over SSH, which is slow and easy to get wrong (Unraid
   users reach for the *unBALANCE* plugin). Wanted: a consolidation that
   migrates all the data off one data disk onto the other disks of the
   array, from the web page (Array › *disk* › Empty this disk…) and
