@@ -1185,7 +1185,7 @@ fn trust(
         return Err(format!(
             "accepting {} as {} loses what was written to {} while missing, and leaves the \
              array unprotected until parity is rebuilt; pass --yes to go ahead",
-            names.join(" and "),
+            paritasd::names::list(&names),
             if names.len() == 1 {
                 "it is"
             } else {
@@ -1209,7 +1209,7 @@ fn trust(
     )?;
     println!(
         "{} accepted as {} (generation {}); `paritas run` rebuilds parity",
-        names.join(" and "),
+        paritasd::names::list(&names),
         if names.len() == 1 {
             "it is"
         } else {
@@ -2288,6 +2288,9 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
             );
             if let Some(e) = &s.last_error {
                 println!("last error {e}");
+            }
+            if let Some(p) = &s.problem {
+                println!("problem    {p}");
             }
         }
         _ => {}

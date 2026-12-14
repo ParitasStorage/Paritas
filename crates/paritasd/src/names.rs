@@ -20,6 +20,22 @@ pub fn member_name(m: Member) -> String {
     }
 }
 
+/// Names in a sentence: "disk 2", "disk 1 and parity P", "disk 1, disk 2
+/// and parity P"; data disks alone as "disks 1, 2 and 4".
+pub fn list(names: &[String]) -> String {
+    let numbers: Option<Vec<&str>> = names.iter().map(|n| n.strip_prefix("disk ")).collect();
+    let (prefix, items): (&str, Vec<&str>) = match numbers {
+        Some(numbers) if names.len() > 1 => ("disks ", numbers),
+        _ => ("", names.iter().map(String::as_str).collect()),
+    };
+    let joined = match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("{prefix}{joined}")
+}
+
 /// Parses a member name: `disk2`, `P`, `Q`, `parity3`, or a display name
 /// from [`member_name`]. Case, spaces, `-` and `_` are ignored.
 pub fn parse_member(s: &str) -> Result<Member, String> {
@@ -46,6 +62,23 @@ pub fn parse_member(s: &str) -> Result<Member, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists() {
+        let l = |n: &[&str]| list(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(l(&[]), "");
+        assert_eq!(l(&["disk 2"]), "disk 2");
+        assert_eq!(l(&["disk 1", "disk 2"]), "disks 1 and 2");
+        assert_eq!(
+            l(&["disk 1", "disk 2", "disk 3", "disk 4"]),
+            "disks 1, 2, 3 and 4"
+        );
+        assert_eq!(l(&["disk 2", "parity P"]), "disk 2 and parity P");
+        assert_eq!(
+            l(&["disk 1", "disk 2", "parity Q"]),
+            "disk 1, disk 2 and parity Q"
+        );
+    }
 
     #[test]
     fn members() {

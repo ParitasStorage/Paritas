@@ -194,12 +194,16 @@ impl State {
         // space left on device": say what happened instead.
         if disk.path().starts_with("/dev") && !disk.path().exists() {
             eprintln!(
-                "paritasd: {member} failed: {} disappeared (unplugged, or its cable, hub or \
+                "paritasd: {} failed: {} disappeared (unplugged, or its cable, hub or \
                  controller failed); continuing without it",
+                crate::names::member_name(member),
                 disk.path().display()
             );
         } else {
-            eprintln!("paritasd: {member} failed ({why}); continuing without it");
+            eprintln!(
+                "paritasd: {} failed ({why}); continuing without it",
+                crate::names::member_name(member)
+            );
         }
         let entry = self
             .sb
@@ -524,9 +528,16 @@ impl Array {
         let assembly = inspection.assembly;
         let health = assembly.health();
         if health.spare_redundancy.is_none() {
+            let names: Vec<String> = health
+                .unavailable_data
+                .iter()
+                .map(|&slot| crate::names::member_name(Member::Data(slot)))
+                .collect();
             return Err(Error::State(format!(
-                "not starting: data slots {:?} are unavailable and parity cannot cover them",
-                health.unavailable_data
+                "not starting: {} {} unavailable, and parity cannot cover {}",
+                crate::names::list(&names),
+                if names.len() == 1 { "is" } else { "are" },
+                if names.len() == 1 { "it" } else { "them" }
             )));
         }
 

@@ -1142,7 +1142,8 @@ fn handle(array: &Array, slot: usize, job: &Job) -> i32 {
         Ok(()) => job.bytes as i32,
         Err(e) => {
             eprintln!(
-                "paritasd: slot {slot}: {} of {} bytes at {} failed: {e}",
+                "paritasd: disk {}: {} of {} bytes at {} failed: {e}",
+                slot + 1,
                 match job.op {
                     libublk::sys::UBLK_IO_OP_READ => "read",
                     libublk::sys::UBLK_IO_OP_WRITE => "write",
@@ -1206,7 +1207,7 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
     let efd = match EventFd::new() {
         Ok(e) => Arc::new(e),
         Err(e) => {
-            eprintln!("paritasd: slot {slot}: {e}");
+            eprintln!("paritasd: disk {}: {e}", slot + 1);
             return;
         }
     };
@@ -1246,7 +1247,10 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
                     let buf = BufDesc::Slice(handler_bufs[tag as usize].as_slice());
                     if let Err(e) = q.complete_io_cmd_unified(tag, buf, Ok(UblkIORes::Result(res)))
                     {
-                        eprintln!("paritasd: slot {slot}: completing a request failed: {e}");
+                        eprintln!(
+                            "paritasd: disk {}: completing a request failed: {e}",
+                            slot + 1
+                        );
                     }
                 }
                 arm(q, &handler_efd, counter_ptr);
@@ -1276,7 +1280,10 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
             arm(&queue, &efd, counter_ptr);
             queue.wait_and_handle_io(handler);
         }
-        Err(e) => eprintln!("paritasd: slot {slot}: queue {qid} failed to start: {e}"),
+        Err(e) => eprintln!(
+            "paritasd: disk {}: queue {qid} failed to start: {e}",
+            slot + 1
+        ),
     }
     // The handler (and with it the job sender) is gone: workers finish
     // their current request and exit.
@@ -1304,7 +1311,11 @@ fn ublk_error(e: &libublk::UblkError) -> String {
 /// Serves one slot: creates its device and runs it until it is stopped.
 fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sender<Result<u32>>) {
     let fail = |what: &str, e: libublk::UblkError| {
-        Error::State(format!("slot {}: {what}: {}", info.slot, ublk_error(&e)))
+        Error::State(format!(
+            "disk {}: {what}: {}",
+            info.slot + 1,
+            ublk_error(&e)
+        ))
     };
     let build = || {
         UblkCtrlBuilder::default()
@@ -1639,7 +1650,7 @@ impl Find {
                     "more disks are unavailable than parity can cover. {} {} back but out of \
                      date: if {} fine, accept {} as {} (`paritas trust`), which loses only \
                      what was written while missing and rebuilds parity",
-                    stale.join(" and "),
+                    capitalise_first(&crate::names::list(&stale)),
                     if stale.len() == 1 { "is" } else { "are" },
                     if stale.len() == 1 {
                         "it is"
@@ -1967,13 +1978,18 @@ impl Idle<'_> {
         self.stopped.forget();
         self.disks.forget();
         let names: Vec<String> = members.iter().map(|&m| member_name(m)).collect();
-        let names = names.join(" and ");
+        let as_is = if names.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        };
+        let names = crate::names::list(&names);
         Ok(match self.start(false) {
             Ok(_) => format!(
-                "{names} accepted as they are; the array is starting, and parity is rebuilt \
+                "{names} accepted as {as_is}; the array is starting, and parity is rebuilt \
                  in the background (the array is unprotected until it is done)"
             ),
-            Err(e) => format!("{names} accepted as they are, but the array did not start: {e}"),
+            Err(e) => format!("{names} accepted as {as_is}, but the array did not start: {e}"),
         })
     }
 
@@ -1990,7 +2006,7 @@ impl Idle<'_> {
         if !status.not_found.is_empty() {
             return Err(format!(
                 "{} not found: put the array's disks back, or replace them, before adding one",
-                status.not_found.join(" and ")
+                crate::names::list(&status.not_found)
             ));
         }
         if self.wanted.lock().unwrap().is_some() {
@@ -2046,7 +2062,7 @@ impl Idle<'_> {
             return Err(format!(
                 "{} not found: starting marks {} missing, emulated from parity until rebuilt. \
                  Put {} back, or start anyway (paritas start --force)",
-                status.not_found.join(" and "),
+                crate::names::list(&status.not_found),
                 if status.not_found.len() == 1 {
                     "it"
                 } else {
@@ -2329,4 +2345,12 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
+fn capitalise_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
