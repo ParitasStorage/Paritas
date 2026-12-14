@@ -88,7 +88,8 @@ unseen.
   findings name bytes, not files*, *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
   self-signed*, *The web interface polls*, *Settings are changed in
-  dialogs*, *The web interface's script has no automated tests*.
+  dialogs*, *Getting started cannot be dismissed*, *The web interface's
+  script has no automated tests*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
@@ -742,6 +743,17 @@ one array*; cache pools (the eMMC on the test board); containers and VMs;
   but the count of unassigned disks only once that page has been opened
   (listing the disks reads them, so it is not polled from other pages), and
   nothing for the Shares or Users pages.
+- **Getting started cannot be dismissed.** The Dashboard's *Getting
+  started* panel stays until every step is done: an administrator who
+  wants no notifications sent, or no shares (using the disks over SSH
+  only), sees it for good. Wanted: a *Dismiss* button on the panel, and
+  *Skip* on each step that is optional (notifications, a share), each
+  asking nothing more. Kept on the server, not in the browser, so it
+  stays gone on every computer, and with a way back (*Show Getting
+  started* on the Dashboard, or under Settings › System). Its first step,
+  choosing the password, is now always done by the time the Dashboard
+  can be seen (nothing shows before logging in), so it can go from the
+  list.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).
