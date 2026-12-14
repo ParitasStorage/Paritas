@@ -1539,6 +1539,9 @@ fn serve(
         prefs: Arc::new(paritasd::prefs::Prefs::new(Some(
             state_dir.join("web-ui.json"),
         ))),
+        acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
+            state_dir.join("health-acks.json"),
+        ))),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {

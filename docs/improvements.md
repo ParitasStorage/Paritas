@@ -333,10 +333,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 
 ## Usability
 
-- **A known health count cannot be acknowledged.** A disk with 8
-  reallocated sectors stays at warning, its bell and banner with it. Unraid
-  lets a count be acknowledged, so only a further change notifies and
-  warns.
 - **No schedule for SMART self-tests.** They are started by hand only;
   Unraid users often run an extended test monthly. A schedule per disk (or
   all disks, one at a time) would catch failing sectors before a rebuild

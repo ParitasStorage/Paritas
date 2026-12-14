@@ -100,6 +100,8 @@ pub struct ServeOptions {
     pub checks: Arc<crate::check::Checks>,
     /// The web page's preferences: kept nowhere unless set.
     pub prefs: Arc<crate::prefs::Prefs>,
+    /// Health counts acknowledged per disk.
+    pub acks: Arc<crate::health::Acknowledgements>,
 }
 
 /// The last health reading of each member, by name.
@@ -124,6 +126,7 @@ impl Default for ServeOptions {
             self_tests: Arc::default(),
             checks: Arc::new(crate::check::Checks::new(None)),
             prefs: Arc::default(),
+            acks: Arc::default(),
         }
     }
 }
@@ -138,10 +141,11 @@ fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     use crate::health::HealthState;
     for (member, path) in disks {
         let name = member_name(*member);
-        let new = crate::health::read(path, &options.limits);
+        let mut new = crate::health::read(path, &options.limits);
         if let Err(e) = options.health_log.record(&new) {
             eprintln!("paritasd: cannot keep {name}'s health history: {e}");
         }
+        options.acks.apply(&mut new);
         let mut cache = options.health.lock().unwrap();
         let old = cache.get(&name);
         let new = match (new.state, old) {
@@ -221,6 +225,42 @@ fn answer_common(
                 history,
                 self_tests,
             })
+        }
+        Request::AcknowledgeHealth { member, undo } => {
+            let name = match disk_of(&member) {
+                Ok((name, _)) => name,
+                Err(e) => return Ok(Response::Error(e)),
+            };
+            let mut cache = options.health.lock().unwrap();
+            let Some(h) = cache.get_mut(&name) else {
+                return Ok(Response::Error(format!(
+                    "{name}: its health has not been read yet"
+                )));
+            };
+            let Some(serial) = h.serial.clone() else {
+                return Ok(Response::Error(format!(
+                    "{name}: its serial number is not known, so an acknowledgement could not follow it"
+                )));
+            };
+            if undo {
+                if let Err(e) = options.acks.set(&serial, None) {
+                    return Ok(Response::Error(e));
+                }
+                h.unacknowledge();
+                return Ok(Response::Done(format!(
+                    "{name}: acknowledgement forgotten; its counts warn again"
+                )));
+            }
+            let Some(ack) = crate::health::Acknowledged::of(h) else {
+                return Ok(Response::Error(format!("{name}: no count to acknowledge")));
+            };
+            if let Err(e) = options.acks.set(&serial, Some(ack.clone())) {
+                return Ok(Response::Error(e));
+            }
+            ack.apply(h);
+            Response::Done(format!(
+                "{name}: counts acknowledged; they warn again if they grow"
+            ))
         }
         Request::SelfTest { member, test } => {
             let (name, disk) = match disk_of(&member) {
@@ -440,7 +480,10 @@ impl Shared<'_> {
             | Request::SetNotifySettings { .. }
             | Request::TestNotify { .. }
             | Request::DiskDetail { .. }
-            | Request::SelfTest { .. } => unreachable!("answered by answer_common"),
+            | Request::SelfTest { .. }
+            | Request::AcknowledgeHealth { .. }
+            | Request::WebPrefs
+            | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
@@ -1953,7 +1996,10 @@ impl Idle<'_> {
             | Request::SetNotifySettings { .. }
             | Request::TestNotify { .. }
             | Request::DiskDetail { .. }
-            | Request::SelfTest { .. } => unreachable!("answered by answer_common"),
+            | Request::SelfTest { .. }
+            | Request::AcknowledgeHealth { .. }
+            | Request::WebPrefs
+            | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
             } if action == "schedule" => schedule_checks(&self.options.checks, every_days),

@@ -224,6 +224,16 @@ pub enum Request {
         /// Which test, or `abort`.
         test: crate::health::SelfTest,
     },
+    /// Acknowledge a member disk's warning counts (reallocated and pending
+    /// sectors, link errors) as they are now, so that they warn no more
+    /// until they grow; or, with `undo`, forget that.
+    AcknowledgeHealth {
+        /// The member, by name.
+        member: String,
+        /// Forget the acknowledgement instead.
+        #[serde(default)]
+        undo: bool,
+    },
 }
 
 impl Request {

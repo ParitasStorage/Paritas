@@ -477,7 +477,15 @@
     <div id="disk-panel" class="stack" hidden>
       <section class="panel">
         <h2>Health</h2>
-        <p class="callout warn" id="disk-problems" hidden></p>
+        <div class="callout warn with-action" id="disk-problems-box" hidden>
+          <p id="disk-problems"></p>
+          <button type="button" class="button small" id="disk-ack" hidden
+            title="These counts warn no more, nor light the bell and banner, until they grow">Acknowledge</button>
+        </div>
+        <div class="callout info with-action" id="disk-acked-box" hidden>
+          <p id="disk-acked"></p>
+          <button type="button" class="button small" id="disk-unack">Warn again</button>
+        </div>
         <div class="table-wrap">
           <table class="settings"><tbody id="disk-health"></tbody></table>
         </div>

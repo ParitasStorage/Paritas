@@ -438,7 +438,8 @@ Logged in, it can also:
   Passwords and tokens are never shown, only that they are set.
 - **See a disk's page** (logged in): its health in full, SMART self-tests
   (*Short test*, *Extended test*, *Stop test*, with the progress and the
-  disk's own log of past tests), its SMART attributes (folded away until
+  disk's own log of past tests), *Acknowledge* for its warning counts
+  and *Warn again* to undo it (as `paritas smart ack`), its SMART attributes (folded away until
   opened) and its health history, charted (temperature, and the sectors
   reallocated, pending or unreadable) and listed, as `paritas smart` does.
 - **Stop the array** from the Array operation panel on the Array page, as `paritas stop` does (ending network sharing,
@@ -589,7 +590,7 @@ push tokens; `show` and the web page never show these. Email goes over TLS
 destination that fails is tried once per notification, and the failure
 shown by `show` and on the web page.
 
-### `paritas smart show | test <MEMBER> [--long | --abort]`
+### `paritas smart show | test | ack <MEMBER> [--long | --abort | --undo]`
 
 A member disk's SMART details, self-tests and health history. `MEMBER` is
 as for `replace`: `disk2`, `P`, `parity Q`, ….
@@ -598,6 +599,8 @@ as for `replace`: `disk2`, `P`, `parity Q`, ….
 | --- | --- |
 | `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), every SMART attribute the disk reports (as `smartctl -A`: for ATA disks the normalised value, worst and threshold besides the raw value, and which have failed), and its health history. |
 | `test <MEMBER>` | Start a short self-test (a couple of minutes). |
+| `ack <MEMBER>` | Acknowledge the disk's warning counts as they are now (reallocated and pending sectors, link CRC errors): while they stay the same, they no longer warn, light the bell or the banner, and `show` lists them as acknowledged; one that grows warns and notifies again. Counts that mean failing (uncorrectable sectors, media errors) cannot be acknowledged. Kept by the disk's serial number in the state folder (`health-acks.json`), so they follow the disk. Needs `paritas serve`. |
+| `ack <MEMBER> --undo` | Forget that: the counts warn again. |
 | `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
 | `test <MEMBER> --abort` | Stop the test running. |
 

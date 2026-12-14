@@ -140,6 +140,10 @@ pub trait Backend: Send + Sync {
     fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Acknowledges a member disk's warning counts, or forgets that.
+    fn acknowledge_health(&self, _member: &str, _undo: bool) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
 }
 
 /// The control socket of `paritas serve`.
@@ -414,6 +418,13 @@ mod socket {
             self.done(&Request::SelfTest {
                 member: member.into(),
                 test,
+            })
+        }
+
+        fn acknowledge_health(&self, member: &str, undo: bool) -> Result<String, String> {
+            self.done(&Request::AcknowledgeHealth {
+                member: member.into(),
+                undo,
             })
         }
     }

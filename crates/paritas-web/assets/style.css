@@ -1181,3 +1181,4 @@ dialog::backdrop { background: rgb(8 10 18 / 0.45); -webkit-backdrop-filter: blu
 .attributes[open] > summary { margin-bottom: 0.6rem; }
 tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
 .attributes td.mono, .attributes thead th:last-child { padding-left: 1.5rem; }
+.callout.crit { color: var(--text); background: var(--crit-bg); border: 1px solid color-mix(in srgb, var(--crit) 45%, transparent); }

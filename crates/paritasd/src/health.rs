@@ -120,6 +120,10 @@ pub struct DiskHealth {
     /// page. Left out of the array's status, which every page polls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<SmartAttribute>,
+    /// Problems the administrator acknowledged, which no longer warn while
+    /// their count stays the same (see [`Acknowledged`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged: Vec<String>,
 }
 
 /// One SMART attribute. ATA disks report normalised values (higher is
@@ -331,23 +335,16 @@ pub fn assess(json: &Value, limits: &Limits) -> DiskHealth {
     }
     let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     if let Some(n) = h.pending.filter(|&n| n > 0) {
-        warnings.push(count(
-            n,
-            "sector pending reallocation",
-            "sectors pending reallocation",
-        ));
+        warnings.push(pending_text(n));
     }
     if let Some(n) = h.uncorrectable.filter(|&n| n > 0) {
         failing.push(count(n, "uncorrectable sector", "uncorrectable sectors"));
     }
     if let Some(n) = h.reallocated.filter(|&n| n > 0) {
-        warnings.push(count(n, "reallocated sector", "reallocated sectors"));
+        warnings.push(reallocated_text(n));
     }
     if let Some(n) = h.crc_errors.filter(|&n| n > 0) {
-        warnings.push(format!(
-            "{} (check the cable or USB link)",
-            count(n, "link CRC error", "link CRC errors")
-        ));
+        warnings.push(crc_text(n));
     }
     if let Some(n) = h.media_errors.filter(|&n| n > 0) {
         failing.push(count(n, "media error", "media errors"));
@@ -379,6 +376,149 @@ pub fn assess(json: &Value, limits: &Limits) -> DiskHealth {
     };
     h.problems = failing.into_iter().chain(warnings).collect();
     h
+}
+
+fn plural_count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn pending_text(n: u64) -> String {
+    plural_count(
+        n,
+        "sector pending reallocation",
+        "sectors pending reallocation",
+    )
+}
+
+fn reallocated_text(n: u64) -> String {
+    plural_count(n, "reallocated sector", "reallocated sectors")
+}
+
+fn crc_text(n: u64) -> String {
+    format!(
+        "{} (check the cable or USB link)",
+        plural_count(n, "link CRC error", "link CRC errors")
+    )
+}
+
+// --- Acknowledged counts ---
+
+impl DiskHealth {
+    /// Puts back the problems an acknowledgement had set aside.
+    pub fn unacknowledge(&mut self) {
+        if self.acknowledged.is_empty() {
+            return;
+        }
+        self.problems.append(&mut self.acknowledged);
+        if self.state == HealthState::Ok {
+            self.state = HealthState::Warning;
+        }
+    }
+}
+
+/// Counts the administrator has seen and accepted for one disk: a reading
+/// whose counts are no higher warns no more about them, so that a disk
+/// with a few long-standing reallocated sectors does not keep the banner
+/// and bell lit. A count that grows warns (and notifies) again. Only
+/// counts that warn can be acknowledged; those that mean failing cannot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledged {
+    /// Reallocated sectors.
+    #[serde(default)]
+    pub reallocated: u64,
+    /// Sectors pending reallocation.
+    #[serde(default)]
+    pub pending: u64,
+    /// Link CRC errors.
+    #[serde(default)]
+    pub crc_errors: u64,
+}
+
+impl Acknowledged {
+    /// The counts of `h` that can be acknowledged; `None` if it has none.
+    pub fn of(h: &DiskHealth) -> Option<Acknowledged> {
+        let a = Acknowledged {
+            reallocated: h.reallocated.unwrap_or(0),
+            pending: h.pending.unwrap_or(0),
+            crc_errors: h.crc_errors.unwrap_or(0),
+        };
+        (a != Acknowledged::default()).then_some(a)
+    }
+
+    /// Moves the problems of `h` that this covers to its acknowledged
+    /// list, and judges it again without them.
+    pub fn apply(&self, h: &mut DiskHealth) {
+        // In the order the problems are listed.
+        let covered = [
+            (h.pending, self.pending, pending_text as fn(u64) -> String),
+            (h.reallocated, self.reallocated, reallocated_text),
+            (h.crc_errors, self.crc_errors, crc_text),
+        ];
+        for (now, seen, text) in covered {
+            let Some(n) = now.filter(|&n| n > 0 && n <= seen) else {
+                continue;
+            };
+            let problem = text(n);
+            if let Some(i) = h.problems.iter().position(|p| *p == problem) {
+                h.problems.remove(i);
+                h.acknowledged.push(problem);
+            }
+        }
+        if h.state == HealthState::Warning && h.problems.is_empty() {
+            h.state = HealthState::Ok;
+        }
+    }
+}
+
+/// Each disk's acknowledged counts, by serial number (so they follow the
+/// disk, as its history does), kept in a file.
+#[derive(Debug, Default)]
+pub struct Acknowledgements {
+    file: Option<std::path::PathBuf>,
+    acks: std::sync::Mutex<std::collections::BTreeMap<String, Acknowledged>>,
+}
+
+impl Acknowledgements {
+    /// Kept in `file` (read now if it exists), or nowhere if `None`.
+    pub fn new(file: Option<std::path::PathBuf>) -> Acknowledgements {
+        let acks = file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Acknowledgements {
+            file,
+            acks: std::sync::Mutex::new(acks),
+        }
+    }
+
+    /// Applies the acknowledgement of `h`'s disk, if there is one.
+    pub fn apply(&self, h: &mut DiskHealth) {
+        let Some(serial) = &h.serial else { return };
+        if let Some(a) = self.acks.lock().unwrap().get(serial).cloned() {
+            a.apply(h);
+        }
+    }
+
+    /// Acknowledges the counts of `h` (as read, before any acknowledgement),
+    /// or forgets its disk's acknowledgement if `ack` is `None`.
+    pub fn set(&self, serial: &str, ack: Option<Acknowledged>) -> Result<(), String> {
+        let mut acks = self.acks.lock().unwrap();
+        let mut new = acks.clone();
+        match ack {
+            Some(a) => new.insert(serial.to_owned(), a),
+            None => new.remove(serial),
+        };
+        if let Some(file) = &self.file {
+            let tmp = file.with_extension("json.tmp");
+            let bytes = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
+            std::fs::write(&tmp, bytes)
+                .and_then(|()| std::fs::rename(&tmp, file))
+                .map_err(|e| format!("cannot keep the acknowledged health counts: {e}"))?;
+        }
+        *acks = new;
+        Ok(())
+    }
 }
 
 // --- History ---
@@ -959,6 +1099,51 @@ mod tests {
         assert_eq!(h.temperature, Some(41));
         assert_eq!(h.state, HealthState::Warning);
         assert_eq!(h.problems, ["93% of its rated endurance used"]);
+    }
+
+    #[test]
+    fn acknowledged_counts() {
+        let l = Limits::default();
+        let mut sick = assess(&ata(&[(5, 3), (197, 8)], 38, true, 0), &l);
+        let ack = Acknowledged::of(&sick).unwrap();
+        ack.apply(&mut sick);
+        assert_eq!(sick.state, HealthState::Ok);
+        assert!(sick.problems.is_empty());
+        assert_eq!(
+            sick.acknowledged,
+            ["8 sectors pending reallocation", "3 reallocated sectors"]
+        );
+        sick.unacknowledge();
+        assert_eq!(sick.state, HealthState::Warning);
+
+        // A count that grew warns again; the others stay acknowledged.
+        let mut worse = assess(&ata(&[(5, 4), (197, 8)], 38, true, 0), &l);
+        ack.apply(&mut worse);
+        assert_eq!(worse.state, HealthState::Warning);
+        assert_eq!(worse.problems, ["4 reallocated sectors"]);
+        // Warm still warns, and failing counts cannot be acknowledged.
+        let mut warm = assess(&ata(&[(5, 3), (198, 1)], 50, true, 0), &l);
+        ack.apply(&mut warm);
+        assert_eq!(warm.state, HealthState::Failing);
+        assert_eq!(warm.acknowledged, ["3 reallocated sectors"]);
+        assert_eq!(
+            Acknowledged::of(&assess(&ata(&[(5, 0)], 30, true, 0), &l)),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("paritas-acks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("health-acks.json");
+        let acks = Acknowledgements::new(Some(file.clone()));
+        acks.set("VGH1", Some(ack)).unwrap();
+        let mut again = assess(&ata(&[(5, 3)], 30, true, 0), &l);
+        Acknowledgements::new(Some(file.clone())).apply(&mut again);
+        assert_eq!(again.state, HealthState::Ok, "kept in the file, by serial");
+        acks.set("VGH1", None).unwrap();
+        let mut forgotten = assess(&ata(&[(5, 3)], 30, true, 0), &l);
+        Acknowledgements::new(Some(file)).apply(&mut forgotten);
+        assert_eq!(forgotten.state, HealthState::Warning);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

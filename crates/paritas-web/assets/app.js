@@ -140,6 +140,9 @@ function healthCell(m) {
   for (const p of h.problems || []) {
     cell.append(el('div', { className: `problem ${info.tone === 'crit' ? 'crit-text' : 'warn-text'}` }, p));
   }
+  for (const p of h.acknowledged || []) {
+    cell.append(el('div', { className: 'problem muted' }, `${p} (acknowledged)`));
+  }
   if (errors) cell.append(errors);
   const details = [];
   if (h.model) details.push(h.serial ? `${h.model}, serial ${h.serial}` : h.model);
@@ -3027,8 +3030,17 @@ function renderDisk(d) {
     if (h.percentage_used != null) rows.push(row('Endurance used', `${h.percentage_used}%`));
   }
   $('disk-health').replaceChildren(...rows);
-  $('disk-problems').hidden = !(h && h.problems.length);
-  $('disk-problems').textContent = h ? h.problems.join(' · ') : '';
+  const problems = (h && h.problems) || [];
+  const acked = (h && h.acknowledged) || [];
+  $('disk-problems-box').hidden = !problems.length;
+  $('disk-problems-box').className = `callout ${h && h.state === 'failing' ? 'crit' : 'warn'} with-action`;
+  $('disk-problems').textContent = problems.join(' · ');
+  // The counts that can be acknowledged: sectors and link errors.
+  $('disk-ack').hidden = !problems.some((p) => /reallocat|link CRC/.test(p));
+  $('disk-acked-box').hidden = !acked.length;
+  $('disk-acked').textContent = acked.length
+    ? `Acknowledged, so not warned about while the counts stay the same: ${acked.join(' · ')}.`
+    : '';
   const read = [];
   if (h && h.checked_at) read.push(`Read ${new Date(h.checked_at * 1000).toLocaleString()}.`);
   if (h && h.note) read.push(`${capitalise(h.note)}.`);
@@ -3229,6 +3241,19 @@ function lineChart(figure, points, value, title, format, stepped) {
   hit.addEventListener('pointerleave', hide);
   figure.append(el('div', { className: 'chart-plot' }, chart, tip));
 }
+
+async function acknowledgeHealth(undo) {
+  const member = lastDisk ? lastDisk.name : routeArg;
+  if (!undo && !window.confirm(`Acknowledge ${member}'s counts as they are now? They will not warn, nor light the bell and banner, until they grow.`)) return;
+  for (const id of ['disk-ack', 'disk-unack']) $(id).disabled = true;
+  const [ok, body] = await post('/api/disk/acknowledge', { member: routeArg, undo });
+  for (const id of ['disk-ack', 'disk-unack']) $(id).disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+  refreshDisk(true);
+  refresh();
+}
+$('disk-ack').addEventListener('click', () => acknowledgeHealth(false));
+$('disk-unack').addEventListener('click', () => acknowledgeHealth(true));
 
 let diskHistoryAll = false;
 $('disk-history-more').addEventListener('click', () => {

@@ -141,6 +141,16 @@ pub enum SmartCommand {
         #[arg(long, conflicts_with = "long")]
         abort: bool,
     },
+    /// Acknowledge a member disk's warning counts (reallocated and pending
+    /// sectors, link errors) as they are now: they warn no more until they
+    /// grow. Needs paritas serve.
+    Ack {
+        /// The member: disk2, P, parity Q, …
+        member: String,
+        /// Forget the acknowledgement instead: the counts warn again.
+        #[arg(long)]
+        undo: bool,
+    },
 }
 
 /// Answers a notification request: through the server if it runs, otherwise
@@ -478,6 +488,15 @@ pub fn smart_cmd(action: SmartCommand) -> CmdResult {
             print_detail(&detail);
             Ok(())
         }
+        SmartCommand::Ack { member, undo } => {
+            match ask_server(&Request::AcknowledgeHealth { member, undo })? {
+                Some(r) => done(r),
+                None => Err(
+                    "paritas serve is not running: health counts are acknowledged through it"
+                        .into(),
+                ),
+            }
+        }
         SmartCommand::Test {
             member,
             long,
@@ -556,7 +575,12 @@ fn local_test(_: &str, _: paritasd::health::SelfTest) -> CmdResult {
 
 fn print_detail(d: &DiskDetail) {
     match &d.health {
-        Some(h) => print_disk_health(&d.name, d.disk.as_deref(), h),
+        Some(h) => {
+            print_disk_health(&d.name, d.disk.as_deref(), h);
+            for a in &h.acknowledged {
+                println!("  acknowledged: {a} (paritas smart ack --undo to warn again)");
+            }
+        }
         None => println!(
             "{}{}: health not read yet",
             d.name,

@@ -44,6 +44,8 @@ const TB: u64 = 1_000_000_000_000;
 #[derive(Clone, Debug, Default)]
 struct State {
     stopped: bool,
+    /// Members whose health counts were acknowledged.
+    acked: std::collections::BTreeSet<String>,
     /// A parity check started in the demo: its policy, when it started
     /// (made-up Unix time and real instant), the time spent paused, and
     /// when it was paused if it is.
@@ -719,7 +721,7 @@ impl Backend for Demo {
                 vec![],
             ),
         };
-        let members = vec![
+        let mut members = vec![
             MemberStatus {
                 health: healthy(34, 21_380, "WDC WD80EFZZ"),
                 ..member("disk 1", "/dev/sdc", 8)
@@ -793,7 +795,6 @@ impl Backend for Demo {
             array_uuid: DEMO_UUID.into(),
             generation: 214,
             region_size: 64 << 20,
-            members,
             devices,
             spare_redundancy: spare,
             rebuilding,
@@ -801,6 +802,16 @@ impl Backend for Demo {
             parity_in_doubt: 0,
             parity_check: Demo::check_info(&state),
             summary: Default::default(),
+            members: {
+                for m in &mut members {
+                    if let Some(h) = m.health.as_mut().filter(|_| state.acked.contains(&m.name)) {
+                        if let Some(a) = paritasd::health::Acknowledged::of(h) {
+                            a.apply(h);
+                        }
+                    }
+                }
+                members
+            },
         })
         .map(|mut s| {
             s.summary = paritasd::control::HealthSummary::of(&s);
@@ -1390,6 +1401,34 @@ impl Backend for Demo {
             history,
             self_tests,
         })
+    }
+
+    fn acknowledge_health(&self, member: &str, undo: bool) -> Result<String, String> {
+        let name = paritasd::names::member_name(paritasd::names::parse_member(member)?);
+        let status = self.status()?.ok_or("the array is stopped")?;
+        let m = status
+            .members
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("no member {name}"))?;
+        let h = m
+            .health
+            .as_ref()
+            .ok_or(format!("{name}: its health has not been read yet"))?;
+        let mut state = self.state.lock().unwrap();
+        if undo {
+            state.acked.remove(&name);
+            return Ok(format!(
+                "{name}: acknowledgement forgotten; its counts warn again"
+            ));
+        }
+        if paritasd::health::Acknowledged::of(h).is_none() {
+            return Err(format!("{name}: no count to acknowledge"));
+        }
+        state.acked.insert(name.clone());
+        Ok(format!(
+            "{name}: counts acknowledged; they warn again if they grow"
+        ))
     }
 
     fn self_test(&self, member: &str, test: SelfTest) -> Result<String, String> {

@@ -951,6 +951,39 @@ fn notifications_and_settings() {
         info["settings"]
     );
 
+    // Acknowledging disk 4's counts clears its warning, until undone.
+    let r = send(post("/api/disk/acknowledge", r#"{"member":"disk4"}"#));
+    assert!(
+        json(&r)["done"].as_str().unwrap().contains("acknowledged"),
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let s = json(&send(get("/api/status")))["status"].clone();
+    let disk4 = s["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "disk 4")
+        .unwrap()
+        .clone();
+    assert_eq!(disk4["health"]["state"], "ok");
+    assert_eq!(disk4["health"]["acknowledged"].as_array().unwrap().len(), 2);
+    let r = send(post("/api/disk/acknowledge", r#"{"member":"disk1"}"#));
+    assert!(json(&r)["error"].as_str().unwrap().contains("no count"));
+    send(post(
+        "/api/disk/acknowledge",
+        r#"{"member":"disk4","undo":true}"#,
+    ));
+    let s = json(&send(get("/api/status")))["status"].clone();
+    let disk4 = s["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "disk 4")
+        .unwrap()
+        .clone();
+    assert_eq!(disk4["health"]["state"], "warning");
+
     // Disks: details, and a self-test that runs.
     let d = json(&send(get("/api/disk/disk4")))["disk"].clone();
     assert_eq!(d["name"], "disk 4");

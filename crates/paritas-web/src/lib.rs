@@ -62,6 +62,7 @@
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
 //! | `GET /api/disk/<member>` | `{"disk":{…}}` ([`DiskDetail`](paritasd::control::DiskDetail)): a member's disk with its health, history and self-tests; `<member>` as `disk2` or `P`. Logged in. |
+//! | `POST /api/disk/acknowledge` | `{"member":"disk4"}`, or with `"undo":true`: acknowledges the disk's warning counts as they are now (they warn again if they grow), or forgets that. Logged in. |
 //! | `POST /api/disk/self-test` | `{"member":"disk2","test":"short"}` (`long`, `abort`): starts a SMART self-test, or stops it. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
@@ -325,7 +326,10 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
-            p if p.starts_with("/api/disk/") && p != "/api/disk/self-test" => {
+            p if p.starts_with("/api/disk/")
+                && p != "/api/disk/self-test"
+                && p != "/api/disk/acknowledge" =>
+            {
                 match self.logged_in(req) {
                     None => Reply::error(401, "log in first"),
                     Some(_) => match self.backend.disk_detail(&p["/api/disk/".len()..]) {
@@ -363,7 +367,8 @@ impl<'a> App<'a> {
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
-            | "/api/disk/self-test" => Reply::error(405, "use POST"),
+            | "/api/disk/self-test"
+            | "/api/disk/acknowledge" => Reply::error(405, "use POST"),
             _ => Reply::error(404, "not found"),
         }
     }
@@ -451,6 +456,7 @@ impl<'a> App<'a> {
                 | "/api/notify/test"
                 | "/api/prefs"
                 | "/api/disk/self-test"
+                | "/api/disk/acknowledge"
         ) {
             return Reply::error(404, "not found");
         }
@@ -688,6 +694,20 @@ impl<'a> App<'a> {
                 };
                 log(req, "send a test notification");
                 Reply::done(self.backend.test_notify(settings))
+            }
+            "/api/disk/acknowledge" => {
+                let Some(member) = body["member"].as_str() else {
+                    return Reply::error(400, "give member");
+                };
+                let undo = body["undo"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "{} health counts of {member:?}",
+                        if undo { "unacknowledge" } else { "acknowledge" }
+                    ),
+                );
+                Reply::done(self.backend.acknowledge_health(member, undo))
             }
             "/api/disk/self-test" => {
                 let Some(member) = body["member"].as_str() else {
