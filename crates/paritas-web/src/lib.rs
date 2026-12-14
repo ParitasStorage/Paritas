@@ -12,8 +12,10 @@
 //!   by pointing its own host name at 127.0.0.1 (DNS rebinding).
 //! - Logging in is possible over HTTPS ([`tls`]), or on localhost (reached
 //!   directly or through an SSH tunnel), so the password never crosses the
-//!   network in clear. Over plain HTTP elsewhere, the page is read-only.
+//!   network in clear. Over plain HTTP elsewhere, nobody can log in.
 //!   Over HTTPS the session cookie is `Secure`.
+//! - Nothing about the system is served without a login: only the page
+//!   itself and `/api/session` (whether one can log in).
 //! - Sessions live in a cookie that scripts cannot read (`HttpOnly`) and
 //!   other sites cannot send (`SameSite=Strict`). Every request that changes
 //!   something must also carry the session's CSRF token in the
@@ -26,8 +28,8 @@
 //! | Route | Answer |
 //! | --- | --- |
 //! | `GET /`, `/app.js`, `/style.css`, `/icon.svg` | The page and its assets, built into the binary. |
-//! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]), or `{"running":false,"stopped":{…}}` (a [`StoppedStatus`](paritasd::control::StoppedStatus), `null` if no server runs). |
-//! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}` |
+//! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]), or `{"running":false,"stopped":{…}}` (a [`StoppedStatus`](paritasd::control::StoppedStatus), `null` if no server runs). Logged in. |
+//! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}`: the only answer without a login besides the page itself, saying nothing about the system. |
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
 //! | `POST /api/setup` | `{"password":"…"}`: sets the first password while none is set, and logs in (409 once one is set). HTTPS or localhost only. |
 //! | `POST /api/logout` | Ends the session. |
@@ -41,7 +43,7 @@
 //! | `POST /api/start` | `{"force":false}`: starts the stopped array; `force` starts it with members not found. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
 //! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
-//! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). |
+//! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). Logged in. |
 //! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
 //! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share. Logged in. |
 //! | `GET /api/users` | `{"users":["alice",…]}`: who may use the shares. Logged in. |
@@ -263,6 +265,9 @@ impl<'a> App<'a> {
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
+            // Nothing about the system is shown without a login: only the
+            // page itself, and the session (whether one can log in).
+            "/api/status" if self.logged_in(req).is_none() => Reply::error(401, "log in first"),
             "/api/status" => match self.backend.status() {
                 Ok(Some(s)) => Reply::json(200, json!({ "running": true, "status": s })),
                 Ok(None) => match self.backend.stopped() {
@@ -318,6 +323,7 @@ impl<'a> App<'a> {
                     },
                 }
             }
+            "/api/shares" if self.logged_in(req).is_none() => Reply::error(401, "log in first"),
             "/api/shares" => match self.backend.shares() {
                 Ok(Some(s)) => Reply::json(200, json!({ "running": true, "shares": s })),
                 Ok(None) => Reply::json(200, json!({ "running": false, "shares": [] })),

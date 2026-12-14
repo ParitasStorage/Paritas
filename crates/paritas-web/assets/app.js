@@ -892,10 +892,26 @@ let session = { logged_in: false, csrf: null, password_set: false, login_allowed
 async function loadSession() {
   try {
     const response = await fetch('/api/session', { cache: 'no-store' });
-    if (response.ok) session = await response.json();
+    if (!response.ok) throw new Error(String(response.status));
+    session = await response.json();
   } catch {
-    // The status poll reports a lost connection.
+    showGate('Cannot reach the web server. Trying again…');
+    clearTimeout(timer);
+    timer = setTimeout(() => loadSession().then(refresh), 5000);
+    return;
   }
+  if (!session.logged_in) {
+    let ended = false;
+    try {
+      ended = sessionStorage.getItem('paritas.ended') === '1';
+      sessionStorage.removeItem('paritas.ended');
+    } catch {
+      // No session storage: no message.
+    }
+    showGate(ended ? 'Your session has ended: log in again.' : '');
+    return;
+  }
+  hideGate();
   lastRendered = '';
   renderLocks();
   if (lastStatus) render(lastStatus);
@@ -913,29 +929,14 @@ function renderAccount() {
 
 function renderAccountItems() {
   const account = $('account');
-  $('setup-callout').hidden = session.logged_in || session.password_set || !session.login_allowed || session.demo;
   const running = lastStatus && lastStatus.running;
   $('operations').hidden = !(session.logged_in && running);
-  if (session.logged_in) {
-    account.replaceChildren(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
-    $('mode').textContent = 'Logged in · updates every 2 seconds';
-  } else if (!session.login_allowed) {
-    account.replaceChildren(el('span', { className: 'muted' }, 'Read-only'));
-    $('mode').textContent =
-      'Read-only: logging in from the network needs HTTPS (paritas web --tls on), or an SSH tunnel · ' +
-      'updates every 2 seconds';
-  } else if (!session.password_set) {
-    account.replaceChildren(
-      setupButton('button primary', 'Choose a password'),
-    );
-    $('mode').textContent = 'Read-only until a password is chosen · updates every 2 seconds';
-  } else {
-    account.replaceChildren(el('button', { type: 'button', className: 'button primary', id: 'login-open' }, 'Log in'));
-    $('mode').textContent = 'Read-only until you log in · updates every 2 seconds';
-  }
+  // The page is shown only once logged in (otherwise the sign-in screen).
+  account.replaceChildren(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
+  $('mode').textContent = 'Logged in · updates every 2 seconds';
 }
 
-// POSTs JSON; returns [ok, body]. A lost session opens the login dialog.
+// POSTs JSON; returns [ok, body]. A lost session reloads to the sign-in screen.
 async function post(path, payload) {
   let response;
   try {
@@ -953,13 +954,7 @@ async function post(path, payload) {
   } catch {
     body = { error: `The web server answered ${response.status}.` };
   }
-  if (response.status === 401 && path !== '/api/login') {
-    session.logged_in = false;
-    session.csrf = null;
-    lastRendered = '';
-    if (lastStatus) render(lastStatus);
-    openLogin('Your session has ended; log in again.');
-  }
+  if (response.status === 401 && path !== '/api/login') endSession();
   return [response.ok, body];
 }
 
@@ -969,11 +964,43 @@ function showNotice(tone, text) {
   $('notice').hidden = false;
 }
 
-function openLogin(message) {
-  $('login-error').textContent = message || '';
+// The session has ended (expired, or logged out elsewhere): the page is
+// reloaded, so nothing it showed stays on screen, and asks for a login.
+function endSession() {
+  try {
+    sessionStorage.setItem('paritas.ended', '1');
+  } catch {
+    // No message then.
+  }
+  location.reload();
+}
+
+// Without a login the page shows nothing about the system: only a way in.
+function showGate(message) {
+  document.body.classList.add('gated');
+  $('gate').hidden = false;
+  clearTimeout(timer);
+  $('gate-message').textContent = message || '';
+  const canLogIn = session && session.login_allowed;
+  $('login-form').hidden = !canLogIn || !session.password_set;
+  $('setup-form').hidden = !canLogIn || session.password_set;
   $('login-demo').hidden = !session.demo;
-  $('login-password').value = '';
-  $('login-dialog').showModal();
+  if (session && session.login_allowed === false) {
+    $('gate-message').textContent =
+      'Logging in from the network needs HTTPS: open this page with https://, ' +
+      'start the web interface with HTTPS (paritas web --tls on), or reach it through an SSH tunnel.';
+  }
+  const field = !$('login-form').hidden ? $('login-password') : !$('setup-form').hidden ? $('setup-password') : null;
+  if (field) field.focus();
+}
+
+function hideGate() {
+  document.body.classList.remove('gated');
+  $('gate').hidden = true;
+}
+
+function openLogin(message) {
+  showGate(message);
 }
 
 async function submitLogin(event) {
@@ -981,12 +1008,13 @@ async function submitLogin(event) {
   const [ok, body] = await post('/api/login', { password: $('login-password').value });
   $('login-password').value = '';
   if (!ok) {
-    $('login-error').textContent = body.error || 'Could not log in.';
+    $('login-error').textContent = `${capitalise(body.error || 'could not log in')}.`;
     $('login-password').focus();
     return;
   }
-  $('login-dialog').close();
+  $('login-error').textContent = '';
   await loadSession();
+  refresh();
 }
 
 // A button that opens the dialog choosing the first password.
@@ -997,10 +1025,7 @@ function setupButton(className, label) {
 }
 
 function openSetup() {
-  $('setup-error').textContent = '';
-  $('setup-password').value = '';
-  $('setup-again').value = '';
-  $('setup-dialog').showModal();
+  showGate();
 }
 
 async function submitSetup(event) {
@@ -1018,14 +1043,15 @@ async function submitSetup(event) {
     $('setup-password').focus();
     return;
   }
-  $('setup-dialog').close();
-  showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notifications.');
   await loadSession();
+  showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notifications.');
+  refresh();
 }
 
 async function logout() {
   await post('/api/logout');
-  await loadSession();
+  // A reload clears everything the page showed.
+  location.reload();
 }
 
 // --- Dashboard ---
@@ -2989,6 +3015,7 @@ let timer = null;
 
 async function refresh() {
   clearTimeout(timer);
+  if (!session.logged_in) return;
   try {
     const response = await fetch('/api/status', { cache: 'no-store' });
     let body = null;
@@ -3039,6 +3066,7 @@ document.addEventListener('keydown', (event) => {
     !event.metaKey &&
     !event.altKey &&
     !event.target.closest('input, textarea, select, [contenteditable]') &&
+    !document.body.classList.contains('gated') &&
     !document.querySelector('dialog[open]')
   ) {
     // "/" finds a page, as on many web apps.

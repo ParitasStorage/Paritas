@@ -53,6 +53,51 @@ fn login(app: &App) -> (String, String) {
     (pair, json(&r)["csrf"].as_str().unwrap().to_owned())
 }
 
+/// A GET with a fresh session.
+fn get_in(app: &App, url: &str) -> Reply {
+    let (cookie, _) = login(app);
+    app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..get(url)
+    })
+}
+
+/// Without a login, nothing about the system is served: only the page,
+/// and the session saying whether one can log in.
+#[test]
+fn nothing_without_a_login() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    for url in [
+        "/api/status",
+        "/api/shares",
+        "/api/disks",
+        "/api/users",
+        "/api/system",
+        "/api/notifications",
+        "/api/notify",
+        "/api/disk/disk2",
+    ] {
+        assert_eq!(app.respond(&get(url)).status, 401, "{url}");
+    }
+    let session = json(&app.respond(&get("/api/session")));
+    let mut keys: Vec<&String> = session.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "csrf",
+            "demo",
+            "logged_in",
+            "login_allowed",
+            "password_set",
+            "tls"
+        ]
+    );
+    assert_eq!(session["csrf"], Value::Null);
+    assert_eq!(get_in(&app, "/api/status").status, 200);
+}
+
 #[test]
 fn routes() {
     let demo = Demo::new();
@@ -79,7 +124,7 @@ fn routes() {
 #[test]
 fn status_api() {
     let demo = Demo::new();
-    let on = json(&app(&demo, true).respond(&get("/api/status")));
+    let on = json(&get_in(&app(&demo, true), "/api/status"));
     assert_eq!(on["running"], true);
     assert_eq!(on["status"]["members"].as_array().unwrap().len(), 6);
 
@@ -130,11 +175,11 @@ fn status_api() {
     }
     let off = Fixed(Ok(None));
     assert_eq!(
-        json(&app(&off, true).respond(&get("/api/status"))),
+        json(&get_in(&app(&off, true), "/api/status")),
         json!({ "running": false, "stopped": null })
     );
     let broken = Fixed(Err("permission denied".into()));
-    let r = app(&broken, true).respond(&get("/api/status"));
+    let r = get_in(&app(&broken, true), "/api/status");
     assert_eq!(r.status, 502);
     assert_eq!(json(&r)["error"], "permission denied");
 }
@@ -392,7 +437,7 @@ fn actions_need_session_csrf_origin_and_json() {
             .as_deref(),
         Some("xfs")
     );
-    // Shares: anyone can list them; changes need the session.
+    // Shares: listing them and changing them need the session.
     let shares = json(&authed(get("/api/shares")));
     assert_eq!(shares["shares"][0]["config"]["name"], "backup");
     assert_eq!(
@@ -482,7 +527,7 @@ fn actions_need_session_csrf_origin_and_json() {
     assert_eq!(authed(stop).status, 200);
     assert_eq!(demo.status().unwrap(), None);
     // Stopped: the array as found, and a start.
-    let stopped = json(&app.respond(&get("/api/status")));
+    let stopped = json(&authed(get("/api/status")));
     assert_eq!(stopped["running"], false);
     assert_eq!(stopped["stopped"]["members"][2]["name"], "disk 3");
     assert_eq!(
@@ -495,7 +540,7 @@ fn actions_need_session_csrf_origin_and_json() {
         ..post("/api/start", r#"{"force":false}"#)
     };
     assert_eq!(authed(start).status, 200);
-    assert_eq!(json(&app.respond(&get("/api/status")))["running"], true);
+    assert_eq!(json(&authed(get("/api/status")))["running"], true);
 }
 
 fn raw(addr: SocketAddr, request: &str) -> String {
@@ -541,7 +586,7 @@ fn over_http() {
     with_server(web, static_app(true, false), |addr| {
         let answer = raw(
             addr,
-            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /api/session HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         let lower = answer.to_ascii_lowercase();
@@ -550,7 +595,12 @@ fn over_http() {
             "{answer}"
         );
         assert!(lower.contains("cache-control: no-store"));
-        assert!(answer.contains(r#""running":true"#));
+        assert!(answer.contains(r#""logged_in":false"#));
+        let refused = raw(
+            addr,
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
         let refused = raw(
             addr,
             "GET / HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n",

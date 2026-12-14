@@ -418,8 +418,12 @@ Logged in, it can also:
 
 Logging in is possible over HTTPS, or on localhost (reached directly or
 through an SSH tunnel, `ssh -L 8080:localhost:8080 <nas>`), so the password
-never crosses the network in clear. Over plain HTTP elsewhere, the page is
-read-only. Over HTTPS the session cookie is marked `Secure`, and plain HTTP
+never crosses the network in clear. Over plain HTTP elsewhere, the page
+only says so. Nothing about the system is shown without a login: before
+it, the page shows only a log-in form (or, while no password is set, the
+form choosing it), and the server answers only that and whether one can
+log in; logging out, or a session ending, reloads the page so nothing it
+showed stays on screen. Over HTTPS the session cookie is marked `Secure`, and plain HTTP
 sent to the HTTPS port is redirected to HTTPS.
 
 Listening on the network turns HTTPS on by default. Without `--cert` and
@@ -439,10 +443,10 @@ journal, under systemd).
 
 | Option | Meaning |
 | --- | --- |
-| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Anyone who can reach the address sees the array's state without logging in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
-| `--tls auto\|on\|off` | HTTPS. `auto` (the default) is on unless listening on localhost. With `off` on the network, the page is read-only. |
+| `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Nothing is shown to anyone who can reach the address until they log in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
+| `--tls auto\|on\|off` | HTTPS. `auto` (the default) is on unless listening on localhost. With `off` on the network, nobody can log in from there, so the page shows nothing. |
 | `--cert <PATH>`, `--key <PATH>` | Your own certificate (with its chain) and private key, PEM, instead of the self-signed one. Both or neither. |
-| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page is read-only until the first visit chooses one. |
+| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page asks the first visit (on localhost or over HTTPS) to choose one, and shows nothing until then. |
 | `--redirect <ADDRESS:PORT>` | Also listen for plain HTTP here, such as `[::]:80`, and send every request to the same page over HTTPS. Needs HTTPS. Plain HTTP sent to the HTTPS port itself is always redirected. |
 | `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. With HTTPS, its self-signed certificate is kept in memory only. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
 

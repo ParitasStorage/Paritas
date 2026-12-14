@@ -1,7 +1,8 @@
-# Serves the Paritas web interface on http://localhost:8080/. It shows the
-# array as "not running" while paritas.service is stopped. Set its password
-# with `paritas web-password` to manage the array from it: replace disks,
-# stop and start it.
+# Serves the Paritas web interface on http://localhost:8080/. It shows
+# nothing about the system until you log in: set its password with
+# `paritas web-password` (or choose it on the page, from localhost or over
+# HTTPS). It shows the array as "not running" while paritas.service is
+# stopped.
 #
 # By default it listens on localhost only: reach it through an SSH tunnel
 # (ssh -L 8080:localhost:8080 <nas>). To reach it from the network, over

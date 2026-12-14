@@ -431,8 +431,8 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
         /// HTTPS: on, off, or auto (on unless listening on localhost).
-        /// Logging in from the network needs it; without it, the page is
-        /// read-only there.
+        /// Logging in from the network needs it; without it, the page
+        /// shows nothing there.
         #[arg(long, value_parser = ["auto", "on", "off"], default_value = "auto")]
         tls: String,
         /// The HTTPS certificate (PEM). Without --cert and --key, a
@@ -2295,8 +2295,8 @@ fn web(
     );
     if !local && !https {
         println!(
-            "warning: without HTTPS, logging in is only possible on localhost: here the page \
-             is read-only, and anyone who can reach it sees the array's state"
+            "warning: without HTTPS, logging in is only possible on localhost: from the \
+             network the page shows nothing but that"
         );
     }
     let (backend, source): (Box<dyn Backend>, PasswordSource) = if demo {
@@ -2314,7 +2314,7 @@ fn web(
     if (local || https) && !demo && !auth.password_set()? {
         println!(
             "no password is set yet: the first visit to the page chooses it (or set one with \
-             `paritas web-password`); until then the page is read-only"
+             `paritas web-password`); until then the page shows nothing else"
         );
     }
     // The server's threads need the backend for as long as the process runs.

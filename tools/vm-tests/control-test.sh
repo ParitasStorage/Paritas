@@ -45,7 +45,15 @@ expect_refused() {
   grep -q "$pattern" $out && pass "$what" || fail "$what"
 }
 # web PORT: the web interface's status API (with a local Host header).
-web() { curl -sf -H 'Host: localhost' "http://127.0.0.1:$1/api/status"; }
+# web PORT: the array's state from the web interface on PORT, logging in
+# first if needed (nothing is shown without a login).
+web() {
+  wj=/tmp/ft-web-$1.jar
+  curl -sf -b $wj -H 'Host: localhost' "http://127.0.0.1:$1/api/status" && return
+  curl -sf -c $wj -H 'Host: localhost' -H 'Content-Type: application/json' \
+    -d '{"password":"vm test password"}' "http://127.0.0.1:$1/api/login" > /dev/null \
+    && curl -sf -b $wj -H 'Host: localhost' "http://127.0.0.1:$1/api/status"
+}
 # api PATH [JSON]: GET from the web interface, or POST JSON with the session
 # cookie and CSRF token.
 jar=/tmp/ft-web.jar
@@ -79,7 +87,7 @@ if command -v smartctl > /dev/null; then
   expect_ok "a disk given by name is read directly" "unavailable" paritas health /dev/mapper/ftd2
 fi
 pwfile=/tmp/ft-web-password
-rm -f $pwfile $jar
+rm -f $pwfile $jar /tmp/ft-web-*.jar
 expect_refused "a short web password is refused" "at least 8" \
   sh -c "echo short | paritas web-password --stdin --password-file $pwfile"
 expect_ok "set the web password" "password set" \
@@ -89,6 +97,10 @@ setsid nohup paritas web --listen 127.0.0.1:18080 --password-file $pwfile \
   > /tmp/ft-web.log 2>&1 < /dev/null &
 webpid=$!
 sleep 1
+expect_ok "without a login the web interface shows nothing" "401" \
+  curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' http://127.0.0.1:18080/api/status
+expect_ok "not even the shares" "401" \
+  curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' http://127.0.0.1:18080/api/shares
 expect_ok "the web interface shows the array" '"running":true' web 18080
 expect_ok "the web interface shows disk health" '"health":{"' web 18080
 expect_ok "the web interface serves the page" "app.js" curl -sf -H 'Host: localhost' http://127.0.0.1:18080/
@@ -199,8 +211,7 @@ sync
   && pass "share files land on the disks" || fail "share files"
 ls /mnt/disk2/media | grep -q . && pass "most-free spread files to the larger disk" \
   || fail "nothing on disk 2"
-expect_ok "the web lists the shares" '"name":"media"' curl -s -H 'Host: localhost' \
-  http://127.0.0.1:18080/api/shares
+expect_ok "the web lists the shares" '"name":"media"' api /api/shares
 expect_ok "share list" "may use disks 1" paritas share list
 expect_ok "a share with files is not removed" "not empty" \
   api /api/share/remove '{"name":"media"}'
@@ -462,7 +473,9 @@ mkdir -p /run/systemd/system/paritas.service.d
 cp "$here/../../contrib/systemd/paritas.service" "$here/../../contrib/systemd/paritas-web.service" \
   /run/systemd/system/
 mkdir -p /run/systemd/system/paritas-web.service.d
-printf '[Service]\nExecStart=\nExecStart=%s web --listen 127.0.0.1:18081\n' "$(command -v paritas)" \
+# Its own copy of the password, where its sandbox can read it.
+install -m 600 $pwfile /var/lib/paritas/ft-web-password
+printf '[Service]\nExecStart=\nExecStart=%s web --listen 127.0.0.1:18081 --password-file /var/lib/paritas/ft-web-password\n' "$(command -v paritas)" \
   > /run/systemd/system/paritas-web.service.d/test.conf
 printf '[Service]\nExecStart=\nExecStart=%s serve --wait 5 --shares-file %s --notify-file %s --state-dir %s %s\n' \
   "$(command -v paritas)" "$shares" "$notify" "$state" "$NEW" \
@@ -505,6 +518,6 @@ findmnt /mnt/disk2 > /dev/null || findmnt /mnt/user > /dev/null \
 expect_ok "the service stopped the array cleanly" "stopped    cleanly" paritas status $NEW
 rm -rf /run/systemd/system/paritas.service /run/systemd/system/paritas.service.d \
   /run/systemd/system/paritas-web.service /run/systemd/system/paritas-web.service.d
-rm -f $cert /var/lib/paritas/web-key.pem
+rm -f $cert /var/lib/paritas/web-key.pem /var/lib/paritas/ft-web-password
 systemctl daemon-reload
 rm -rf $notify $state $sink

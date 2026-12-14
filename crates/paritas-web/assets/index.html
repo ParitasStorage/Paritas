@@ -9,7 +9,39 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
-<body>
+<body class="gated">
+<!-- Before logging in: nothing about the system, only a way in. -->
+<div class="gate" id="gate" hidden>
+  <div class="gate-card">
+    <div class="gate-brand">
+      <img src="/icon.svg" alt="" width="40" height="40">
+      <span>Paritas</span>
+    </div>
+    <p class="gate-message" id="gate-message" role="status"></p>
+
+    <form id="login-form" hidden>
+      <h1 id="login-title">Log in</h1>
+      <p class="dialog-note" id="login-demo" hidden>This is the demo: the password is <code>demo</code>.</p>
+      <label for="login-password">Password</label>
+      <input type="password" id="login-password" autocomplete="current-password" required>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button type="submit" class="button primary gate-submit">Log in</button>
+    </form>
+
+    <form id="setup-form" hidden>
+      <h1 id="setup-title">Choose the administrator password</h1>
+      <p class="dialog-note">It is asked for to see or change anything here. Until one is
+        chosen, anyone who can open this page could choose it, so choose it now.</p>
+      <label for="setup-password">Password <span class="muted">(at least 8 characters)</span></label>
+      <input type="password" id="setup-password" autocomplete="new-password" minlength="8" required>
+      <label for="setup-again">The same again</label>
+      <input type="password" id="setup-again" autocomplete="new-password" minlength="8" required>
+      <p class="form-error" id="setup-error" role="alert"></p>
+      <button type="submit" class="button primary gate-submit">Set the password</button>
+    </form>
+  </div>
+</div>
+
 <div class="shell">
 <nav class="side" id="side" aria-label="Main menu">
   <div class="side-head">
@@ -86,11 +118,6 @@
     <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
 
-  <section class="callout info welcome" id="setup-callout" hidden>
-    <p><strong>Welcome to Paritas.</strong> Choose the administrator password to start
-      setting up this server.</p>
-    <button type="button" class="button primary" data-setup-open>Choose a password…</button>
-  </section>
 
   <!-- Dashboard: the server at a glance, each part leading to its page -->
   <div class="page" data-page="dashboard" hidden>
@@ -677,37 +704,6 @@
     </div>
   </div>
 </main>
-
-<dialog id="login-dialog" aria-labelledby="login-title">
-  <form id="login-form">
-    <h2 id="login-title">Log in</h2>
-    <p class="dialog-note" id="login-demo" hidden>This is the demo: the password is <code>demo</code>.</p>
-    <label for="login-password">Password</label>
-    <input type="password" id="login-password" autocomplete="current-password" required>
-    <p class="form-error" id="login-error" role="alert"></p>
-    <div class="dialog-actions">
-      <button type="button" class="button secondary" data-close>Cancel</button>
-      <button type="submit" class="button primary">Log in</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="setup-dialog" aria-labelledby="setup-title">
-  <form id="setup-form">
-    <h2 id="setup-title">Choose the administrator password</h2>
-    <p class="dialog-note">It is asked for to change anything here. Until one is chosen,
-      anyone who can open this page could choose it, so choose it now.</p>
-    <label for="setup-password">Password <span class="muted">(at least 8 characters)</span></label>
-    <input type="password" id="setup-password" autocomplete="new-password" minlength="8" required>
-    <label for="setup-again">The same again</label>
-    <input type="password" id="setup-again" autocomplete="new-password" minlength="8" required>
-    <p class="form-error" id="setup-error" role="alert"></p>
-    <div class="dialog-actions">
-      <button type="button" class="button secondary" data-close>Cancel</button>
-      <button type="submit" class="button primary">Set the password</button>
-    </div>
-  </form>
-</dialog>
 
 <dialog id="replace-dialog" aria-labelledby="replace-title">
   <form id="replace-form">
