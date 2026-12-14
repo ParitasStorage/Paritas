@@ -84,8 +84,8 @@ unseen.
   browsed from the web page*, *No high-water allocation*, *Keeping
   folders together is all or nothing*, *Removing a share needs it empty*,
   *Shares cannot be renamed*, *SMB permissions are share-wide*.
-- Checks: *A parity check's findings name bytes, not files*, *Corrections
-  trust parity*.
+- Checks: *A parity check gives no time estimate*, *A parity check's
+  findings name bytes, not files*, *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
   self-signed*, *The web interface polls*, *Settings are changed in
   dialogs*, *The web interface's script has no automated tests*.
@@ -354,6 +354,21 @@ one array*; cache pools (the eMMC on the test board); containers and VMs;
   region being checked wait for it (seconds on USB disks), and the reads
   compete with file I/O. md and Unraid lower a check's speed while there
   is other I/O; a check could also be limited to quiet hours.
+- **A parity check gives no time estimate.** Status and the web page show
+  a check's percentage and its average speed, but not when it will
+  finish, so the administrator cannot tell whether it ends tonight or
+  next week (Unraid and md show one). Wanted: the time left and the
+  expected end ("about 2 h 10 min left, done around 23:40"), in `paritas
+  status`, on Storage › Parity check and in the side menu's tooltip, and
+  in the notification a scheduled check sends when it starts. The
+  average since the start misleads: the speed changes with file I/O,
+  with outer and inner tracks on hard disks, and with pauses and waits
+  for a rebuild (which must not count). Base it on the recent speed (for
+  example the last few minutes, smoothed), say "waiting" rather than an
+  estimate while it waits or is paused, and say how sure it is until
+  enough has been read. The same estimate would serve rebuilds and folds,
+  whose progress shows no time either; the history could then compare a
+  check's duration with the last ones.
 - **A parity check's findings name bytes, not files.** A mismatch is
   reported by count and disk; mapping its offsets to the files there
   (as the design doc says for resync) would tell the user what to check.
