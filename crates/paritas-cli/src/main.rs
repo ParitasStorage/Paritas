@@ -1166,13 +1166,18 @@ fn bring_back(
     let mut notices = Vec::new();
     if !names.is_empty() {
         let list = paritasd::names::list(&names);
-        let rebuilt = if done.rebuilt == 0 {
-            "Nothing had changed while it was gone, so nothing needed rebuilding.".to_string()
+        let gone = if names.len() == 1 {
+            "it was gone"
         } else {
-            format!(
-                "Only what changed while it was gone was rebuilt ({}).",
-                human(done.rebuilt * unit)
-            )
+            "they were gone"
+        };
+        let rebuilt = match (done.rebuilt, done.accepted) {
+            (0, 0) => format!("Nothing had changed while {gone}, so nothing needed rebuilding."),
+            (0, _) => String::new(),
+            (n, _) => format!(
+                "Only what changed while {gone} was rebuilt ({}).",
+                human(n * unit)
+            ),
         };
         let (level, accepted) = if done.accepted == 0 {
             (Level::Info, String::new())
@@ -1180,10 +1185,11 @@ fn bring_back(
             (
                 Level::Warning,
                 format!(
-                    " In {} too many disks were out of date at once to rebuild them: \
+                    "{}In {} too many disks were out of date at once to rebuild them: \
                      the disks were taken as they were and parity recomputed, so \
                      anything written there while they were missing is lost. Check \
                      the files most recently written.",
+                    if rebuilt.is_empty() { "" } else { " " },
                     human(done.accepted * unit)
                 ),
             )
@@ -2380,11 +2386,14 @@ fn print_check(c: &paritasd::control::CheckInfo) {
             human(r.total),
             r.found.mismatched,
             if r.paused {
-                " (paused: `paritas check --resume`)"
+                " (paused: `paritas check --resume`)".to_string()
             } else if c.waiting {
-                " (waits for the rebuild to finish)"
+                format!(
+                    " (waiting: {})",
+                    c.waiting_for.as_deref().unwrap_or("a rebuild is running")
+                )
             } else {
-                ""
+                String::new()
             }
         );
     } else if let Some(last) = c.history.first() {
@@ -2475,6 +2484,7 @@ fn print_live(s: &ArrayStatus) {
             ),
             (_, Some(point), None) => format!("mounted on {}", point.display()),
             (Some(fs), None, _) => format!("{fs}, not mounted"),
+            (None, None, _) if d.pending => "being looked at (just started)".into(),
             (None, None, _) => "no filesystem (paritas format)".into(),
         };
         let error = d

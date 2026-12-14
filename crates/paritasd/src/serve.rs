@@ -492,14 +492,17 @@ impl Shared<'_> {
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
         status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
-        status.parity_check.waiting =
-            status.parity_check.running.is_some() && self.array.has_operations();
+        if status.parity_check.running.is_some() {
+            status.parity_check.waiting_for = self.array.check_blocked();
+            status.parity_check.waiting = status.parity_check.waiting_for.is_some();
+        }
         let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
             m.health = health.get(&m.name).cloned();
         }
         let filesystems = self.filesystems.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
+            device.pending = !filesystems.contains_key(slot);
             let state = filesystems.get(slot).cloned().unwrap_or_default();
             device.filesystem = state.contents;
             device.mount_error = state.error;
@@ -2131,15 +2134,17 @@ impl Idle<'_> {
         let lost = status.array_uuid.is_some() && status.spare_redundancy.is_none();
         if let Some(problem) = status.problem {
             if !(lost && force) {
-                return Err(format!(
-                    "cannot start: {problem}{}",
-                    if lost {
-                        "; or start anyway (paritas start --force): the other disks are \
-                         served, and the lost ones' files cannot be read until they are back"
-                    } else {
-                        ""
-                    }
-                ));
+                let consequence = "the other disks are served, and the lost ones' files \
+                                   cannot be read until they are back";
+                return Err(if !lost {
+                    format!("cannot start: {problem}")
+                } else if problem.contains("paritas start --force") {
+                    format!("cannot start: {problem}. Started so, {consequence}")
+                } else {
+                    format!(
+                        "cannot start: {problem}; or start anyway (paritas start --force): {consequence}"
+                    )
+                });
             }
         }
         if !status.not_found.is_empty() && !force {
@@ -2388,7 +2393,7 @@ fn check_step(shared: &Shared<'_>) -> bool {
         checks.end(Outcome::Failed, Some("the array changed".into()));
         return false;
     }
-    if run.paused {
+    if run.paused || array.check_blocked().is_some() {
         return false;
     }
     if run.position < run.total {

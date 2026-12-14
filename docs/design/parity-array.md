@@ -248,7 +248,7 @@ Ranges where a data disk in parity is unreadable cannot be checked and are repor
 - **Every syndrome equal to c(r, j) · e for a single data slot j:** data disk j is off by e. With two or more parity rows this identifies j uniquely, because the coefficients are distinct (ADR 0004).
 - **Anything else,** or only one parity row: not attributable.
 
-**While served** (`crates/paritasd/src/check.rs`, `serve.rs`): the server checks one region at a time, under the region's range lock, between operation steps and with a short pause between regions, so file I/O goes on (only requests to the region being checked wait). A check waits while a rebuild or fold runs. Its position and findings are saved every 10 s, so it resumes after a restart; a schedule (every 30 days by default, from the last finished check) starts report-only checks. Each check ends in a notification and a history record.
+**While served** (`crates/paritasd/src/check.rs`, `serve.rs`): the server checks one region at a time, under the region's range lock, between operation steps and with a short pause between regions, so file I/O goes on (only requests to the region being checked wait). A check waits while a rebuild or fold runs, or while any member is not active (it could only skip what it cannot read, and on the hardware test board a hub failure under a check otherwise had it skip 9.4 GiB). Its position and findings are saved every 10 s, so it resumes after a restart; a schedule (every 30 days by default, from the last finished check) starts report-only checks. Each check ends in a notification and a history record.
 
 **Policy options:**
 

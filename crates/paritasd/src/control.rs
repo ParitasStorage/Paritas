@@ -314,9 +314,13 @@ pub struct ArrayStatus {
 pub struct CheckInfo {
     /// The check in progress.
     pub running: Option<crate::check::Running>,
-    /// Whether it waits for a rebuild or fold to finish first.
+    /// Whether it waits for a rebuild or fold to finish first, or for
+    /// missing disks.
     #[serde(default)]
     pub waiting: bool,
+    /// Why it waits ("disk 2 is not in use").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
     /// Days between scheduled checks; 0 for none.
     pub every_days: u32,
     /// When the next scheduled check starts (Unix seconds).
@@ -331,6 +335,7 @@ impl CheckInfo {
         CheckInfo {
             running: book.running,
             waiting: false,
+            waiting_for: None,
             every_days: book.every_days,
             next_due: book.next_due,
             history: book.history.into_iter().rev().take(20).collect(),
@@ -414,6 +419,10 @@ pub struct DeviceStatus {
     /// Why it is not mounted, if mounting it failed.
     #[serde(default)]
     pub mount_error: Option<String>,
+    /// Whether the server has yet to look at what is on it (just after a
+    /// start): `filesystem` is then unknown, not empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// A disk that is not in use by the array.
@@ -512,6 +521,7 @@ impl ArrayStatus {
                     mount_point: None,
                     space: None,
                     mount_error: None,
+                    pending: false,
                 })
             })
             .collect();

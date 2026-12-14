@@ -543,6 +543,7 @@ impl Backend for Demo {
                     }),
                     filesystem,
                     mount_error: None,
+                    pending: false,
                 }
             })
             .collect();

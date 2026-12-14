@@ -727,7 +727,9 @@ the shares stay available (`--array` and `DEVICES` are ignored). `check`
 returns at once; `paritas status` shows its progress, speed and the
 mismatches found so far (`check      42.0% of 57.7 GiB, 31.5 MiB/s, 0
 mismatched byte(s)`), or the last check and when the next is due. One
-check runs at a time, and it waits while a rebuild or fold runs. Its
+check runs at a time, and it waits (`(waiting: disk 2 is not in use)`)
+while a rebuild or fold runs or a disk is missing or out of date: it
+goes on once every disk is in use again, so no region is skipped. Its
 position is saved every 10 seconds in the state folder
 (`parity-checks.json`), so after a restart it goes on where it was. When
 it ends, a notification says what it found: an alert if parity

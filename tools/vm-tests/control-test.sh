@@ -316,6 +316,10 @@ expect_ok "stop from the web is refused while mounted" "mounted on /mnt/ft0" api
 sh "$here/fail-disk.sh" ftd2 > /dev/null
 dd if=/dev/ublkb1 of=/dev/null bs=1M count=8 iflag=direct 2> /dev/null
 expect_ok "disk 2 is emulated after failing" "emulated from parity" paritas status
+expect_ok "a check can be started meanwhile" "parity check started" paritas check
+sleep 3
+expect_ok "but it waits for disk 2, skipping nothing" "check      0.0% .*(waiting: disk 2 is not in use)" \
+  paritas status
 told "Disk 2 is missing" && pass "a missing disk is told" || fail "no missing-disk notification"
 grep -q "The array is degraded: it can survive 1 more disk failure" $out \
   && pass "and the protection lost" || fail "no degraded notification"
@@ -376,6 +380,12 @@ told "The array is fully protected again" && pass "the protection regained is to
   || fail "no protected-again notification"
 # Its start may come and go between two looks: this rebuild takes a second.
 grep -q "Disk 2 is rebuilt" $out && pass "and the rebuild's end" || fail "rebuild notification"
+check_done && grep -q " 0 mismatched" $out && pass "the waiting check then goes on and finishes" \
+  || fail "the waiting check"
+api /api/status > $out
+python3 -c 'import json, sys
+print(json.load(open(sys.argv[1]))["status"]["parity_check"]["history"][0]["found"]["skipped"])' $out \
+  | grep -qx 0 && pass "having skipped nothing" || fail "the check skipped regions"
 echo 3 > /proc/sys/vm/drop_caches
 [ "$(sha256sum < /mnt/ft0/blob)" = "$sum" ] && pass "the file verifies" || fail "file"
 [ "$(sha256sum < /mnt/disk2/blob)" = "$sum2" ] && pass "the file on the rebuilt disk verifies" \

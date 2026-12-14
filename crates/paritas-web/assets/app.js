@@ -94,7 +94,9 @@ function fsCell(device) {
     );
     return cell;
   }
-  if (device.filesystem) {
+  if (device.pending) {
+    cell.append(el('span', { className: 'muted' }, 'Being looked at…'));
+  } else if (device.filesystem) {
     cell.append(el('span', {}, device.filesystem), el('span', { className: 'muted' }, ', not mounted'));
   } else {
     cell.append(el('span', { className: 'muted' }, 'No filesystem'));
@@ -543,7 +545,11 @@ function renderCheck(c) {
     const rate = run.millis ? `${human((run.position * 1000) / run.millis)}/s` : '';
     const bar = el('progress', { max: 100, value: pct });
     bar.setAttribute('aria-label', 'Parity check progress');
-    const state = run.paused ? 'Paused' : c.waiting ? 'Waiting for the rebuild to finish' : 'Checking';
+    const state = run.paused
+      ? 'Paused'
+      : c.waiting
+        ? `Waiting: ${c.waiting_for || 'a rebuild is running'}`
+        : 'Checking';
     $('check-summary').textContent =
       `${state} · started ${when(run.started)}${run.scheduled ? ' by the schedule' : ''} · ` +
       (run.policy === 'report' ? 'reporting only' : run.policy === 'rewrite' ? 'rewriting parity' : 'repairing');
@@ -966,7 +972,7 @@ function renderDashboard() {
 function renderChecklist(body) {
   const s = body && body.running ? body.status : null;
   const arrayExists = Boolean(s || (body && body.stopped && body.stopped.array_uuid));
-  const formatted = Boolean(s && s.devices.some((d) => d.filesystem));
+  const formatted = Boolean(s && s.devices.some((d) => d.filesystem || d.pending));
   const n = dashNotify && dashNotify.settings;
   const steps = [
     {

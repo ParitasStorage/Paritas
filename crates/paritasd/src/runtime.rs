@@ -1687,6 +1687,28 @@ impl Array {
         self.covered
     }
 
+    /// Why a parity check cannot go on now, if it cannot: an operation is
+    /// running, or a member is not active (a check would only skip what
+    /// it cannot read, and parity is being rebuilt anyway).
+    pub fn check_blocked(&self) -> Option<String> {
+        if self.has_operations() {
+            return Some("a rebuild or fold is running".into());
+        }
+        let state = self.state();
+        let behind: Vec<String> = state
+            .sb
+            .members
+            .iter()
+            .filter(|e| e.state != MemberState::Active)
+            .map(|e| crate::names::member_name(e.member))
+            .collect();
+        match behind.len() {
+            0 => None,
+            1 => Some(format!("{} is not in use", behind[0])),
+            _ => Some(format!("{} are not in use", crate::names::list(&behind))),
+        }
+    }
+
     /// Checks the region containing `offset` (a step of a check run while
     /// the array is served), and returns the report and where the next
     /// region starts. Unless `policy` only reports, the region is marked
