@@ -264,6 +264,96 @@ pub fn inspect(
     (result, unusable)
 }
 
+/// Accepts stale data disks as they are, and recomputes parity: the way
+/// back when more disks dropped out than parity covers, but the disks are
+/// fine (a cable, a hub or a controller failed, and they came back).
+///
+/// Each of `members` must be a data disk marked missing whose own disk is
+/// present (stale). It becomes active with its contents as they are, so
+/// what was written to it while it was missing (emulated from parity, or
+/// lost) is gone. Every parity row whose disk is present is rebuilt from
+/// zero at the next start, from all the data disks; until then the array
+/// is unprotected. With the array stopped only.
+///
+/// Refused if a data disk would still be missing (parity cannot be
+/// computed without it), or a data disk is being rebuilt or folded.
+pub fn trust(
+    probes: Vec<(PathBuf, Probe)>,
+    array: Option<Uuid>,
+    members: &[Member],
+) -> Result<Superblock> {
+    let (inspection, _) = inspect(probes, array);
+    let a = inspection?.assembly;
+    if members.is_empty() {
+        return Err(Error::Invalid("name the data disks to accept".into()));
+    }
+    for &m in members {
+        let name = member_name(m);
+        if !matches!(m, Member::Data(_)) {
+            return Err(Error::Invalid(format!(
+                "{name} is parity: parity is recomputed, not accepted"
+            )));
+        }
+        if a.present.contains_key(&m) {
+            return Err(Error::Invalid(format!("{name} is not out of date")));
+        }
+        if !a.stale.contains_key(&m) {
+            return Err(Error::Invalid(format!(
+                "{name} is not found: put its disk back first"
+            )));
+        }
+    }
+    let mut sb = a.superblock.clone();
+    sb.generation += 1;
+    sb.clean = true;
+    for e in &mut sb.members {
+        let found = a.present.contains_key(&e.member) || a.stale.contains_key(&e.member);
+        match e.member {
+            Member::Data(_) if members.contains(&e.member) => {
+                e.state = MemberState::Active;
+                e.checkpoint = 0;
+            }
+            Member::Data(_) => match e.state {
+                MemberState::Active if found => {}
+                MemberState::Active | MemberState::Missing => {
+                    return Err(Error::State(format!(
+                        "{} would still be missing, and parity cannot be computed without \
+                         it: accept it too if its disk is back, or replace it",
+                        member_name(e.member)
+                    )));
+                }
+                state => {
+                    return Err(Error::State(format!(
+                        "{} is {}: it cannot be accepted as it is",
+                        member_name(e.member),
+                        crate::names::state_name(state)
+                    )));
+                }
+            },
+            Member::Parity(_) => {
+                e.state = if found {
+                    MemberState::Rebuilding
+                } else {
+                    MemberState::Missing
+                };
+                e.checkpoint = 0;
+            }
+        }
+    }
+    let disks: Vec<(MemberDisk, Uuid)> = a
+        .present
+        .iter()
+        .chain(a.stale.iter())
+        .map(|(m, path)| {
+            let uuid = sb.members.iter().find(|e| e.member == *m).unwrap().uuid;
+            MemberDisk::open(path, true).map(|d| (d, uuid))
+        })
+        .collect::<Result<_>>()?;
+    let refs: Vec<(&MemberDisk, Uuid)> = disks.iter().map(|(d, u)| (d, *u)).collect();
+    write_superblocks(&refs, &sb)?;
+    Ok(sb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -208,6 +208,34 @@ folds it in with progress, and stops cleanly; Ctrl-C stops after the
 current step, and `run` or `serve` finishes the fold. Disks cannot yet be
 taken out of an array.
 
+### `paritas trust <MEMBER>... --yes [--array <UUID>] [-- DEVICES...]`
+
+The way back when more disks dropped out than parity covers, but the disks
+themselves are fine: a cable, hub or controller failed and they came back.
+They are then *out of date* (marked missing, but found), the array cannot
+start (`status` says so, and names them), and neither they nor parity can
+be rebuilt from the rest.
+
+`trust` accepts the named data disks as they are: each keeps its files as
+they were when it dropped out, and every parity disk that is present is
+rebuilt from all the data disks. What was written to the accepted disks
+while they were missing is lost, and the array is unprotected until the
+rebuild finishes. `--yes` confirms that.
+
+- Only data disks (`disk1`, `disk2`, …), each marked missing with its
+  disk present. Parity is never accepted: it is recomputed.
+- Every data disk must be present afterwards; one still missing is
+  refused, since parity cannot be computed without it.
+- Refused for a data disk being rebuilt, folded in or folded out.
+
+While `paritas serve` runs, the array must be stopped: the server accepts
+the disks and starts the array, rebuilding parity in the background. The
+web page offers the same as *Accept as it is…* on the stopped array, when
+it cannot start because of out-of-date disks. Without a server it only
+changes the disks; `paritas run` then rebuilds parity. When parity still
+covers the missing disks, prefer `replace` (below), which rebuilds them
+and loses nothing.
+
 ### `paritas replace <MEMBER> <DISK> [--force] [--array <UUID>] [DEVICES]...`
 
 Replaces a missing member with a new disk and rebuilds it. **Destroys

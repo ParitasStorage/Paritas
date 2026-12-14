@@ -14,25 +14,30 @@ hardware go on.
 **1. Now: data safety.** Without these, data can be lost or damage go
 unseen.
 
-1. *No parity check while the array is served.* Parity going wrong (a
+1. *A disk that drops out is out of date even if nothing was written*,
+   and *More disks lost than parity covers stops the whole array.* Found
+   by unplugging disks on the test board: one failed hub or controller
+   takes a whole array offline, recoverable only by accepting the disks
+   (`paritas trust`) and rebuilding parity for hours, unprotected.
+2. *No parity check while the array is served.* Parity going wrong (a
    bug, a bad cable, a disk returning bad data) is only found by a check,
    and today a check takes the shares away for hours, so none will be
    run. A background check, and a monthly schedule, is the basic safety
    net of any parity NAS.
-2. *Writing to a member's partition directly bypasses parity.* The boot
+3. *Writing to a member's partition directly bypasses parity.* The boot
    path is fixed; anything else that mounts a member while the array is
    stopped still makes parity silently wrong.
-3. *Real power-loss testing.* Pull the plug under load, the failure most
+4. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-4. *Write errors and timeouts fail a member at once.* On USB and on
+5. *Write errors and timeouts fail a member at once.* On USB and on
    flaky cables, one timeout fails a disk and forces a full rebuild,
    unprotected meanwhile. Retrying, and telling a slow disk from a dead
    one, matters most on the cheap hardware Paritas targets.
-5. *The boot start does not ask about missing disks*, and *Re-adding a
+6. *The boot start does not ask about missing disks*, and *Re-adding a
    stale disk rebuilds all of it.* A disk slow to appear at boot becomes
    missing, and coming back costs a full rebuild; together they turn a
    loose cable into a day without protection.
-6. *The stick is not watched or backed up.* Losing the stick loses the
+7. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
@@ -178,6 +183,23 @@ arm64*.
   nothing records the size: an array created from mixed disks, or whose
   only 4 KiB-sector disk is missing at start, gets a different size, which
   some filesystems will not mount. Record a fixed size per array at creation.
+- **A disk that drops out is out of date even if nothing was written.**
+  When a hub or controller fails, every disk on it drops out at once.
+  Each is marked missing, so when they come back they are out of date
+  (stale), though no write reached them or parity in between: on the
+  test board, a USB hub carries all four data disks, and its failure
+  would leave the array unable to start until the disks are accepted
+  with `paritas trust` and parity is rebuilt (hours, unprotected).
+  Recording, per missing member, the regions written while it was gone
+  (a bitmap, as for the dirty regions) would let a returning disk be
+  taken back at once when none were, and rebuild only those regions
+  otherwise (which also fixes the next entry).
+- **More disks lost than parity covers stops the whole array.** The
+  array refuses to start, so the data disks that are fine cannot be read
+  either; an Unraid-style array's promise is that only the lost disks'
+  data is gone. A forced start that serves the present data disks, and
+  leaves the lost slots unreadable, would keep the rest available while
+  disks are found or replaced.
 - **Re-adding a stale disk rebuilds all of it.** A disk that dropped out
   briefly (a loose cable) is rebuilt in full, although only the regions
   written while it was out differ. A per-member record of those regions, as

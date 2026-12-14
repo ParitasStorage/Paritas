@@ -143,6 +143,7 @@
         <h2 id="stopped-title">The array is not running</h2>
         <button type="button" class="button primary" id="start-array" hidden>Start array</button>
         <button type="button" class="button primary" id="create-open" hidden>Create array…</button>
+        <button type="button" class="button primary" id="trust-open" hidden>Accept as it is…</button>
       </div>
       <p id="stopped-text"></p>
       <div id="stopped-problems"></div>
@@ -705,6 +706,28 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="create-submit" disabled>Create array</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="trust-dialog" aria-labelledby="trust-title">
+  <form id="trust-form">
+    <h2 id="trust-title">Accept out-of-date disks as they are</h2>
+    <p id="trust-intro"></p>
+    <p>If the disks themselves are fine (a cable, hub or controller failed,
+      and they came back), they can be accepted as they are: each keeps its
+      files as they were when it dropped out, and parity is rebuilt from all
+      the data disks. What was written to them while they were missing is
+      lost, and the array is unprotected until the rebuild finishes. The
+      array starts by itself.</p>
+    <label class="confirm">
+      <input type="checkbox" id="trust-consent">
+      <span id="trust-consent-text"></span>
+    </label>
+    <p class="form-error" id="trust-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="trust-submit" disabled>Accept and start</button>
     </div>
   </form>
 </dialog>

@@ -34,6 +34,7 @@
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
 //! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false}`: adds a data disk to the stopped array, then starts it. Logged in. |
+//! | `POST /api/trust` | `{"members":["disk 2"]}`: accepts out-of-date data disks as they are, rebuilding parity, and starts the stopped array. Logged in. |
 //! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists. Logged in. |
 //! | `POST /api/stop` | Stops the array (the server keeps running). Logged in. |
 //! | `POST /api/start` | `{"force":false}`: starts the stopped array; `force` starts it with members not found. Logged in. |
@@ -328,6 +329,7 @@ impl<'a> App<'a> {
             | "/api/replace"
             | "/api/create"
             | "/api/add"
+            | "/api/trust"
             | "/api/stop"
             | "/api/start"
             | "/api/detach"
@@ -409,6 +411,7 @@ impl<'a> App<'a> {
                 | "/api/replace"
                 | "/api/create"
                 | "/api/add"
+                | "/api/trust"
                 | "/api/stop"
                 | "/api/start"
                 | "/api/detach"
@@ -498,6 +501,20 @@ impl<'a> App<'a> {
                     ),
                 );
                 Reply::done(self.backend.add_disk(Path::new(disk), erase))
+            }
+            "/api/trust" => {
+                let Some(members) = body["members"].as_array().and_then(|v| {
+                    v.iter()
+                        .map(|m| m.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                }) else {
+                    return Reply::error(400, "give members, a list of names");
+                };
+                log(
+                    req,
+                    &format!("accept {} as they are", members.join(" and ")),
+                );
+                Reply::done(self.backend.trust(members))
             }
             "/api/stop" => {
                 log(req, "stop the array");

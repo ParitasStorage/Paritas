@@ -214,6 +214,28 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
+    /// Accept data disks that came back out of date (marked missing, but
+    /// found) as they are, and rebuild parity from the data: the way back
+    /// when more disks dropped out than parity covers but the disks are
+    /// fine (a cable, hub or controller failed). What was written to them
+    /// while they were missing is lost. With the array stopped; while
+    /// `serve` runs, it then starts the array and rebuilds in the
+    /// background.
+    Trust {
+        /// The data disks, as `status` names them: disk1, disk2, …
+        #[arg(required = true)]
+        members: Vec<String>,
+        /// Confirm: what was written to them while missing is lost, and the
+        /// array is unprotected until parity is rebuilt.
+        #[arg(long)]
+        yes: bool,
+        /// Which array, if disks from several are present.
+        #[arg(long)]
+        array: Option<String>,
+        /// Devices to probe instead of scanning every disk.
+        #[arg(last = true)]
+        devices: Vec<PathBuf>,
+    },
     /// Add a disk to the array as a new data disk (destroying its contents),
     /// folding it into parity. The disk can be used at once. While `serve`
     /// runs, the array must be stopped (`paritas stop`): the server adds the
@@ -495,6 +517,12 @@ fn main() -> ExitCode {
             array,
             devices,
         } => add(disk, erase, array, devices),
+        Command::Trust {
+            members,
+            yes,
+            array,
+            devices,
+        } => trust(members, yes, array, devices),
         Command::Run { array, devices } => run(array, devices),
         Command::Replace {
             member,
@@ -1140,6 +1168,56 @@ fn replace(
     run_operations(&started, &stop)?;
     report_health(&started);
     stop_array(started)
+}
+
+fn trust(
+    members: Vec<String>,
+    yes: bool,
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> CmdResult {
+    let parsed = members
+        .iter()
+        .map(|m| parse_member(m))
+        .collect::<Result<Vec<_>, _>>()?;
+    let names: Vec<String> = parsed.iter().map(|&m| member_name(m)).collect();
+    if !yes {
+        return Err(format!(
+            "accepting {} as {} loses what was written to {} while missing, and leaves the \
+             array unprotected until parity is rebuilt; pass --yes to go ahead",
+            names.join(" and "),
+            if names.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if names.len() == 1 { "it" } else { "them" }
+        )
+        .into());
+    }
+    if let Some(response) = ask_server(&Request::Trust {
+        members: names.clone(),
+    })? {
+        done(response)?;
+        println!("`paritas status` shows its progress");
+        return Ok(());
+    }
+    let sb = paritasd::array::trust(
+        probe_all(&devices_or_scan(devices)?),
+        parse_array(array)?,
+        &parsed,
+    )?;
+    println!(
+        "{} accepted as {} (generation {}); `paritas run` rebuilds parity",
+        names.join(" and "),
+        if names.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        },
+        sb.generation
+    );
+    Ok(())
 }
 
 fn add(disk: PathBuf, erase: bool, array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
@@ -2186,10 +2264,10 @@ fn print_live(s: &ArrayStatus) {
             d.name,
             d.path.display(),
             human(d.bytes),
-            if d.emulated {
-                "  (emulated from parity)"
-            } else {
-                ""
+            match (d.emulated, s.spare_redundancy.is_some()) {
+                (false, _) => "",
+                (true, true) => "  (emulated from parity)",
+                (true, false) => "  (cannot be read: more disks missing than parity covers)",
             }
         );
     }

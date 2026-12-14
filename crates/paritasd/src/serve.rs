@@ -395,6 +395,9 @@ impl Shared<'_> {
                 "an array is running: Paritas serves one array, so a new one cannot be created"
                     .into(),
             ),
+            Request::Trust { .. } => Err(
+                "disks are accepted as they are while the array is stopped: stop it first".into(),
+            ),
             Request::AddDisk { .. } => Err(
                 "disks are added while the array is stopped: stop it first, then add the disk \
                  (the array starts again by itself)"
@@ -1623,9 +1626,34 @@ impl Find {
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
         status.spare_redundancy = a.health().spare_redundancy;
         if status.spare_redundancy.is_none() {
-            status.problem = Some(
-                "more disks are unavailable than parity can cover: find the missing disks".into(),
-            );
+            let stale: Vec<String> = a
+                .stale
+                .keys()
+                .filter(|m| matches!(m, paritas_core::recovery::Member::Data(_)))
+                .map(|&m| member_name(m))
+                .collect();
+            status.problem = Some(if stale.is_empty() {
+                "more disks are unavailable than parity can cover: find the missing disks".into()
+            } else {
+                format!(
+                    "more disks are unavailable than parity can cover. {} {} back but out of \
+                     date: if {} fine, accept {} as {} (`paritas trust`), which loses only \
+                     what was written while missing and rebuilds parity",
+                    stale.join(" and "),
+                    if stale.len() == 1 { "is" } else { "are" },
+                    if stale.len() == 1 {
+                        "it is"
+                    } else {
+                        "they are"
+                    },
+                    if stale.len() == 1 { "it" } else { "them" },
+                    if stale.len() == 1 {
+                        "it is"
+                    } else {
+                        "they are"
+                    },
+                )
+            });
         }
         status
     }
@@ -1765,6 +1793,7 @@ impl Idle<'_> {
                 erase,
             } => self.create(parity, data, erase),
             Request::AddDisk { disk, erase } => self.add_disk(disk, erase),
+            Request::Trust { members } => self.trust(&members),
             Request::Stop { exit: true } => {
                 self.exit.store(true, Ordering::SeqCst);
                 Ok("the array is stopped; the server is ending".into())
@@ -1913,6 +1942,39 @@ impl Idle<'_> {
             _ => {}
         }
         Ok(path)
+    }
+
+    /// Accepts stale data disks as they are, then starts the array, which
+    /// rebuilds parity.
+    fn trust(&self, members: &[String]) -> std::result::Result<String, String> {
+        if self.wanted.lock().unwrap().is_some() {
+            return Err("the array is starting".into());
+        }
+        let members = members
+            .iter()
+            .map(|m| crate::names::parse_member(m))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let find = self.find.lock().unwrap().clone();
+        let devices = if find.devices.is_empty() {
+            crate::scan::candidates().map_err(|e| e.to_string())?
+        } else {
+            find.devices.clone()
+        };
+        self.stopped.forget();
+        self.disks.forget();
+        crate::array::trust(crate::scan::probe_all(&devices), find.array, &members)
+            .map_err(|e| e.to_string())?;
+        self.stopped.forget();
+        self.disks.forget();
+        let names: Vec<String> = members.iter().map(|&m| member_name(m)).collect();
+        let names = names.join(" and ");
+        Ok(match self.start(false) {
+            Ok(_) => format!(
+                "{names} accepted as they are; the array is starting, and parity is rebuilt \
+                 in the background (the array is unprotected until it is done)"
+            ),
+            Err(e) => format!("{names} accepted as they are, but the array did not start: {e}"),
+        })
     }
 
     /// Adds a disk to the stopped array as a new data disk, then starts it.

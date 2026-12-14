@@ -456,6 +456,12 @@ fn actions_need_session_csrf_origin_and_json() {
     };
     assert_eq!(authed(add(r#"{"erase":true}"#)).status, 400);
     assert_eq!(authed(add(r#"{"disk":"/dev/sdg"}"#)).status, 409);
+    let trust = |body: &'static str| HttpRequest {
+        csrf: Some(csrf),
+        ..post("/api/trust", body)
+    };
+    assert_eq!(authed(trust(r#"{"members":"disk 2"}"#)).status, 400);
+    assert_eq!(authed(trust(r#"{"members":["disk 2"]}"#)).status, 409);
     let ok = authed(replace(r#"{"member":"disk3","disk":"/dev/sdg"}"#));
     assert_eq!(ok.status, 200, "{:?}", json(&ok));
     assert_eq!(

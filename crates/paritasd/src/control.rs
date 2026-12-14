@@ -51,6 +51,14 @@ pub enum Request {
         #[serde(default)]
         erase: bool,
     },
+    /// Accept stale data disks (out of date: marked missing, but found) as
+    /// they are, rebuild every parity row from the data, and start the
+    /// array. What was written to them while missing is lost. Only while
+    /// the array is stopped.
+    Trust {
+        /// The data disks, as status names them: "disk 2", "disk2".
+        members: Vec<String>,
+    },
     /// Add a disk to the stopped array as a new data disk, then start the
     /// array; the disk is folded into parity in the background. Refused
     /// while the array runs, and for disks that are not blank unless

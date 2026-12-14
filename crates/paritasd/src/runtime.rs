@@ -186,10 +186,21 @@ impl State {
     /// Marks a present member failed and closes its disk, in memory only.
     /// Returns false if it was not present.
     fn mark_failed(&mut self, member: Member, why: &Error) -> bool {
-        if self.disks.remove(&member).is_none() {
+        let Some(disk) = self.disks.remove(&member) else {
             return false;
+        };
+        // A disk that went away (unplugged, or its cable, hub or controller
+        // failed) fails its I/O with whatever the kernel picks, such as "No
+        // space left on device": say what happened instead.
+        if disk.path().starts_with("/dev") && !disk.path().exists() {
+            eprintln!(
+                "paritasd: {member} failed: {} disappeared (unplugged, or its cable, hub or \
+                 controller failed); continuing without it",
+                disk.path().display()
+            );
+        } else {
+            eprintln!("paritasd: {member} failed ({why}); continuing without it");
         }
-        eprintln!("paritasd: {member} failed ({why}); continuing without it");
         let entry = self
             .sb
             .members
@@ -2236,6 +2247,81 @@ mod tests {
         assert_eq!(array.superblock().generation, generation);
         assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
         array.stop().unwrap();
+    }
+
+    /// A data disk that dropped out comes back stale; accepting it as it is
+    /// keeps its contents (losing what was written while it was missing)
+    /// and recomputes every parity row from the data.
+    #[test]
+    fn trust_a_stale_data_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let kept = rig.read(3);
+        // Disk 2 drops out; a write to it reaches parity only.
+        let (array, _) = rig.start(&[3]);
+        array.write(1, 0, &[0x55; 8192], false).unwrap();
+        array.stop().unwrap();
+
+        let all = || probe_all(&rig.paths(&[]));
+        let refused = |r: Result<Superblock>, why: &str| {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains(why), "expected '{why}', got '{e}'");
+        };
+        refused(crate::array::trust(all(), None, &[]), "name the data disks");
+        refused(
+            crate::array::trust(all(), None, &[Member::Parity(0)]),
+            "is parity",
+        );
+        refused(
+            crate::array::trust(all(), None, &[Member::Data(0)]),
+            "not out of date",
+        );
+        refused(
+            crate::array::trust(probe_all(&rig.paths(&[3])), None, &[Member::Data(1)]),
+            "put its disk back",
+        );
+
+        let sb = crate::array::trust(all(), None, &[Member::Data(1)]).unwrap();
+        let state = |m| sb.members.iter().find(|e| e.member == m).unwrap().state;
+        assert_eq!(state(Member::Data(1)), MemberState::Active);
+        assert_eq!(state(Member::Parity(0)), MemberState::Rebuilding);
+        assert_eq!(state(Member::Parity(1)), MemberState::Rebuilding);
+
+        let (array, report) = rig.start(&[]);
+        assert!(report.stale.is_empty());
+        assert_eq!(report.health.spare_redundancy, Some(0), "parity rebuilding");
+        run_to_completion(&array);
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+        assert!(rig.read(3) == kept, "the disk is accepted as it was");
+        rig.assert_parity();
+    }
+
+    /// Two data disks stale: accepting only one leaves parity uncomputable.
+    #[test]
+    fn trust_needs_every_data_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[2, 3]);
+        array.stop().unwrap();
+        let e = crate::array::trust(probe_all(&rig.paths(&[])), None, &[Member::Data(1)])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("disk 1 would still be missing"), "{e}");
+        crate::array::trust(
+            probe_all(&rig.paths(&[])),
+            None,
+            &[Member::Data(0), Member::Data(1)],
+        )
+        .unwrap();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        rig.assert_parity();
     }
 
     /// A data disk is added and folded into parity while it is written to,

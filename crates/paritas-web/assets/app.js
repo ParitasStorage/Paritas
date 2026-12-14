@@ -164,7 +164,9 @@ function memberRow(m, device) {
             'td',
             { className: 'mono' },
             device.path,
-            device.emulated ? el('span', { className: 'tag' }, 'emulated') : null,
+            device.emulated
+              ? el('span', { className: 'tag' }, lastStatus?.status?.spare_redundancy == null ? 'unreadable' : 'emulated')
+              : null,
           )
         : el('td', { className: 'muted' }, '—'),
     );
@@ -184,6 +186,7 @@ function memberRow(m, device) {
 function renderStopped(stopped) {
   $('start-array').hidden = true;
   $('create-open').hidden = true;
+  $('trust-open').hidden = true;
   $('stopped-problems').replaceChildren();
   if (!stopped) {
     $('meta').textContent = '';
@@ -247,21 +250,60 @@ function renderStopped(stopped) {
   } else {
     $('stopped-text').replaceChildren('Log in to start it, or run ', el('code', {}, 'paritas start'), '.');
   }
+  // Out of date: marked missing, but its disk was found.
+  trusting = stopped.members.filter((m) => m.name.startsWith('disk') && m.state === 'missing' && m.disk);
+  $('trust-open').hidden = !(session.logged_in && stopped.problem && trusting.length);
   $('stopped-table').hidden = !stopped.members.length;
   $('stopped-members').replaceChildren(
     ...stopped.members.map((m) => {
       const found = stopped.not_found.includes(m.name);
+      const outOfDate = m.state === 'missing' && m.disk;
       return el(
         'tr',
         { className: found || STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' },
         el('th', { scope: 'row' }, capitalise(m.name)),
-        m.disk ? el('td', { className: 'mono' }, m.disk) : el('td', { className: 'muted' }, 'not found'),
+        m.disk
+          ? el('td', { className: 'mono' }, m.disk, outOfDate ? el('span', { className: 'muted' }, ' (out of date)') : null)
+          : el('td', { className: 'muted' }, 'not found'),
         el('td', { className: 'num' }, human(m.bytes)),
         el('td', {}, found ? badge('missing') : badge(m.state)),
         healthCell(m),
       );
     }),
   );
+}
+
+let trusting = [];
+
+function openTrust() {
+  if (!trusting.length) return;
+  const names = trusting.map((m) => capitalise(m.name)).join(' and ');
+  const one = trusting.length === 1;
+  $('trust-intro').textContent =
+    `${names} ${one ? 'is' : 'are'} back, but out of date: ${one ? 'it' : 'they'} dropped out while ` +
+    'parity could not cover it, so the array cannot start or rebuild them.';
+  $('trust-consent').checked = false;
+  $('trust-consent-text').textContent =
+    `Accept ${names} as ${one ? 'it is' : 'they are'}, losing what was written to ${one ? 'it' : 'them'} while missing.`;
+  $('trust-error').textContent = '';
+  $('trust-submit').disabled = true;
+  $('trust-dialog').showModal();
+}
+
+async function submitTrust(event) {
+  event.preventDefault();
+  $('trust-error').textContent = '';
+  $('trust-submit').disabled = true;
+  $('trust-submit').textContent = 'Accepting…';
+  const [ok, body] = await post('/api/trust', { members: trusting.map((m) => m.name) });
+  $('trust-submit').textContent = 'Accept and start';
+  if (!ok) {
+    $('trust-error').textContent = body.error || 'The disks could not be accepted.';
+    $('trust-submit').disabled = !$('trust-consent').checked;
+    return;
+  }
+  $('trust-dialog').close();
+  showNotice('ok', `${capitalise(body.done)}.`);
 }
 
 async function startArray() {
@@ -2531,6 +2573,7 @@ document.addEventListener('click', (event) => {
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'unassigned-rescan') rescanUnassigned(target);
   else if (target.id === 'create-open') openCreate();
+  else if (target.id === 'trust-open') openTrust();
   else if (target.dataset.addDisk) openAdd(target.dataset.addDisk);
   else if (target.id === 'login-open') openLogin();
   else if (target.id === 'bell') {
@@ -2556,6 +2599,10 @@ $('setup-form').addEventListener('submit', submitSetup);
 $('replace-form').addEventListener('submit', submitReplace);
 $('create-form').addEventListener('submit', submitCreate);
 $('add-form').addEventListener('submit', submitAdd);
+$('trust-form').addEventListener('submit', submitTrust);
+$('trust-consent').addEventListener('change', () => {
+  $('trust-submit').disabled = !$('trust-consent').checked;
+});
 $('add-erase').addEventListener('change', () => {
   $('add-submit').disabled = !$('add-erase').checked;
 });

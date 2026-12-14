@@ -22,6 +22,11 @@ pub trait Backend: Send + Sync {
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
     /// Stops the array.
     fn stop(&self) -> Result<String, String>;
+    /// Accepts out-of-date data disks as they are and starts the stopped
+    /// array, rebuilding parity.
+    fn trust(&self, _members: Vec<String>) -> Result<String, String> {
+        Err("accepting disks is not possible here".into())
+    }
     /// Adds a disk to the stopped array as a new data disk and starts the
     /// array, erasing the disk if it is not blank and `erase`.
     fn add_disk(&self, _disk: &Path, _erase: bool) -> Result<String, String> {
@@ -191,6 +196,10 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+
+        fn trust(&self, members: Vec<String>) -> Result<String, String> {
+            self.done(&Request::Trust { members })
         }
 
         fn add_disk(&self, disk: &Path, erase: bool) -> Result<String, String> {

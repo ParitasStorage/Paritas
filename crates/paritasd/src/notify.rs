@@ -1278,10 +1278,22 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
         let name = capitalised(&m.name);
         if m.state != o.state {
             if is_missing(&m.state) && !is_missing(&o.state) {
-                let body = if m.name.starts_with("parity") {
-                    "The array keeps working with less protection until it is replaced or put back."
-                } else {
-                    "Its data is emulated from parity until it is replaced or put back."
+                let body = match (m.name.starts_with("parity"), new.redundancy.is_some()) {
+                    (true, true) => {
+                        "The array keeps working with less protection until it is replaced or \
+                         put back."
+                    }
+                    (false, true) => {
+                        "Its data is emulated from parity until it is replaced or put back."
+                    }
+                    (true, false) => {
+                        "Without it, parity no longer covers the missing data disks. Put it \
+                         back if it still works."
+                    }
+                    (false, false) => {
+                        "More disks are missing than parity can cover, so its data cannot be \
+                         read. Put it back if it still works."
+                    }
                 };
                 out.push((Level::Alert, format!("{name} is missing"), body.into()));
             } else if m.state == "rebuilding" {
