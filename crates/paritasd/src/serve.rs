@@ -2399,16 +2399,18 @@ fn check_step(shared: &Shared<'_>) -> bool {
     if run.position < run.total {
         let began = Instant::now();
         match array.check_at(run.position, run.policy.engine()) {
-            Ok((report, next)) => checks.progress(|b| {
-                if let Some(r) = &mut b.running {
-                    r.position = next.min(r.total);
-                    r.found.add(&report);
-                    r.millis += began.elapsed().as_millis() as u64;
-                }
-            }),
+            // The check may have been cancelled, or another started, while
+            // the region was read: the step then counts for nothing.
+            Ok((report, next)) => {
+                checks.advance(&run, next, began.elapsed().as_millis() as u64, |f| {
+                    f.add(&report)
+                });
+            }
             Err(e) => {
                 let e = e.to_string();
-                checks.end(Outcome::Failed, Some(e.clone()));
+                if checks.fail(&run, e.clone()).is_none() {
+                    return false;
+                }
                 notifier.notify(
                     Level::Warning,
                     "The parity check stopped on an error",

@@ -279,6 +279,49 @@ impl Checks {
         })
     }
 
+    /// Whether `from` (the check as a step began) is still the check in
+    /// progress, where it was: not cancelled meanwhile, and not replaced by
+    /// a new one.
+    fn same_run(running: Option<&Running>, from: &Running) -> bool {
+        running.is_some_and(|r| {
+            r.array_uuid == from.array_uuid
+                && r.started == from.started
+                && r.policy == from.policy
+                && r.position == from.position
+        })
+    }
+
+    /// Records a step of the check `from` (as it was when the step began):
+    /// it goes on at `next`, `found` adds what it found. Ignored, returning
+    /// false, if that check was cancelled or replaced while the step ran.
+    pub fn advance(
+        &self,
+        from: &Running,
+        next: u64,
+        millis: u64,
+        found: impl FnOnce(&mut Found),
+    ) -> bool {
+        self.progress(|b| {
+            if !Self::same_run(b.running.as_ref(), from) {
+                return false;
+            }
+            let r = b.running.as_mut().unwrap();
+            r.position = next.min(r.total);
+            found(&mut r.found);
+            r.millis += millis;
+            true
+        })
+    }
+
+    /// Ends the check `from` as failed, unless it was cancelled or replaced
+    /// while its step ran.
+    pub fn fail(&self, from: &Running, error: String) -> Option<Record> {
+        if !Self::same_run(self.book().running.as_ref(), from) {
+            return None;
+        }
+        self.end(Outcome::Failed, Some(error))
+    }
+
     /// Pauses (`true`) or resumes the check in progress.
     pub fn pause(&self, paused: bool) -> Result<(), String> {
         self.change(|b| match &mut b.running {
@@ -387,6 +430,20 @@ mod tests {
         assert!(book.next_due.unwrap() >= done.ended + 29 * 86_400);
         again.set_every(0);
         assert!(again.book().next_due.is_none());
+        // A step of a check cancelled while it ran does not touch the next
+        // check, nor fail it.
+        again.start("a", 100, Policy::Report, false).unwrap();
+        again.advance(&again.book().running.unwrap(), 70, 5, |_| {});
+        let old = again.book().running.unwrap();
+        again.end(Outcome::Cancelled, None);
+        again.start("a", 100, Policy::Report, false).unwrap();
+        assert!(!again.advance(&old, 90, 5, |f| f.mismatched = 1));
+        assert!(again.fail(&old, "gone".into()).is_none());
+        let fresh = again.book().running.unwrap();
+        assert_eq!((fresh.position, fresh.found.mismatched), (0, 0));
+        assert!(again.advance(&fresh, 10, 5, |_| {}));
+        assert_eq!(again.book().running.unwrap().position, 10);
+        again.end(Outcome::Cancelled, None);
         assert!(!again.due());
         std::fs::remove_dir_all(&dir).unwrap();
     }
