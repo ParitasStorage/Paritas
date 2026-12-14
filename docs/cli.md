@@ -49,6 +49,13 @@ stick, is described in [the OS guide](os.md#writing-a-stick-paritas-usb).
   fail, so check its SMART data. A disk is failed (marked missing) after
   20 corrected read errors, or on any write error or sector that stays
   unreadable after being rewritten.
+- **Operations that cannot go on.** A rebuild or fold that meets
+  something it cannot get past (a sector nothing can reconstruct, or too
+  many disks missing there) is *set aside*, with why, and the other
+  operations go on; it is tried again when a disk's state changes (one is
+  replaced, comes back, fails, or another operation ends), or at the next
+  start. `run` says so and goes on; `serve` sends an alert, and `status`
+  shows it against the disk.
 
 ## Commands
 
@@ -126,7 +133,8 @@ Starts the array, then:
    until then, since the missing disk's data there, read from parity, may
    be wrong;
 2. runs pending operations (parity builds, rebuilds, folds) to completion,
-   showing progress and speed;
+   showing progress and speed (any set aside, see *Operations that cannot
+   go on* above, are left as they are);
 3. stops the array cleanly.
 
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to

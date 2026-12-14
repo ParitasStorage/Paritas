@@ -1166,8 +1166,16 @@ fn start_found(
              instead rebuilds {} as parity has it.",
             if missing.len() == 1 { "was" } else { "were" },
             human(left),
-            if missing.len() == 1 { "its disk is" } else { "their disks are" },
-            if missing.len() == 1 { "it is" } else { "they are" },
+            if missing.len() == 1 {
+                "its disk is"
+            } else {
+                "their disks are"
+            },
+            if missing.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
             if missing.len() == 1 { "it" } else { "them" },
             if missing.len() == 1 { "it" } else { "them" },
         );
@@ -1442,6 +1450,11 @@ fn run_operations(started: &Array, stop: &AtomicBool) -> CmdResult {
     while !stop.load(Ordering::SeqCst) {
         let step_started = Instant::now();
         let Some(step) = started.step()? else { break };
+        if let Some(why) = &step.set_aside {
+            println!("set aside: {why}; the other operations go on");
+            meter = None;
+            continue;
+        }
         let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
         let label = format!(
             "{} {}",
@@ -1572,6 +1585,7 @@ fn serve(
                     ""
                 }
             ),
+            Event::Step(step) if step.set_aside.is_some() => meter = None,
             Event::Step(step) => {
                 let names: Vec<String> = step.members.iter().map(|&m| member_name(m)).collect();
                 let label = format!(
@@ -2504,6 +2518,9 @@ fn print_live(s: &ArrayStatus) {
         let mut notes = Vec::new();
         if let Some(h) = &m.health {
             notes.push(format!("health {}", h.summary()));
+        }
+        if let Some(why) = &m.set_aside {
+            notes.push(format!("set aside: {why}"));
         }
         if m.read_errors > 0 {
             notes.push(format!("{} read error(s) corrected", m.read_errors));

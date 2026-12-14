@@ -76,7 +76,12 @@ function progressCell(m) {
   const pct = Math.min(100, (100 * m.checkpoint) / m.bytes);
   const bar = el('progress', { max: 100, value: pct });
   bar.setAttribute('aria-label', `${capitalise(m.name)} progress`);
-  return el('td', {}, el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}%`)));
+  return el(
+    'td',
+    {},
+    el('div', { className: 'bar' }, bar, el('span', {}, `${pct.toFixed(1)}%`)),
+    m.set_aside ? el('div', { className: 'problem crit-text' }, `Set aside: ${m.set_aside}`) : null,
+  );
 }
 
 // A data disk's filesystem: type, mount point and space, or a way to make one.

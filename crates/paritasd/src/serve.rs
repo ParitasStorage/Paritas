@@ -1693,6 +1693,7 @@ impl Find {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: 0,
+                set_aside: None,
                 health: None,
             })
             .collect();
@@ -2500,6 +2501,17 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         match array.step() {
             Ok(Some(report)) => {
                 worked = report.reached > report.from;
+                if let Some(why) = &report.set_aside {
+                    shared.options.notifier.notify(
+                        crate::notify::Level::Alert,
+                        "An operation cannot go on",
+                        format!(
+                            "{why}. It is set aside and the others go on; it is tried again \
+                             when a disk is replaced or comes back, or at the next start."
+                        ),
+                    );
+                    events(Event::Error(format!("set aside: {why}")));
+                }
                 events(Event::Step(report));
             }
             Ok(None) => {}

@@ -191,6 +191,9 @@ pub struct StepReport {
     pub total: u64,
     /// Whether the operation finished.
     pub done: bool,
+    /// Why the operation was set aside, if it could not go on (see
+    /// [`Array::set_aside`]); other operations carry on meanwhile.
+    pub set_aside: Option<String>,
 }
 
 /// A data slot served as a device.
@@ -634,6 +637,25 @@ pub struct Array {
     block_size: u32,
     /// Read errors corrected on each member since start.
     read_errors: Mutex<BTreeMap<Member, u64>>,
+    /// Operations that could not go on, with why.
+    set_aside: Mutex<SetAside>,
+}
+
+/// Operations set aside because they could not go on, so that the others
+/// can: kept until a member's state changes (a disk fails, comes back, is
+/// replaced, or an operation ends), which may let them go on, or until the
+/// next start.
+#[derive(Debug, Default)]
+struct SetAside {
+    /// Every member's state when they were set aside.
+    states: Vec<(Member, MemberState)>,
+    /// The members, with why.
+    members: BTreeMap<Member, String>,
+}
+
+/// Members' states, for [`SetAside`].
+fn member_states(sb: &Superblock) -> Vec<(Member, MemberState)> {
+    sb.members.iter().map(|e| (e.member, e.state)).collect()
 }
 
 /// Why a read error could not be corrected.
@@ -989,6 +1011,7 @@ impl Array {
             covered,
             block_size,
             read_errors: Mutex::new(BTreeMap::new()),
+            set_aside: Mutex::new(SetAside::default()),
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
         {
@@ -1099,8 +1122,10 @@ impl Array {
             }
             let lost = |why: &str| {
                 Unrecoverable(Error::State(format!(
-                    "{member}: bytes {}..{} are unreadable, and cannot be reconstructed: {why}",
-                    seg.start, seg.end
+                    "{}: bytes {}..{} are unreadable, and cannot be reconstructed: {why}",
+                    crate::names::member_name(member),
+                    seg.start,
+                    seg.end
                 )))
             };
             let plan = state
@@ -1724,24 +1749,8 @@ impl Array {
             let range = self.region_range(region);
             let _lock = self.locks.lock(range.clone());
             let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
-            if !found.skipped.is_empty() {
-                // Persisted before the region's bit can be cleared.
-                self.tolerant(|state| {
-                    let mut record = state.record.lock().unwrap();
-                    let mut changed = false;
-                    for uuid in parity_uuids(&state.sb) {
-                        if record.track(uuid) {
-                            for r in &found.skipped {
-                                changed |= record.mark(uuid, r.start, r.end - r.start);
-                            }
-                        }
-                    }
-                    if changed {
-                        state.write_record(&mut record)?;
-                    }
-                    Ok(())
-                })?;
-            }
+            // Persisted before the region's bit can be cleared.
+            self.doubt_parity(&found.skipped)?;
             report.merge(found);
             self.clear_covered(&range);
             done += 1;
@@ -1994,14 +2003,80 @@ impl Array {
             .collect()
     }
 
+    /// [`pending`](Self::pending), without the operations set aside.
+    fn pending_here(&self, state: &State) -> Vec<(Member, Range<u64>)> {
+        let aside = self.set_aside_in(state);
+        Self::pending(state)
+            .into_iter()
+            .filter(|(m, _)| !aside.contains_key(m))
+            .collect()
+    }
+
+    /// The operations set aside, if the members' states have not changed
+    /// since.
+    fn set_aside_in(&self, state: &State) -> BTreeMap<Member, String> {
+        let aside = self.set_aside.lock().unwrap();
+        if aside.states == member_states(&state.sb) {
+            aside.members.clone()
+        } else {
+            BTreeMap::new()
+        }
+    }
+
+    /// Operations that could not go on, by member, with why. Other
+    /// operations go on meanwhile; these are tried again when a member's
+    /// state changes, or at the next start.
+    pub fn set_aside(&self) -> Vec<(Member, String)> {
+        self.set_aside_in(&self.state()).into_iter().collect()
+    }
+
+    /// Sets aside the operation of `members`, which cannot go on.
+    fn put_aside(&self, members: &[Member], why: &str) {
+        let state = self.state();
+        let states = member_states(&state.sb);
+        let mut aside = self.set_aside.lock().unwrap();
+        if aside.states != states {
+            *aside = SetAside {
+                states,
+                members: BTreeMap::new(),
+            };
+        }
+        for &m in members {
+            aside.members.insert(m, why.to_string());
+        }
+    }
+
+    /// Marks parity in doubt over `ranges` (see the module documentation),
+    /// durably.
+    fn doubt_parity(&self, ranges: &[Range<u64>]) -> Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        self.tolerant(|state| {
+            let mut record = state.record.lock().unwrap();
+            let mut changed = false;
+            for uuid in parity_uuids(&state.sb) {
+                if record.track(uuid) {
+                    for r in ranges {
+                        changed |= record.mark(uuid, r.start, r.end - r.start);
+                    }
+                }
+            }
+            if changed {
+                state.write_record(&mut record)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Whether any operation (rebuild, fold-in, fold-out) can make progress.
     pub fn has_operations(&self) -> bool {
-        !Self::pending(&self.state()).is_empty()
+        !self.pending_here(&self.state()).is_empty()
     }
 
     /// The next step to run: its members, operation, range and data region size.
     fn plan_step(&self, state: &State) -> Option<(Vec<Member>, MemberState, Range<u64>, u64)> {
-        let pending = Self::pending(state);
+        let pending = self.pending_here(state);
         // The operation furthest behind goes first, so members rebuilding at
         // different checkpoints catch up and are then rebuilt together.
         let (first, first_range) = pending.iter().min_by_key(|(_, r)| r.start).cloned()?;
@@ -2050,6 +2125,7 @@ impl Array {
             reached: range.start,
             total,
             done: false,
+            set_aside: None,
         };
         self.mark(&range)?;
         if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
@@ -2064,19 +2140,45 @@ impl Array {
                 return Ok(Some(no_progress));
             }
             if let Err(e) = Self::step_io(&state, &members, state_kind, &range) {
-                // A member failed: correct or fail it, and plan again next time.
-                let Some(m) = state.member_of(&e) else {
-                    return Err(e);
-                };
+                // A member failed: correct or fail it, and plan again next
+                // time. If neither can be done, the operation cannot go on
+                // here: set it aside, so that the others can.
+                let member = state.member_of(&e);
                 drop(state);
-                self.recover(m, e, &locked)?;
+                let stuck = match member {
+                    Some(m) => self.recover(m, e, &locked).err(),
+                    None => Some(e),
+                };
                 if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
                     // Part of the step may have been applied, and folding a
                     // range twice undoes it. Make parity match the old
-                    // checkpoint again first, as after a crash.
-                    self.check_region(locked.clone(), CheckPolicy::RewriteParity)?;
+                    // checkpoint again first, as after a crash; where that
+                    // cannot be done, parity is in doubt.
+                    match self.check_region(locked.clone(), CheckPolicy::RewriteParity) {
+                        Ok(fixed) => self.doubt_parity(&fixed.skipped)?,
+                        Err(e) if stuck.is_none() => return Err(e),
+                        Err(_) => self.doubt_parity(std::slice::from_ref(&locked))?,
+                    }
                 }
-                return Ok(Some(no_progress));
+                let Some(why) = stuck else {
+                    return Ok(Some(no_progress));
+                };
+                let why = format!(
+                    "{} {} stopped at {}: {why}",
+                    crate::names::list(
+                        &members
+                            .iter()
+                            .map(|&m| crate::names::member_name(m))
+                            .collect::<Vec<_>>()
+                    ),
+                    crate::names::state_name(state_kind),
+                    range.start
+                );
+                self.put_aside(&members, &why);
+                return Ok(Some(StepReport {
+                    set_aside: Some(why),
+                    ..no_progress
+                }));
             }
         }
         let mut done = false;
@@ -2104,6 +2206,7 @@ impl Array {
             reached: range.end,
             total,
             done,
+            set_aside: None,
         }))
     }
 
@@ -3484,6 +3587,63 @@ mod tests {
                 k + 1
             );
         }
+        array.stop().unwrap();
+    }
+
+    /// An operation that cannot go on (here a rebuild meeting a sector
+    /// nothing can reconstruct) is set aside, and the others go on.
+    #[test]
+    fn stuck_operation_does_not_block_the_others() {
+        use paritas_core::engine::ops::start_fold_out;
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        // Q and disk 1 (slot 1) gone; disk 1 replaced, and slot 2 folding
+        // out at the same time.
+        let (array, _) = rig.start(&[1, 3]);
+        let new = TempDisk::new(35 * MIB);
+        array.replace(Member::Data(1), new.open(true)).unwrap();
+        {
+            let mut state = array.state.write().unwrap();
+            start_fold_out(&mut state.sb, 2).unwrap();
+            state.commit().unwrap();
+        }
+        array.set_step_bytes(MIB);
+        // Rebuilding slot 1 reads slot 0, unreadable at 1 MiB; with Q gone
+        // and slot 1 not yet rebuilt there, nothing can reconstruct it.
+        array.step().unwrap().unwrap();
+        array.inject_bad_blocks(Member::Data(0), vec![MIB..MIB + 512], false);
+        let mut aside = None;
+        let mut folded = false;
+        while let Some(s) = array.step().unwrap() {
+            if let Some(why) = s.set_aside {
+                assert_eq!(s.members, vec![Member::Data(1)]);
+                aside = Some(why);
+            } else if s.members == vec![Member::Data(2)] {
+                folded = s.done;
+            }
+        }
+        let why = aside.expect("set aside");
+        assert!(why.contains("disk 2 rebuilding stopped at"), "{why}");
+        assert!(why.contains("disk 1: bytes"), "{why}");
+        assert!(folded, "the fold went on");
+        assert!(
+            array
+                .superblock()
+                .members
+                .iter()
+                .all(|e| e.member != Member::Data(2)),
+            "folded out"
+        );
+        // Tried again once the states changed (the fold ended), and set
+        // aside again: the sector is still unreadable.
+        assert_eq!(array.set_aside().len(), 1);
+        assert!(!array.has_operations());
+        assert_eq!(
+            member_state(&array, Member::Data(1)),
+            MemberState::Rebuilding
+        );
         array.stop().unwrap();
     }
 

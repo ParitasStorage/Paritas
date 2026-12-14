@@ -21,17 +21,17 @@ unseen.
    stopped still makes parity silently wrong.
 2. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-3. *One unrecoverable operation blocks the others.* One unreadable
-   sector during a rebuild stops every other rebuild and fold, leaving
-   the array unprotected; skip, record and go on.
-4. *Write errors and timeouts fail a member at once.* Less costly now
+3. *Write errors and timeouts fail a member at once.* Less costly now
    that a disk that comes back rebuilds only what changed, but one USB
    timeout still drops protection until the next start.
-5. *The stick is not watched or backed up.* Losing the stick loses the
+4. *The stick is not watched or backed up.* Losing the stick loses the
    array's settings; Unraid's flash backup is the model.
-6. *The boot start does not ask about missing disks*, and *`--wait`
+5. *The boot start does not ask about missing disks*, and *`--wait`
    waits for disks that will never come.* A disk slow to appear at boot
    becomes missing; a dead one delays every boot.
+6. *A rebuild cannot skip unreadable bytes.* One bad sector no longer
+   stops the other operations, but the rebuild that meets it stays
+   stopped there; a bad-block record would let it skip and go on.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
@@ -70,8 +70,8 @@ unseen.
 **3. Soon after:** expected features, and polish.
 
 - Disks: *Parity in doubt is recomputed only at a start*, *A data disk
-  cannot be emptied onto the others*, then *Disks
-  are added only with the array stopped, and none can be taken out*
+  cannot be emptied onto the others*, then *Disks are added only with the
+  array stopped, and none can be taken out*
   (emptying a disk and folding it out together retire a disk), *A
   replacement disk's extra space is unused*, *Array disks do not show
   their connection or serial*, *No schedule for SMART self-tests*, *Disks
@@ -155,11 +155,18 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   removed disk still carries the array's superblock and shows up as
   "foreign" at the next assembly. It should be marked as removed (or its
   metadata wiped, keeping the filesystem).
-- **One unrecoverable operation blocks the others.** The operation furthest
-  behind always runs first; if it cannot proceed (too many members lost, or
-  an unreadable sector that nothing else can reconstruct), every step fails
-  and other operations make no progress. Skip the range, record it as lost
-  (and, where the filesystem allows, say which files it holds), and carry on.
+- **A rebuild cannot skip unreadable bytes.** An operation that cannot
+  go on is now set aside (with why, an alert, and its disk marked in the
+  status) and the others go on, so one bad sector no longer stops every
+  rebuild. But the operation set aside makes no progress past that place
+  until the sector is readable or a disk comes back: a disk with one
+  unreadable sector, met while another disk is being rebuilt with no
+  other redundancy, leaves that rebuild stopped there. Wanted, as md's
+  bad-block log: skip the unreadable bytes, record them as lost (on the
+  parity disks, beside the out-of-date record), return read errors for
+  them rather than zeros or what a stale parity gives, never "correct"
+  them from parity, and say which files hold them where the filesystem
+  can tell.
 - **Write errors and timeouts fail a member at once.** Read errors are
   corrected from parity (design doc §6), but there is no retry for writes
   and no timeout policy: a disk that is merely slow is waited for, however

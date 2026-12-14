@@ -426,6 +426,7 @@ impl Backend for Demo {
             bytes: tb * TB,
             checkpoint: None,
             read_errors: 0,
+            set_aside: None,
             health: None,
         };
         let healthy = |temp: i64, hours: u64, model: &str| {
@@ -491,6 +492,7 @@ impl Backend for Demo {
             disk3,
             MemberStatus {
                 read_errors: 3,
+                set_aside: None,
                 health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
                     state: HealthState::Warning,
                     problems: vec![
@@ -632,6 +634,7 @@ impl Backend for Demo {
                 .into_iter()
                 .map(|m| MemberStatus {
                     read_errors: 0,
+                    set_aside: None,
                     ..m
                 })
                 .collect(),

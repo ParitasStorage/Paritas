@@ -394,6 +394,10 @@ pub struct MemberStatus {
     pub checkpoint: Option<u64>,
     /// Read errors corrected since start.
     pub read_errors: u64,
+    /// Why its operation is set aside, if it could not go on (see
+    /// [`Array::set_aside`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
     /// Its disk's health, as last read; `None` if not read yet.
     #[serde(default)]
     pub health: Option<crate::health::DiskHealth>,
@@ -493,6 +497,8 @@ impl ArrayStatus {
         let sb = array.superblock();
         let present: Vec<(Member, PathBuf)> = array.devices();
         let read_errors = array.read_errors();
+        let set_aside: std::collections::BTreeMap<Member, String> =
+            array.set_aside().into_iter().collect();
         let health = array.health();
         let mut entries = sb.members.clone();
         entries.sort_by_key(|e| e.member);
@@ -508,6 +514,7 @@ impl ArrayStatus {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: read_errors.get(&e.member).copied().unwrap_or(0),
+                set_aside: set_aside.get(&e.member).cloned(),
                 health: None,
             })
             .collect();
