@@ -35,10 +35,19 @@ impl BlockDevice {
         options.read(true).write(writable);
         let is_block_device = sys::is_block_device(path);
         sys::set_flags(&mut options, is_block_device, writable);
-        let mut file = options.open(path).map_err(Error::io(
-            path,
-            if writable { "open for writing" } else { "open" },
-        ))?;
+        let mut file = options.open(path).map_err(|e| {
+            if writable && e.raw_os_error() == Some(16) {
+                // EBUSY: the exclusive open found the disk held.
+                Error::State(format!(
+                    "{} is in use by something else (mounted, part of another \
+                     device, or held by another paritas command such as an \
+                     offline check)",
+                    path.display()
+                ))
+            } else {
+                Error::io(path, if writable { "open for writing" } else { "open" })(e)
+            }
+        })?;
         let size = file
             .seek(SeekFrom::End(0))
             .map_err(Error::io(path, "get size"))?;
