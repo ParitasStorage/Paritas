@@ -724,12 +724,26 @@ mod sys {
 
     /// Reads `disk`'s health now (without waking it if spun down).
     pub fn read(disk: &Path, limits: &Limits) -> DiskHealth {
-        let mut health = match smartctl_any(disk, &["-a", "-n", "standby"]) {
-            Ok(json) => assess(&json, limits),
-            Err(e) => DiskHealth {
-                note: Some(e),
+        // eMMC and SD cards have no SMART: smartctl only says it cannot
+        // tell the device type.
+        let mmc = disk
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("mmcblk"));
+        let mut health = if mmc {
+            DiskHealth {
+                state: HealthState::Unavailable,
+                note: Some("eMMC and SD storage report no health data (SMART)".into()),
                 ..DiskHealth::default()
-            },
+            }
+        } else {
+            match smartctl_any(disk, &["-a", "-n", "standby"]) {
+                Ok(json) => assess(&json, limits),
+                Err(e) => DiskHealth {
+                    note: Some(e),
+                    ..DiskHealth::default()
+                },
+            }
         };
         health.checked_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

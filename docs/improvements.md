@@ -194,6 +194,12 @@ arm64*.
   (a bitmap, as for the dirty regions) would let a returning disk be
   taken back at once when none were, and rebuild only those regions
   otherwise (which also fixes the next entry).
+- **Health does not mention a disk being folded in.** While a new disk
+  is folded into parity, status and the page say the array "can survive
+  1 more disk failure", which is true for the other disks, but the new
+  disk's own files are not protected until the fold finishes (40
+  minutes for the test board's 29 GB eMMC). Health should name it, as it
+  names a rebuild.
 - **More disks lost than parity covers stops the whole array.** The
   array refuses to start, so the data disks that are fine cannot be read
   either; an Unraid-style array's promise is that only the lost disks'
