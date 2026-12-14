@@ -13,7 +13,8 @@ old files at random, to keep space turning over, and stops at --seconds,
 or when the folder holds --keep-gib.
 
 `verify` regenerates each file's contents from its name and compares,
-deletes leftover temporary files, and exits 1 if any file is wrong.
+deletes leftover temporary files, and exits 1 if any file is wrong, 2 if
+the folder is missing or holds no test files (not mounted, say).
 
 Standard library only: the Paritas image has Python 3 but no fio.
 """
@@ -91,6 +92,9 @@ def write(args):
 
 
 def verify(args):
+    if not os.path.isdir(args.dir):
+        print(f"{args.dir} is not a folder (not mounted?)", flush=True)
+        return 2
     good = bad = tmp = 0
     total = 0
     for root, _, names in os.walk(args.dir):
@@ -117,6 +121,9 @@ def verify(args):
             else:
                 bad += 1
                 print(f"BAD: {path}", flush=True)
+    if good + bad == 0:
+        print(f"no test files in {args.dir}", flush=True)
+        return 2
     print(f"verified {good} files ({total / 2**20:.0f} MiB), {bad} bad, {tmp} unfinished removed")
     return 1 if bad else 0
 
