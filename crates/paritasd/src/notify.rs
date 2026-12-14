@@ -1214,6 +1214,25 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
     };
     let mut out: Vec<Change> = Vec::new();
 
+    // What brings protection back: a missing disk replaced, or members
+    // being rebuilt (as parity is, when an array is new) finishing.
+    let missing = new.members.iter().any(|m| is_missing(&m.state));
+    let rebuilding: Vec<String> = new
+        .members
+        .iter()
+        .filter(|m| m.state == "rebuilding")
+        .map(|m| capitalised(&m.name))
+        .collect();
+    let remedy = if missing || rebuilding.is_empty() {
+        "Replace or put back the missing disk.".to_string()
+    } else {
+        format!(
+            "{} {} being rebuilt: protection returns when that is done.",
+            rebuilding.join(" and "),
+            if rebuilding.len() == 1 { "is" } else { "are" }
+        )
+    };
+
     if new.redundancy != old.redundancy {
         let worse = match (old.redundancy, new.redundancy) {
             (_, None) => true,
@@ -1232,7 +1251,7 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                 Some(0) => (
                     Level::Alert,
                     "The array is unprotected".into(),
-                    "Another disk failure loses data. Replace or put back the missing disk.".into(),
+                    format!("Another disk failure loses data. {remedy}"),
                 ),
                 Some(n) => (
                     Level::Warning,
@@ -1240,7 +1259,7 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                         "The array is degraded: it can survive {n} more disk failure{}",
                         if n == 1 { "" } else { "s" }
                     ),
-                    "Replace or put back the missing disk.".into(),
+                    remedy.clone(),
                 ),
             });
         } else if new.redundancy == Some(new.parity) {
@@ -1449,6 +1468,25 @@ mod tests {
                 "alert: Disk 2 is missing"
             ]
         );
+    }
+
+    /// A new array computing its parity: nothing is missing, so the advice
+    /// is to wait for the rebuild, not to replace a disk.
+    #[test]
+    fn new_array_computing_parity() {
+        let mut s = snap();
+        s.members[0].state = "rebuilding".into();
+        s.redundancy = Some(0);
+        let c = changes(None, &s, &Settings::default());
+        assert_eq!(subjects(&c)[0], "alert: The array is unprotected");
+        assert_eq!(
+            c[0].2,
+            "Another disk failure loses data. Parity P is being rebuilt: protection returns \
+             when that is done."
+        );
+        s.members[2].state = "missing".into();
+        let c = changes(None, &s, &Settings::default());
+        assert!(c[0].2.ends_with("Replace or put back the missing disk."));
     }
 
     #[test]

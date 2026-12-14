@@ -883,14 +883,19 @@ impl Meter {
         self.last = Some(now);
         let pct = 100.0 * done as f64 / total.max(1) as f64;
         if bytes {
-            let secs = (now - self.started).as_secs_f64().max(1e-3);
-            let rate = (done - start) as f64 / secs;
+            // No rate from the first moments: one step over almost no
+            // time reads as an absurd speed.
+            let secs = (now - self.started).as_secs_f64();
+            let rate = if secs >= 1.0 {
+                format!("  {}/s", human(((done - start) as f64 / secs) as u64))
+            } else {
+                String::new()
+            };
             println!(
-                "{}: {pct:5.1}%  {} of {}  {}/s",
+                "{}: {pct:5.1}%  {} of {}{rate}",
                 self.label,
                 human(done),
-                human(total),
-                human(rate as u64)
+                human(total)
             );
         } else {
             println!("{}: {pct:5.1}%  {done} of {total}", self.label);
