@@ -141,6 +141,37 @@ it is done (the commit that does it should say so).
 - **Real power-loss testing.** Crash recovery has been tested with `SIGKILL`
   and simulated crashes, but not with an abrupt VM power-off or hard reset,
   which also loses the disks' unflushed write caches.
+- **Points of failure are not shown** (roadmap). Parity covers disks
+  failing, but not what the disks share: a controller, a USB hub, a SAS
+  expander or enclosure, a power supply, the boot stick. Wanted: a
+  *Points of failure* view that draws the system as a dependency tree
+  (or graph, where something has two paths) and marks what each part's
+  failure would cost:
+  - The tree, found from sysfs where it can be: system › power › board ›
+    PCIe controller (HBA, SATA, NVMe, USB) › SAS expander or USB hub ›
+    disk, with each disk's array, role and share. SES enclosures, IPMI or
+    Redfish sensors (power supply redundancy) and a UPS through NUT add
+    what they can see; what cannot be detected (a single power supply in
+    a desktop case, a shared power cable or backplane) the administrator
+    adds by hand.
+  - For each part, what its failure does, worked out from parity: *data
+    lost* (more members of one array than its parity covers, if the disks
+    themselves die), *offline* (the array cannot run, but its disks are
+    fine once the part is replaced, as with a failed controller), *degraded*
+    (within parity), or *system down* (one power supply, the board, the
+    boot stick for the running system). A controller can be a single
+    point of failure for disks of several arrays at once.
+  - The distinction matters: a controller taking out more disks than
+    parity covers usually loses no data, but a power fault through it
+    can, so it is shown as offline with the risk named.
+  - Advice from the tree: spread parity and data disks across
+    controllers, add a second power supply or a UPS, keep a copy of the
+    boot stick's settings. On the test board, for example, the four data
+    disks share one USB 2 hub: its failure takes more members than the
+    one parity disk covers, so the array goes offline.
+  - Shown under Storage (or System) as a tree with each part coloured by
+    its worst outcome, a list of the single points of failure first, and
+    a check that runs when disks or controllers change.
 
 ## Usability
 
