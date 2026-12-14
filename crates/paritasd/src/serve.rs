@@ -1932,9 +1932,12 @@ impl Idle<'_> {
             Request::ParityCheck {
                 action, every_days, ..
             } if action == "schedule" => schedule_checks(&self.options.checks, every_days),
+            Request::ParityCheck { .. } => Err("the array is stopped: start it (paritas start) \
+                 to check parity while it is served, or end the server (paritas stop --exit) \
+                 to check it here"
+                .into()),
             Request::Replace { .. }
             | Request::Format { .. }
-            | Request::ParityCheck { .. }
             | Request::Shares
             | Request::SaveShare { .. }
             | Request::RemoveShare { .. } => Err(ARRAY_STOPPED.into()),
