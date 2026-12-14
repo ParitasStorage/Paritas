@@ -71,7 +71,9 @@ unseen.
   measuring on hard disks and SATA, not USB 2 sticks.
 
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
-*Points of failure are not shown*; *Only one array*; cache pools (the
+*Points of failure are not shown*; *A data disk cannot be emptied onto
+the others*; *No backup of removable media*; *Only one array*; cache
+pools (the
 eMMC on the test board); containers and VMs; *Wi-Fi cannot be used*;
 *UGREEN front-panel LEDs, fans and bay numbers*; *No legacy BIOS boot, no
 arm64*.
@@ -208,7 +210,8 @@ arm64*.
   out.** Adding a data disk stops the shares while the array restarts
   (as in Unraid); serving a new slot while running would avoid that.
   Removing a data disk (fold-out, design doc §7.3) and adding a parity
-  disk are not possible yet.
+  disk are not possible yet; emptying a disk first is its own entry,
+  *A data disk cannot be emptied onto the others*.
 - **Only one array** (roadmap, not the default). Paritas serves one array
   per machine; `create` is refused while one exists, and the server, the
   control socket, the web page, the ublk ids (slot numbers) and mount
@@ -384,6 +387,45 @@ arm64*.
   before unmounting; a client in the middle of a copy sees it fail. Unraid
   behaves the same; a warning listing connected clients (`smbstatus`)
   before stopping would help.
+- **A data disk cannot be emptied onto the others** (roadmap). To retire
+  a disk, or free it for another use, the administrator must move its
+  files by hand over SSH, bypassing nothing but easy to get wrong (Unraid
+  users reach for the *unBALANCE* plugin). Wanted: a consolidation that
+  migrates all the data off one data disk onto the other disks of the
+  array, from the web page (Array › *disk* › Empty this disk…) and
+  `paritas empty <disk>`. The destination is configurable: any of the
+  other data disks, or a chosen set of them, filled in order or by most
+  free space, and honouring each share's allowed disks (a file stays on a
+  disk its share may use, or the plan says why it cannot). Before
+  anything moves, a plan checks that the files fit (space contingent:
+  refused, naming the shortfall, if they do not), and shows what goes
+  where. It runs in the background, between disk-to-disk copies of whole
+  files that are verified before the source is deleted, preserving
+  ownership, permissions, times and hard links; it pauses, resumes across
+  restarts, skips files open for writing and retries them, and reports
+  what it could not move. Through parity both ends stay protected
+  throughout. Once the disk is empty, the user is offered to take it out
+  of the array (fold-out, below) or keep it as an empty disk.
+- **No backup of removable media** (roadmap). Getting a USB flash drive,
+  external hard disk or CD/DVD onto the array means a client copying it
+  over the network. Wanted: an integrated media backup: plug the medium
+  into the server, and it appears under a *Backups* page (and `paritas
+  backup`) with its label, size and filesystem; the administrator picks a
+  destination share and folder and one of two forms:
+  - a **compressed archive** (for example `tar` with zstd, or a raw image
+    for discs and unknown filesystems), for cold storage that takes less
+    space, with a checksum and a small manifest of what it holds;
+  - a **directory** copy, for easy access through the shares, offered
+    only when the medium's filesystem is simple and of a known format
+    (FAT/exFAT, NTFS, ext*, ISO 9660/UDF), mounted read-only to copy.
+
+  Each backup runs in the background with progress, verifies what it
+  wrote, names itself by label and date, skips or reports unreadable
+  files (discs with scratches: retries, then a list of what was lost),
+  and notifies when done, after which the medium can be ejected from the
+  page. Later: remembering a medium and backing it up again when plugged
+  in, copying only what changed, and restoring an archive to a medium.
+  The medium is never written to, and the boot stick is never offered.
 - **A share's used space is not shown** (roadmap). Status shows the free
   space on the disks a share may use, not how much the share holds. Wanted:
   the share's size and file count on the Shares page, in total and per
