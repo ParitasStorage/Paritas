@@ -210,9 +210,26 @@ it is done (the commit that does it should say so).
   before unmounting; a client in the middle of a copy sees it fail. Unraid
   behaves the same; a warning listing connected clients (`smbstatus`)
   before stopping would help.
-- **A share's size is not shown.** Status shows the free space on the
-  disks a share may use, not how much the share holds, which needs a walk
-  of its files (or filesystem quotas).
+- **A share's used space is not shown** (roadmap). Status shows the free
+  space on the disks a share may use, not how much the share holds. Wanted:
+  the share's size and file count on the Shares page, in total and per
+  disk (as Unraid's *Compute* does), so the administrator sees where its
+  data lies. A walk of the share's folder on each data disk (not through
+  mergerfs) finds it, run on request and in the background: at idle I/O
+  priority, one disk at a time, showing progress, cancelled when the array
+  stops, and kept with when it was taken, so web polling never starts one
+  and it does not wake spun-down disks unasked. XFS project quotas could
+  give it at once later, at the cost of setting them up per share folder.
+- **A share's files cannot be browsed from the web page** (roadmap). Only
+  SMB or NFS clients see what a share holds. Wanted: a read-only browser
+  under Shares › *share* › Browse: folders and files with size, modified
+  time and the disk each is on (as Unraid shows), sortable, paged for
+  large folders, with breadcrumbs for the path. It would list the share's
+  folder on each data disk and merge them, as mergerfs does, so the disk
+  is known. Paths must stay inside the share: no `..`, and symlinks shown
+  but not followed. Downloading a file, and later renaming, moving and
+  deleting (with confirmation), could follow, logged as other changes
+  are.
 - **Shares cannot be renamed** from Paritas; rename the folder on each
   disk with the array served, then restart.
 - **mergerfs runs with `cache.files=off`.** Safe, but reads and writes go
