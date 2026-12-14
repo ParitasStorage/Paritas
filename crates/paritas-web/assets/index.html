@@ -10,29 +10,57 @@
 <script src="/app.js" defer></script>
 </head>
 <body>
+<div class="shell">
+<nav class="side" id="side" aria-label="Main menu">
+  <div class="side-head">
+    <a class="brand" href="#/dashboard">
+      <img src="/icon.svg" alt="" width="28" height="28">
+      <span class="side-text brand-text">Paritas<small id="side-host"></small></span>
+    </a>
+    <button type="button" class="side-toggle" id="side-toggle" aria-label="Collapse the menu" aria-expanded="true" aria-controls="side">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+    </button>
+  </div>
+  <label class="side-search side-text">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <span class="visually-hidden">Find a page</span>
+    <input type="search" id="side-search" placeholder="Find a page" autocomplete="off">
+    <kbd aria-hidden="true">/</kbd>
+  </label>
+  <ul class="side-menu" id="menu">
+    <li><a href="#/dashboard" data-route="dashboard" title="Dashboard" data-keywords="home overview getting started"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-6H3zM13 9h8V3h-8z"/></svg><span class="side-text">Dashboard</span></a></li>
+    <li class="group" data-group="storage">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-storage">
+        <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
+        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity check</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
+      </ul>
+    </li>
+    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span></a></li>
+    <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span></a></li>
+    <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
+    <li class="group" data-group="settings">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-settings">
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
+      </ul>
+    </li>
+  </ul>
+</nav>
+<div class="side-backdrop" id="side-backdrop" hidden></div>
+<div class="content">
 <header class="top">
-  <a class="brand" href="#/dashboard">
-    <img src="/icon.svg" alt="" width="28" height="28">
-    <span>Paritas</span>
-  </a>
+  <button type="button" class="side-open" id="side-open" aria-label="Open the menu" aria-controls="side" aria-expanded="false">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+  </button>
+  <p class="meta" id="meta"></p>
   <div class="top-right">
-    <p class="meta" id="meta"></p>
-    <div class="account" id="account"></div>
-  </div>
-</header>
-
-<nav class="menu" aria-label="Main menu">
-  <div class="menu-items" id="menu">
-    <a href="#/dashboard" data-route="dashboard">Dashboard</a>
-    <a href="#/storage" data-route="storage">Storage</a>
-    <a href="#/shares" data-route="shares">Shares</a>
-    <a href="#/users" data-route="users">Users</a>
-    <a href="#/settings" data-route="settings">Settings</a>
-  </div>
-  <div class="menu-right">
     <a class="status-pill" id="status-pill" href="#/storage" title="Array health">
       <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
     </a>
+    <div class="bell-wrap">
     <button type="button" class="bell" id="bell" aria-haspopup="true" aria-expanded="false"
       aria-controls="bell-menu" hidden>
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1Z" fill="currentColor"/></svg>
@@ -47,8 +75,10 @@
       <ul class="notes compact" id="bell-list"></ul>
       <a class="bell-all" href="#/notifications">See all notifications</a>
     </div>
+    </div>
+    <div class="account" id="account"></div>
   </div>
-</nav>
+</header>
 
 <main>
   <section class="notice" id="notice" role="alert" hidden>
@@ -230,12 +260,35 @@
           disks themselves: that bypasses parity.</p>
       </section>
 
-      <section class="panel" id="check-panel">
+
+      <section class="panel operations" id="operations" hidden>
         <div class="panel-head">
           <div>
-            <h2>Parity check</h2>
-            <p class="note" id="check-summary"></p>
+            <h2>Array operation</h2>
+            <p class="note">Stopping ends network sharing and unmounts the shares and disks.</p>
           </div>
+          <button type="button" class="button danger-outline" id="stop-open">Stop array</button>
+        </div>
+      </section>
+    </div>
+
+  </div>
+
+  <!-- Storage › Parity check -->
+  <div class="page" data-page="storage/check" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Parity check</h1>
+      </div>
+    </div>
+    <section class="callout info" id="check-stopped" hidden>
+      <p>The array is not running. Parity is checked while it runs, with the shares
+        available: start it on the <a href="#/storage">Array</a> page.</p>
+    </section>
+    <section class="panel" id="check-panel" hidden>
+        <div class="panel-head">
+          <p class="note" id="check-summary"></p>
           <div class="actions" id="check-actions"></div>
         </div>
         <div id="check-progress" hidden></div>
@@ -255,25 +308,22 @@
         </div>
         <p class="note" id="check-schedule"></p>
       </section>
+  </div>
 
-      <section class="panel operations" id="operations" hidden>
-        <div class="panel-head">
-          <div>
-            <h2>Array operation</h2>
-            <p class="note">Stopping ends network sharing and unmounts the shares and disks.</p>
-          </div>
-          <button type="button" class="button danger-outline" id="stop-open">Stop array</button>
-        </div>
-      </section>
+  <!-- Storage › Unassigned disks -->
+  <div class="page" data-page="storage/unassigned" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Unassigned disks</h1>
+      </div>
     </div>
-
     <section class="panel" id="unassigned-panel" hidden>
       <div class="panel-head">
         <div>
-          <h2>Unassigned disks</h2>
           <p class="note">Disks attached to the server that are not in the array.</p>
           <p class="note" id="unassigned-add-note" hidden>To add one to the array as a data
-            disk, stop the array (Array operation, above): each disk then has an
+            disk, stop the array (<a href="#/storage">Storage › Array</a>): each disk then has an
             <em>Add to array…</em> button, and the array starts again by itself.</p>
         </div>
         <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
@@ -986,5 +1036,7 @@
   <span id="mode">Updates every 2 seconds</span>
   <span id="updated"></span>
 </footer>
+</div>
+</div>
 </body>
 </html>

@@ -298,17 +298,26 @@ the rebuild from its checkpoint.
 
 ### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--redirect <ADDRESS:PORT>] [--demo]`
 
-Serves the web interface until Ctrl-C. A menu bar at the top leads to its
-pages: **Dashboard**, **Storage** (the array), **Shares**, **Users** and
-**Settings**, whose own pages (**Settings › System** and **Settings ›
-Notifications**) are listed on it. Each disk on Storage leads to its own
-page (**Storage › Disk 2**, logged in). The bell at the right of the menu
-bar shows how many notifications are unread, and opens the latest few,
-with *Mark all read* and a link to the **Notifications** page. Each page
-has its own address (`#/storage`, `#/settings/system`, `#/disk/disk2`,
-`#/notifications`, …; `#/main`, of earlier versions, leads to Storage), so
-it can be bookmarked and reloaded, and the array's health stays in the menu
-bar on every page.
+Serves the web interface until Ctrl-C. A side menu leads to its pages, in
+groups that open and close: **Dashboard**; **Storage** (**Array**,
+**Parity check**, **Unassigned disks**); **Shares**; **Users**;
+**Notifications**; and **Settings** (**System**, **Notification
+delivery**). Each disk on the Array page leads to its own page (**Storage
+› Disk 2**, logged in). Beside its entries the menu shows what needs
+attention: the array's state when it is stopped, degraded or rebuilding,
+a parity check's progress, how many disks are unassigned and how many
+notifications are unread. The button at its top collapses it to a rail of
+icons (names on hover, a dot on a group that needs attention), which the
+browser remembers; on a phone it is a drawer opened from the header.
+*Find a page* (or `/`) narrows the menu to the pages whose name or
+keywords match ("ssh" finds System) and Enter opens the first. The header
+keeps the array's health and the notification bell on every page; the bell
+shows how many notifications are unread and opens the latest few, with
+*Mark all read* and a link to the **Notifications** page. Each page has
+its own address (`#/storage`, `#/storage/check`, `#/storage/unassigned`,
+`#/settings/system`, `#/disk/disk2`, `#/notifications`, …; `#/main`, of
+earlier versions, leads to the Array page), so it can be bookmarked and
+reloaded.
 
 The **Dashboard**, the first page, shows the server at a glance, each part
 leading to its page: the array's health, the space used, how many disks
@@ -318,7 +327,7 @@ system it lists the first steps (choose the password, create the array,
 format a disk, make a share, choose where notifications go) until all are
 done, and it warns when the server's clock is far from the browser's.
 
-Below the array, logged in, **Storage** lists the **unassigned disks**:
+Logged in, **Storage › Unassigned disks** lists the disks not in the array:
 every disk attached that is not in the array, with its model, serial
 number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
 speed, marked *Slow* at USB 2 speed) and what is on it: blank, data, a
@@ -360,7 +369,7 @@ Logged in, it can also:
   an *Add to array…* button, as `paritas add` does. It asks before
   erasing a disk that is not blank; the array then starts by itself and
   folds the disk into parity in the background. While the array runs, the
-  Unassigned disks list says to stop it first.
+  Unassigned disks page says to stop it first.
 - **Replace a missing disk.** A *Replace…* button next to the missing
   member lists the disks not in the array, with what is on each. Only a
   blank disk at least as large as the member, or the member's own disk
@@ -401,7 +410,7 @@ Logged in, it can also:
   (*Short test*, *Extended test*, *Stop test*, with the progress and the
   disk's own log of past tests) and its health history, as `paritas smart`
   does.
-- **Stop the array** from the Array operation panel on Storage, as `paritas stop` does (ending network sharing,
+- **Stop the array** from the Array operation panel on the Array page, as `paritas stop` does (ending network sharing,
   unmounting its shares and filesystems, and refused while one is in use).
 - **Start the array** again, as `paritas start` does. With a member not
   found, it asks to confirm starting without it (it is then marked missing,
@@ -742,7 +751,7 @@ disagreed with the data. The last 50 checks are kept.
 | `--cancel` | Cancel it; what it found so far is kept in the history. |
 | `--every <DAYS>` | Run a check every `DAYS` days, counted from the last one that finished (`0`: never). The default is every 30 days. Scheduled checks only report. |
 
-The web page's *Parity check* panel (on the array page) shows the same,
+The web page's **Storage › Parity check** page shows the same,
 with *Check parity* (report only, or repair), *Pause*, *Resume*,
 *Cancel*, the history and the schedule.
 

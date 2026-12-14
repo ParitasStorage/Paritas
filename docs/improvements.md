@@ -716,10 +716,17 @@ one array*; cache pools (the eMMC on the test board); containers and VMs;
   DHCP server on the server for such direct links (as some appliances
   offer), or announcing the IPv4 link-local address over mDNS only, would
   help.
-- **The side menu is still to come.** The top bar holds Dashboard,
-  Storage, Shares, Users and Settings; as containers, VMs and tools are
-  added it will run out of room, and a collapsible side menu (TrueNAS,
-  UGREEN, UniFi) would scale better. Settings could also be searched.
+- **Finding a page searches names, not settings.** The side menu's
+  *Find a page* box matches page names and a few keywords each (typing
+  "ssh" finds Settings › System), but not the settings on the pages, and
+  opens the page rather than the setting. Indexing each setting, and
+  scrolling to and highlighting it, would make it a real settings search
+  (as macOS and UniFi have).
+- **Menu markers show what the status poll knows.** The side menu shows
+  the array's state, a parity check's progress and unread notifications,
+  but the count of unassigned disks only once that page has been opened
+  (listing the disks reads them, so it is not polled from other pages), and
+  nothing for the Shares or Users pages.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

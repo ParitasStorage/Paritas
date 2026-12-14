@@ -369,7 +369,9 @@ function setBanner(tone, title, detail) {
 
 const PAGES = {
   dashboard: { title: 'Dashboard' },
-  storage: { title: 'Storage' },
+  storage: { title: 'Storage › Array' },
+  'storage/check': { title: 'Storage › Parity check' },
+  'storage/unassigned': { title: 'Storage › Unassigned disks' },
   shares: { title: 'Shares' },
   users: { title: 'Users' },
   settings: { title: 'Settings' },
@@ -379,6 +381,173 @@ const PAGES = {
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
 };
+
+// ----- Side menu -----
+
+const NARROW = window.matchMedia('(max-width: 760px)');
+
+function stored(key, fallback) {
+  try {
+    const v = JSON.parse(localStorage.getItem(`paritas.${key}`));
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function store(key, value) {
+  try {
+    localStorage.setItem(`paritas.${key}`, JSON.stringify(value));
+  } catch {
+    // Private browsing: the menu forgets, which is fine.
+  }
+}
+
+let sideCollapsed = stored('side.collapsed', false);
+const openGroups = stored('side.groups', { storage: true });
+
+function applySide() {
+  const collapsed = sideCollapsed && !NARROW.matches;
+  $('side').classList.toggle('collapsed', collapsed);
+  $('side-toggle').setAttribute('aria-expanded', String(!collapsed));
+  $('side-toggle').setAttribute('aria-label', collapsed ? 'Expand the menu' : 'Collapse the menu');
+  $('side-toggle').title = collapsed ? 'Expand the menu' : 'Collapse the menu';
+  for (const g of document.querySelectorAll('#menu .group')) {
+    const open = Boolean(openGroups[g.dataset.group]) || $('side-search').value.trim() !== '';
+    g.querySelector('.group-button').setAttribute('aria-expanded', String(open));
+  }
+}
+
+function openSide() {
+  $('side').classList.add('open');
+  $('side-backdrop').hidden = false;
+  $('side-open').setAttribute('aria-expanded', 'true');
+  $('side').querySelector('#menu a, #menu button').focus();
+}
+
+function closeSide() {
+  if (!$('side').classList.contains('open')) return;
+  $('side').classList.remove('open');
+  $('side-backdrop').hidden = true;
+  $('side-open').setAttribute('aria-expanded', 'false');
+}
+
+// The menu entry of the page shown, and its group, are marked; the group
+// opens.
+function markMenu() {
+  const active = route === 'disk' ? 'storage' : route;
+  for (const link of document.querySelectorAll('#menu a')) {
+    if (link.dataset.route === active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  for (const g of document.querySelectorAll('#menu .group')) {
+    const here = active === g.dataset.group || active.startsWith(`${g.dataset.group}/`) || g.querySelector('[aria-current]') !== null;
+    g.classList.toggle('current', here);
+    if (here && !openGroups[g.dataset.group]) {
+      openGroups[g.dataset.group] = true;
+      store('side.groups', openGroups);
+    }
+  }
+  applySide();
+}
+
+// A number or word beside a menu entry ("42%", "3"); empty hides it.
+function setMark(id, text, tone) {
+  const mark = $(`mark-${id}`);
+  mark.textContent = text;
+  mark.className = `mark ${tone || ''}`.trim();
+  mark.hidden = !text;
+  for (const g of document.querySelectorAll('#menu .group')) {
+    const loud = [...g.querySelectorAll('.sub-menu .mark')].find((m) => !m.hidden && /crit|warn|busy/.test(m.className));
+    const dot = g.querySelector('.mark.dot');
+    dot.hidden = !loud;
+    dot.className = `mark dot ${loud ? loud.className.replace(/\bmark\b/, '').trim() : ''}`.trim();
+  }
+}
+
+function markArray(body) {
+  if (!body.running) {
+    const exists = body.stopped && body.stopped.array_uuid;
+    setMark('array', exists ? 'Stopped' : '', 'warn');
+    setMark('check', '', '');
+    return;
+  }
+  // The page's own verdict, in a word.
+  const [tone] = health(body.status);
+  const word = { crit: 'At risk', warn: 'Degraded', busy: 'Rebuilding' }[tone] || '';
+  setMark('array', word, tone);
+  const run = body.status.parity_check?.running;
+  if (!run) setMark('check', '', '');
+  else if (run.paused) setMark('check', 'Paused', 'warn');
+  else setMark('check', `${Math.floor(run.total ? (100 * run.position) / run.total : 100)}%`, 'busy');
+}
+
+// Finding a page: entries whose name or keywords match stay; Enter opens
+// the first.
+function filterMenu() {
+  const words = $('side-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (a) => {
+    const text = `${a.textContent} ${a.dataset.keywords || ''}`.toLowerCase();
+    return words.every((w) => text.includes(w));
+  };
+  for (const li of document.querySelectorAll('#menu > li')) {
+    if (li.classList.contains('group')) {
+      const groupName = li.querySelector('.group-button').textContent.toLowerCase();
+      let any = false;
+      for (const sub of li.querySelectorAll('.sub-menu li')) {
+        const hit = !words.length || matches(sub.querySelector('a')) || words.every((w) => groupName.includes(w));
+        sub.classList.toggle('filtered-out', !hit);
+        any ||= hit;
+      }
+      li.classList.toggle('filtered-out', !any);
+    } else {
+      li.classList.toggle('filtered-out', words.length > 0 && !matches(li.querySelector('a')));
+    }
+  }
+  applySide();
+}
+
+$('side-toggle').addEventListener('click', () => {
+  sideCollapsed = !sideCollapsed;
+  store('side.collapsed', sideCollapsed);
+  applySide();
+});
+$('side-open').addEventListener('click', openSide);
+$('side-backdrop').addEventListener('click', closeSide);
+NARROW.addEventListener('change', () => {
+  closeSide();
+  applySide();
+});
+for (const button of document.querySelectorAll('#menu .group-button')) {
+  button.addEventListener('click', () => {
+    const id = button.closest('.group').dataset.group;
+    if ($('side').classList.contains('collapsed')) {
+      // In the rail, a group opens the menu at it.
+      sideCollapsed = false;
+      store('side.collapsed', false);
+      openGroups[id] = true;
+    } else {
+      openGroups[id] = !openGroups[id];
+    }
+    store('side.groups', openGroups);
+    applySide();
+  });
+}
+$('side-search').addEventListener('input', filterMenu);
+$('side-search').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    const first = [...document.querySelectorAll('#menu a')].find((a) => !a.closest('.filtered-out'));
+    if (first) {
+      event.preventDefault();
+      $('side-search').value = '';
+      filterMenu();
+      location.hash = first.getAttribute('href');
+    }
+  } else if (event.key === 'Escape') {
+    $('side-search').value = '';
+    filterMenu();
+  }
+});
 
 // Addresses of earlier versions, still followed.
 const OLD_ROUTES = { main: 'storage' };
@@ -400,14 +569,11 @@ function showRoute() {
   }
   route = PAGES[page] ? page : 'dashboard';
   closeBell();
+  closeSide();
   const changedDisk = route === 'disk' && arg !== routeArg;
   routeArg = route === 'disk' ? arg : null;
   for (const p of document.querySelectorAll('.page')) p.hidden = p.dataset.page !== route;
-  const top = PAGES[route].menu || route.split('/')[0];
-  for (const link of document.querySelectorAll('#menu a')) {
-    if (link.dataset.route === top) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  }
+  markMenu();
   if (route === 'notifications') $('bell').setAttribute('aria-current', 'page');
   else $('bell').removeAttribute('aria-current');
   document.title = route === 'dashboard' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
@@ -417,8 +583,7 @@ function showRoute() {
   }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
-  if (route === 'storage') refreshUnassigned(true);
-  else refreshUnassigned(false);
+  refreshUnassigned(route === 'storage/unassigned');
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
   if (route === 'disk') {
@@ -443,6 +608,8 @@ function renderLocks() {
     $('notes-actions').hidden = true;
     $('bell').hidden = true;
     closeBell();
+    setMark('notes', '', '');
+    setMark('unassigned', '', '');
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
@@ -487,7 +654,7 @@ function health(s) {
       `Degraded: can survive ${failures}`,
       `${names} ${verb} missing; data disks are emulated from parity. ` +
         (session.logged_in
-          ? 'Replace it with its Replace… button on the Storage page.'
+          ? 'Replace it with its Replace… button on the Array page (Storage › Array).'
           : `Replace with: paritas replace ${first} <new disk>`),
     ];
   }
@@ -663,6 +830,9 @@ function render(body) {
   if (key === lastRendered) return;
   lastRendered = key;
   renderAccount();
+  $('check-panel').hidden = !body.running;
+  $('check-stopped').hidden = Boolean(body.running);
+  markArray(body);
   if (!body.running) {
     $('array').hidden = true;
     $('stopped').hidden = false;
@@ -879,6 +1049,7 @@ async function refreshDashboard(force) {
     if (!session.logged_in) return;
     dashNotify = notify.ok ? (await notify.json()).notify : null;
     dashSystem = system.ok ? (await system.json()).system : null;
+    if (dashSystem) $('side-host').textContent = dashSystem.hostname;
     if (dashSystem) dashSystem.readAt = Date.now();
   } catch {
     // The status poll reports a lost connection.
@@ -888,7 +1059,7 @@ async function refreshDashboard(force) {
 
 function renderDashboard() {
   const body = lastStatus;
-  // The health line, as on the menu bar's pill.
+  // The health line, as on the header's pill.
   $('dash-health').className = `dash-health ${$('banner').className.replace('banner', '').trim()}`;
   $('dash-health-title').textContent = $('banner-title').textContent;
   $('dash-health-detail').textContent = $('banner-detail').textContent;
@@ -1704,7 +1875,7 @@ async function submitCreate(event) {
   refreshUnassigned(true);
 }
 
-// The Storage page's list of disks not in the array. The server reuses
+// Storage › Unassigned disks: the disks not in the array. The server reuses
 // what it read from the disks until one changes, so asking is cheap.
 const UNASSIGNED_EVERY_MS = 15000;
 let unassignedReadAt = 0;
@@ -1747,6 +1918,7 @@ function canAddDisks() {
 }
 
 function renderUnassigned(disks) {
+  setMark('unassigned', disks.length ? String(disks.length) : '', '');
   const canAdd = canAddDisks();
   const usableCount = disks.filter((d) => d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable').length;
   $('unassigned-add-note').hidden = !(lastStatus?.running && usableCount);
@@ -1837,7 +2009,7 @@ async function submitAdd(event) {
 }
 
 async function refreshUnassigned(force) {
-  const show = session.logged_in && route === 'storage';
+  const show = session.logged_in && route === 'storage/unassigned';
   $('unassigned-panel').hidden = !session.logged_in || !lastUnassignedKey;
   $('unassigned-locked').hidden = session.logged_in;
   if (!session.logged_in) {
@@ -2025,6 +2197,7 @@ function openSystem(focus) {
   if (!info) return;
   const s = info.settings;
   $('system-hostname').value = s.hostname;
+  $('side-host').textContent = s.hostname;
   const zones = info.timezones.includes(s.timezone) ? info.timezones : [s.timezone, ...info.timezones];
   $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
   $('system-timezone').value = s.timezone;
@@ -2151,6 +2324,11 @@ function renderNotes(list) {
   $('bell').hidden = false;
   $('bell-count').hidden = !list.unread;
   $('bell-count').textContent = list.unread > 99 ? '99+' : String(list.unread);
+  setMark(
+    'notes',
+    list.unread ? $('bell-count').textContent : '',
+    unread.some((n) => n.level === 'alert') ? 'crit' : unread.some((n) => n.level === 'warning') ? 'warn' : 'busy',
+  );
   $('bell').title = list.unread ? plural(list.unread, 'unread notification', 'unread notifications') : 'Notifications';
   $('bell').dataset.level = unread.some((n) => n.level === 'alert')
     ? 'alert'
@@ -2852,5 +3030,25 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !$('bell-menu').hidden) {
     closeBell();
     $('bell').focus();
+  } else if (event.key === 'Escape' && $('side').classList.contains('open')) {
+    closeSide();
+    $('side-open').focus();
+  } else if (
+    event.key === '/' &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.target.closest('input, textarea, select, [contenteditable]') &&
+    !document.querySelector('dialog[open]')
+  ) {
+    // "/" finds a page, as on many web apps.
+    event.preventDefault();
+    if (NARROW.matches) openSide();
+    else if (sideCollapsed) {
+      sideCollapsed = false;
+      store('side.collapsed', false);
+      applySide();
+    }
+    $('side-search').focus();
   }
 });
