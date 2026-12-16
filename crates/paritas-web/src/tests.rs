@@ -120,6 +120,22 @@ fn web_prefs() {
     }));
     assert_eq!(got["prefs"]["getting_started_hidden"], true);
     assert_eq!(got["prefs"]["skipped_steps"][0], "share");
+    assert_eq!(
+        got["prefs"]["dashboard_view"], "array",
+        "the array view is the default"
+    );
+    let r =
+        send(r#"{"dashboard_view":"chassis","chassis":{"layout":"top","bays":30,"per_row":15}}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let got = json(&app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..get("/api/prefs")
+    }));
+    assert_eq!(got["prefs"]["dashboard_view"], "chassis");
+    assert_eq!(got["prefs"]["chassis"]["layout"], "top");
+    assert_eq!(got["prefs"]["chassis"]["bays"], 30);
+    assert_eq!(send(r#"{"chassis":{"bays":61}}"#).status, 400);
+    assert_eq!(send(r#"{"dashboard_view":"list"}"#).status, 400);
     let r = send(r#"{"skipped_steps":["array"]}"#);
     assert_eq!(r.status, 400);
     assert!(

@@ -83,7 +83,7 @@ unseen.
   *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
   self-signed*, *The web interface polls*, *The web interface's script
-  has no automated tests*.
+  has no automated tests*, *The chassis view places disks in order*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
@@ -635,8 +635,8 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **The old disk is found only if it can be identified.** The hot-swap step
   offers the member's own disk (by its superblock) or any unreadable disk.
   A dead disk that does not show up at all cannot be pointed out; recording
-  each member's serial number and bay (see the chassis layout goal) would
-  let the page say which bay to open.
+  each member's serial number and bay (see *The chassis view places disks
+  in order*) would let the page say which bay to open.
 - **"In use" is detected by an exclusive open.** The disk list marks a disk
   in use when the kernel refuses to open it exclusively; it names the
   devices built on it, but not the mount point of a mounted partition.
@@ -774,6 +774,14 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   check's progress and unread notifications, but the count of unassigned
   disks only once that page has been opened (listing the disks reads
   them, so it is not polled from other pages).
+- **The chassis view places disks in order.** The Dashboard's chassis view
+  fills its bays with the data disks, then parity, in order; it does not
+  know which bay each disk is really in. Letting the administrator assign
+  each disk (by serial number) to a bay, with empty bays left where they
+  are, would make the drawing true and let replacing a disk say which bay
+  to open. The chassis is also only a grid of bays: shapes such as a
+  4-bay tower with a 2.5" slot, or a rack front with drives in columns,
+  are not drawn.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

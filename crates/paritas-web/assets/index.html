@@ -175,6 +175,32 @@
         <span class="tile-note" id="d-shares-note"></span>
       </a>
     </section>
+    <section class="panel disk-view-panel" id="dash-view-panel" hidden>
+      <div class="panel-head">
+        <h2 id="dash-view-title">Array</h2>
+        <div class="panel-head-end">
+          <button type="button" class="button small ghost" id="chassis-edit" hidden aria-expanded="false" aria-controls="chassis-form">Chassis…</button>
+          <div class="segmented" role="group" aria-label="How the disks are shown">
+            <button type="button" data-view="array" aria-pressed="true">Array view</button>
+            <button type="button" data-view="chassis" aria-pressed="false">Chassis view</button>
+          </div>
+        </div>
+      </div>
+      <form class="chassis-form" id="chassis-form" hidden>
+        <label>Drives go in
+          <select id="chassis-layout">
+            <option value="front">from the front (most towers and rack servers)</option>
+            <option value="top">from the top (such as 45Drives)</option>
+          </select>
+        </label>
+        <label>Bays <input type="number" id="chassis-bays" min="0" max="60" placeholder="as many as disks"></label>
+        <label>Per row <input type="number" id="chassis-per-row" min="0" max="60" placeholder="auto"></label>
+        <button type="submit" class="button small primary">Save</button>
+        <p class="field-note">The disks fill the bays in order: data disks, then parity.</p>
+      </form>
+      <div id="disk-view"></div>
+      <ul class="disk-legend" id="disk-legend" aria-label="Colours"></ul>
+    </section>
     <div class="dash-grid">
       <section class="panel" id="dash-disks-panel" hidden>
         <div class="panel-head">

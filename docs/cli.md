@@ -357,7 +357,23 @@ share, choose where notifications go) until all are done: the last two can
 be skipped, and the list hidden; that is kept on the server
 (`web-ui.json` in the state folder), and *Show Getting started* on the
 Dashboard or on Settings brings it back. It also warns when the server's
-clock is far from the browser's. The header's sun/moon button switches
+clock is far from the browser's.
+
+The Dashboard draws the array's disks in one of two views, switched at the
+top of the panel: the **Array view**, a block per disk grouped by role
+(data, parity and cache, each its own colour) inside the array's dashed
+outline, with each disk's size, space used and any problem; and the
+**Chassis view**, a drawing of the server with each disk in a labelled bay
+and a light for its state. *Chassis…* sets whether drives go in from the
+front (most towers and rack servers: drawn from the front) or from the top
+(such as 45Drives' servers: drawn from above), how many bays there are and
+how many are in a row; the disks fill the bays in order, data disks then
+parity. Every block and bay leads to the disk's page. The view last chosen
+is kept on the server, so the Dashboard opens with it on every computer.
+
+When a session ends (30 minutes without use, or the server restarted), the
+page goes to the login page, saying the session has ended, as soon as it
+next asks the server anything. The header's sun/moon button switches
 between the light and dark look, or follows the computer's setting.
 
 Logged in, **Storage › Unassigned disks** lists the disks not in the array:

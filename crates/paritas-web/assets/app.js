@@ -1081,6 +1081,17 @@ function render(body) {
 
 let session = { logged_in: false, csrf: null, password_set: false, login_allowed: false, demo: false };
 
+// A session that ended on the server (it timed out, or the server
+// restarted) shows the login page, whichever request found out: the
+// status poll, a page's own read, or an action.
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  const response = await nativeFetch(input, init);
+  const url = typeof input === 'string' ? input : input.url;
+  if (response.status === 401 && session.logged_in && !/\/api\/(login|session)$/.test(url)) endSession();
+  return response;
+};
+
 async function loadSession() {
   try {
     const response = await fetch('/api/session', { cache: 'no-store' });
@@ -1158,7 +1169,11 @@ function showNotice(tone, text) {
 
 // The session has ended (expired, or logged out elsewhere): the page is
 // reloaded, so nothing it showed stays on screen, and asks for a login.
+let ending = false;
 function endSession() {
+  if (ending) return;
+  ending = true;
+  clearTimeout(timer);
   try {
     sessionStorage.setItem('paritas.ended', '1');
   } catch {
@@ -1353,8 +1368,180 @@ function renderDashboard() {
       }),
     );
   }
+  renderDiskView(s, s ? new Map(s.devices.map((d) => [d.name, d])) : new Map());
   renderChecklist(body);
 }
+
+// ----- The array's disks, drawn: as blocks by role, or in a chassis -----
+
+const ROLES = {
+  data: { label: 'Data', plural: 'Data disks' },
+  parity: { label: 'Parity', plural: 'Parity' },
+  cache: { label: 'Cache', plural: 'Cache' },
+};
+
+function roleOf(m) {
+  if (m.name.startsWith('parity')) return 'parity';
+  if (m.name.startsWith('cache')) return 'cache';
+  return 'data';
+}
+
+// The view chosen last (kept on the server), until the page knows it.
+let diskViewChosen = null;
+function diskView() {
+  return diskViewChosen || (dashPrefs && dashPrefs.dashboard_view) || 'array';
+}
+
+// What a disk's state says, in words, with a tone for its light.
+function diskCondition(m) {
+  const st = STATES[m.state];
+  if (st && m.state !== 'active') return [st.label, st.tone];
+  const h = m.health;
+  if (h && h.state === 'failing') return ['Failing', 'crit'];
+  if (h && h.state === 'warning') return ['Needs attention', 'warn'];
+  if (h && h.state === 'standby') return ['Spun down', 'off'];
+  return ['OK', 'ok'];
+}
+
+function diskSummary(m, d) {
+  const [cond] = diskCondition(m);
+  const parts = [capitalise(m.name), ROLES[roleOf(m)].label.toLowerCase(), human(m.bytes)];
+  if (d && d.space && d.space.bytes) parts.push(`${Math.round((100 * d.space.used) / d.space.bytes)}% used`);
+  if (m.health && m.health.temperature != null && m.health.state !== 'unavailable') parts.push(`${m.health.temperature} °C`);
+  parts.push(cond);
+  return parts.join(', ');
+}
+
+function renderDiskView(s, devices) {
+  $('dash-view-panel').hidden = !s;
+  if (!s) return;
+  const view = diskView();
+  for (const b of document.querySelectorAll('.segmented [data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === view));
+  $('dash-view-title').textContent = view === 'chassis' ? 'Chassis' : 'Array';
+  $('chassis-edit').hidden = view !== 'chassis';
+  if (view !== 'chassis') {
+    $('chassis-form').hidden = true;
+    $('chassis-edit').setAttribute('aria-expanded', 'false');
+  }
+  const present = new Set(s.members.map(roleOf));
+  $('disk-legend').replaceChildren(
+    ...Object.entries(ROLES)
+      .filter(([role]) => present.has(role))
+      .map(([role, r]) => el('li', {}, el('span', { className: `swatch ${role}` }), r.label)),
+  );
+  $('disk-view').replaceChildren(view === 'chassis' ? chassisView(s, devices) : arrayView(s, devices));
+}
+
+// One block per disk, grouped by role inside the array's dashed outline.
+function arrayView(s, devices) {
+  const total = s.members.reduce((n, m) => n + m.bytes, 0);
+  const outline = el(
+    'div',
+    { className: 'array-outline' },
+    el('span', { className: 'array-outline-label' }, `${plural(s.members.length, 'disk', 'disks')} · ${human(total)}`),
+  );
+  for (const role of Object.keys(ROLES)) {
+    const members = s.members.filter((m) => roleOf(m) === role);
+    if (!members.length) continue;
+    const blocks = el('div', { className: 'blocks' }, ...members.map((m) => diskBlock(m, devices.get(m.name))));
+    outline.append(el('div', { className: `block-group ${role}` }, el('h3', {}, ROLES[role].plural), blocks));
+  }
+  return outline;
+}
+
+function diskBlock(m, d) {
+  const role = roleOf(m);
+  const [cond, tone] = diskCondition(m);
+  const missing = m.state.startsWith('missing');
+  const block = el('a', {
+    href: diskHref(m.name),
+    className: `block ${role}${missing ? ' missing' : ''}`,
+    title: diskSummary(m, d),
+  });
+  block.setAttribute('aria-label', diskSummary(m, d));
+  block.append(
+    el('span', { className: 'block-name' }, capitalise(m.name)),
+    el('span', { className: 'block-size' }, human(m.bytes)),
+  );
+  if (d && d.space && d.space.bytes) {
+    const used = Math.min(100, (100 * d.space.used) / d.space.bytes);
+    const fill = el('span', { className: 'block-fill' }, el('span', {}));
+    fill.firstChild.style.width = `${used}%`;
+    block.append(fill, el('span', { className: 'block-used' }, `${Math.round(used)}% used`));
+  } else if (m.checkpoint != null && m.bytes) {
+    block.append(el('span', { className: 'block-used' }, `${cond} ${((100 * m.checkpoint) / m.bytes).toFixed(0)}%`));
+  }
+  if (tone !== 'ok') block.append(el('span', { className: `block-state badge ${tone}` }, cond));
+  return block;
+}
+
+// The disks in their bays, in a drawing of the server: from the front, or
+// from the top for drives dropped in from above.
+function chassisView(s, devices) {
+  const c = (dashPrefs && dashPrefs.chassis) || {};
+  const layout = c.layout === 'top' ? 'top' : 'front';
+  const disks = [...s.members].sort((a, b) => (roleOf(a) === roleOf(b) ? 0 : roleOf(a) === 'data' ? -1 : 1));
+  const bays = Math.max(c.bays || 0, disks.length);
+  const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
+  const grid = el('div', { className: 'bays' });
+  grid.style.gridTemplateColumns = `repeat(${Math.min(perRow, bays)}, minmax(0, 1fr))`;
+  for (let i = 0; i < bays; i++) {
+    const m = disks[i];
+    if (!m) {
+      const empty = el('div', { className: 'bay empty', title: `Bay ${i + 1}: empty` }, el('span', { className: 'bay-no' }, String(i + 1)));
+      if (layout === 'front') empty.append(el('span', { className: 'bay-name' }, 'Empty'));
+      grid.append(empty);
+      continue;
+    }
+    const d = devices.get(m.name);
+    const [cond, tone] = diskCondition(m);
+    const bay = el('a', { href: diskHref(m.name), className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`, title: `Bay ${i + 1}: ${diskSummary(m, d)}` });
+    bay.setAttribute('aria-label', `Bay ${i + 1}: ${diskSummary(m, d)}`);
+    const label = el('span', { className: 'bay-label' }, el('span', { className: 'bay-name' }, layout === 'top' ? shortName(m.name) : capitalise(m.name)));
+    if (layout === 'front' && tone !== 'ok') label.append(el('span', { className: 'bay-state' }, cond));
+    bay.append(el('span', { className: 'bay-no' }, String(i + 1)), label, el('span', { className: `led ${tone}` }));
+    grid.append(bay);
+  }
+  const host = ($('side-host').textContent || 'Paritas').trim();
+  return el(
+    'div',
+    { className: `chassis-stage from-${layout}` },
+    el('div', { className: `chassis from-${layout}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
+  );
+}
+
+// "D1", "P", "Q": a name that fits on a drive seen from above.
+function shortName(name) {
+  if (name.startsWith('disk ')) return `D${name.slice(5)}`;
+  if (name.startsWith('parity ')) return name.slice(7);
+  return name;
+}
+
+async function chooseDiskView(view) {
+  diskViewChosen = view;
+  renderDashboard();
+  await savePrefs((p) => (p.dashboard_view = view));
+}
+
+for (const b of document.querySelectorAll('.segmented [data-view]')) {
+  b.addEventListener('click', () => chooseDiskView(b.dataset.view));
+}
+$('chassis-edit').addEventListener('click', () => {
+  const open = $('chassis-form').hidden;
+  const c = (dashPrefs && dashPrefs.chassis) || {};
+  $('chassis-layout').value = c.layout || 'front';
+  $('chassis-bays').value = c.bays || '';
+  $('chassis-per-row').value = c.per_row || '';
+  $('chassis-form').hidden = !open;
+  $('chassis-edit').setAttribute('aria-expanded', String(open));
+});
+$('chassis-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const n = (id) => Math.max(0, Math.min(60, parseInt($(id).value, 10) || 0));
+  await savePrefs((p) => (p.chassis = { layout: $('chassis-layout').value, bays: n('chassis-bays'), per_row: n('chassis-per-row') }));
+  $('chassis-form').hidden = true;
+  $('chassis-edit').setAttribute('aria-expanded', 'false');
+});
 
 // The first steps on a new system, until all are done.
 async function savePrefs(change) {
