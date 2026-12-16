@@ -147,6 +147,8 @@ pub struct Reply {
     pub body: Vec<u8>,
     /// A `Set-Cookie` header, if any.
     pub set_cookie: Option<String>,
+    /// A file name to save the body as (a download), if any.
+    pub download: Option<String>,
 }
 
 impl Reply {
@@ -156,6 +158,7 @@ impl Reply {
             content_type,
             body: body.into(),
             set_cookie: None,
+            download: None,
         }
     }
 
@@ -178,6 +181,24 @@ impl Reply {
         self.set_cookie = Some(cookie);
         self
     }
+}
+
+/// Today's date in UTC, as `YYYY-MM-DD`.
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // Days since 1970 to a civil date (Howard Hinnant's algorithm).
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Whether a `Host` header names this machine's loopback interface.
@@ -288,6 +309,27 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.disks() {
                     Ok(disks) => Reply::json(200, json!({ "disks": disks })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/stick" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.stick() {
+                    Ok(stick) => Reply::json(200, json!({ "stick": stick })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            // The stick's settings as a tar archive. Password hashes and
+            // keys are in it: logged in only, and logged.
+            "/api/stick/archive" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.stick_archive() {
+                    Ok(data) => {
+                        log(req, "download a backup of the stick's settings");
+                        let mut r = Reply::new(200, "application/x-tar", data);
+                        r.download = Some(format!("paritas-settings-{}.tar", today()));
+                        r
+                    }
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -449,6 +491,7 @@ impl<'a> App<'a> {
                 | "/api/user/remove"
                 | "/api/system"
                 | "/api/system/root-password"
+                | "/api/stick/backup"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -643,6 +686,10 @@ impl<'a> App<'a> {
                     };
                 log(req, "change the system's settings");
                 Reply::done(self.backend.set_system(settings))
+            }
+            "/api/stick/backup" => {
+                log(req, "back up the stick's settings");
+                Reply::done(self.backend.backup_stick())
             }
             "/api/system/root-password" => {
                 let Some(password) = body["password"].as_str() else {

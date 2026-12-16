@@ -20,7 +20,13 @@
 [Unit]
 Description=Paritas parity array
 # Every member should be visible before the array starts: one that is not
-# is marked missing, and must then be rebuilt. --wait gives slow disks time.
+# is marked missing, and must then be brought up to date. --wait gives slow
+# disks time (disks already missing at the last stop are not waited for);
+# with --if-disks-missing hold, a disk in use at the last stop that is
+# still not found holds the array stopped until someone starts it (with
+# `paritas start` or from the web page), rather than starting without it.
+# Use `--if-disks-missing start` to start regardless, for a server that
+# must come up on its own.
 Wants=systemd-udev-settle.service
 After=systemd-udev-settle.service systemd-modules-load.service
 StartLimitIntervalSec=10min
@@ -29,7 +35,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ExecStartPre=-/sbin/modprobe ublk_drv
-ExecStart=/usr/local/sbin/paritas serve --wait 120
+ExecStart=/usr/local/sbin/paritas serve --wait 120 --if-disks-missing hold
 # "-": when the server has already ended (`paritas stop --exit` from a
 # shell), this finds none and fails; that must not count as the service
 # failing, or Restart= below would start it again.

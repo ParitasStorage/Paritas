@@ -15,6 +15,11 @@ pub(crate) enum Fault {
     All,
     /// Writes fail; reads succeed.
     Writes,
+    /// The next this many data writes fail, then writes succeed again (a
+    /// disk or link that recovers, as after a bus reset).
+    TransientWrites(u32),
+    /// Every data request takes this long, then succeeds.
+    Slow(std::time::Duration),
     /// Reads overlapping these ranges of the data region fail. Unless
     /// `sticky`, a write repairs the blocks it covers.
     BadBlocks {
@@ -49,7 +54,7 @@ impl Faults {
     pub(crate) fn check(&self, member: Member, path: &Path, write: bool) -> Result<()> {
         match self.0.lock().unwrap().get(&member) {
             Some(Fault::All) => Err(injected(path, "injected fault")),
-            Some(Fault::Writes) if write => Err(injected(path, "injected fault")),
+            Some(Fault::Writes) if write => Err(injected(path, crate::error::WRITE)),
             _ => Ok(()),
         }
     }
@@ -65,6 +70,19 @@ impl Faults {
     ) -> Result<()> {
         self.check(member, path, write)?;
         let mut faults = self.0.lock().unwrap();
+        if let Some(Fault::Slow(d)) = faults.get(&member) {
+            let d = *d;
+            drop(faults);
+            std::thread::sleep(d);
+            return Ok(());
+        }
+        if let Some(Fault::TransientWrites(n)) = faults.get_mut(&member) {
+            if write && *n > 0 {
+                *n -= 1;
+                return Err(injected(path, crate::error::WRITE));
+            }
+            return Ok(());
+        }
         let Some(Fault::BadBlocks { ranges, sticky }) = faults.get_mut(&member) else {
             return Ok(());
         };

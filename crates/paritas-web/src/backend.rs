@@ -136,6 +136,18 @@ pub trait Backend: Send + Sync {
     fn disk_detail(&self, _member: &str) -> Result<DiskDetail, String> {
         Err("needs Linux".into())
     }
+    /// The USB stick the system starts from, and its backups.
+    fn stick(&self) -> Result<paritasd::stick::StickStatus, String> {
+        Ok(paritasd::stick::StickStatus::default())
+    }
+    /// Backs up the stick's settings to the array.
+    fn backup_stick(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// The stick's settings, as a tar archive.
+    fn stick_archive(&self) -> Result<Vec<u8>, String> {
+        Err("needs Linux".into())
+    }
     /// Starts a self-test on a member's disk, or stops it.
     fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
         Err("needs Linux".into())
@@ -400,6 +412,30 @@ mod socket {
 
         fn web_prefs(&self) -> Result<WebPrefs, String> {
             self.prefs_answer(&Request::WebPrefs)
+        }
+
+        fn stick(&self) -> Result<paritasd::stick::StickStatus, String> {
+            match self.ask(&Request::Stick)? {
+                Some(Response::Stick(s)) => Ok(s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                // Without the server: the stick still, without backups.
+                None => Ok(paritasd::stick::status(None)),
+            }
+        }
+
+        fn backup_stick(&self) -> Result<String, String> {
+            self.done(&Request::BackupStick)
+        }
+
+        fn stick_archive(&self) -> Result<Vec<u8>, String> {
+            // The web server runs on the same system, as root.
+            let config = std::path::Path::new(paritasd::system::STICK);
+            if !config.is_dir() {
+                return Err("this system did not start from a Paritas USB stick".into());
+            }
+            paritasd::stick::archive(config, "config")
+                .map_err(|e| format!("{}: {e}", config.display()))
         }
 
         fn set_web_prefs(&self, prefs: WebPrefs) -> Result<WebPrefs, String> {

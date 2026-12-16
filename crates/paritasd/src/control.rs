@@ -198,6 +198,11 @@ pub enum Request {
     NotifySettings,
     /// The web page's preferences kept on the server (see [`crate::prefs`]).
     WebPrefs,
+    /// The USB stick the system boots from, and its backups (see
+    /// [`crate::stick`]).
+    Stick,
+    /// Back up the stick's settings to the array now.
+    BackupStick,
     /// Replace the web page's preferences.
     SetWebPrefs {
         /// The new preferences.
@@ -254,6 +259,7 @@ impl Request {
                 | Request::Notifications
                 | Request::NotifySettings
                 | Request::WebPrefs
+                | Request::Stick
                 | Request::DiskDetail { .. }
         )
     }
@@ -279,6 +285,8 @@ pub enum Response {
     NotifySettings(crate::notify::NotifyInfo),
     /// The answer to [`Request::WebPrefs`] and [`Request::SetWebPrefs`].
     WebPrefs(crate::prefs::WebPrefs),
+    /// The answer to [`Request::Stick`].
+    Stick(crate::stick::StickStatus),
     /// The answer to [`Request::DiskDetail`].
     DiskDetail(DiskDetail),
     /// The answer to [`Request::Status`] while the server runs with the
@@ -482,6 +490,23 @@ impl HealthSummary {
                 detail: String::new(),
             },
         };
+        // Bytes lost in a rebuild: said, whatever else is true.
+        let lost: Vec<&str> = members
+            .iter()
+            .filter(|m| !m.lost.is_empty())
+            .map(|m| m.name.as_str())
+            .collect();
+        if !lost.is_empty() {
+            if sum.tone != "crit" {
+                sum.tone = "warn".into();
+            }
+            let note = format!(
+                "Some bytes of {} could not be rebuilt and are lost: files there read with an \
+                 error until rewritten (paritas lost lists them).",
+                list(&lost)
+            );
+            sum.detail = format!("{} {note}", sum.detail).trim().to_string();
+        }
         // Disks whose health needs attention raise the tone, and are named.
         use crate::health::HealthState;
         let sick: Vec<&MemberStatus> = members
@@ -593,6 +618,10 @@ pub struct StoppedStatus {
     pub problem: Option<String>,
     /// Why the last start failed, or serving ended, if it did.
     pub last_error: Option<String>,
+    /// Why the array was not started at boot (a disk in use at the last
+    /// stop was not found), until it is started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// The error a server with the array stopped answers requests that need it
@@ -614,6 +643,18 @@ pub struct MemberStatus {
     pub checkpoint: Option<u64>,
     /// Read errors corrected since start.
     pub read_errors: u64,
+    /// Failed writes retried since start (see
+    /// [`MAX_WRITE_ERRORS`](crate::runtime::MAX_WRITE_ERRORS)).
+    #[serde(default)]
+    pub write_errors: u64,
+    /// I/Os that took longer than [`SLOW_IO`](crate::runtime::SLOW_IO)
+    /// since start.
+    #[serde(default)]
+    pub slow_io: SlowIoStatus,
+    /// Byte ranges of its data region that could not be rebuilt and are
+    /// lost: they read as errors until written (data disks only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<[u64; 2]>,
     /// Why its operation is set aside, if it could not go on (see
     /// [`Array::set_aside`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,6 +662,15 @@ pub struct MemberStatus {
     /// Its disk's health, as last read; `None` if not read yet.
     #[serde(default)]
     pub health: Option<crate::health::DiskHealth>,
+}
+
+/// A member's slow I/Os.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlowIoStatus {
+    /// How many.
+    pub count: u64,
+    /// The slowest, in milliseconds.
+    pub worst_ms: u64,
 }
 
 /// One array device.
@@ -726,6 +776,9 @@ impl ArrayStatus {
         let sb = array.superblock();
         let present: Vec<(Member, PathBuf)> = array.devices();
         let read_errors = array.read_errors();
+        let write_errors = array.write_errors();
+        let slow = array.slow_io();
+        let lost = array.lost();
         let set_aside: std::collections::BTreeMap<Member, String> =
             array.set_aside().into_iter().collect();
         let health = array.health();
@@ -743,6 +796,21 @@ impl ArrayStatus {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: read_errors.get(&e.member).copied().unwrap_or(0),
+                write_errors: write_errors.get(&e.member).copied().unwrap_or(0),
+                slow_io: slow
+                    .get(&e.member)
+                    .map(|s| SlowIoStatus {
+                        count: s.count,
+                        worst_ms: s.worst_ms,
+                    })
+                    .unwrap_or_default(),
+                lost: match e.member {
+                    Member::Data(s) => lost
+                        .get(&s)
+                        .map(|l| l.iter().map(|r| [r.start, r.end]).collect())
+                        .unwrap_or_default(),
+                    Member::Parity(_) => Vec::new(),
+                },
                 set_aside: set_aside.get(&e.member).cloned(),
                 health: None,
             })
@@ -1023,6 +1091,9 @@ mod tests {
             bytes: 1000,
             checkpoint: None,
             read_errors: 0,
+            write_errors: 0,
+            slow_io: Default::default(),
+            lost: Vec::new(),
             set_aside: None,
             health: None,
         }
@@ -1097,6 +1168,16 @@ mod tests {
             r.detail.contains("disk 1 finishes rebuilding (25.0%)"),
             "{}",
             r.detail
+        );
+        let mut gone = all(&[("disk 1", "active"), ("parity P", "active")]);
+        gone[0].lost = vec![[0, 512]];
+        let g = HealthSummary::from_parts(Some(1), &gone, &[]);
+        assert_eq!(g.tone, "warn");
+        assert!(
+            g.detail
+                .contains("Some bytes of disk 1 could not be rebuilt"),
+            "{}",
+            g.detail
         );
     }
 

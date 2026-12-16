@@ -189,8 +189,20 @@ mod sys {
     /// What is on `dev`, as `blkid` finds it (reading the device itself,
     /// not a cache).
     pub fn probe(dev: &Path) -> Result<Contents, String> {
+        probe_with(dev, &[])
+    }
+
+    /// [`probe`], looking only for the filesystems Paritas mounts
+    /// ([`super::FILESYSTEMS`]): blkid's other probes read elsewhere on the
+    /// device, and a read there that fails makes it find nothing at all.
+    pub fn probe_filesystems(dev: &Path) -> Result<Contents, String> {
+        probe_with(dev, &["-n", &super::FILESYSTEMS.join(",")])
+    }
+
+    fn probe_with(dev: &Path, extra: &[&str]) -> Result<Contents, String> {
         let out = Command::new("blkid")
             .args(["-p", "-o", "export"])
+            .args(extra)
             .arg(dev)
             .stdin(std::process::Stdio::null())
             .output()

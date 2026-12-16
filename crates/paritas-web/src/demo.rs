@@ -48,6 +48,8 @@ struct State {
     found_removed: bool,
     /// Members whose health counts were acknowledged.
     acked: std::collections::BTreeSet<String>,
+    /// Backups of the stick made in the demo (times).
+    stick_backups: Vec<u64>,
     /// A parity check started in the demo: its policy, when it started
     /// (made-up Unix time and real instant), the time spent paused, and
     /// when it was paused if it is.
@@ -701,6 +703,9 @@ impl Backend for Demo {
             bytes: tb * TB,
             checkpoint: None,
             read_errors: 0,
+            write_errors: 0,
+            slow_io: Default::default(),
+            lost: Vec::new(),
             set_aside: None,
             health: None,
         };
@@ -767,6 +772,9 @@ impl Backend for Demo {
             disk3,
             MemberStatus {
                 read_errors: 3,
+                write_errors: 0,
+                slow_io: Default::default(),
+                lost: Vec::new(),
                 set_aside: None,
                 health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
                     state: HealthState::Warning,
@@ -924,6 +932,9 @@ impl Backend for Demo {
                 .into_iter()
                 .map(|m| MemberStatus {
                     read_errors: 0,
+                    write_errors: 0,
+                    slow_io: Default::default(),
+                    lost: Vec::new(),
                     set_aside: None,
                     ..m
                 })
@@ -933,6 +944,7 @@ impl Backend for Demo {
             spare_redundancy: s.spare_redundancy,
             problem: None,
             last_error: None,
+            held: None,
         }))
     }
 
@@ -1354,6 +1366,57 @@ impl Backend for Demo {
             "test sent to {} (demo: nothing is sent)",
             labels.join(", ")
         ))
+    }
+
+    fn stick(&self) -> Result<paritasd::stick::StickStatus, String> {
+        use paritasd::stick::{BACKUP_DIR, Backup, StickStatus};
+        let now = paritasd::notify::now();
+        let state = self.state.lock().unwrap();
+        let mut times: Vec<u64> = state.stick_backups.clone();
+        times.extend([now - 6 * 3600, now - 30 * 3600 - 600, now - 4 * 86_400]);
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(StickStatus {
+            present: true,
+            device: Some("/dev/sdb1".into()),
+            read_only: false,
+            bytes: 15_500_000_000,
+            free: 14_870_000_000,
+            io_errors: Some(0),
+            written: Some(38_400_000),
+            backups: times
+                .into_iter()
+                .map(|t| Backup {
+                    path: format!("/mnt/disk1/{BACKUP_DIR}/stick-{t}.tar").into(),
+                    time: t,
+                    bytes: 412_160,
+                })
+                .collect(),
+        })
+    }
+
+    fn backup_stick(&self) -> Result<String, String> {
+        let now = paritasd::notify::now();
+        self.state.lock().unwrap().stick_backups.push(now);
+        Ok(format!(
+            "the stick's settings were backed up to /mnt/disk1/{}/stick-{now}.tar (demo: nothing \
+             was written)",
+            paritasd::stick::BACKUP_DIR
+        ))
+    }
+
+    fn stick_archive(&self) -> Result<Vec<u8>, String> {
+        // A small archive of made-up settings.
+        let dir = std::env::temp_dir().join(format!("paritas-demo-stick-{}", std::process::id()));
+        let config = dir.join("config");
+        let made = (|| -> std::io::Result<Vec<u8>> {
+            std::fs::create_dir_all(config.join("paritas"))?;
+            std::fs::write(config.join("hostname"), "paritas-demo\n")?;
+            std::fs::write(config.join("timezone"), "Europe/London\n")?;
+            std::fs::write(config.join("paritas/shares.json"), "{\"shares\":[]}\n")?;
+            paritasd::stick::archive(&config, "config")
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        made.map_err(|e| e.to_string())
     }
 
     fn disk_detail(&self, member: &str) -> Result<DiskDetail, String> {

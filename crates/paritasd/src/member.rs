@@ -395,6 +395,39 @@ impl MemberDisk {
         )
     }
 
+    /// Reads both slots of the lost-bytes record, as they are (see
+    /// [`paritas_core::format::lost::choose`]).
+    pub fn read_lost_slots(&self) -> Result<[Vec<u8>; 2]> {
+        use paritas_core::format::lost;
+        let mut slots = [
+            vec![0u8; lost::SLOT_BYTES as usize],
+            vec![0u8; lost::SLOT_BYTES as usize],
+        ];
+        for (slot, buf) in slots.iter_mut().enumerate() {
+            self.dev
+                .read_at(buf, self.layout.metadata_offset + lost::SLOT_OFFSETS[slot])?;
+        }
+        Ok(slots)
+    }
+
+    /// Writes an encoded lost-bytes record to a slot, as returned by
+    /// [`paritas_core::format::lost::Lost::encode_next`]. Not durable until
+    /// [`flush`](Self::flush).
+    pub fn write_lost(&self, slot: usize, bytes: &[u8]) -> Result<()> {
+        use paritas_core::format::lost;
+        assert!(
+            bytes.len() as u64 <= lost::SLOT_BYTES,
+            "record larger than its slot"
+        );
+        let bs = self.dev.logical_block_size() as usize;
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().next_multiple_of(bs), 0);
+        self.dev.write_at(
+            &padded,
+            self.layout.metadata_offset + lost::SLOT_OFFSETS[slot],
+        )
+    }
+
     /// Makes completed writes durable.
     pub fn flush(&self) -> Result<()> {
         self.dev.flush()

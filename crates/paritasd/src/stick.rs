@@ -1,0 +1,676 @@
+//! The USB stick the Paritas OS boots from: watched, and its settings
+//! backed up.
+//!
+//! The stick holds every setting (`config/`, see [`crate::system`]): if it
+//! dies, they are gone. So they are copied, as a tar archive, to the array
+//! (`.paritas/stick-backups/` at the root of the first data disk mounted),
+//! once a day when anything changed, keeping the last [`KEEP`]; and the web
+//! page offers one to download. Restoring is writing a new stick and
+//! unpacking an archive over its `config/` (see docs/os.md).
+//!
+//! It is also watched: a stick that the kernel made read-only after an
+//! error, that had I/O errors, is gone, or is nearly full is told about.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Where backups go, under a data disk's mount point.
+pub const BACKUP_DIR: &str = ".paritas/stick-backups";
+
+/// How many backups are kept.
+pub const KEEP: usize = 10;
+
+/// The largest file put in an archive; bigger ones are left out (the
+/// stick's settings are small: a file this large is not one).
+const MAX_FILE: u64 = 64 << 20;
+
+/// One backup on the array.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    /// Its file.
+    pub path: PathBuf,
+    /// When it was made, in seconds since 1970.
+    pub time: u64,
+    /// Its size in bytes.
+    pub bytes: u64,
+}
+
+/// The stick, as last looked at.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickStatus {
+    /// Whether this is the Paritas OS, booted from a stick (otherwise there
+    /// is nothing to watch, and the rest is empty).
+    pub present: bool,
+    /// Its partition, such as `/dev/sdb1`.
+    pub device: Option<String>,
+    /// Whether it is mounted read-only (the kernel does that after an
+    /// error): settings can no longer be saved.
+    pub read_only: bool,
+    /// Its size and free space, in bytes.
+    pub bytes: u64,
+    /// Free space, in bytes.
+    pub free: u64,
+    /// I/O errors the kernel counted on it since the first look at it this
+    /// boot (as the system starts), if it tells.
+    pub io_errors: Option<u64>,
+    /// Bytes written to it since boot, if the kernel tells.
+    pub written: Option<u64>,
+    /// The backups on the array, newest first.
+    #[serde(default)]
+    pub backups: Vec<Backup>,
+}
+
+impl StickStatus {
+    /// The same stick as it should be: mounted, writable and with room.
+    /// Compared with what is found at a server's start, so that a stick
+    /// already in trouble is told (its I/O errors counted so far are not).
+    pub fn as_if_well(&self) -> StickStatus {
+        StickStatus {
+            device: Some(self.device.clone().unwrap_or_default()),
+            read_only: false,
+            free: self.bytes,
+            ..self.clone()
+        }
+    }
+}
+
+/// A tar archive (ustar) of the folder `root`, its files named under
+/// `name/`, in a fixed order with each file's modification time, so that
+/// the same files make the same archive.
+pub fn archive(root: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let mut entries = Vec::new();
+    walk(root, Path::new(name), &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (name, path, dir) in entries {
+        let meta = fs::metadata(&path)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if dir {
+            header(&mut out, &format!("{name}/"), 0, mtime, b'5', 0o700)?;
+            continue;
+        }
+        let data = fs::read(&path)?;
+        header(&mut out, &name, data.len() as u64, mtime, b'0', 0o600)?;
+        out.extend_from_slice(&data);
+        out.resize(out.len().next_multiple_of(512), 0);
+    }
+    out.resize(out.len() + 1024, 0); // Two zero blocks end it.
+    Ok(out)
+}
+
+/// The files and folders under `dir`, named under `prefix`.
+fn walk(dir: &Path, prefix: &Path, out: &mut Vec<(String, PathBuf, bool)>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = prefix.join(entry.file_name());
+        let Some(text) = name.to_str().map(|s| s.replace('\\', "/")) else {
+            continue; // Not UTF-8: not a name Paritas writes.
+        };
+        if kind.is_dir() {
+            out.push((text, entry.path(), true));
+            walk(&entry.path(), &name, out)?;
+        } else if kind.is_file() && entry.metadata()?.len() <= MAX_FILE {
+            out.push((text, entry.path(), false));
+        }
+    }
+    Ok(())
+}
+
+/// Appends a ustar header.
+fn header(
+    out: &mut Vec<u8>,
+    name: &str,
+    size: u64,
+    mtime: u64,
+    kind: u8,
+    mode: u32,
+) -> io::Result<()> {
+    let mut h = [0u8; 512];
+    // Names over 100 bytes are split into prefix (up to 155) and name.
+    let (prefix, base) = if name.len() <= 100 {
+        ("", name)
+    } else {
+        let cut = name[..name.len().min(156)]
+            .rfind('/')
+            .filter(|&i| name.len() - i - 1 <= 100 && i > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("name too long: {name}"),
+                )
+            })?;
+        (&name[..cut], &name[cut + 1..])
+    };
+    h[..base.len()].copy_from_slice(base.as_bytes());
+    let octal = |field: &mut [u8], v: u64| {
+        let s = format!("{v:0width$o}", width = field.len() - 1);
+        field[..s.len()].copy_from_slice(s.as_bytes());
+    };
+    octal(&mut h[100..108], mode as u64);
+    octal(&mut h[108..116], 0);
+    octal(&mut h[116..124], 0);
+    octal(&mut h[124..136], size);
+    octal(&mut h[136..148], mtime);
+    h[156] = kind;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    let s = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(s.as_bytes());
+    out.extend_from_slice(&h);
+    Ok(())
+}
+
+/// The backups in `dir`, newest first.
+pub fn backups(dir: &Path) -> Vec<Backup> {
+    let mut list: Vec<Backup> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let time = name
+                .strip_prefix("stick-")?
+                .strip_suffix(".tar")?
+                .parse()
+                .ok()?;
+            Some(Backup {
+                path: e.path(),
+                time,
+                bytes: e.metadata().ok()?.len(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|b| std::cmp::Reverse(b.time));
+    list
+}
+
+/// Backs up the folder `config` into `dir` (made if need be), as
+/// `stick-<time>.tar`, unless the newest backup there is the same. Keeps
+/// the newest [`KEEP`]. Returns the new backup, if one was made.
+pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>> {
+    let data = archive(config, "config")?;
+    let existing = backups(dir);
+    if let Some(newest) = existing.first() {
+        if fs::read(&newest.path).is_ok_and(|old| settings(&old) == settings(&data)) {
+            return Ok(None);
+        }
+    }
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The settings hold password hashes and keys: root's only.
+        if let Some(top) = dir.parent() {
+            fs::set_permissions(top, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    // A later time than the newest, so that the order holds even when the
+    // clock went back.
+    let time = existing.first().map_or(now, |b| now.max(b.time + 1));
+    let path = dir.join(format!("stick-{time}.tar"));
+    let tmp = dir.join(format!(".stick-{time}.tar.part"));
+    {
+        use io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    for old in backups(dir).iter().skip(KEEP) {
+        let _ = fs::remove_file(&old.path);
+    }
+    Ok(Some(Backup {
+        path,
+        time,
+        bytes: data.len() as u64,
+    }))
+}
+
+/// Files of the stick that the system rewrites by itself as it runs (the
+/// notification history, health readings, parity check records, the clock
+/// stamp): backed up with the rest, but no reason for a new backup.
+fn is_record(name: &str) -> bool {
+    let Some(state) = name.strip_prefix("config/state/") else {
+        return false;
+    };
+    state.starts_with("health/")
+        || state.ends_with(".tmp")
+        || ["notifications.json", "parity-checks.json", "clock"].contains(&state)
+}
+
+/// The files in a tar archive made by [`archive`] that are settings (not
+/// [`is_record`]): names and contents, without times or folders.
+fn settings(tar: &[u8]) -> Vec<(String, &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 512 <= tar.len() {
+        let h = &tar[at..at + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        let text = |r: std::ops::Range<usize>| {
+            let f = &h[r];
+            let end = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+            String::from_utf8_lossy(&f[..end]).into_owned()
+        };
+        let size = u64::from_str_radix(text(124..136).trim(), 8).unwrap_or(0) as usize;
+        let (prefix, base) = (text(345..500), text(0..100));
+        let name = if prefix.is_empty() {
+            base
+        } else {
+            format!("{prefix}/{base}")
+        };
+        let body = (at + 512).min(tar.len())..(at + 512 + size).min(tar.len());
+        // Files only: a folder comes and goes with them.
+        if h[156] != b'5' && !is_record(&name) {
+            out.push((name, &tar[body]));
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    out
+}
+
+/// The mount points of data disks under `mount_root` (`disk1`, `disk2`,
+/// …), as `mounts` (the text of a `mounts` file in `/proc`) lists them, in slot
+/// order.
+pub fn mounted_disks(mounts: &str, mount_root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u32, PathBuf)> = mounts
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|p| PathBuf::from(p.replace("\\040", " ")))
+        .filter_map(|p| {
+            let n = p
+                .strip_prefix(mount_root)
+                .ok()?
+                .to_str()?
+                .strip_prefix("disk")?
+                .parse()
+                .ok()?;
+            Some((n, p))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Where backups go: on the first data disk mounted.
+pub fn backup_dir(mounts: &str, mount_root: &Path) -> Option<PathBuf> {
+    mounted_disks(mounts, mount_root)
+        .into_iter()
+        .next()
+        .map(|d| d.join(BACKUP_DIR))
+}
+
+/// The device mounted at `mount_point` and whether read-only, from the
+/// text of a `mounts` file in `/proc`.
+pub fn mount_of(mounts: &str, mount_point: &str) -> Option<(String, bool)> {
+    mounts.lines().rev().find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (dev, at, _, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+        (at == mount_point).then(|| (dev.to_string(), opts.split(',').any(|o| o == "ro")))
+    })
+}
+
+/// The stick's I/O error count at the first look of this boot (see
+/// [`status`]).
+#[cfg(target_os = "linux")]
+const IO_ERRORS_BASE: &str = "/run/paritas/stick-io-errors";
+
+/// The system's mounts. `paritas serve` runs in a mount namespace of its
+/// own: what it mounts for everyone, and the stick, are seen as the first
+/// process sees them.
+pub const SYSTEM_MOUNTS: &str = "/proc/1/mounts";
+
+/// `path` as the first process sees it (see [`SYSTEM_MOUNTS`]).
+pub fn in_system(path: &Path) -> PathBuf {
+    Path::new("/proc/1/root").join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// The stick as it is now: `/boot` on the Paritas OS, with the backups in
+/// the first data disk under `mount_root`.
+#[cfg(target_os = "linux")]
+pub fn status(mount_root: Option<&Path>) -> StickStatus {
+    if !Path::new(crate::system::RELEASE).exists() {
+        return StickStatus::default();
+    }
+    let mounts = fs::read_to_string(SYSTEM_MOUNTS).unwrap_or_default();
+    let mut s = StickStatus {
+        present: true,
+        ..StickStatus::default()
+    };
+    if let Some(root) = mount_root {
+        if let Some(dir) = backup_dir(&mounts, root) {
+            let seen = in_system(&dir);
+            s.backups = backups(&seen)
+                .into_iter()
+                .map(|b| Backup {
+                    path: dir.join(b.path.file_name().unwrap_or_default()),
+                    ..b
+                })
+                .collect();
+        }
+    }
+    let Some((device, read_only)) = mount_of(&mounts, "/boot") else {
+        return s;
+    };
+    s.read_only = read_only;
+    if let Ok(c) = std::ffi::CString::new(
+        in_system(Path::new("/boot"))
+            .into_os_string()
+            .into_encoded_bytes(),
+    ) {
+        // SAFETY: a valid path and a zeroed statvfs to fill.
+        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut v) } == 0 {
+            s.bytes = v.f_blocks as u64 * v.f_frsize as u64;
+            s.free = v.f_bavail as u64 * v.f_frsize as u64;
+        }
+    }
+    let part = device.rsplit('/').next().unwrap_or_default().to_string();
+    let sys = Path::new("/sys/class/block").join(&part);
+    s.written = fs::read_to_string(sys.join("stat"))
+        .ok()
+        .and_then(|t| t.split_whitespace().nth(6)?.parse::<u64>().ok())
+        .map(|sectors| sectors * 512);
+    // The whole disk holds the error count: the partition's parent.
+    let disk = fs::canonicalize(&sys)
+        .ok()
+        .and_then(|p| Some(p.parent()?.file_name()?.to_str()?.to_string()));
+    // The kernel's count includes commands a stick fails while it is first
+    // probed (asking for pages it does not have), which are no sign of
+    // trouble: errors are counted from the first look of this boot, kept in
+    // /run (emptied at every boot).
+    s.io_errors = disk.and_then(|d| {
+        let t = fs::read_to_string(format!("/sys/block/{d}/device/ioerr_cnt")).ok()?;
+        let now = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()?;
+        let base_file = Path::new(IO_ERRORS_BASE);
+        let base = match fs::read_to_string(base_file) {
+            Ok(b) => b.trim().parse().unwrap_or(now),
+            Err(_) => {
+                if let Some(dir) = base_file.parent() {
+                    let _ = fs::create_dir_all(dir);
+                }
+                let _ = fs::write(base_file, format!("{now}\n"));
+                now
+            }
+        };
+        Some(now.saturating_sub(base))
+    });
+    s.device = Some(device);
+    s
+}
+
+/// Off Linux there is no stick to look at.
+#[cfg(not(target_os = "linux"))]
+pub fn status(_mount_root: Option<&Path>) -> StickStatus {
+    StickStatus::default()
+}
+
+/// What changed about the stick between two looks that is worth a
+/// notification: level, subject and body.
+pub fn changes(
+    old: &StickStatus,
+    new: &StickStatus,
+) -> Vec<(crate::notify::Level, String, String)> {
+    use crate::notify::Level;
+    let mut out = Vec::new();
+    if !old.present || !new.present {
+        return out;
+    }
+    if new.device.is_none() && old.device.is_some() {
+        out.push((
+            Level::Alert,
+            "The USB stick is gone".into(),
+            "The stick the system started from is no longer mounted: settings cannot be \
+             saved. Check that it is plugged in; a backup of its settings is kept on the array."
+                .into(),
+        ));
+        return out;
+    }
+    if new.read_only && !old.read_only {
+        out.push((
+            Level::Alert,
+            "The USB stick is read-only".into(),
+            "The kernel made it read-only after an error: settings cannot be saved. After a \
+             power cut, restarting usually repairs it (the stick is checked at boot); \
+             otherwise the stick may be failing: replace it, restoring its settings from a \
+             backup."
+                .into(),
+        ));
+    }
+    if let (Some(a), Some(b)) = (old.io_errors, new.io_errors) {
+        if b > a {
+            out.push((
+                Level::Warning,
+                format!(
+                    "The USB stick had {} I/O error{}",
+                    b - a,
+                    if b - a == 1 { "" } else { "s" }
+                ),
+                format!(
+                    "{b} since the system started. A stick that has errors may be failing: \
+                     keep a backup of its settings, and replace it."
+                ),
+            ));
+        }
+    }
+    let low = |s: &StickStatus| s.bytes > 0 && s.free < s.bytes / 20;
+    if low(new) && !low(old) {
+        out.push((
+            Level::Warning,
+            "The USB stick is nearly full".into(),
+            format!(
+                "{} MiB free: settings may soon fail to save.",
+                new.free >> 20
+            ),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("paritas-stick-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The files of a ustar archive: names and contents.
+    fn unpack(tar: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 512 <= tar.len() && tar[at..at + 512].iter().any(|&b| b != 0) {
+            let h = &tar[at..at + 512];
+            let sum: u32 = h[..148]
+                .iter()
+                .chain(&[b' '; 8])
+                .chain(&h[156..])
+                .map(|&b| b as u32)
+                .sum();
+            let field = |r: std::ops::Range<usize>| {
+                String::from_utf8_lossy(&h[r])
+                    .trim_end_matches(['\0', ' '])
+                    .to_string()
+            };
+            assert_eq!(
+                u32::from_str_radix(&field(148..156), 8).unwrap(),
+                sum,
+                "checksum"
+            );
+            let size = u64::from_str_radix(&field(124..136), 8).unwrap() as usize;
+            let prefix = field(345..500);
+            let base = field(0..100);
+            let name = if prefix.is_empty() {
+                base
+            } else {
+                format!("{prefix}/{base}")
+            };
+            at += 512;
+            if h[156] == b'0' {
+                out.push((name, tar[at..at + size].to_vec()));
+            }
+            at += size.next_multiple_of(512);
+        }
+        out
+    }
+
+    #[test]
+    fn archives_and_keeps_backups() {
+        let root = temp("arch");
+        let config = root.join("config");
+        fs::create_dir_all(config.join("paritas")).unwrap();
+        fs::write(config.join("hostname"), "tower\n").unwrap();
+        fs::write(config.join("paritas/shares.json"), "{}").unwrap();
+        let long = "a".repeat(90);
+        fs::create_dir_all(config.join(&long)).unwrap();
+        fs::write(config.join(&long).join("b".repeat(40)), "x").unwrap();
+        let tar = archive(&config, "config").unwrap();
+        assert_eq!(tar.len() % 512, 0);
+        let files = unpack(&tar);
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"config/hostname"), "{names:?}");
+        assert!(names.contains(&"config/paritas/shares.json"));
+        assert!(names.contains(&format!("config/{long}/{}", "b".repeat(40)).as_str()));
+        assert_eq!(
+            files.iter().find(|f| f.0 == "config/hostname").unwrap().1,
+            b"tower\n"
+        );
+        assert_eq!(
+            archive(&config, "config").unwrap(),
+            tar,
+            "the same files, the same archive"
+        );
+
+        let dir = root.join("disk1").join(BACKUP_DIR);
+        let b = back_up(&config, &dir, 1000).unwrap().expect("made");
+        assert_eq!(b.time, 1000);
+        assert!(
+            back_up(&config, &dir, 2000).unwrap().is_none(),
+            "unchanged: not again"
+        );
+        // The system's own records change all the time: no new backup for
+        // them alone.
+        fs::create_dir_all(config.join("state/health")).unwrap();
+        fs::write(config.join("state/notifications.json"), "[1]").unwrap();
+        fs::write(config.join("state/health/disk.json"), "{}").unwrap();
+        assert!(
+            back_up(&config, &dir, 2000).unwrap().is_none(),
+            "records only"
+        );
+        fs::write(config.join("state/web-cert.pem"), "cert").unwrap();
+        assert_eq!(back_up(&config, &dir, 1500).unwrap().unwrap().time, 1500);
+        fs::write(config.join("hostname"), "nas\n").unwrap();
+        // The clock went back: still after the newest.
+        assert_eq!(back_up(&config, &dir, 500).unwrap().unwrap().time, 1501);
+        for i in 0..KEEP as u64 + 3 {
+            fs::write(config.join("hostname"), format!("n{i}")).unwrap();
+            back_up(&config, &dir, 3000 + i).unwrap().unwrap();
+        }
+        let kept = backups(&dir);
+        assert_eq!(kept.len(), KEEP);
+        assert_eq!(kept[0].time, 3000 + KEEP as u64 + 2, "newest first");
+        let newest = unpack(&fs::read(&kept[0].path).unwrap());
+        let host = newest.iter().find(|f| f.0 == "config/hostname").unwrap();
+        assert_eq!(host.1, format!("n{}", KEEP + 2).as_bytes());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mounts() {
+        let m = "/dev/sdb1 /boot vfat rw,noatime 0 0\n\
+                 /dev/ublkb1 /mnt/disk2 xfs rw 0 0\n\
+                 /dev/ublkb0 /mnt/disk1 xfs rw 0 0\n\
+                 /dev/ublkb9 /mnt/disk10 xfs rw 0 0\n\
+                 mergerfs /mnt/user/media fuse.mergerfs rw 0 0\n";
+        let root = Path::new("/mnt");
+        assert_eq!(
+            mounted_disks(m, root),
+            [
+                Path::new("/mnt/disk1"),
+                Path::new("/mnt/disk2"),
+                Path::new("/mnt/disk10")
+            ]
+        );
+        assert_eq!(
+            backup_dir(m, root).unwrap(),
+            Path::new("/mnt/disk1").join(BACKUP_DIR)
+        );
+        assert_eq!(mount_of(m, "/boot"), Some(("/dev/sdb1".into(), false)));
+        let ro = format!("{m}/dev/sdb1 /boot vfat ro,noatime 0 0\n");
+        assert_eq!(
+            mount_of(&ro, "/boot"),
+            Some(("/dev/sdb1".into(), true)),
+            "the last mount wins"
+        );
+        assert_eq!(mount_of(m, "/nowhere"), None);
+    }
+
+    #[test]
+    fn stick_changes() {
+        let ok = StickStatus {
+            present: true,
+            device: Some("/dev/sdb1".into()),
+            bytes: 1000 << 20,
+            free: 500 << 20,
+            io_errors: Some(0),
+            ..StickStatus::default()
+        };
+        assert!(changes(&ok, &ok).is_empty());
+        let subjects = |new: &StickStatus| -> Vec<String> {
+            changes(&ok, new).into_iter().map(|c| c.1).collect()
+        };
+        let mut s = ok.clone();
+        s.read_only = true;
+        s.io_errors = Some(2);
+        assert_eq!(
+            subjects(&s),
+            [
+                "The USB stick is read-only",
+                "The USB stick had 2 I/O errors"
+            ]
+        );
+        let mut s = ok.clone();
+        s.free = 10 << 20;
+        assert_eq!(subjects(&s), ["The USB stick is nearly full"]);
+        let mut s = ok.clone();
+        s.device = None;
+        assert_eq!(subjects(&s), ["The USB stick is gone"]);
+        let off = StickStatus::default();
+        assert!(
+            changes(&off, &off).is_empty(),
+            "not the Paritas OS: nothing"
+        );
+        // At a server's start, trouble already there is told; I/O errors
+        // since boot are not.
+        assert!(changes(&ok.as_if_well(), &ok).is_empty());
+        let mut s = ok.clone();
+        s.read_only = true;
+        s.io_errors = Some(3);
+        assert_eq!(
+            changes(&s.as_if_well(), &s)
+                .into_iter()
+                .map(|c| c.1)
+                .collect::<Vec<_>>(),
+            ["The USB stick is read-only"]
+        );
+        let mut s = ok.clone();
+        s.device = None;
+        assert_eq!(changes(&s.as_if_well(), &s)[0].1, "The USB stick is gone");
+    }
+}

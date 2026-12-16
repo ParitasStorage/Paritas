@@ -216,6 +216,30 @@ pub struct Inspection {
     pub needs_repair: Vec<(PathBuf, String)>,
 }
 
+impl Inspection {
+    /// Members not found that were in use at the last stop: missing now,
+    /// rather than already known missing (those are not waited for, nor
+    /// asked about). A disk being rebuilt counts: its rebuild needs it.
+    pub fn newly_missing(&self) -> Vec<Member> {
+        let a = &self.assembly;
+        a.missing
+            .iter()
+            .copied()
+            .filter(|&m| {
+                a.superblock.members.iter().any(|e| {
+                    e.member == m
+                        && !matches!(
+                            e.state,
+                            MemberState::Missing
+                                | MemberState::MissingFoldingIn
+                                | MemberState::MissingFoldingOut
+                        )
+                })
+            })
+            .collect()
+    }
+}
+
 /// Assembles the array from probe results. Disks that are not members are
 /// ignored; unusable members are returned with their errors.
 pub fn inspect(
@@ -364,6 +388,33 @@ mod tests {
 
     fn disks(sizes: &[u64]) -> Vec<TempDisk> {
         sizes.iter().map(|&s| TempDisk::new(s * MIB)).collect()
+    }
+
+    #[test]
+    fn newly_missing_disks() {
+        use crate::runtime::{Array, StartOptions};
+        let d = disks(&[40, 40, 40]);
+        let spec = CreateSpec {
+            parity: vec![d[0].path.clone()],
+            data: vec![d[1].path.clone(), d[2].path.clone()],
+            region_size: MIB,
+        };
+        create(&spec).unwrap();
+        let all: Vec<PathBuf> = d.iter().map(|d| d.path.clone()).collect();
+        let (array, _) = Array::start(probe_all(&all), &StartOptions::default()).unwrap();
+        while array.step().unwrap().is_some() {} // Build parity.
+        array.stop().unwrap();
+        let without: Vec<PathBuf> = vec![d[0].path.clone(), d[1].path.clone()];
+        let (i, _) = inspect(probe_all(&without), None);
+        assert_eq!(i.unwrap().newly_missing(), vec![Member::Data(1)]);
+        // Started without it, it is marked missing: from then on it is
+        // already missing, so neither waited nor held for.
+        let (array, _) = Array::start(probe_all(&without), &StartOptions::default()).unwrap();
+        array.stop().unwrap();
+        let (i, _) = inspect(probe_all(&without), None);
+        let i = i.unwrap();
+        assert_eq!(i.assembly.missing, vec![Member::Data(1)]);
+        assert!(i.newly_missing().is_empty());
     }
 
     #[test]

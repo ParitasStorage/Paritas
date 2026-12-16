@@ -807,6 +807,23 @@
         <button type="submit" class="button primary" id="system-submit" disabled>Apply</button>
       </div>
     </form>
+    <section class="panel" id="stick-panel" hidden>
+      <div class="panel-head">
+        <h2>USB stick</h2>
+        <div class="panel-head-end">
+          <a class="button small secondary" id="stick-download" href="/api/stick/archive" download>Download settings</a>
+          <button type="button" class="button small" id="stick-backup">Back up now</button>
+        </div>
+      </div>
+      <p class="muted">The system starts from this stick, and every setting is kept on it. They are backed
+        up to the array (the first data disk, in <code>.paritas/stick-backups</code>) once a day when they
+        changed, keeping the last 10. To restore, write a new stick and unpack a backup over its
+        <code>config</code> folder.</p>
+      <div class="callout crit" id="stick-alert" hidden><p id="stick-alert-text"></p></div>
+      <div class="field-grid" id="stick-facts"></div>
+      <h3 class="subhead">Backups on the array</h3>
+      <ul class="plain-list" id="stick-backups"></ul>
+    </section>
   </div>
 </main>
 

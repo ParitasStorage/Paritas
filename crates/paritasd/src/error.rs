@@ -50,11 +50,30 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The action of a failed read from a device.
 pub(crate) const READ: &str = "read";
 
+/// The action of a failed write to a device.
+pub(crate) const WRITE: &str = "write";
+
 impl Error {
     /// Whether this is a device read that failed, as from an unreadable
     /// sector (as opposed to a write, flush, or anything else).
     pub fn is_read_error(&self) -> bool {
         matches!(self, Error::Io { action, .. } if *action == READ)
+    }
+
+    /// Whether this is a device write that failed (not a flush, nor
+    /// anything else).
+    pub fn is_write_error(&self) -> bool {
+        matches!(self, Error::Io { action, .. } if *action == WRITE)
+    }
+
+    /// Whether the device is gone (unplugged, or removed by the kernel):
+    /// trying again cannot help.
+    pub fn is_device_gone(&self) -> bool {
+        const ENXIO: i32 = 6;
+        const ENODEV: i32 = 19;
+        matches!(self, Error::Io { source, .. }
+            if matches!(source.raw_os_error(), Some(ENXIO | ENODEV))
+                || source.kind() == io::ErrorKind::NotFound)
     }
 
     pub(crate) fn io(path: &Path, action: &'static str) -> impl FnOnce(io::Error) -> Error {

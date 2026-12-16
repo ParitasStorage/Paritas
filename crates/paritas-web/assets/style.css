@@ -1329,3 +1329,7 @@ tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
     0 12px 0 color-mix(in srgb, var(--chassis-side) 75%, #000), 0 30px 30px -10px rgb(15 23 42 / 0.45);
 }
 .chassis-stage.from-top { padding: 8px 8px 30px; }
+.plain-list { list-style: none; margin: 0; padding: 0; }
+.plain-list li { padding: 0.45rem 0; border-top: 1px solid var(--border); font-size: 0.88rem; overflow-wrap: anywhere; }
+.plain-list li:first-child { border-top: 0; }
+#stick-facts { margin-top: 0.8rem; }

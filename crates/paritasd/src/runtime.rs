@@ -98,6 +98,7 @@ use paritas_core::engine::ops::{
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
 use paritas_core::format::bitmap::DirtyBitmap;
+use paritas_core::format::lost::Lost;
 use paritas_core::format::outdated::OutOfDate;
 use paritas_core::format::superblock::{MemberState, Superblock};
 use paritas_core::recovery::Member;
@@ -120,6 +121,45 @@ const MAX_RETRIES: usize = 3;
 /// Read errors corrected on one member before it is failed, as in md: a disk
 /// that keeps growing bad sectors is on its way out.
 pub const MAX_READ_ERRORS: u64 = 20;
+
+/// Failed data writes retried on one member before it is failed. A write
+/// that fails is tried again (after [`WRITE_RETRY_PAUSE`]) unless the disk
+/// is gone: a link reset or a brief timeout should not drop protection.
+pub const MAX_WRITE_ERRORS: u64 = 10;
+
+/// Times one request retries a failed write to a member before failing it,
+/// so that the request can still end well, written without it.
+const WRITE_RETRIES_PER_REQUEST: usize = 2;
+
+/// The pause before retrying a failed write, so a resetting link has time
+/// to come back.
+const WRITE_RETRY_PAUSE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(1)
+} else {
+    std::time::Duration::from_millis(500)
+};
+
+/// A member I/O that takes longer than this is counted as slow. The
+/// kernel's own timeouts (30 seconds per command for SATA and SAS, then
+/// its error handling) end a request that never completes, with an error
+/// that the policies here deal with; this only notices a disk that
+/// answers, but slowly, which usually means it is retrying bad sectors or
+/// its link is failing.
+/// (Shorter in tests.)
+pub const SLOW_IO: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(10)
+};
+
+/// Slow I/Os seen on one member since start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowIo {
+    /// How many.
+    pub count: u64,
+    /// The slowest, in milliseconds.
+    pub worst_ms: u64,
+}
 
 /// How to start an array.
 #[derive(Clone, Debug, Default)]
@@ -224,6 +264,11 @@ struct State {
     /// A copy of the dirty bitmap's bits, for seeding a failing member's
     /// entry in the record (the tracker cannot be locked then).
     dirty: Arc<DirtyMirror>,
+    /// Slow I/Os by member, shared with the array.
+    slow: Arc<Mutex<BTreeMap<Member, SlowIo>>>,
+    /// Bytes of data slots lost (see [`paritas_core::format::lost`]).
+    /// Locked after the state, never before.
+    lost: Mutex<Lost>,
 }
 
 /// The dirty bitmap's bits, readable without the tracker.
@@ -379,6 +424,17 @@ impl State {
         let disks: Vec<&MemberDisk> = parity.iter().map(|m| &self.disks[m]).collect();
         for d in &disks {
             d.write_outdated(slot, &bytes)?;
+        }
+        flush_parallel(disks)
+    }
+
+    /// Writes the lost-bytes record to every present member, durably.
+    fn write_lost(&self, lost: &mut Lost) -> Result<()> {
+        self.injected_any(self.disks.keys().copied())?;
+        let (slot, bytes) = lost.encode_next(self.sb.array_uuid);
+        let disks: Vec<&MemberDisk> = self.disks.values().collect();
+        for d in &disks {
+            d.write_lost(slot, &bytes)?;
         }
         flush_parallel(disks)
     }
@@ -559,11 +615,24 @@ impl<'a> RequestIo<'a> {
             .disks
             .get(&member)
             .ok_or_else(|| Error::State(format!("{member} is not present")))?;
+        let started = std::time::Instant::now();
         let r = self
             .state
             .faults
             .check_data(member, disk.path(), range, write)
             .and_then(|()| op(disk));
+        let took = started.elapsed();
+        if took >= SLOW_IO {
+            let mut slow = self.state.slow.lock().unwrap();
+            let s = slow.entry(member).or_default();
+            s.count += 1;
+            s.worst_ms = s.worst_ms.max(took.as_millis() as u64);
+            eprintln!(
+                "paritasd: {member}: a {} took {:.1} s",
+                if write { "write" } else { "read" },
+                took.as_secs_f64()
+            );
+        }
         if matches!(r, Err(Error::Io { .. })) {
             self.failed = Some(member);
         }
@@ -637,6 +706,10 @@ pub struct Array {
     block_size: u32,
     /// Read errors corrected on each member since start.
     read_errors: Mutex<BTreeMap<Member, u64>>,
+    /// Failed writes retried on each member since start.
+    write_errors: Mutex<BTreeMap<Member, u64>>,
+    /// Slow I/Os on each member since start.
+    slow: Arc<Mutex<BTreeMap<Member, SlowIo>>>,
     /// Operations that could not go on, with why.
     set_aside: Mutex<SetAside>,
 }
@@ -983,6 +1056,14 @@ impl Array {
             .max()
             .unwrap_or(512);
         let dirty = Arc::new(DirtyMirror::of(&bitmap));
+        let slow = Arc::new(Mutex::new(BTreeMap::new()));
+        // The newest lost-bytes record on any disk.
+        let copies: Vec<Vec<u8>> = disks
+            .values()
+            .filter_map(|d| d.read_lost_slots().ok())
+            .flatten()
+            .collect();
+        let lost = paritas_core::format::lost::choose(&copies, next.array_uuid);
         let state = State {
             view: ArrayView::new(&next),
             sb: next,
@@ -990,6 +1071,8 @@ impl Array {
             faults: Faults::default(),
             record: Mutex::new(record),
             dirty: dirty.clone(),
+            slow: slow.clone(),
+            lost: Mutex::new(lost),
         };
         state.write_superblock()?;
         state.write_record(&mut state.record.lock().unwrap())?;
@@ -1011,6 +1094,8 @@ impl Array {
             covered,
             block_size,
             read_errors: Mutex::new(BTreeMap::new()),
+            write_errors: Mutex::new(BTreeMap::new()),
+            slow,
             set_aside: Mutex::new(SetAside::default()),
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
@@ -1064,7 +1149,7 @@ impl Array {
         range: Option<&Range<u64>>,
         mut op: impl FnMut(&State) -> Result<T>,
     ) -> Result<T> {
-        loop {
+        for attempt in 0.. {
             let state = self.state();
             let e = match op(&state) {
                 Ok(v) => return Ok(v),
@@ -1073,18 +1158,25 @@ impl Array {
             let member = state.member_of(&e);
             drop(state);
             match (member, range) {
-                (Some(m), Some(r)) => self.recover(m, e, r)?,
+                (Some(m), Some(r)) => self.recover(m, e, r, attempt)?,
                 (Some(m), None) => self.fail_member(m, &e)?,
                 (None, _) => return Err(e),
             }
         }
+        unreachable!("the loop returns")
     }
 
     /// Deals with `e`, an I/O error from `member` while working on `range`,
     /// which the caller holds locked. A read error is corrected (see
     /// [`correct`](Self::correct)); anything else, or a correction that
     /// fails, fails the member. `Ok` means the work can be tried again.
-    fn recover(&self, member: Member, e: Error, range: &Range<u64>) -> Result<()> {
+    ///
+    /// `attempt` counts the request's earlier retries: a write is retried
+    /// only [`WRITE_RETRIES_PER_REQUEST`] times, then the member is failed.
+    fn recover(&self, member: Member, e: Error, range: &Range<u64>, attempt: usize) -> Result<()> {
+        if e.is_write_error() && attempt < WRITE_RETRIES_PER_REQUEST {
+            return self.retry_write(member, e);
+        }
         if !e.is_read_error() {
             return self.fail_member(member, &e);
         }
@@ -1178,6 +1270,139 @@ impl Array {
             ))));
         }
         Ok(())
+    }
+
+    /// Deals with a failed data write to `member`: unless its disk is gone
+    /// or it has used its budget of [`MAX_WRITE_ERRORS`], waits
+    /// [`WRITE_RETRY_PAUSE`] and lets the caller write again (the whole
+    /// write, under the same lock, so nothing half-written is left). A disk
+    /// that keeps failing, or is gone, is failed.
+    fn retry_write(&self, member: Member, e: Error) -> Result<()> {
+        if e.is_device_gone() {
+            return self.fail_member(member, &e);
+        }
+        let count = {
+            let mut counts = self.write_errors.lock().unwrap();
+            let n = counts.entry(member).or_default();
+            *n += 1;
+            *n
+        };
+        if count > MAX_WRITE_ERRORS {
+            return self.fail_member(
+                member,
+                &Error::State(format!(
+                    "{member}: more than {MAX_WRITE_ERRORS} failed writes ({e})"
+                )),
+            );
+        }
+        eprintln!(
+            "paritasd: {member}: write failed ({e}); trying again \
+             ({count} failed write(s) retried since start)"
+        );
+        std::thread::sleep(WRITE_RETRY_PAUSE);
+        Ok(())
+    }
+
+    /// Gives up on the unreadable blocks of `member` in `range` (which the
+    /// caller holds locked) that the other members cannot rebuild: records
+    /// the bytes lost there (`member`'s if it is a data disk, and every data
+    /// disk's that is being rebuilt or emulated there), durably, then
+    /// overwrites the unreadable blocks with zeros, which makes the drive
+    /// remap them and the stripe readable again, so that the rebuild can go
+    /// on. Parity then matches what the disks hold, and the lost bytes read
+    /// as errors until written (see [`paritas_core::format::lost`]).
+    ///
+    /// Returns whether anything was given up (false: every block read, or
+    /// the ones that did not can be rebuilt).
+    fn lose_unreadable(&self, member: Member, range: &Range<u64>) -> Result<bool> {
+        let state = self.state();
+        let Some(disk) = state.disks.get(&member) else {
+            return Ok(false);
+        };
+        let block = disk.device().logical_block_size() as u64;
+        let end = range.end.min(disk.layout().data_bytes);
+        let start = (range.start / block * block).min(end);
+        let mut io = RequestIo::new(&state);
+        let bad = find_unreadable(&mut io, member, start..end, block)?;
+        let view = &state.view;
+        let segments: Vec<Range<u64>> = bad
+            .iter()
+            .flat_map(|b| view.segments(b.clone()))
+            .filter(|seg| {
+                view.readable(member, seg.start)
+                    && view.reconstruction_of_all(&[member], seg.start).is_none()
+            })
+            .collect();
+        if segments.is_empty() {
+            return Ok(false);
+        }
+        let mut lost = state.lost.lock().unwrap();
+        let mut slots_lost = BTreeSet::new();
+        let mut new = false;
+        for seg in &segments {
+            let mut slots: Vec<usize> = view
+                .data_slots()
+                .filter(|&s| {
+                    view.in_parity(s, seg.start) && !view.readable(Member::Data(s), seg.start)
+                })
+                .collect();
+            if let Member::Data(s) = member {
+                slots.push(s);
+            }
+            for s in slots {
+                new |= lost
+                    .add(s, seg.clone())
+                    .map_err(|e| Error::State(format!("too many bytes lost ({e})")))?;
+                slots_lost.insert(s);
+            }
+        }
+        if !new {
+            // Given up on already, and still unreadable after being
+            // overwritten: the disk cannot keep data there.
+            return Ok(false);
+        }
+        state.write_lost(&mut lost)?;
+        drop(lost);
+        let bytes: u64 = segments.iter().map(|s| s.end - s.start).sum();
+        eprintln!(
+            "paritasd: {}: {bytes} unreadable byte(s) cannot be rebuilt: recorded as lost on {} \
+             ({}), and overwritten so that the rebuild can go on",
+            crate::names::member_name(member),
+            crate::names::list(
+                &slots_lost
+                    .iter()
+                    .map(|&s| crate::names::member_name(Member::Data(s)))
+                    .collect::<Vec<_>>()
+            ),
+            segments
+                .iter()
+                .map(|s| format!("{}..{}", s.start, s.end))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for seg in &segments {
+            io.write(
+                member,
+                seg.start,
+                &vec![0u8; (seg.end - seg.start) as usize],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Bytes of each data slot lost, as ranges of its data region.
+    pub fn lost(&self) -> BTreeMap<usize, Vec<Range<u64>>> {
+        self.state().lost.lock().unwrap().slots().clone()
+    }
+
+    /// Failed writes retried on each member since start.
+    pub fn write_errors(&self) -> BTreeMap<Member, u64> {
+        self.write_errors.lock().unwrap().clone()
+    }
+
+    /// Slow I/Os on each member since start (see [`SLOW_IO`]).
+    pub fn slow_io(&self) -> BTreeMap<Member, SlowIo> {
+        self.slow.lock().unwrap().clone()
     }
 
     /// Read errors corrected on each member since start.
@@ -1311,6 +1536,15 @@ impl Array {
     /// from parity where its disk is missing.
     pub fn read(&self, slot: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
         let range = offset..offset + buf.len() as u64;
+        if self.state().lost.lock().unwrap().overlaps(slot, &range) {
+            return Err(Error::State(format!(
+                "{}: bytes {}..{} are lost (they could not be rebuilt): they read as an \
+                 error until written again",
+                crate::names::member_name(Member::Data(slot)),
+                range.start,
+                range.end
+            )));
+        }
         // Direct reads take no range lock. Reconstruction, and correcting a
         // read error, read other members, which must not change underneath.
         let mut lock = None;
@@ -1345,7 +1579,7 @@ impl Array {
                     if lock.is_none() {
                         lock = Some(self.locks.lock(range.clone()));
                     }
-                    self.recover(member, exec_error(e), &range)?;
+                    self.recover(member, exec_error(e), &range, retries - 1)?;
                 }
                 (Err(e), None) => return Err(exec_error(e)),
             }
@@ -1362,7 +1596,7 @@ impl Array {
         let _lock = self.locks.lock(range.clone());
         self.mark(&range)?;
         let mut mode = self.write_mode;
-        for _ in 0..=MAX_RETRIES {
+        for attempt in 0..=MAX_RETRIES {
             let state = self.state();
             let plan = state
                 .view
@@ -1381,6 +1615,17 @@ impl Array {
             let mut io = RequestIo::new(&state);
             match execute_write(&mut io, slot, &plan, offset, data) {
                 Ok(()) => {
+                    // Written: whatever was lost there is data again.
+                    let mut lost = state.lost.lock().unwrap();
+                    if lost.remove(slot, &range) {
+                        if let Err(e) = state.write_lost(&mut lost) {
+                            eprintln!(
+                                "paritasd: the record of lost bytes could not be saved ({e}); \
+                                 bytes just written may read as lost after a restart"
+                            );
+                        }
+                    }
+                    drop(lost);
                     drop(state);
                     if fua {
                         self.flush()?;
@@ -1401,7 +1646,7 @@ impl Array {
                         mode = WriteMode::ReconstructWrite;
                     }
                     drop(state);
-                    self.recover(member, e, &range)?;
+                    self.recover(member, e, &range, attempt)?;
                 }
             }
         }
@@ -1614,6 +1859,21 @@ impl Array {
     #[doc(hidden)]
     pub fn inject_fault(&self, member: Member) {
         self.state().faults.set(member, Fault::All);
+    }
+
+    /// Makes the next `count` data writes to `member` fail, then lets
+    /// writes succeed again. For tests.
+    #[doc(hidden)]
+    pub fn inject_transient_write_fault(&self, member: Member, count: u32) {
+        self.state()
+            .faults
+            .set(member, Fault::TransientWrites(count));
+    }
+
+    /// Makes every data request to `member` take `delay`. For tests.
+    #[doc(hidden)]
+    pub fn inject_slow_disk(&self, member: Member, delay: std::time::Duration) {
+        self.state().faults.set(member, Fault::Slow(delay));
     }
 
     /// Makes every write to `member` fail, while reads succeed. For tests.
@@ -2146,8 +2406,22 @@ impl Array {
                 let member = state.member_of(&e);
                 drop(state);
                 let stuck = match member {
-                    Some(m) => self.recover(m, e, &locked).err(),
+                    Some(m) => self.recover(m, e, &locked, 0).err(),
                     None => Some(e),
+                };
+                // A rebuild that meets bytes no member can give back loses
+                // them, and goes on (see `lose_unreadable`).
+                let stuck = match (stuck, member) {
+                    (Some(why), Some(m)) if state_kind == MemberState::Rebuilding => {
+                        match self.lose_unreadable(m, &locked) {
+                            Ok(true) => None,
+                            Ok(false) => Some(why),
+                            Err(e) => Some(Error::State(format!(
+                                "{why}; and the unreadable bytes could not be set aside: {e}"
+                            ))),
+                        }
+                    }
+                    (stuck, _) => stuck,
                 };
                 if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
                     // Part of the step may have been applied, and folding a
@@ -2738,6 +3012,86 @@ mod tests {
         array.read(1, 5 * MIB, &mut before).unwrap();
         assert!(before == original[5 * MIB as usize..5 * MIB as usize + 512]);
         array.stop().unwrap();
+    }
+
+    #[test]
+    fn failed_writes_are_retried() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        // A write that fails once (a link reset) is written again: the disk
+        // stays in the array.
+        array.inject_transient_write_fault(Member::Data(1), 1);
+        array.write(1, 2 * MIB, &[0x33; 8192], false).unwrap();
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Active);
+        assert_eq!(array.write_errors().get(&Member::Data(1)), Some(&1));
+        // Parity too.
+        array.inject_transient_write_fault(Member::Parity(0), 2);
+        array.write(0, MIB, &[0x44; 4096], false).unwrap();
+        assert_eq!(member_state(&array, Member::Parity(0)), MemberState::Active);
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        assert_eq!(read_slot_at(&array, 1, 2 * MIB, 8192), vec![0x33; 8192]);
+        array.stop().unwrap();
+        rig.assert_parity();
+        let (array, _) = rig.start(&[]);
+        // A disk whose writes keep failing is failed within the request,
+        // which still succeeds, written without it.
+        array.inject_write_fault(Member::Data(2));
+        array.write(2, MIB, &[0x55; 4096], false).unwrap();
+        assert_eq!(member_state(&array, Member::Data(2)), MemberState::Missing);
+        assert_eq!(read_slot_at(&array, 2, MIB, 4096), vec![0x55; 4096]);
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn write_error_budget() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        for i in 0..MAX_WRITE_ERRORS {
+            array.inject_transient_write_fault(Member::Data(0), 1);
+            array.write(0, i * 4096, &[1; 4096], false).unwrap();
+            assert_eq!(member_state(&array, Member::Data(0)), MemberState::Active);
+        }
+        array.inject_transient_write_fault(Member::Data(0), 1);
+        array.write(0, MIB, &[2; 4096], false).unwrap();
+        assert_eq!(
+            member_state(&array, Member::Data(0)),
+            MemberState::Missing,
+            "a disk that keeps failing writes is failed"
+        );
+        assert_eq!(read_slot_at(&array, 0, MIB, 4096), vec![2; 4096]);
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn slow_requests_are_counted() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.inject_slow_disk(
+            Member::Data(1),
+            SLOW_IO + std::time::Duration::from_millis(20),
+        );
+        read_slot_at(&array, 1, 0, 4096);
+        array.write(1, 0, &[7; 4096], false).unwrap();
+        let slow = array.slow_io();
+        let s = slow.get(&Member::Data(1)).expect("counted");
+        assert!(s.count >= 2, "{s:?}");
+        assert!(s.worst_ms >= SLOW_IO.as_millis() as u64);
+        assert!(!slow.contains_key(&Member::Data(0)));
+        assert_eq!(
+            member_state(&array, Member::Data(1)),
+            MemberState::Active,
+            "only counted"
+        );
+        array.stop().unwrap();
+    }
+
+    fn read_slot_at(array: &Array, slot: usize, offset: u64, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        array.read(slot, offset, &mut buf).unwrap();
+        buf
     }
 
     #[test]
@@ -3613,7 +3967,9 @@ mod tests {
         // Rebuilding slot 1 reads slot 0, unreadable at 1 MiB; with Q gone
         // and slot 1 not yet rebuilt there, nothing can reconstruct it.
         array.step().unwrap().unwrap();
-        array.inject_bad_blocks(Member::Data(0), vec![MIB..MIB + 512], false);
+        // Unreadable even once written (it cannot be given up on and
+        // overwritten, as `rebuild_gives_up_unreadable_bytes` does).
+        array.inject_bad_blocks(Member::Data(0), vec![MIB..MIB + 512], true);
         let mut aside = None;
         let mut folded = false;
         while let Some(s) = array.step().unwrap() {
@@ -3644,6 +4000,57 @@ mod tests {
             member_state(&array, Member::Data(1)),
             MemberState::Rebuilding
         );
+        array.stop().unwrap();
+    }
+
+    /// A rebuild that meets bytes nothing can rebuild records them lost on
+    /// every disk concerned, and goes on.
+    #[test]
+    fn rebuild_gives_up_unreadable_bytes() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let before1 = read_slot_at(&array, 1, 2 * MIB, 4096);
+        let before0 = read_slot_at(&array, 0, 3 * MIB, 4096);
+        array.stop().unwrap();
+        // Q and disk 2 (slot 1) gone, disk 2 replaced; disk 1 (slot 0) has
+        // an unreadable sector at 1 MiB, which nothing can rebuild there.
+        let (array, _) = rig.start(&[1, 3]);
+        let new = TempDisk::new(35 * MIB);
+        array.replace(Member::Data(1), new.open(true)).unwrap();
+        array.set_step_bytes(MIB);
+        array.inject_bad_blocks(Member::Data(0), vec![MIB..MIB + 512], false);
+        while let Some(s) = array.step().unwrap() {
+            assert!(s.set_aside.is_none(), "{:?}", s.set_aside);
+        }
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Active);
+        let lost = array.lost();
+        assert_eq!(lost.get(&0).map(Vec::as_slice), Some(&[MIB..MIB + 512][..]));
+        assert_eq!(lost.get(&1).map(Vec::as_slice), Some(&[MIB..MIB + 512][..]));
+        // Lost bytes read as errors; the rest reads as it was.
+        let mut buf = vec![0u8; 4096];
+        let e = array.read(0, MIB, &mut buf).unwrap_err().to_string();
+        assert!(e.contains("lost"), "{e}");
+        assert!(array.read(1, MIB + 256, &mut buf[..512]).is_err());
+        assert_eq!(read_slot_at(&array, 1, 2 * MIB, 4096), before1);
+        assert_eq!(read_slot_at(&array, 0, 3 * MIB, 4096), before0);
+        // Written, they are data again.
+        array.write(0, MIB, &[9; 4096], false).unwrap();
+        assert_eq!(read_slot_at(&array, 0, MIB, 4096), vec![9; 4096]);
+        assert!(!array.lost().contains_key(&0));
+        array.stop().unwrap();
+        // Kept across a restart.
+        let mut paths = rig.paths(&[1, 3]);
+        paths.push(new.path.clone());
+        let (array, _) = Array::start(probe_all(&paths), &StartOptions::default()).unwrap();
+        assert_eq!(
+            array.lost().get(&1).map(Vec::as_slice),
+            Some(&[MIB..MIB + 512][..])
+        );
+        assert!(!array.lost().contains_key(&0));
+        assert!(array.read(1, MIB, &mut buf[..512]).is_err());
+        assert_eq!(read_slot_at(&array, 0, MIB, 4096), vec![9; 4096]);
+        assert_eq!(read_slot_at(&array, 1, 2 * MIB, 4096), before1);
         array.stop().unwrap();
     }
 

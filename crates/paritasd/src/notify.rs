@@ -1099,6 +1099,21 @@ pub fn answer(
 
 // --- What is worth a notification ---
 
+/// A byte count in words: "512 bytes", "4.0 KiB".
+fn bytes_text(n: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if n < 1024 {
+        return format!("{n} byte{}", if n == 1 { "" } else { "s" });
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
 /// One member, as far as notifications care.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberSnap {
@@ -1108,6 +1123,12 @@ pub struct MemberSnap {
     pub state: String,
     /// Read errors corrected since start.
     pub read_errors: u64,
+    /// Failed writes retried since start.
+    pub write_errors: u64,
+    /// Slow I/Os since start, and the slowest in milliseconds.
+    pub slow_io: (u64, u64),
+    /// Bytes lost (could not be rebuilt).
+    pub lost: u64,
 }
 
 /// The array, as far as notifications care.
@@ -1135,6 +1156,9 @@ impl Snapshot {
                     name: m.name.clone(),
                     state: m.state.clone(),
                     read_errors: m.read_errors,
+                    write_errors: m.write_errors,
+                    slow_io: (m.slow_io.count, m.slow_io.worst_ms),
+                    lost: m.lost.iter().map(|[a, b]| b - a).sum(),
                 })
                 .collect(),
             redundancy: status.spare_redundancy,
@@ -1168,6 +1192,9 @@ impl Snapshot {
                     name: m.name.clone(),
                     state: "active".into(),
                     read_errors: 0,
+                    write_errors: 0,
+                    slow_io: (0, 0),
+                    lost: 0,
                 })
                 .collect(),
             redundancy: Some(self.parity),
@@ -1417,6 +1444,55 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                 ),
             ));
         }
+        if m.lost > o.lost {
+            out.push((
+                Level::Alert,
+                format!(
+                    "{name}: {} could not be rebuilt and {} lost",
+                    bytes_text(m.lost - o.lost),
+                    if m.lost - o.lost == 1 { "is" } else { "are" }
+                ),
+                format!(
+                    "Another disk could not be read there, and parity could not cover it. The \
+                     rebuild went on; files using those bytes read with an error until they are \
+                     written again (restore them from a backup). `paritas lost` lists them. \
+                     {} lost in all.",
+                    bytes_text(m.lost)
+                ),
+            ));
+        }
+        if m.write_errors > o.write_errors {
+            let n = m.write_errors - o.write_errors;
+            out.push((
+                Level::Warning,
+                format!(
+                    "{name}: {n} failed write{} tried again",
+                    if n == 1 { "" } else { "s" }
+                ),
+                format!(
+                    "{} since the array started; after {} it is taken out of the array. \
+                     Check its cable and connection, and its health (SMART).",
+                    m.write_errors,
+                    crate::runtime::MAX_WRITE_ERRORS
+                ),
+            ));
+        }
+        if m.slow_io.0 > o.slow_io.0 {
+            let n = m.slow_io.0 - o.slow_io.0;
+            out.push((
+                Level::Warning,
+                format!("{name} is answering slowly"),
+                format!(
+                    "{n} request{} took over {} s (the slowest {:.0} s, {} since the array \
+                     started). A disk that slows down is often retrying bad sectors, or its \
+                     link is failing: check its health (SMART) and its cable.",
+                    if n == 1 { "" } else { "s" },
+                    crate::runtime::SLOW_IO.as_secs(),
+                    m.slow_io.1 as f64 / 1000.0,
+                    m.slow_io.0
+                ),
+            ));
+        }
     }
 
     for (device, pct) in &new.usage {
@@ -1529,6 +1605,9 @@ mod tests {
             name: name.into(),
             state: state.into(),
             read_errors: 0,
+            write_errors: 0,
+            slow_io: (0, 0),
+            lost: 0,
         }
     }
 
@@ -1642,12 +1721,18 @@ mod tests {
         let old = snap();
         let mut new = snap();
         new.members[1].read_errors = 3;
+        new.members[1].write_errors = 1;
+        new.members[2].slow_io = (2, 14_000);
+        new.members[2].lost = 512;
         new.usage[0].1 = 91;
         let c = changes(Some(&old), &new, &settings);
         assert_eq!(
             subjects(&c),
             [
                 "warning: Disk 1: 3 read errors corrected from parity",
+                "warning: Disk 1: 1 failed write tried again",
+                "alert: Disk 2: 512 bytes could not be rebuilt and are lost",
+                "warning: Disk 2 is answering slowly",
                 "warning: Disk 1 is 91% full",
             ]
         );

@@ -99,6 +99,60 @@ fn nothing_without_a_login() {
     assert_eq!(get_in(&app, "/api/status").status, 200);
 }
 
+/// The stick's state, a backup to the array, and its settings to download.
+#[test]
+fn stick() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/stick")).status, 401);
+    assert_eq!(
+        app.respond(&get("/api/stick/archive")).status,
+        401,
+        "keys are in it"
+    );
+    let (cookie, csrf) = login(&app);
+    let read = |url: &'static str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get(url)
+        })
+    };
+    let s = json(&read("/api/stick"));
+    assert_eq!(s["stick"]["present"], true);
+    let before = s["stick"]["backups"].as_array().unwrap().len();
+    let r = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        ..post("/api/stick/backup", "{}")
+    });
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert_eq!(
+        json(&read("/api/stick"))["stick"]["backups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        before + 1
+    );
+    let tar = read("/api/stick/archive");
+    assert_eq!(tar.status, 200);
+    assert_eq!(tar.content_type, "application/x-tar");
+    assert!(
+        tar.download
+            .as_deref()
+            .is_some_and(|n| n.starts_with("paritas-settings-") && n.ends_with(".tar"))
+    );
+    assert_eq!(&tar.body[257..262], b"ustar");
+    assert_eq!(
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..post("/api/stick/backup", "{}")
+        })
+        .status,
+        403,
+        "a backup needs the CSRF token"
+    );
+}
+
 /// The page's preferences are kept by the backend, and checked.
 #[test]
 fn web_prefs() {

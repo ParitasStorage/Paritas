@@ -98,7 +98,9 @@ it.
 
 While `paritas serve` runs, shows its live state: every member with its
 state, disk, size, rebuild progress, last health reading (see `paritas
-health`) and corrected read errors; the number of
+health`), corrected read errors, failed writes that were tried again,
+slow requests (any that took 10 seconds or more, with the slowest) and
+bytes lost (see `paritas lost`); the number of
 dirty regions; how much parity is in doubt after a crash while a data disk
 was missing (the `doubt` line, shown only then); health, as the server
 sums it up for every client (the web page's banner says the same): a
@@ -106,6 +108,8 @@ headline such as `Degraded: can survive 1 more disk failure`, then what
 it means and what to do; and each array device, marked if it is emulated from
 parity, with its filesystem: where it is mounted and the space free, or
 why it is not mounted, or that it has none yet (`paritas format`).
+With the array stopped because disks were missing at boot (`serve
+--if-disks-missing hold`), a `held` line says which and what to do.
 `--array` and `DEVICES` are then ignored, unless `--array` names another
 array.
 
@@ -155,7 +159,7 @@ Starts the array, then:
 Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 512 MiB; the operation resumes from its checkpoint at the next `run`.
 
-### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [--notify-file <PATH>] [--state-dir <DIR>] [DEVICES]...`
+### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--if-disks-missing start|hold] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [--notify-file <PATH>] [--state-dir <DIR>] [DEVICES]...`
 
 Linux only; needs the `ublk_drv` kernel module. Starts the array (bringing
 back disks found again, and resyncing after an unclean stop, as `run` does) and serves each data slot as a block
@@ -176,6 +180,27 @@ While serving, pending operations (parity builds, rebuilds) run in the
 background, one region at a time, and progress is shown. If a member disk
 fails, it is marked missing and serving continues without it; the failure
 is reported on stderr.
+
+A failed write is not taken as a failed disk at once, as a cable that
+glitches or a disk that resets would otherwise cost a rebuild: it is tried
+again, up to twice per request, half a second apart. The disk is failed if
+the write still fails, if the disk has gone from the system, or after 10
+failed writes since the start. Each retry is counted in `status` and
+notified (a warning). A request that takes 10 seconds or more is counted
+too, and notified once per new slow request, as a slow disk often fails
+soon; such a disk is not failed for it (the kernel's own timeout, 30
+seconds by default, ends a request that hangs, and that fails as an
+error).
+
+A rebuild that meets bytes no disk can give back (a sector of another disk
+that cannot be read, with no parity left to cover it) does not stop for
+good: those bytes are recorded as lost on the disk being rebuilt and on
+the disk that could not be read, the unreadable sectors are overwritten
+(which makes most drives remap them), and the rebuild goes on. Lost bytes
+read as an error, never as wrong data, until written again, which clears
+them; the record is kept on every member disk. `paritas lost` lists them
+and the files using them, and an alert is sent. The status says so too,
+and the health summary turns to a warning.
 
 It keeps running when the array is stopped (`paritas stop`, or *Stop
 array* on the web page), showing the array as found on the disks, and
@@ -202,7 +227,9 @@ the array stopped and reports why.
 | `--exports <PATH>` | Where the NFS exports are written. Default `/etc/exports.d/paritas.exports`. |
 | `--notify-file <PATH>` | Where notification settings are kept (see `paritas notify`). Default `/etc/paritas/notify.json`. |
 | `--state-dir <DIR>` | Where the notifications (`notifications.json`) and each disk's health history (`health/`) are kept. Default `/var/lib/paritas`. |
-| `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. A member still not found is marked missing, and must then be rebuilt. If not a single disk of any array has appeared after 20 seconds, it stops waiting and starts with the array stopped (a new system has none). Default 0. Useful at boot, where disks can be slow to appear. |
+| `--wait <SECONDS>` | Before starting, wait up to this long for every member disk to appear, saying which are awaited. Disks that were already missing when the array last stopped are not waited for. A member still not found is marked missing, and must then be rebuilt. If not a single disk of any array has appeared after 20 seconds, it stops waiting and starts with the array stopped (a new system has none). Default 0. Useful at boot, where disks can be slow to appear. |
+| `--if-disks-missing start` (default) | If a member disk that was in the array at the last stop is still not found after `--wait`, start without it: it is marked missing and emulated from parity. |
+| `--if-disks-missing hold` | Do not start then: keep the array stopped, say which disks were not found (in `status`, on the web page, and by an alert), and wait for `paritas start` or *Start array*: with the disk put back, nothing needs rebuilding; started without it (`paritas start --force`, or confirming on the web page), it is marked missing. A disk that was already missing at the last stop does not hold the start. The systemd unit uses this. |
 
 It answers requests from `paritas status`, `replace`, `format`, `share`,
 `user`, `notify`, `smart`, `start` and `stop` on its control socket (see General). Only one
@@ -391,10 +418,13 @@ Pages refresh every 2 seconds. **Storage** shows the array's health (protected,
 rebuilding, degraded, unprotected or data unavailable, with what to do, in
 the words `paritas status` uses), usable
 capacity, every disk with its state, rebuild progress, health
-(temperature and SMART, with what is wrong) and corrected read errors, and each data disk's array device, marked if it is emulated from
+(temperature and SMART, with what is wrong), corrected read errors,
+failed writes tried again, slow requests and lost bytes (with `paritas
+lost` to find the files), and each data disk's array device, marked if it is emulated from
 parity. While `paritas serve` runs with the array stopped, it shows the
 array as found on the disks: each member's disk, those not found, and why
-it cannot start or why the last start failed. While no server runs, it
+it cannot start or why the last start failed, or that it was not started
+at boot because disks were missing (`serve --if-disks-missing hold`). While no server runs, it
 says so, and picks the array up once it starts. Needs root, to reach the control socket (see
 `--socket` under General).
 
@@ -452,7 +482,12 @@ Logged in, it can also:
   interface's MAC address, link and addresses), root's SSH keys and root's
   console password. When the server's clock is more than 2 minutes from
   the browser's and NTP does not keep it (a board without a clock battery,
-  or no internet), it offers to set it to the browser's time.
+  or no internet), it offers to set it to the browser's time. Its
+  *USB stick* panel shows the stick as `paritas system stick` does, the
+  backups of its settings on the array, *Back up now* (as `paritas
+  system backup`) and *Download settings*, which saves the stick's
+  `config` folder as a tar file on the computer (as `paritas system
+  backup --to`).
 - **Read notifications** (logged in), on the Notifications page: newest
   first, unread ones marked, to mark read or clear, as `paritas notify` does.
 - **Choose where notifications go** (logged in), on Settings ›
@@ -518,6 +553,24 @@ or with `--stdin` reads one line from standard input. It must have at least
 `/etc/paritas/web-password`), readable by root only. Takes effect at once,
 without restarting `paritas web`; sessions already logged in stay logged
 in.
+
+### `paritas lost`
+
+Lists the bytes of each data disk that a rebuild could not give back (see
+`paritas serve`): another disk could not be read there, beyond what parity
+covers. Then, for each disk, the files that use them, as the filesystem
+tells (`xfs_io`'s `fsmap`: XFS, which has the reverse map it needs by
+default, and ext4), or that no file does (free space, or filesystem
+metadata). Those files read with an error where the bytes are lost:
+restore them from a backup, or write them again; writing the bytes clears
+them from the list. Needs `paritas serve`.
+
+```
+Disk 2: 4.0 KiB lost
+  bytes 4195840..4199936
+  files using them (they read with an error until rewritten):
+    /mnt/disk2/photos/2019/img_0412.jpg
+```
 
 ### `paritas detach <DISK>`
 
@@ -585,9 +638,12 @@ disks needing attention in its banner.
 
 Notifications: `paritas serve` tells of a disk going missing, protection
 lost or regained, a rebuild started and finished, read errors corrected
-from parity, a disk's health getting worse (and back to ok), a data disk
-filling up, a self-test ending, and the array starting, stopping or
-failing. Each has a level: **info**, **warning** or **alert** (needs action
+from parity, failed writes tried again, a disk answering slowly, bytes a
+rebuild could not give back, a disk's health getting worse (and back to
+ok), a data disk filling up, a self-test ending, the USB stick going
+away, turning read-only, having I/O errors or filling up, its daily
+backup failing, and the array starting, stopping, failing, or not
+started at boot because disks were missing. Each has a level: **info**, **warning** or **alert** (needs action
 now). The newest 200 are kept in `/var/lib/paritas/notifications.json`
 (`serve --state-dir`), and each is sent to every destination set up for
 its level or lower: by email and to push services. Without a running
@@ -656,6 +712,11 @@ files. Once the disks are back, stopping and starting brings them up to
 date, usually without rebuilding anything. The start at the server's
 launch never does this by itself; the web page offers it as *Start
 without them…*. If starting fails, says why; the server stays up.
+
+After a start held because disks were missing at boot (`serve
+--if-disks-missing hold`), put them back and run `paritas start`; or run
+`paritas start --force` to start without them, marking them missing, as
+the hold message says.
 
 | Option | Meaning |
 | --- | --- |
@@ -758,7 +819,7 @@ running, and otherwise changes the system directly.
   them off every share's lists (their files stay, owned by their old user
   number).
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin]`
+### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>]`
 
 The system's own settings on the Paritas OS (see [the OS guide](os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -789,6 +850,39 @@ system is set up with its own tools.
   (SSH takes keys only), asking twice (or reading one line from standard
   input with `--stdin`). At least 8 characters. Only its hash is kept on
   the stick. Until it is set, the console logs in as root without one.
+- **`stick`** shows the USB stick the system started from: its partition,
+  whether it is read-only (the kernel makes a failing stick read-only:
+  settings can then not be saved), space free, I/O errors and bytes
+  written since boot (errors counted from the first look at it as the
+  system starts: the kernel's own count also has the commands a stick
+  turns down while it is first probed, which are harmless), and the
+  backups of its settings on the array:
+
+  ```
+  stick      /dev/sda1, 1.6 GiB free of 1.9 GiB
+  errors     0 I/O error(s) since boot
+  written    212.0 KiB since boot
+  backup     /mnt/disk1/.paritas/stick-backups/stick-20261216-031500.tar (2 h ago, 40.0 KiB)
+  ```
+
+  `paritas serve` watches the stick, and notifies when it goes away, turns
+  read-only, has I/O errors, or has less than 5% free; at its start, if
+  the stick is already gone, read-only or nearly full.
+- **`backup`** backs up the stick's settings (its `config` folder) to the
+  array now: a tar archive in `.paritas/stick-backups/` on the first
+  data disk with a filesystem (readable by root only), made only if a
+  setting changed since the newest (the system's own records, such as
+  the notification history, health readings and parity check records,
+  are in every backup but change by themselves, so they do not count);
+  the newest 10 are kept. `paritas serve` does
+  this by itself 10 minutes after starting and then daily, and notifies
+  if it fails. Needs `paritas serve`, with a data disk mounted. With
+  `--to <FILE>`, writes the archive to that file instead (`-` for standard
+  output), without the server: to keep a copy off the array.
+
+  To move to a new stick, write it with `paritas-usb write --config` from
+  the backup unpacked (`tar -xf stick-….tar` gives a `config` folder), or
+  unpack it onto a new stick's root.
 
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
 

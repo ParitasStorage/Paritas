@@ -204,6 +204,23 @@ fn answer_common(
     };
     let req = match req {
         Request::WebPrefs => return Ok(Response::WebPrefs(options.prefs.get())),
+        Request::Stick => {
+            return Ok(Response::Stick(crate::stick::status(
+                options.mount_root.as_deref(),
+            )));
+        }
+        Request::BackupStick => {
+            return Ok(match back_up_stick(options) {
+                Ok(Some(b)) => Response::Done(format!(
+                    "the stick's settings were backed up to {}",
+                    b.path.display()
+                )),
+                Ok(None) => Response::Done(
+                    "the stick's settings have not changed since the last backup".into(),
+                ),
+                Err(e) => Response::Error(e),
+            });
+        }
         Request::SetWebPrefs { prefs } => {
             return Ok(match options.prefs.set(prefs) {
                 Ok(p) => Response::WebPrefs(p),
@@ -504,6 +521,8 @@ impl Shared<'_> {
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
             | Request::WebPrefs
+            | Request::Stick
+            | Request::BackupStick
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
@@ -601,6 +620,29 @@ impl Shared<'_> {
         status
     }
 
+    /// Looks at what is on `slot`'s device: [`crate::fs::probe`], but while
+    /// bytes of the slot are lost, an empty answer is checked with
+    /// [`crate::fs::probe_filesystems`], and an error if that finds nothing
+    /// too: the disk is never taken as empty because a read failed.
+    fn probe(&self, slot: usize, path: &Path) -> std::result::Result<crate::fs::Contents, String> {
+        use crate::fs::Contents;
+        let found = crate::fs::probe(path)?;
+        // blkid reads many places, and takes one that fails as finding
+        // nothing there: with bytes lost, an empty answer is not one.
+        if found != Contents::Nothing
+            || !self.array.lost().get(&slot).is_some_and(|r| !r.is_empty())
+        {
+            return Ok(found);
+        }
+        match crate::fs::probe_filesystems(path)? {
+            Contents::Nothing => Err(format!(
+                "what {} holds cannot be told: some of its bytes are lost (paritas lost)",
+                member_name(Member::Data(slot))
+            )),
+            found => Ok(found),
+        }
+    }
+
     /// Looks at what is on `slot`'s device, and mounts it if it holds a
     /// filesystem and is not mounted yet. Returns where it was mounted.
     fn probe_and_mount(
@@ -610,7 +652,7 @@ impl Shared<'_> {
     ) -> std::result::Result<Option<PathBuf>, String> {
         use crate::fs::{Contents, FILESYSTEMS};
         let mut state = FsState::default();
-        let found = crate::fs::probe(path);
+        let found = self.probe(slot, path);
         match &found {
             Ok(Contents::Nothing) => {}
             Ok(Contents::Filesystem(t)) => {
@@ -691,7 +733,7 @@ impl Shared<'_> {
             if let Some(point) = crate::fs::mount_points(&device_name(path)).first() {
                 return Err(format!("{name} is mounted on {}", point.display()));
             }
-            match crate::fs::probe(path)? {
+            match self.probe(slot, path)? {
                 Contents::Nothing => {}
                 Contents::Filesystem(t) => {
                     return Err(format!(
@@ -1795,6 +1837,9 @@ impl Find {
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
                 read_errors: 0,
+                write_errors: 0,
+                slow_io: Default::default(),
+                lost: Vec::new(),
                 set_aside: None,
                 health: None,
             })
@@ -1944,6 +1989,8 @@ struct Idle<'a> {
     wanted: Mutex<Option<bool>>,
     /// Why the last start failed, or serving ended.
     last_error: Mutex<Option<String>>,
+    /// Why the array was held back at boot, until a start.
+    held: Mutex<Option<String>>,
     /// Set to end the idle phase.
     finished: AtomicBool,
 }
@@ -1966,6 +2013,7 @@ impl Idle<'_> {
                 let find = self.find.lock().unwrap().clone();
                 let mut status = self.stopped.get(|| find.stopped_status());
                 status.last_error = self.last_error.lock().unwrap().clone();
+                status.held = self.held.lock().unwrap().clone();
                 with_health(&mut status, &self.options.health);
                 return Response::Stopped(status);
             }
@@ -2003,6 +2051,7 @@ impl Idle<'_> {
                 read_health(&find.array_members(), self.options);
                 let mut status = find.stopped_status();
                 status.last_error = self.last_error.lock().unwrap().clone();
+                status.held = self.held.lock().unwrap().clone();
                 with_health(&mut status, &self.options.health);
                 return Response::Stopped(status);
             }
@@ -2038,6 +2087,8 @@ impl Idle<'_> {
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
             | Request::WebPrefs
+            | Request::Stick
+            | Request::BackupStick
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
@@ -2276,6 +2327,7 @@ impl Idle<'_> {
             return Err("the array is already starting".into());
         }
         *self.last_error.lock().unwrap() = None;
+        *self.held.lock().unwrap() = None;
         *wanted = Some(force);
         Ok("starting the array".into())
     }
@@ -2324,6 +2376,23 @@ fn drop_user_from_shares(shares_file: &Path, name: &str) -> std::result::Result<
     Ok(changed)
 }
 
+/// Why a start did not happen.
+#[derive(Debug)]
+pub enum StartFailure {
+    /// It failed.
+    Error(String),
+    /// It was held back on purpose, with why: at boot, a disk in use at
+    /// the last stop was not found (`--if-disks-missing hold`). A person
+    /// starts it, with or without the disk.
+    Held(String),
+}
+
+impl From<String> for StartFailure {
+    fn from(e: String) -> StartFailure {
+        StartFailure::Error(e)
+    }
+}
+
 /// Runs the server: answers on the control socket until `exit` is set,
 /// starting the array at once if `autostart`, and again whenever asked
 /// after a stop. `start` starts the array found on the disks given (every
@@ -2335,7 +2404,7 @@ pub fn daemon(
     options: &ServeOptions,
     exit: &AtomicBool,
     autostart: bool,
-    mut start: impl FnMut(bool, bool, &[PathBuf]) -> std::result::Result<Array, String>,
+    mut start: impl FnMut(bool, bool, &[PathBuf]) -> std::result::Result<Array, StartFailure>,
     mut stopped: impl FnMut(Array) -> std::result::Result<(), String>,
     mut events: impl FnMut(Event),
 ) -> Result<()> {
@@ -2362,6 +2431,7 @@ pub fn daemon(
         // asking for it (paritas start --force) does.
         wanted: Mutex::new(autostart.then_some(false)),
         last_error: Mutex::new(None),
+        held: Mutex::new(None),
         finished: AtomicBool::new(false),
     };
     let mut first = true;
@@ -2388,7 +2458,19 @@ pub fn daemon(
         let notifier = &options.notifier;
         let mut started = false;
         let force = idle.wanted.lock().unwrap().unwrap_or(false);
-        let outcome = start(first, force, &devices).and_then(|array| {
+        let mut held = None;
+        let outcome = match start(first, force, &devices) {
+            Err(StartFailure::Held(why)) => {
+                held = Some(why);
+                Ok(None)
+            }
+            Err(StartFailure::Error(e)) => Err(e),
+            Ok(array) => Ok(Some(array)),
+        }
+        .and_then(|array| {
+            let Some(array) = array else {
+                return Ok(());
+            };
             started = true;
             notifier.notify(crate::notify::Level::Info, "The array started", "");
             let served = serve(array, options, server.as_ref(), exit, &mut events)
@@ -2410,6 +2492,15 @@ pub fn daemon(
         });
         first = false;
         *idle.wanted.lock().unwrap() = None;
+        if let Some(why) = held {
+            notifier.notify(
+                crate::notify::Level::Alert,
+                "The array was not started",
+                why.clone(),
+            );
+            events(Event::Error(why.clone()));
+            *idle.held.lock().unwrap() = Some(why);
+        }
         if let Err(e) = &outcome {
             notifier.notify(
                 crate::notify::Level::Alert,
@@ -2431,6 +2522,44 @@ pub fn daemon(
     }
 }
 
+/// Backs up the stick's settings to the first data disk mounted (see
+/// [`crate::stick::back_up`]).
+fn back_up_stick(
+    options: &ServeOptions,
+) -> std::result::Result<Option<crate::stick::Backup>, String> {
+    if !Path::new(crate::system::RELEASE).exists() {
+        return Err("this system did not start from a Paritas USB stick".into());
+    }
+    let root = options
+        .mount_root
+        .as_deref()
+        .ok_or("the data disks are not mounted by Paritas (--no-mount)")?;
+    use crate::stick::in_system;
+    let mounts = std::fs::read_to_string(crate::stick::SYSTEM_MOUNTS).map_err(|e| e.to_string())?;
+    let dir = crate::stick::backup_dir(&mounts, root).ok_or(
+        "no data disk is mounted to keep the backup on: start the array, and format a disk",
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // Read and written as the system sees them (see `SYSTEM_MOUNTS`).
+    let made = crate::stick::back_up(
+        &in_system(Path::new(crate::system::STICK)),
+        &in_system(&dir),
+        now,
+    )
+    .map_err(|e| format!("backing up the stick's settings to {}: {e}", dir.display()))?;
+    Ok(made.map(|b| crate::stick::Backup {
+        path: dir.join(b.path.file_name().unwrap_or_default()),
+        ..b
+    }))
+}
+
+/// How often the stick's settings are backed up (when they changed), and
+/// how long after a start the first backup waits.
+const STICK_BACKUP_EVERY: Duration = Duration::from_secs(24 * 3600);
+const STICK_BACKUP_FIRST: Duration = Duration::from_secs(10 * 60);
+
 /// How often the array's state is compared, for notifications.
 const WATCH_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -2440,6 +2569,12 @@ fn watch(shared: &Shared<'_>) {
     use crate::notify::{Snapshot, changes, settle_usage};
     let notifier = &shared.options.notifier;
     let mut last: Option<Snapshot> = None;
+    // Compared first with the stick as it should be, so that one already
+    // read-only, gone or nearly full is told at once.
+    let mut stick = crate::stick::status(None).as_if_well();
+    let started = Instant::now();
+    let mut backed_up: Option<Instant> = None;
+    let mut backup_failed = false;
     while !shared.finished.load(Ordering::SeqCst) {
         let settings = notifier.settings().unwrap_or_default();
         let mut snap = Snapshot::of(&shared.status());
@@ -2448,6 +2583,32 @@ fn watch(shared: &Shared<'_>) {
             notifier.notify(level, subject, body);
         }
         last = Some(snap);
+        let now = crate::stick::status(None);
+        for (level, subject, body) in crate::stick::changes(&stick, &now) {
+            notifier.notify(level, subject, body);
+        }
+        stick = now;
+        let due = match backed_up {
+            None => started.elapsed() >= STICK_BACKUP_FIRST,
+            Some(at) => at.elapsed() >= STICK_BACKUP_EVERY,
+        };
+        if stick.present && due {
+            backed_up = Some(Instant::now());
+            match back_up_stick(shared.options) {
+                Ok(_) => backup_failed = false,
+                Err(e) => {
+                    eprintln!("paritasd: {e}");
+                    if !backup_failed {
+                        notifier.notify(
+                            crate::notify::Level::Warning,
+                            "The USB stick's settings could not be backed up",
+                            e,
+                        );
+                    }
+                    backup_failed = true;
+                }
+            }
+        }
         let since = Instant::now();
         while since.elapsed() < WATCH_INTERVAL && !shared.finished.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(500));

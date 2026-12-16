@@ -24,7 +24,7 @@ if pkill -INT -f '^paritas serve .*/dev/mapper/ftp1'; then
     sleep 0.5
   done
 fi
-for n in ftp1 ftp2 ftd1 ftd2 ftd3 ftn2 ftnq; do dmsetup remove $n 2>/dev/null; done
+for n in ftp1 ftp2 ftd1 ftd2 ftd3 ftn1 ftn2 ftnq; do dmsetup remove $n 2>/dev/null; done
 for f in /dev/shm/ft/*; do
   [ -e "$f" ] || continue
   losetup -j "$f" | cut -d: -f1 | xargs -r -n1 losetup -d

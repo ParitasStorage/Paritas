@@ -18,17 +18,11 @@ unseen.
 
 1. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-2. *Write errors and timeouts fail a member at once.* Less costly now
-   that a disk that comes back rebuilds only what changed, but one USB
-   timeout still drops protection until the next start.
-3. *The stick is not watched or backed up.* Losing the stick loses the
-   array's settings; Unraid's flash backup is the model.
-4. *The boot start does not ask about missing disks*, and *`--wait`
-   waits for disks that will never come.* A disk slow to appear at boot
-   becomes missing; a dead one delays every boot.
-5. *A rebuild cannot skip unreadable bytes.* One bad sector no longer
-   stops the other operations, but the rebuild that meets it stays
-   stopped there; a bad-block record would let it skip and go on.
+2. *Nothing ends a request that hangs.* Write errors are now tried again
+   and slow requests counted, but a request that never answers waits for
+   the kernel's timeout, and some USB bridges hang longer.
+3. *Stick backups are kept on one disk*, and *A stick is restored by
+   hand.* Settings are now backed up daily; the restore is by hand.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
@@ -152,26 +146,30 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   removed disk still carries the array's superblock and shows up as
   "foreign" at the next assembly. It should be marked as removed (or its
   metadata wiped, keeping the filesystem).
-- **A rebuild cannot skip unreadable bytes.** An operation that cannot
-  go on is now set aside (with why, an alert, and its disk marked in the
-  status) and the others go on, so one bad sector no longer stops every
-  rebuild. But the operation set aside makes no progress past that place
-  until the sector is readable or a disk comes back: a disk with one
-  unreadable sector, met while another disk is being rebuilt with no
-  other redundancy, leaves that rebuild stopped there. Wanted, as md's
-  bad-block log: skip the unreadable bytes, record them as lost (on the
-  parity disks, beside the out-of-date record), return read errors for
-  them rather than zeros or what a stale parity gives, never "correct"
-  them from parity, and say which files hold them where the filesystem
-  can tell.
-- **Write errors and timeouts fail a member at once.** Read errors are
-  corrected from parity (design doc §6), but there is no retry for writes
-  and no timeout policy: a disk that is merely slow is waited for, however
-  long.
 - **The read error budget is simple.** A member is failed after 20 corrected
   read errors since the array started. md's budget decays over time; and
   the counts are lost at stop, rather than kept with the disk's health
   history (see the disk health monitoring goal).
+- **Nothing ends a request that hangs.** Failed writes are now tried
+  again (twice per request, 10 per start) and requests over 10 seconds
+  are counted and notified, but only once they end: a request that never
+  answers waits for the kernel's own timeout (30 seconds for SCSI and
+  SATA, retried by the SCSI layer several times), and some USB bridges
+  hang for minutes. A timeout of Paritas's own, failing the request (and
+  serving it from parity) after a set time, as md does not but ZFS's
+  deadman does, would bound it.
+- **The write retry budget is simple.** As for read errors: 10 failed
+  writes since the start fail a disk, never forgotten until a stop, and
+  the count is not kept with the disk's health history.
+- **The lost-bytes record is small and sticky.** It holds up to
+  680 ranges in all (one 16 KiB block per disk, two copies); a
+  rebuild that would need more stays stopped at that place, as before.
+  Replacing or trusting a disk keeps its record: only writes clear it, so
+  a disk replaced again still lists bytes as lost that a later rebuild
+  may have been able to give back. `paritas lost` finds files with
+  `fsmap` (XFS and ext4), not on Btrfs (`btrfs inspect-internal
+  logical-resolve` could), and the web page shows only how much is lost,
+  not which files.
 - **Corrections trust parity.** An unreadable block is rebuilt from parity.
   In a region still waiting for its resync after a crash, parity may be
   stale and the rebuilt block wrong (the same risk as design doc §5). Only
@@ -188,10 +186,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   later) must be ordered after `paritas.service` so that they stop first;
   at shutdown, the server could also wait and retry, or end the programs
   holding a disk, as Unraid offers.
-- **`--wait` waits for disks that will never come.** At boot, the unit waits
-  up to two minutes for every member, so a disk that has died delays the
-  boot that long. The wait could end early once the missing disks were
-  already missing at the last clean stop (as recorded in the superblock).
 - **Block size can change.** The devices report the largest member logical
   block size at start. `replace` refuses a disk with larger blocks, but
   nothing records the size: an array created from mixed disks, or whose
@@ -389,11 +383,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   server answers no requests: `paritas start` and the web page wait, and
   give up after their timeouts. Starting in the background, with progress,
   would fix that.
-- **The boot start does not ask about missing disks.** At boot,
-  `serve --wait` starts the array even if a member is still not found after
-  the wait, marking it missing. Unraid refuses to start then until
-  confirmed; a `--start-complete-only` (or the reverse) choice would allow
-  that, with the web page then offering the forced start.
 - **A server that dies takes the shares with it.** When `paritas serve`
   is killed or crashes, its ublk devices go, the filesystems on them shut
   down and the shares drop; writes in flight fail. systemd restarts it
@@ -700,6 +689,11 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   the Paritas OS `/var/lib/paritas` is on the stick: each notification and
   each changed health reading rewrites or appends a small file. Small, but
   stick wear should be watched as more state lands there.
+- **The boot hold is not a setting.** Whether a disk missing at boot
+  holds the start (`serve --if-disks-missing hold`) is chosen in the
+  systemd unit only; the web page could offer it (Unraid's "start array
+  automatically" and its check for missing disks), and how long the boot
+  waits for disks (`--wait 120`).
 
 ## OS image and USB stick
 
@@ -842,11 +836,20 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   logs on the array or a pool, send them to a syslog server, or save the
   last boot's log to the stick at shutdown (Unraid's "mirror syslog to
   flash") would help find what went wrong.
-- **The stick is not watched or backed up.** If it fails, the settings
-  are gone unless backed up by hand. The system should warn about stick
-  write errors, and keep a backup of `config/` (on the array, or
-  downloadable from the web page). How much it is written is not measured
-  yet either.
+- **Stick backups are kept on one disk.** The daily backup of `config/`
+  goes to the first data disk with a filesystem only: if that disk is the
+  one lost with the stick, so are the backups. Copies on two disks (or on
+  a pool, later), or sent off the server (by email, or to a share), would
+  be safer. A backup is skipped when nothing changed, so the newest may be
+  old; the web page says when it was made.
+- **A stick is restored by hand.** Moving to a new stick means writing it
+  with `paritas-usb write --config` from an unpacked backup, on another
+  computer. The web page could offer a backup's restore, and a new stick
+  booted with no settings could look for backups on the array's disks and
+  offer to restore the newest.
+- **The stick's wear is not followed over time.** Bytes written since boot
+  are shown (`paritas system stick`), but not kept across boots, so a
+  stick written heavily cannot be told from one written little.
 - **Settings on FAT have no permissions.** Every file in `config/` is
   root-only by mount options, so no service other than root can own a file
   there. Fine for now; a service running as another user would need its own

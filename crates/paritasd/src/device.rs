@@ -138,7 +138,7 @@ impl BlockDevice {
             let bounce = AlignedBuf::padded_copy(buf, self.logical_block_size as usize);
             sys::write_all_at(&self.file, &bounce, offset)
         }
-        .map_err(Error::io(&self.path, "write"))
+        .map_err(Error::io(&self.path, crate::error::WRITE))
     }
 
     /// Writes zeros over `[offset, offset + len)`.

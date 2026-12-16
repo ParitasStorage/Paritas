@@ -184,6 +184,9 @@ pub struct Checks {
     file: Option<PathBuf>,
     book: Mutex<Book>,
     saved: Mutex<Option<std::time::Instant>>,
+    /// When saving last failed and said so: said again only after
+    /// [`COMPLAIN_EVERY`], as it is tried at every change.
+    complained: Mutex<Option<std::time::Instant>>,
     pace: Mutex<Option<Pace>>,
 }
 
@@ -216,6 +219,9 @@ const PACE_SURE: f64 = 20.0;
 /// only means checking a few regions again.
 const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a record that cannot be saved (a read-only stick) is said so.
+const COMPLAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Unix seconds now.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -235,6 +241,7 @@ impl Checks {
             file,
             book: Mutex::new(book),
             saved: Mutex::new(None),
+            complained: Mutex::new(None),
             pace: Mutex::new(None),
         }
     }
@@ -276,8 +283,14 @@ impl Checks {
             .map_err(|e| e.to_string())
             .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
             .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
-        if let Err(e) = r {
-            eprintln!("paritasd: cannot keep the parity check record: {e}");
+        let mut complained = self.complained.lock().unwrap();
+        match r {
+            Err(e) if !complained.is_some_and(|t| t.elapsed() < COMPLAIN_EVERY) => {
+                eprintln!("paritasd: cannot keep the parity check record: {e}");
+                *complained = Some(std::time::Instant::now());
+            }
+            Err(_) => {}
+            Ok(()) => *complained = None,
         }
     }
 

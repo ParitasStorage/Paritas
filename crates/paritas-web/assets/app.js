@@ -128,8 +128,18 @@ const HEALTH = {
 
 function healthCell(m) {
   const h = m.health;
-  const errors = m.read_errors
-    ? el('div', { className: 'problem warn-text' }, `${plural(m.read_errors, 'read error', 'read errors')} corrected from parity`)
+  const lines = [];
+  if (m.read_errors) lines.push(`${plural(m.read_errors, 'read error', 'read errors')} corrected from parity`);
+  if (m.write_errors) lines.push(`${plural(m.write_errors, 'failed write', 'failed writes')} tried again`);
+  if (m.slow_io && m.slow_io.count) {
+    lines.push(`${plural(m.slow_io.count, 'slow request', 'slow requests')} (up to ${Math.round(m.slow_io.worst_ms / 1000)} s)`);
+  }
+  const lost = (m.lost || []).reduce((sum, [a, b]) => sum + (b - a), 0);
+  const lostLine = lost
+    ? el('div', { className: 'problem crit-text' }, `${human(lost)} could not be rebuilt and ${lost === 1 ? 'is' : 'are'} lost: files there read with an error until rewritten (paritas lost lists them)`)
+    : null;
+  const errors = lines.length || lostLine
+    ? el('div', {}, ...(lines.length ? [el('div', { className: 'problem warn-text' }, lines.join('; '))] : []), ...(lostLine ? [lostLine] : []))
     : null;
   if (!h) return el('td', { className: errors ? 'health' : 'health muted' }, errors || '—');
   const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
@@ -241,7 +251,8 @@ function renderStopped(stopped) {
   const notes = [];
   if (stopped.problem) notes.push(['crit', stopped.problem]);
   if (stopped.last_error) notes.push(['crit', `The last start failed, or the array stopped with an error: ${stopped.last_error}`]);
-  if (stopped.not_found.length) {
+  if (stopped.held) notes.push(['warn', `Not started at boot: ${stopped.held}`]);
+  if (stopped.not_found.length && !stopped.held) {
     notes.push([
       'warn',
       `${stopped.not_found.join(' and ')} not found. Put ${stopped.not_found.length === 1 ? 'it' : 'them'} back ` +
@@ -1330,6 +1341,9 @@ function renderDashboard() {
       (m) =>
         STATES[m.state]?.tone === 'crit' ||
         m.read_errors > 0 ||
+        m.write_errors > 0 ||
+        (m.slow_io && m.slow_io.count > 0) ||
+        (m.lost && m.lost.length > 0) ||
         (m.health && ['warning', 'failing'].includes(m.health.state)),
     );
     $('d-attention').textContent = String(attention.length);
@@ -2547,6 +2561,7 @@ async function rescanUnassigned(button) {
 async function refreshSystem(force) {
   if (!session.logged_in) {
     $('system-panel').hidden = true;
+    $('stick-panel').hidden = true;
     lastSystem = null;
     lastSystemKey = '';
     systemSaved = null;
@@ -2562,10 +2577,61 @@ async function refreshSystem(force) {
     }
     systemReadAt = Date.now();
     renderSystem((await response.json()).system);
+    refreshStick();
   } catch {
     // The status poll reports a lost connection.
   }
 }
+
+// ----- The USB stick: its state, and backups of its settings -----
+
+async function refreshStick() {
+  if (!session.logged_in || route !== 'settings/system') return;
+  try {
+    const response = await fetch('/api/stick', { cache: 'no-store' });
+    if (!response.ok) return;
+    renderStick((await response.json()).stick);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function renderStick(s) {
+  $('stick-panel').hidden = !s || !s.present;
+  if (!s || !s.present) return;
+  let alert = '';
+  if (!s.device) alert = 'The stick is not mounted: settings cannot be saved. Check that it is plugged in.';
+  else if (s.read_only) {
+    alert = 'The stick is read-only: the system made it so after an error, and settings cannot be saved. ' +
+      'It may be failing: download a backup, and replace it.';
+  }
+  $('stick-alert').hidden = !alert;
+  $('stick-alert-text').textContent = alert;
+  const facts = [];
+  if (s.device) {
+    facts.push(['Device', s.device]);
+    facts.push(['Space', `${human(s.free)} free of ${human(s.bytes)}`]);
+  }
+  if (s.io_errors != null) facts.push(['I/O errors', s.io_errors ? `${s.io_errors} since the system started` : 'None since the system started']);
+  if (s.written != null) facts.push(['Written', `${human(s.written)} since the system started`]);
+  $('stick-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
+  const list = s.backups || [];
+  $('stick-backups').replaceChildren(
+    ...(list.length
+      ? list.map((b) =>
+          el('li', {}, el('span', {}, new Date(b.time * 1000).toLocaleString()), ' ', el('span', { className: 'muted' }, `${human(b.bytes)} · ${b.path}`)),
+        )
+      : [el('li', { className: 'muted' }, 'None yet: the first is made 10 minutes after the array starts.')]),
+  );
+}
+
+$('stick-backup').addEventListener('click', async () => {
+  $('stick-backup').disabled = true;
+  const [ok, body] = await post('/api/stick/backup', {});
+  $('stick-backup').disabled = false;
+  showNotice(ok ? 'ok' : 'crit', ok ? capitalise(body.done) : body.error || 'The backup failed.');
+  refreshStick();
+});
 
 function renderSystem(info) {
   // A read that was under way when the session ended shows nothing.

@@ -296,6 +296,12 @@ fn response(reply: Reply) -> Response<Full<Bytes>> {
     if let Some(cookie) = &reply.set_cookie {
         builder = builder.header("Set-Cookie", cookie);
     }
+    if let Some(name) = &reply.download {
+        builder = builder.header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{name}\""),
+        );
+    }
     if reply.status == 405 {
         builder = builder.header("Allow", "GET, HEAD, POST");
     }

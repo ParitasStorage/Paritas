@@ -109,6 +109,17 @@ enum SystemCommand {
         #[arg(long)]
         stdin: bool,
     },
+    /// Show the USB stick the system starts from: read-only or not, I/O
+    /// errors, space, and the backups of its settings on the array.
+    Stick,
+    /// Back up the stick's settings (its config folder) to the array now,
+    /// as paritas serve does daily when they changed; or, with --to,
+    /// write a backup to a file (a tar archive) instead.
+    Backup {
+        /// The file to write ("-" for standard output).
+        #[arg(long, value_name = "FILE")]
+        to: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -314,6 +325,14 @@ enum Command {
         /// and must then be rebuilt.
         #[arg(long, value_name = "SECONDS", default_value_t = 0)]
         wait: u64,
+        /// What to do at launch if, after the wait, a disk in use at the
+        /// last stop is still not found: start (marking it missing; its
+        /// data is emulated from parity) or hold (leave the array stopped
+        /// until started with `paritas start` or from the web page, with
+        /// the disk put back or without it). Disks already missing at the
+        /// last stop are neither waited for nor held for.
+        #[arg(long, value_parser = ["start", "hold"], default_value = "start")]
+        if_disks_missing: String,
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
@@ -414,6 +433,11 @@ enum Command {
         #[command(subcommand)]
         action: alerts::SmartCommand,
     },
+    /// List the bytes of data disks that could not be rebuilt (another disk
+    /// could not be read there, beyond what parity covers), and the files
+    /// that use them where the filesystem tells (XFS, with xfs_io). They
+    /// read as errors until written again. Needs paritas serve.
+    Lost,
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
     /// the running array, or under another device). SCSI and SATA disks
@@ -503,6 +527,7 @@ fn main() -> ExitCode {
         Command::System { action } => system_cmd(action),
         Command::Notify { action } => alerts::notify_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
+        Command::Lost => lost_cmd(),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::Web {
@@ -554,6 +579,7 @@ fn main() -> ExitCode {
             write_mode,
             queues,
             wait,
+            if_disks_missing,
             array,
             mount_root,
             no_mount,
@@ -566,7 +592,11 @@ fn main() -> ExitCode {
         } => serve(
             &write_mode,
             queues,
-            (Duration::from_secs(wait), no_start),
+            (
+                Duration::from_secs(wait),
+                no_start,
+                if_disks_missing == "hold",
+            ),
             (!no_mount).then_some(mount_root),
             (shares_file, smb_conf, exports, notify_file, state_dir),
             (array, devices),
@@ -651,6 +681,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Notifications(_)
         | Response::NotifySettings(_)
         | Response::WebPrefs(_)
+        | Response::Stick(_)
         | Response::DiskDetail(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -988,8 +1019,10 @@ fn wait_for_members(array: Option<Uuid>, devices: &[PathBuf], wait: Duration) ->
     loop {
         let (inspection, _) = inspect(probe_all(&devices_or_scan(devices.to_vec())?), array);
         let missing: Vec<String> = match &inspection {
-            Ok(i) if i.assembly.missing.is_empty() => return Ok(()),
-            Ok(i) => i.assembly.missing.iter().map(|&m| member_name(m)).collect(),
+            // Disks already missing at the last stop (dead, or taken out)
+            // are not waited for.
+            Ok(i) if i.newly_missing().is_empty() => return Ok(()),
+            Ok(i) => i.newly_missing().iter().map(|&m| member_name(m)).collect(),
             // No disk of any array after a while: there is probably none
             // (a new system), so do not wait it out.
             Err(_) if started.elapsed() >= NO_ARRAY_WAIT => {
@@ -1016,6 +1049,29 @@ fn wait_for_members(array: Option<Uuid>, devices: &[PathBuf], wait: Duration) ->
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+#[cfg(target_os = "linux")]
+/// Why the array was held back at boot, for `gone`, the disks in use at
+/// the last stop that were not found.
+fn held_message(gone: &[Member]) -> String {
+    let names: Vec<String> = gone
+        .iter()
+        .map(|&m| capitalise_first(&member_name(m)))
+        .collect();
+    let one = names.len() == 1;
+    let (was, it, they_are, their) = if one {
+        ("was", "it", "it is", "its")
+    } else {
+        ("were", "them", "they are", "their")
+    };
+    format!(
+        "{} {was} not found at boot, so the array was not started. Put {it} back and start \
+         the array, or start it without {it} (paritas start --force, or Start on the web \
+         page): \
+         {they_are} then marked missing, {their} data emulated from parity until {they_are} back.",
+        names.join(" and ")
+    )
 }
 
 /// How long `--wait` waits when not a single array disk has appeared.
@@ -1489,7 +1545,7 @@ fn run_operations(started: &Array, stop: &AtomicBool) -> CmdResult {
 fn serve(
     write_mode: &str,
     queues: Option<u16>,
-    (wait, no_start): (Duration, bool),
+    (wait, no_start, hold): (Duration, bool, bool),
     mount_root: Option<PathBuf>,
     (shares_file, smb_conf, exports, notify_file, state_dir): (
         PathBuf,
@@ -1552,14 +1608,21 @@ fn serve(
     }
     let notifier = options.notifier.clone();
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
-        let (started, notices) = start_found(
-            array,
-            devices.to_vec(),
-            mode,
-            if first { wait } else { Duration::ZERO },
-            force,
-        )
-        .map_err(|e| e.to_string())?;
+        if first && !wait.is_zero() {
+            wait_for_members(array, devices, wait).map_err(|e| e.to_string())?;
+        }
+        if first && hold {
+            let (inspection, _) = inspect(
+                probe_all(&devices_or_scan(devices.to_vec()).map_err(|e| e.to_string())?),
+                array,
+            );
+            let gone = inspection.map(|i| i.newly_missing()).unwrap_or_default();
+            if !gone.is_empty() {
+                return Err(paritasd::serve::StartFailure::Held(held_message(&gone)));
+            }
+        }
+        let (started, notices) = start_found(array, devices.to_vec(), mode, Duration::ZERO, force)
+            .map_err(|e| e.to_string())?;
         for (level, subject, body) in notices {
             notifier.notify(level, subject, body);
         }
@@ -1641,7 +1704,7 @@ fn serve(
 fn serve(
     _: &str,
     _: Option<u16>,
-    _: (Duration, bool),
+    _: (Duration, bool, bool),
     _: Option<PathBuf>,
     _: (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf),
     _: (Option<String>, Vec<PathBuf>),
@@ -2142,6 +2205,141 @@ fn user_local(_: Request) -> CmdResult {
     Err("users need Linux".into())
 }
 
+/// `paritas lost`.
+fn lost_cmd() -> CmdResult {
+    let Some(status) = server_status()? else {
+        return Err("the array is not running under paritas serve".into());
+    };
+    let mut any = false;
+    for m in &status.members {
+        if m.lost.is_empty() {
+            continue;
+        }
+        any = true;
+        let bytes: u64 = m.lost.iter().map(|[a, b]| b - a).sum();
+        println!("{}: {} lost", capitalise_first(&m.name), human(bytes));
+        for [a, b] in &m.lost {
+            println!("  bytes {a}..{b}");
+        }
+        let device = status.devices.iter().find(|d| d.name == m.name);
+        match device.and_then(|d| d.mount_point.clone()) {
+            Some(mount) => match files_using(&mount, &m.lost) {
+                Ok(files) if files.is_empty() => {
+                    println!("  no file uses them (free space, or filesystem metadata)")
+                }
+                Ok(files) => {
+                    println!("  files using them (they read with an error until rewritten):");
+                    for f in files {
+                        println!("    {}", f.display());
+                    }
+                }
+                Err(e) => println!("  which files use them is not known: {e}"),
+            },
+            None => println!("  which files use them is not known: its filesystem is not mounted"),
+        }
+    }
+    if !any {
+        println!("nothing is lost");
+    }
+    Ok(())
+}
+
+/// The files of the XFS filesystem mounted at `mount` using any of
+/// `ranges` (bytes of its device), found with `xfs_io`'s fsmap (which
+/// needs the reverse-mapping btree, on by default since xfsprogs 6.x).
+#[cfg(target_os = "linux")]
+fn files_using(mount: &Path, ranges: &[[u64; 2]]) -> Result<Vec<PathBuf>, String> {
+    use std::process::Command;
+    let mut inodes = std::collections::BTreeSet::new();
+    for [a, b] in ranges {
+        let out = Command::new("xfs_io")
+            // In 512-byte units, both ends included.
+            .args([
+                "-r",
+                "-c",
+                &format!("fsmap -d {} {}", a / 512, (b - 1) / 512),
+            ])
+            .arg(mount)
+            .output()
+            .map_err(|e| format!("xfs_io: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "xfs_io fsmap: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        inodes.extend(fsmap_inodes(&String::from_utf8_lossy(&out.stdout)));
+    }
+    let mut files = Vec::new();
+    for ino in inodes {
+        let out = Command::new("find")
+            .arg(mount)
+            .args(["-xdev", "-inum", &ino.to_string(), "-print"])
+            .output()
+            .map_err(|e| format!("find: {e}"))?;
+        files.extend(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(PathBuf::from),
+        );
+    }
+    Ok(files)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn files_using(_mount: &Path, _ranges: &[[u64; 2]]) -> Result<Vec<PathBuf>, String> {
+    Err("needs Linux".into())
+}
+
+/// The inode numbers in `xfs_io`'s fsmap output ("… inode 131 data …").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn fsmap_inodes(text: &str) -> Vec<u64> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            words.by_ref().find(|w| *w == "inode")?;
+            words.next()?.parse().ok()
+        })
+        .collect()
+}
+
+fn print_stick(s: &paritasd::stick::StickStatus) {
+    if !s.present {
+        println!("this system did not start from a Paritas USB stick");
+        return;
+    }
+    match &s.device {
+        Some(d) => println!(
+            "stick      {d}{}, {} free of {}",
+            if s.read_only {
+                " (read-only: settings cannot be saved)"
+            } else {
+                ""
+            },
+            human(s.free),
+            human(s.bytes)
+        ),
+        None => println!("stick      not mounted: settings cannot be saved"),
+    }
+    if let Some(n) = s.io_errors {
+        println!("errors     {n} I/O error(s) since boot");
+    }
+    if let Some(w) = s.written {
+        println!("written    {} since boot", human(w));
+    }
+    if s.backups.is_empty() {
+        println!("backups    none on the array yet");
+    }
+    for b in &s.backups {
+        println!(
+            "backup     {} ({}, {})",
+            b.path.display(),
+            ago(b.time),
+            human(b.bytes)
+        );
+    }
+}
+
 fn system_cmd(action: SystemCommand) -> CmdResult {
     use paritasd::system::{self, Network, SystemInfo};
     // The settings now, through the server if it runs.
@@ -2157,6 +2355,37 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
         SystemCommand::Show => {
             print_system(&info()?);
             return Ok(());
+        }
+        SystemCommand::Stick => {
+            let s = match ask_server(&Request::Stick)? {
+                Some(Response::Stick(s)) => s,
+                Some(other) => return done(other),
+                None => paritasd::stick::status(Some(Path::new(paritasd::fs::DEFAULT_MOUNT_ROOT))),
+            };
+            print_stick(&s);
+            return Ok(());
+        }
+        SystemCommand::Backup { to: Some(file) } => {
+            let data = paritasd::stick::archive(Path::new(system::STICK), "config")
+                .map_err(|e| format!("{}: {e}", system::STICK))?;
+            if file.as_os_str() == "-" {
+                use std::io::Write;
+                std::io::stdout().write_all(&data)?;
+            } else {
+                std::fs::write(&file, &data).map_err(|e| format!("{}: {e}", file.display()))?;
+                println!("wrote {} ({})", file.display(), human(data.len() as u64));
+            }
+            return Ok(());
+        }
+        SystemCommand::Backup { to: None } => {
+            return match ask_server(&Request::BackupStick)? {
+                Some(r) => done(r),
+                None => Err(
+                    "paritas serve is not running: backups go to the running array \
+                             (or give --to FILE)"
+                        .into(),
+                ),
+            };
         }
         SystemCommand::Set {
             hostname,
@@ -2565,6 +2794,20 @@ fn print_live(s: &ArrayStatus) {
         if m.read_errors > 0 {
             notes.push(format!("{} read error(s) corrected", m.read_errors));
         }
+        if m.write_errors > 0 {
+            notes.push(format!("{} failed write(s) retried", m.write_errors));
+        }
+        if !m.lost.is_empty() {
+            let bytes: u64 = m.lost.iter().map(|[a, b]| b - a).sum();
+            notes.push(format!("{} lost (paritas lost)", human(bytes)));
+        }
+        if m.slow_io.count > 0 {
+            notes.push(format!(
+                "{} slow request(s), the slowest {:.0} s",
+                m.slow_io.count,
+                m.slow_io.worst_ms as f64 / 1000.0
+            ));
+        }
         println!(
             "  {:<9} {:<18} {:>10}  {:<12} {:<6}  {}",
             m.name,
@@ -2625,6 +2868,9 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
             );
             if let Some(e) = &s.last_error {
                 println!("last error {e}");
+            }
+            if let Some(why) = &s.held {
+                println!("held       {why}");
             }
             if let Some(p) = &s.problem {
                 println!("problem    {p}");
@@ -2729,6 +2975,15 @@ fn parse_uuid(s: &str) -> Option<paritas_core::format::Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsmap_output() {
+        let out = " EXT: DEV    BLOCK-RANGE      OWNER            FILE-OFFSET      AG AG-OFFSET        TOTAL\n\
+                   0: 259:1 [2048..2055]: inode 131 data 0..7 0 (2048..2055) 8\n\
+                   1: 259:1 [2056..2063]: free space 0 (2056..2063) 8\n\
+                   2: 259:1 [2064..2071]: inode 4242 data 64..71 0 (2064..2071) 8\n";
+        assert_eq!(fsmap_inodes(out), [131, 4242]);
+    }
     use paritas_core::format::DEFAULT_REGION_SIZE;
 
     #[test]
