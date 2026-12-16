@@ -211,13 +211,28 @@ fn answer_common(
         }
         Request::BackupStick => {
             return Ok(match back_up_stick(options) {
-                Ok(Some(b)) => Response::Done(format!(
-                    "the stick's settings were backed up to {}",
-                    b.path.display()
-                )),
-                Ok(None) => Response::Done(
+                Ok(made) if made.is_empty() => Response::Done(
                     "the stick's settings have not changed since the last backup".into(),
                 ),
+                Ok(made) => Response::Done(format!(
+                    "the stick's settings were backed up to {}",
+                    made.iter()
+                        .map(|b| b.path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                Err(e) => Response::Error(e),
+            });
+        }
+        Request::RestoreStick { path } => {
+            return Ok(match restore_stick(&path) {
+                Ok(r) => Response::Done(format!(
+                    "the stick's settings were restored from {} ({} file(s) written, {} \
+                     removed): restart the system to use them",
+                    path.display(),
+                    r.written,
+                    r.removed
+                )),
                 Err(e) => Response::Error(e),
             });
         }
@@ -523,6 +538,7 @@ impl Shared<'_> {
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
+            | Request::RestoreStick { .. }
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
@@ -1841,6 +1857,7 @@ impl Find {
                 slow_io: Default::default(),
                 lost: Vec::new(),
                 set_aside: None,
+                failed: None,
                 health: None,
             })
             .collect();
@@ -2089,6 +2106,7 @@ impl Idle<'_> {
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
+            | Request::RestoreStick { .. }
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
@@ -2522,11 +2540,10 @@ pub fn daemon(
     }
 }
 
-/// Backs up the stick's settings to the first data disk mounted (see
-/// [`crate::stick::back_up`]).
-fn back_up_stick(
-    options: &ServeOptions,
-) -> std::result::Result<Option<crate::stick::Backup>, String> {
+/// Backs up the stick's settings to every data disk mounted (see
+/// [`crate::stick::back_up`]). Returns the backups made (none where
+/// nothing changed); an error if any disk could not take one.
+fn back_up_stick(options: &ServeOptions) -> std::result::Result<Vec<crate::stick::Backup>, String> {
     if !Path::new(crate::system::RELEASE).exists() {
         return Err("this system did not start from a Paritas USB stick".into());
     }
@@ -2536,23 +2553,74 @@ fn back_up_stick(
         .ok_or("the data disks are not mounted by Paritas (--no-mount)")?;
     use crate::stick::in_system;
     let mounts = std::fs::read_to_string(crate::stick::SYSTEM_MOUNTS).map_err(|e| e.to_string())?;
-    let dir = crate::stick::backup_dir(&mounts, root).ok_or(
-        "no data disk is mounted to keep the backup on: start the array, and format a disk",
-    )?;
+    let dirs = crate::stick::backup_dirs(&mounts, root);
+    if dirs.is_empty() {
+        return Err(
+            "no data disk is mounted to keep the backup on: start the array, and format a disk"
+                .into(),
+        );
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    // Read and written as the system sees them (see `SYSTEM_MOUNTS`).
-    let made = crate::stick::back_up(
-        &in_system(Path::new(crate::system::STICK)),
-        &in_system(&dir),
-        now,
-    )
-    .map_err(|e| format!("backing up the stick's settings to {}: {e}", dir.display()))?;
-    Ok(made.map(|b| crate::stick::Backup {
-        path: dir.join(b.path.file_name().unwrap_or_default()),
-        ..b
-    }))
+    let mut made = Vec::new();
+    let mut failed = Vec::new();
+    for dir in dirs {
+        // Read and written as the system sees them (see `SYSTEM_MOUNTS`).
+        match crate::stick::back_up(
+            &in_system(Path::new(crate::system::STICK)),
+            &in_system(&dir),
+            now,
+        ) {
+            Ok(Some(b)) => made.push(crate::stick::Backup {
+                path: dir.join(b.path.file_name().unwrap_or_default()),
+                ..b
+            }),
+            Ok(None) => {}
+            Err(e) => failed.push(format!("{}: {e}", dir.display())),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "backing up the stick's settings{}: {}",
+            if made.is_empty() {
+                String::new()
+            } else {
+                format!(" (made on {} other disk(s))", made.len())
+            },
+            failed.join("; ")
+        ));
+    }
+    Ok(made)
+}
+
+/// The largest backup restored: the stick's settings are small.
+const MAX_BACKUP: u64 = 64 << 20;
+
+/// Puts a backup's settings on the stick (see [`crate::stick::restore`]).
+/// `path` is as the system sees it.
+fn restore_stick(path: &Path) -> std::result::Result<crate::stick::Restored, String> {
+    use crate::stick::in_system;
+    if !Path::new(crate::system::RELEASE).exists() {
+        return Err("this system did not start from a Paritas USB stick".into());
+    }
+    if !path.is_absolute() {
+        return Err(format!("{}: give the backup's full path", path.display()));
+    }
+    let seen = in_system(path);
+    let too_big = std::fs::metadata(&seen)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len()
+        > MAX_BACKUP;
+    if too_big {
+        return Err(format!(
+            "{}: too large to be a backup of the stick's settings",
+            path.display()
+        ));
+    }
+    let data = std::fs::read(&seen).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::stick::restore(&data, &in_system(Path::new(crate::system::STICK)))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// How often the stick's settings are backed up (when they changed), and

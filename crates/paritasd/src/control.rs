@@ -203,6 +203,12 @@ pub enum Request {
     Stick,
     /// Back up the stick's settings to the array now.
     BackupStick,
+    /// Put the settings of a backup on the stick (see
+    /// [`crate::stick::restore`]); they are used once the system restarts.
+    RestoreStick {
+        /// The backup, a tar archive, as the system sees it.
+        path: PathBuf,
+    },
     /// Replace the web page's preferences.
     SetWebPrefs {
         /// The new preferences.
@@ -659,6 +665,10 @@ pub struct MemberStatus {
     /// [`Array::set_aside`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_aside: Option<String>,
+    /// Why it was taken out of the array, if it failed since the array
+    /// started and is still missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// Its disk's health, as last read; `None` if not read yet.
     #[serde(default)]
     pub health: Option<crate::health::DiskHealth>,
@@ -781,6 +791,7 @@ impl ArrayStatus {
         let lost = array.lost();
         let set_aside: std::collections::BTreeMap<Member, String> =
             array.set_aside().into_iter().collect();
+        let failures = array.failures();
         let health = array.health();
         let mut entries = sb.members.clone();
         entries.sort_by_key(|e| e.member);
@@ -812,6 +823,11 @@ impl ArrayStatus {
                     Member::Parity(_) => Vec::new(),
                 },
                 set_aside: set_aside.get(&e.member).cloned(),
+                failed: e
+                    .state
+                    .is_missing()
+                    .then(|| failures.get(&e.member).cloned())
+                    .flatten(),
                 health: None,
             })
             .collect();
@@ -1095,6 +1111,7 @@ mod tests {
             slow_io: Default::default(),
             lost: Vec::new(),
             set_aside: None,
+            failed: None,
             health: None,
         }
     }

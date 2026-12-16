@@ -1,6 +1,7 @@
 //! The Paritas array daemon's library: everything that touches real disks.
 //!
 //! - [`device`]: positional, direct I/O on a block device (or a plain file in tests);
+//! - [`deadline`]: giving up on device I/O that hangs;
 //! - [`gpt`]: reading and writing GPT partition tables;
 //! - [`member`]: a member disk's layout, and its superblocks and bitmap on disk;
 //! - [`scan`]: finding member disks by their superblocks;
@@ -15,6 +16,7 @@
 pub mod array;
 pub mod check;
 pub mod control;
+pub mod deadline;
 pub mod device;
 pub mod error;
 pub mod exports;

@@ -120,6 +120,16 @@ enum SystemCommand {
         #[arg(long, value_name = "FILE")]
         to: Option<PathBuf>,
     },
+    /// Put a backup's settings on the stick, replacing every setting on
+    /// it: the newest backup on the array, or FILE (one made by `backup`
+    /// or downloaded from the web page). Used once the system restarts.
+    Restore {
+        /// The backup (a tar archive); the newest on the array if not given.
+        file: Option<PathBuf>,
+        /// Do not ask to confirm.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2332,11 +2342,83 @@ fn print_stick(s: &paritasd::stick::StickStatus) {
     }
     for b in &s.backups {
         println!(
-            "backup     {} ({}, {})",
+            "backup     {} ({}, {}{})",
             b.path.display(),
             ago(b.time),
-            human(b.bytes)
+            human(b.bytes),
+            match b.copies.len() {
+                0 => String::new(),
+                n => format!(", and {n} copy(ies) on other disks"),
+            }
         );
+    }
+    if s.unconfigured && !s.backups.is_empty() {
+        println!(
+            "\nThis stick has no settings of its own yet. To restore the newest backup's: \
+             paritas system restore"
+        );
+    }
+}
+
+/// Puts a backup's settings on the stick (see `paritas system restore`).
+fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
+    use paritasd::system;
+    let (path, about) = match file {
+        Some(f) => {
+            let path = std::fs::canonicalize(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            (path, String::new())
+        }
+        None => {
+            let s = match ask_server(&Request::Stick)? {
+                Some(Response::Stick(s)) => s,
+                Some(other) => return done(other),
+                None => paritasd::stick::status(Some(Path::new(paritasd::fs::DEFAULT_MOUNT_ROOT))),
+            };
+            let Some(b) = s.backups.first() else {
+                return Err(
+                    "no backup was found on the array's disks: give the backup's file".into(),
+                );
+            };
+            (b.path.clone(), format!(", made {}", ago(b.time)))
+        }
+    };
+    if !yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Err("not asking without a terminal: pass --yes to restore".into());
+        }
+        print!(
+            "This replaces every setting on the USB stick with those of {}{about}: \
+             shares, users and passwords, network, notifications. They are used once the \
+             system restarts.\nType restore to go on: ",
+            path.display()
+        );
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if line.trim() != "restore" {
+            return Err("not restored".into());
+        }
+    }
+    match ask_server(&Request::RestoreStick { path: path.clone() })? {
+        Some(r) => done(r),
+        None => {
+            // No server: done here, as the system sees the stick.
+            if !Path::new(system::RELEASE).exists() {
+                return Err("this system did not start from a Paritas USB stick".into());
+            }
+            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let r = paritasd::stick::restore(&data, Path::new(system::STICK))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            println!(
+                "the stick's settings were restored from {} ({} file(s) written, {} removed): \
+                 restart the system to use them",
+                path.display(),
+                r.written,
+                r.removed
+            );
+            Ok(())
+        }
     }
 }
 
@@ -2377,6 +2459,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             }
             return Ok(());
         }
+        SystemCommand::Restore { file, yes } => return restore_stick(file, yes),
         SystemCommand::Backup { to: None } => {
             return match ask_server(&Request::BackupStick)? {
                 Some(r) => done(r),
@@ -2790,6 +2873,9 @@ fn print_live(s: &ArrayStatus) {
         }
         if let Some(why) = &m.set_aside {
             notes.push(format!("set aside: {why}"));
+        }
+        if let Some(why) = &m.failed {
+            notes.push(format!("failed: {why}"));
         }
         if m.read_errors > 0 {
             notes.push(format!("{} read error(s) corrected", m.read_errors));

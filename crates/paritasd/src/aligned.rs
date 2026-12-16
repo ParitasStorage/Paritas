@@ -45,11 +45,6 @@ impl DerefMut for AlignedBuf {
     }
 }
 
-/// Whether a buffer can be used for direct I/O as-is.
-pub(crate) fn is_aligned(buf: &[u8], block: usize) -> bool {
-    buf.as_ptr().align_offset(ALIGN) == 0 && buf.len() % block == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

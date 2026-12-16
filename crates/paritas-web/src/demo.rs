@@ -707,6 +707,7 @@ impl Backend for Demo {
             slow_io: Default::default(),
             lost: Vec::new(),
             set_aside: None,
+            failed: None,
             health: None,
         };
         let healthy = |temp: i64, hours: u64, model: &str| {
@@ -776,6 +777,7 @@ impl Backend for Demo {
                 slow_io: Default::default(),
                 lost: Vec::new(),
                 set_aside: None,
+                failed: None,
                 health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
                     state: HealthState::Warning,
                     problems: vec![
@@ -936,6 +938,7 @@ impl Backend for Demo {
                     slow_io: Default::default(),
                     lost: Vec::new(),
                     set_aside: None,
+                    failed: None,
                     ..m
                 })
                 .collect(),
@@ -1389,8 +1392,12 @@ impl Backend for Demo {
                     path: format!("/mnt/disk1/{BACKUP_DIR}/stick-{t}.tar").into(),
                     time: t,
                     bytes: 412_160,
+                    copies: (2..=3)
+                        .map(|d| format!("/mnt/disk{d}/{BACKUP_DIR}/stick-{t}.tar").into())
+                        .collect(),
                 })
                 .collect(),
+            unconfigured: false,
         })
     }
 
@@ -1402,6 +1409,18 @@ impl Backend for Demo {
              was written)",
             paritasd::stick::BACKUP_DIR
         ))
+    }
+
+    fn restore_stick(&self, path: &std::path::Path) -> Result<String, String> {
+        Ok(format!(
+            "the stick's settings were restored from {} (demo: nothing was changed): restart \
+             the system to use them",
+            path.display()
+        ))
+    }
+
+    fn restart(&self) -> Result<String, String> {
+        Ok("the system is restarting (demo: it is not)".into())
     }
 
     fn stick_archive(&self) -> Result<Vec<u8>, String> {

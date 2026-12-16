@@ -142,6 +142,10 @@
       <span id="dash-clock-text"></span>
       <button type="button" class="button small" data-clock-set>Set it to this computer’s time</button>
     </p>
+    <p class="callout info with-action" id="dash-restore" hidden>
+      <span id="dash-restore-text"></span>
+      <a class="button small" href="#/settings/system">Restore settings</a>
+    </p>
     <section class="panel" id="dash-start" hidden>
       <div class="panel-head">
         <h2>Getting started</h2>
@@ -816,10 +820,18 @@
         </div>
       </div>
       <p class="muted">The system starts from this stick, and every setting is kept on it. They are backed
-        up to the array (the first data disk, in <code>.paritas/stick-backups</code>) once a day when they
-        changed, keeping the last 10. To restore, write a new stick and unpack a backup over its
-        <code>config</code> folder.</p>
+        up to every data disk (in <code>.paritas/stick-backups</code>) once a day when they changed,
+        keeping the last 10. To move to a new stick, write it without settings and start from it: this
+        page then offers to restore the newest backup.</p>
       <div class="callout crit" id="stick-alert" hidden><p id="stick-alert-text"></p></div>
+      <div class="callout info with-action" id="stick-offer" hidden>
+        <p id="stick-offer-text"></p>
+        <button type="button" class="button small" id="stick-offer-restore">Restore</button>
+      </div>
+      <div class="callout warn with-action" id="stick-restored" hidden>
+        <p>Settings restored. Restart the system to use them.</p>
+        <button type="button" class="button small" id="stick-restart">Restart now</button>
+      </div>
       <div class="field-grid" id="stick-facts"></div>
       <h3 class="subhead">Backups on the array</h3>
       <ul class="plain-list" id="stick-backups"></ul>
@@ -1007,6 +1019,21 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="format-submit">Format</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="restore-dialog" aria-labelledby="restore-title">
+  <form id="restore-form">
+    <h2 id="restore-title">Restore the stick’s settings?</h2>
+    <p id="restore-intro"></p>
+    <p class="callout warn">Every setting on the stick is replaced by the backup’s: shares, users and their
+      passwords, the web password, network, notifications. Anything changed since it was made is lost.
+      The system uses them once it restarts.</p>
+    <p class="form-error" id="restore-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="restore-submit">Restore</button>
     </div>
   </form>
 </dialog>

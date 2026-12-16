@@ -99,8 +99,10 @@ it.
 While `paritas serve` runs, shows its live state: every member with its
 state, disk, size, rebuild progress, last health reading (see `paritas
 health`), corrected read errors, failed writes that were tried again,
-slow requests (any that took 10 seconds or more, with the slowest) and
-bytes lost (see `paritas lost`); the number of
+slow requests (any that took 10 seconds or more, with the slowest),
+bytes lost (see `paritas lost`) and, for a disk that failed since the
+start, why (`failed: …`, such as a disk that disappeared or stopped
+answering); the number of
 dirty regions; how much parity is in doubt after a crash while a data disk
 was missing (the `doubt` line, shown only then); health, as the server
 sums it up for every client (the web page's banner says the same): a
@@ -188,9 +190,16 @@ the write still fails, if the disk has gone from the system, or after 10
 failed writes since the start. Each retry is counted in `status` and
 notified (a warning). A request that takes 10 seconds or more is counted
 too, and notified once per new slow request, as a slow disk often fails
-soon; such a disk is not failed for it (the kernel's own timeout, 30
-seconds by default, ends a request that hangs, and that fails as an
-error).
+soon; such a disk is not failed for it.
+
+A disk that stops answering is failed: any read, write or flush with no
+answer after 60 seconds is given up, the disk is taken out of the array
+and its data served from parity, as when it fails, without trying it
+again. The kernel's own timeouts (30 seconds per command for SATA and
+SAS, then retries) can take minutes, and some USB bridges never answer;
+60 seconds lets a disk that recovers from a single stall stay. The
+request that was given up stays with the kernel until the disk answers,
+if ever. The alert says why the disk was taken out.
 
 A rebuild that meets bytes no disk can give back (a sector of another disk
 that cannot be read, with no parity left to cover it) does not stop for
@@ -419,8 +428,8 @@ rebuilding, degraded, unprotected or data unavailable, with what to do, in
 the words `paritas status` uses), usable
 capacity, every disk with its state, rebuild progress, health
 (temperature and SMART, with what is wrong), corrected read errors,
-failed writes tried again, slow requests and lost bytes (with `paritas
-lost` to find the files), and each data disk's array device, marked if it is emulated from
+failed writes tried again, slow requests, lost bytes (with `paritas
+lost` to find the files) and why a disk was taken out, and each data disk's array device, marked if it is emulated from
 parity. While `paritas serve` runs with the array stopped, it shows the
 array as found on the disks: each member's disk, those not found, and why
 it cannot start or why the last start failed, or that it was not started
@@ -484,10 +493,13 @@ Logged in, it can also:
   the browser's and NTP does not keep it (a board without a clock battery,
   or no internet), it offers to set it to the browser's time. Its
   *USB stick* panel shows the stick as `paritas system stick` does, the
-  backups of its settings on the array, *Back up now* (as `paritas
-  system backup`) and *Download settings*, which saves the stick's
-  `config` folder as a tar file on the computer (as `paritas system
-  backup --to`).
+  backups of its settings on the array (with the disks each is on), *Back
+  up now* (as `paritas system backup`), *Download settings*, which saves
+  the stick's `config` folder as a tar file on the computer (as `paritas
+  system backup --to`), and *Restore* on each backup (as `paritas system
+  restore`, after asking), then *Restart now* to use the settings. A new
+  stick without settings, on a system whose disks have backups, is
+  offered the newest there and on the Dashboard.
 - **Read notifications** (logged in), on the Notifications page: newest
   first, unread ones marked, to mark read or clear, as `paritas notify` does.
 - **Choose where notifications go** (logged in), on Settings ›
@@ -636,7 +648,9 @@ disks needing attention in its banner.
 
 ### `paritas notify <COMMAND>`
 
-Notifications: `paritas serve` tells of a disk going missing, protection
+Notifications: `paritas serve` tells of a disk going missing (with why,
+if it failed while running: it disappeared, stopped answering, or an
+error), protection
 lost or regained, a rebuild started and finished, read errors corrected
 from parity, failed writes tried again, a disk answering slowly, bytes a
 rebuild could not give back, a disk's health getting worse (and back to
@@ -819,7 +833,7 @@ running, and otherwise changes the system directly.
   them off every share's lists (their files stay, owned by their old user
   number).
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>]`
+### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>] | restore [FILE] [--yes]`
 
 The system's own settings on the Paritas OS (see [the OS guide](os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -862,27 +876,47 @@ system is set up with its own tools.
   stick      /dev/sda1, 1.6 GiB free of 1.9 GiB
   errors     0 I/O error(s) since boot
   written    212.0 KiB since boot
-  backup     /mnt/disk1/.paritas/stick-backups/stick-20261216-031500.tar (2 h ago, 40.0 KiB)
+  backup     /mnt/disk1/.paritas/stick-backups/stick-1797442443.tar (2 hours ago, 40.0 KiB, and 2 copy(ies) on other disks)
   ```
+
+  A backup on several disks is listed once, with its copies counted. A
+  stick with no settings of its own yet (no share, user, password,
+  network, host name or time zone: a new stick; the SSH host keys and web
+  certificate made at its first boot do not count) whose system has
+  backups is told so, with how to restore the newest.
 
   `paritas serve` watches the stick, and notifies when it goes away, turns
   read-only, has I/O errors, or has less than 5% free; at its start, if
   the stick is already gone, read-only or nearly full.
 - **`backup`** backs up the stick's settings (its `config` folder) to the
-  array now: a tar archive in `.paritas/stick-backups/` on the first
-  data disk with a filesystem (readable by root only), made only if a
+  array now: a tar archive in `.paritas/stick-backups/` on every data
+  disk with a filesystem (readable by root only), so that the disk lost
+  with a stick does not take the backups with it; made on a disk only if a
   setting changed since the newest (the system's own records, such as
   the notification history, health readings and parity check records,
   are in every backup but change by themselves, so they do not count);
-  the newest 10 are kept. `paritas serve` does
+  the newest 10 are kept on each disk. `paritas serve` does
   this by itself 10 minutes after starting and then daily, and notifies
-  if it fails. Needs `paritas serve`, with a data disk mounted. With
+  if it fails on any disk. Needs `paritas serve`, with a data disk mounted. With
   `--to <FILE>`, writes the archive to that file instead (`-` for standard
   output), without the server: to keep a copy off the array.
 
-  To move to a new stick, write it with `paritas-usb write --config` from
-  the backup unpacked (`tar -xf stick-….tar` gives a `config` folder), or
-  unpack it onto a new stick's root.
+- **`restore [FILE] [--yes]`** puts a backup's settings on the stick:
+  the newest backup on the array's disks, or `FILE` (one made by
+  `backup`, by `backup --to`, or downloaded from the web page). Every
+  setting on the stick is replaced by the backup's (its files are
+  written, each whole or not at all, and settings the backup does not
+  have are removed); the system's own records not in it are kept. Asks
+  first (type `restore`) unless `--yes`. The archive is checked before
+  anything is written: only files and folders, all inside `config/`.
+  The settings are used once the system restarts. Through `paritas
+  serve` if it runs, else directly.
+
+  To move to a new stick: write it without settings (`paritas-usb
+  write`), start from it with the array's disks attached, and restore
+  (here, or on the web page, which offers it). Without the array, write
+  the stick with `paritas-usb write --config` from a backup unpacked
+  (`tar -xf stick-….tar` gives a `config` folder).
 
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
 

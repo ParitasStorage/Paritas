@@ -18,11 +18,6 @@ unseen.
 
 1. *Real power-loss testing.* Pull the plug under load, the failure most
    home servers meet; resets and kills pass, power cuts are untested.
-2. *Nothing ends a request that hangs.* Write errors are now tried again
-   and slow requests counted, but a request that never answers waits for
-   the kernel's timeout, and some USB bridges hang longer.
-3. *Stick backups are kept on one disk*, and *A stick is restored by
-   hand.* Settings are now backed up daily; the restore is by hand.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
@@ -138,6 +133,14 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   fields that a mount changes: mount count and time, log position) and,
   if one differs, resync that disk's parity in full, as when the dirty
   bitmap is lost, saying why. Related: design doc §11, open question 3.
+- **Partitions are writable for a moment when udev remakes them.**
+  Closing a member disk that was open for writing (at a stop) makes udev
+  look at it again, and it can re-read the partition table: the new
+  partition devices are writable until Paritas's udev rule marks them
+  read-only, a moment later. Something mounting one in that moment would
+  mount it writable (the boot test met it, as a flaky check). Marking
+  the partitions read-only from the kernel's side, or keeping the disk
+  open while stopped, would close it.
 - **A damaged primary GPT hides the partitions.** The Linux kernel does not
   fall back to the backup GPT, so a disk with a damaged primary table has no
   partition devices until Paritas repairs it at array start. Consider
@@ -150,14 +153,22 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   read errors since the array started. md's budget decays over time; and
   the counts are lost at stop, rather than kept with the disk's health
   history (see the disk health monitoring goal).
-- **Nothing ends a request that hangs.** Failed writes are now tried
-  again (twice per request, 10 per start) and requests over 10 seconds
-  are counted and notified, but only once they end: a request that never
-  answers waits for the kernel's own timeout (30 seconds for SCSI and
-  SATA, retried by the SCSI layer several times), and some USB bridges
-  hang for minutes. A timeout of Paritas's own, failing the request (and
-  serving it from parity) after a set time, as md does not but ZFS's
-  deadman does, would bound it.
+- **The I/O deadline is fixed, and costs a little.** A read, write or
+  flush to a member with no answer in 60 seconds fails the disk (see
+  `crate::deadline`), for every disk alike: not a setting, and not
+  learned from how the disk usually answers (a disk behind a port
+  multiplier, or spinning up once spin-down exists, may need longer). To
+  give up on a request, each one runs on a worker thread with its own
+  copy of the buffer: about 5 µs more per request, which is nothing on
+  hard disks but measured 20–40% fewer operations per second on RAM-backed
+  test disks, so fast SSDs would feel it. A request given up keeps its
+  thread and buffer until the kernel ends it; one that never ends holds
+  them until a reboot. I/O outside the array (`smartctl`, `blkid`,
+  mounting, the stick) has no deadline.
+- **A disk that hung is not taken back when it answers again.** It is
+  failed like any other and must be replaced or re-added, with a
+  rebuild, even if it was only a long stall (see *A disk that comes back
+  is taken back only at a start*).
 - **The write retry budget is simple.** As for read errors: 10 failed
   writes since the start fail a disk, never forgotten until a stop, and
   the count is not kept with the disk's health history.
@@ -836,17 +847,20 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   logs on the array or a pool, send them to a syslog server, or save the
   last boot's log to the stick at shutdown (Unraid's "mirror syslog to
   flash") would help find what went wrong.
-- **Stick backups are kept on one disk.** The daily backup of `config/`
-  goes to the first data disk with a filesystem only: if that disk is the
-  one lost with the stick, so are the backups. Copies on two disks (or on
-  a pool, later), or sent off the server (by email, or to a share), would
-  be safer. A backup is skipped when nothing changed, so the newest may be
-  old; the web page says when it was made.
-- **A stick is restored by hand.** Moving to a new stick means writing it
-  with `paritas-usb write --config` from an unpacked backup, on another
-  computer. The web page could offer a backup's restore, and a new stick
-  booted with no settings could look for backups on the array's disks and
-  offer to restore the newest.
+- **Stick backups stay on the server.** They are on every data disk now,
+  but a fire, a theft or a lost array takes them all. Sending one off the
+  server (by email, or to a share of another machine) would keep one
+  safe; a downloaded copy is the only one today.
+- **A backup cannot be uploaded to restore it.** The web page restores
+  only backups it finds on the array's disks; a downloaded one is
+  restored with `paritas system restore FILE` on the server, or written
+  with a new stick (`paritas-usb write --config`, which takes the
+  unpacked folder, not the archive itself).
+- **Restoring needs a restart, and replaces everything.** The settings
+  are put on the stick and used at the next start; until then the
+  running system has a mix (the web password and shares change at once).
+  A restore cannot pick parts of a backup (only the users, or only the
+  shares).
 - **The stick's wear is not followed over time.** Bytes written since boot
   are shown (`paritas system stick`), but not kept across boots, so a
   stick written heavily cannot be told from one written little.

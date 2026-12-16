@@ -148,6 +148,14 @@ pub trait Backend: Send + Sync {
     fn stick_archive(&self) -> Result<Vec<u8>, String> {
         Err("needs Linux".into())
     }
+    /// Puts the settings of a backup on the array on the stick.
+    fn restore_stick(&self, _path: &std::path::Path) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Restarts the system (the Paritas OS only).
+    fn restart(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Starts a self-test on a member's disk, or stops it.
     fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
         Err("needs Linux".into())
@@ -426,6 +434,30 @@ mod socket {
 
         fn backup_stick(&self) -> Result<String, String> {
             self.done(&Request::BackupStick)
+        }
+
+        fn restore_stick(&self, path: &std::path::Path) -> Result<String, String> {
+            self.done(&Request::RestoreStick {
+                path: path.to_path_buf(),
+            })
+        }
+
+        fn restart(&self) -> Result<String, String> {
+            if !std::path::Path::new(paritasd::system::RELEASE).exists() {
+                return Err("only the Paritas OS is restarted from here".into());
+            }
+            // systemd stops the array cleanly first.
+            std::process::Command::new("systemctl")
+                .arg("reboot")
+                .status()
+                .map_err(|e| format!("systemctl reboot: {e}"))
+                .and_then(|s| {
+                    if s.success() {
+                        Ok("the system is restarting".into())
+                    } else {
+                        Err(format!("systemctl reboot: {s}"))
+                    }
+                })
         }
 
         fn stick_archive(&self) -> Result<Vec<u8>, String> {

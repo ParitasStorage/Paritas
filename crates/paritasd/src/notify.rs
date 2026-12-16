@@ -1129,6 +1129,8 @@ pub struct MemberSnap {
     pub slow_io: (u64, u64),
     /// Bytes lost (could not be rebuilt).
     pub lost: u64,
+    /// Why it was taken out of the array, if it failed since start.
+    pub failed: Option<String>,
 }
 
 /// The array, as far as notifications care.
@@ -1159,6 +1161,7 @@ impl Snapshot {
                     write_errors: m.write_errors,
                     slow_io: (m.slow_io.count, m.slow_io.worst_ms),
                     lost: m.lost.iter().map(|[a, b]| b - a).sum(),
+                    failed: m.failed.clone(),
                 })
                 .collect(),
             redundancy: status.spare_redundancy,
@@ -1195,6 +1198,7 @@ impl Snapshot {
                     write_errors: 0,
                     slow_io: (0, 0),
                     lost: 0,
+                    failed: None,
                 })
                 .collect(),
             redundancy: Some(self.parity),
@@ -1407,7 +1411,11 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                          read. Put it back if it still works."
                     }
                 };
-                out.push((Level::Alert, format!("{name} is missing"), body.into()));
+                let body = match &m.failed {
+                    Some(why) => format!("It was taken out of the array: {why}. {body}"),
+                    None => body.into(),
+                };
+                out.push((Level::Alert, format!("{name} is missing"), body));
             } else if m.state == "rebuilding" {
                 out.push((
                     Level::Info,
@@ -1477,7 +1485,9 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                 ),
             ));
         }
-        if m.slow_io.0 > o.slow_io.0 {
+        // Not for a disk out of the array: slow requests that hung are
+        // why it was taken out, as its alert says.
+        if m.slow_io.0 > o.slow_io.0 && !is_missing(&m.state) {
             let n = m.slow_io.0 - o.slow_io.0;
             out.push((
                 Level::Warning,
@@ -1608,6 +1618,7 @@ mod tests {
             write_errors: 0,
             slow_io: (0, 0),
             lost: 0,
+            failed: None,
         }
     }
 
@@ -1648,6 +1659,29 @@ mod tests {
                 "alert: Disk 2 is missing"
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_disk_says_why() {
+        let mut s = snap();
+        s.members[2].state = "missing".into();
+        s.members[2].failed = Some("/dev/sdc stopped answering".into());
+        s.redundancy = Some(0);
+        let c = changes(Some(&snap()), &s, &Settings::default());
+        let (_, _, body) = c.iter().find(|(_, s, _)| s == "Disk 2 is missing").unwrap();
+        assert!(
+            body.starts_with("It was taken out of the array: /dev/sdc stopped answering. "),
+            "{body}"
+        );
+        // Its slow requests are not told on their own, then or later.
+        let mut later = s.clone();
+        later.members[2].slow_io = (3, 60_000);
+        for c in [
+            changes(Some(&snap()), &later, &Settings::default()),
+            changes(Some(&s), &later, &Settings::default()),
+        ] {
+            assert!(!subjects(&c).iter().any(|s| s.contains("slowly")));
+        }
     }
 
     #[test]

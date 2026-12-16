@@ -3,10 +3,13 @@
 //!
 //! The stick holds every setting (`config/`, see [`crate::system`]): if it
 //! dies, they are gone. So they are copied, as a tar archive, to the array
-//! (`.paritas/stick-backups/` at the root of the first data disk mounted),
-//! once a day when anything changed, keeping the last [`KEEP`]; and the web
-//! page offers one to download. Restoring is writing a new stick and
-//! unpacking an archive over its `config/` (see docs/os.md).
+//! (`.paritas/stick-backups/` at the root of every data disk mounted, so
+//! that losing a disk with the stick does not lose them), once a day when
+//! anything changed, keeping the last [`KEEP`] on each; and the web page
+//! offers one to download. A backup is restored onto the stick
+//! ([`restore`]): a new stick, written without settings, finds the backups
+//! on the array's disks ([`StickStatus::unconfigured`]) and offers the
+//! newest.
 //!
 //! It is also watched: a stick that the kernel made read-only after an
 //! error, that had I/O errors, is gone, or is nearly full is told about.
@@ -35,6 +38,9 @@ pub struct Backup {
     pub time: u64,
     /// Its size in bytes.
     pub bytes: u64,
+    /// The same backup on other disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<PathBuf>,
 }
 
 /// The stick, as last looked at.
@@ -60,6 +66,11 @@ pub struct StickStatus {
     /// The backups on the array, newest first.
     #[serde(default)]
     pub backups: Vec<Backup>,
+    /// Whether the stick holds no settings of its own yet (a new stick):
+    /// one of [`backups`](Self::backups) may be restored (see
+    /// [`configured`]).
+    #[serde(default)]
+    pub unconfigured: bool,
 }
 
 impl StickStatus {
@@ -84,8 +95,18 @@ pub fn archive(root: &Path, name: &str) -> io::Result<Vec<u8>> {
     walk(root, Path::new(name), &mut entries)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::new();
+    // A file the system replaces as it runs (written to a temporary name,
+    // then renamed over) can be gone by the time it is read: left out.
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for (name, path, dir) in entries {
-        let meta = fs::metadata(&path)?;
+        // Half-written: the file it becomes is in the archive.
+        if !dir && name.ends_with(".tmp") {
+            continue;
+        }
+        let meta = match fs::metadata(&path) {
+            Err(e) if gone(&e) => continue,
+            m => m?,
+        };
         let mtime = meta
             .modified()
             .ok()
@@ -95,7 +116,10 @@ pub fn archive(root: &Path, name: &str) -> io::Result<Vec<u8>> {
             header(&mut out, &format!("{name}/"), 0, mtime, b'5', 0o700)?;
             continue;
         }
-        let data = fs::read(&path)?;
+        let data = match fs::read(&path) {
+            Err(e) if gone(&e) => continue,
+            d => d?,
+        };
         header(&mut out, &name, data.len() as u64, mtime, b'0', 0o600)?;
         out.extend_from_slice(&data);
         out.resize(out.len().next_multiple_of(512), 0);
@@ -187,9 +211,28 @@ pub fn backups(dir: &Path) -> Vec<Backup> {
                 path: e.path(),
                 time,
                 bytes: e.metadata().ok()?.len(),
+                copies: Vec::new(),
             })
         })
         .collect();
+    list.sort_by_key(|b| std::cmp::Reverse(b.time));
+    list
+}
+
+/// The backups in several folders (one on each disk), newest first, the
+/// same backup on several disks (made at the same time, of the same size)
+/// listed once, with its other [`copies`](Backup::copies).
+pub fn backups_in(dirs: &[PathBuf]) -> Vec<Backup> {
+    let mut list: Vec<Backup> = Vec::new();
+    for b in dirs.iter().flat_map(|d| backups(d)) {
+        match list
+            .iter_mut()
+            .find(|o| o.time == b.time && o.bytes == b.bytes)
+        {
+            Some(o) => o.copies.push(b.path),
+            None => list.push(b),
+        }
+    }
     list.sort_by_key(|b| std::cmp::Reverse(b.time));
     list
 }
@@ -234,6 +277,7 @@ pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>
         path,
         time,
         bytes: data.len() as u64,
+        copies: Vec::new(),
     }))
 }
 
@@ -252,10 +296,35 @@ fn is_record(name: &str) -> bool {
 /// The files in a tar archive made by [`archive`] that are settings (not
 /// [`is_record`]): names and contents, without times or folders.
 fn settings(tar: &[u8]) -> Vec<(String, &[u8])> {
+    read_backup(tar)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !e.dir && !is_record(&e.name))
+        .map(|e| (e.name, e.data))
+        .collect()
+}
+
+/// A file or folder in a backup.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    /// Its name, under `config/`.
+    pub name: String,
+    /// Whether it is a folder.
+    pub dir: bool,
+    /// A file's contents.
+    pub data: &'a [u8],
+}
+
+/// The files and folders of a backup made by [`archive`], checked: every
+/// name under `config/`, with no `..` or other way out of it, only files
+/// and folders, each header's checksum right, nothing cut short.
+pub fn read_backup(tar: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     let mut out = Vec::new();
     let mut at = 0;
-    while at + 512 <= tar.len() {
-        let h = &tar[at..at + 512];
+    loop {
+        let Some(h) = tar.get(at..at + 512) else {
+            return Err("it ends early: not a whole backup".into());
+        };
         if h.iter().all(|&b| b == 0) {
             break;
         }
@@ -264,21 +333,125 @@ fn settings(tar: &[u8]) -> Vec<(String, &[u8])> {
             let end = f.iter().position(|&b| b == 0).unwrap_or(f.len());
             String::from_utf8_lossy(&f[..end]).into_owned()
         };
-        let size = u64::from_str_radix(text(124..136).trim(), 8).unwrap_or(0) as usize;
+        let sum: u32 = h[..148]
+            .iter()
+            .chain(&[b' '; 8])
+            .chain(&h[156..])
+            .map(|&b| b as u32)
+            .sum();
+        if u32::from_str_radix(text(148..156).trim(), 8).ok() != Some(sum) {
+            return Err("it is not a backup of a stick's settings (not a tar archive)".into());
+        }
+        let size = u64::from_str_radix(text(124..136).trim(), 8)
+            .map_err(|_| "a file's size cannot be read")? as usize;
         let (prefix, base) = (text(345..500), text(0..100));
         let name = if prefix.is_empty() {
             base
         } else {
             format!("{prefix}/{base}")
         };
-        let body = (at + 512).min(tar.len())..(at + 512 + size).min(tar.len());
-        // Files only: a folder comes and goes with them.
-        if h[156] != b'5' && !is_record(&name) {
-            out.push((name, &tar[body]));
+        let name = name.trim_end_matches('/').to_string();
+        let inside = name.strip_prefix("config/").is_some_and(|rel| {
+            rel.split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..")
+        });
+        if !inside && name != "config" {
+            return Err(format!("{name}: not in the settings folder (config/)"));
+        }
+        let dir = match h[156] {
+            b'0' | 0 => false,
+            b'5' => true,
+            _ => return Err(format!("{name}: neither a file nor a folder")),
+        };
+        let body = at + 512..at + 512 + size;
+        let Some(data) = tar.get(body) else {
+            return Err("it ends early: not a whole backup".into());
+        };
+        if name != "config" {
+            out.push(Entry { name, dir, data });
         }
         at += 512 + size.div_ceil(512) * 512;
     }
-    out
+    Ok(out)
+}
+
+/// Whether the settings folder `config` holds settings of its own: a
+/// share, a user, a password, network, host name or time zone. A new
+/// stick has none (what the system makes as it first starts does not
+/// count: the SSH host keys, the web certificate, Samba's databases).
+pub fn configured(config: &Path) -> bool {
+    let has_files = |rel: &str| {
+        let mut found = Vec::new();
+        let dir = config.join(rel);
+        dir.is_dir() && walk(&dir, Path::new(rel), &mut found).is_ok() && found.iter().any(|f| !f.2)
+    };
+    ["paritas", "users", "network"].into_iter().any(has_files)
+        || ["hostname", "timezone"]
+            .into_iter()
+            .any(|f| config.join(f).is_file())
+}
+
+/// What [`restore`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Files written from the backup.
+    pub written: usize,
+    /// Settings on the stick that the backup does not have, removed.
+    pub removed: usize,
+}
+
+/// Puts the settings of a backup (a tar archive made by [`archive`]) in the
+/// settings folder `config`: every file of the backup is written (each
+/// whole, or not at all), and settings files the backup does not have are
+/// removed, so that the settings are the backup's. The system's records
+/// not in the backup (see [`is_record`]) are kept. The system uses the
+/// settings fully only once restarted.
+pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
+    let entries = read_backup(tar)?;
+    if !entries.iter().any(|e| !e.dir) {
+        return Err("the backup holds no settings".into());
+    }
+    let at = |name: &str| config.join(name.trim_start_matches("config/"));
+    let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+    let mut done = Restored::default();
+    for e in &entries {
+        let path = at(&e.name);
+        if e.dir {
+            fs::create_dir_all(&path).map_err(|x| err(&path, x))?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|x| err(parent, x))?;
+        }
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = path.with_file_name(format!(".{file_name}.restore"));
+        {
+            use io::Write;
+            let mut f = fs::File::create(&tmp).map_err(|x| err(&tmp, x))?;
+            f.write_all(e.data).map_err(|x| err(&tmp, x))?;
+            f.sync_all().map_err(|x| err(&tmp, x))?;
+        }
+        fs::rename(&tmp, &path).map_err(|x| err(&path, x))?;
+        done.written += 1;
+    }
+    let kept: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| !e.dir)
+        .map(|e| e.name.as_str())
+        .collect();
+    let mut found = Vec::new();
+    walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
+    for (name, path, dir) in found {
+        let name = name.replace('\\', "/");
+        if !dir && !kept.contains(name.as_str()) && !is_record(&name) {
+            match fs::remove_file(&path) {
+                Ok(()) => done.removed += 1,
+                Err(x) if x.kind() == io::ErrorKind::NotFound => {}
+                Err(x) => return Err(err(&path, x)),
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// The mount points of data disks under `mount_root` (`disk1`, `disk2`,
@@ -305,12 +478,12 @@ pub fn mounted_disks(mounts: &str, mount_root: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Where backups go: on the first data disk mounted.
-pub fn backup_dir(mounts: &str, mount_root: &Path) -> Option<PathBuf> {
+/// Where backups go: on every data disk mounted.
+pub fn backup_dirs(mounts: &str, mount_root: &Path) -> Vec<PathBuf> {
     mounted_disks(mounts, mount_root)
         .into_iter()
-        .next()
         .map(|d| d.join(BACKUP_DIR))
+        .collect()
 }
 
 /// The device mounted at `mount_point` and whether read-only, from the
@@ -338,8 +511,8 @@ pub fn in_system(path: &Path) -> PathBuf {
     Path::new("/proc/1/root").join(path.strip_prefix("/").unwrap_or(path))
 }
 
-/// The stick as it is now: `/boot` on the Paritas OS, with the backups in
-/// the first data disk under `mount_root`.
+/// The stick as it is now: `/boot` on the Paritas OS, with the backups on
+/// the data disks under `mount_root`.
 #[cfg(target_os = "linux")]
 pub fn status(mount_root: Option<&Path>) -> StickStatus {
     if !Path::new(crate::system::RELEASE).exists() {
@@ -351,21 +524,29 @@ pub fn status(mount_root: Option<&Path>) -> StickStatus {
         ..StickStatus::default()
     };
     if let Some(root) = mount_root {
-        if let Some(dir) = backup_dir(&mounts, root) {
-            let seen = in_system(&dir);
-            s.backups = backups(&seen)
-                .into_iter()
-                .map(|b| Backup {
-                    path: dir.join(b.path.file_name().unwrap_or_default()),
-                    ..b
-                })
-                .collect();
-        }
+        let dirs = backup_dirs(&mounts, root);
+        let seen: Vec<PathBuf> = dirs.iter().map(|d| in_system(d)).collect();
+        // Named as the system sees them.
+        let named = |p: PathBuf| -> PathBuf {
+            match p.strip_prefix("/proc/1/root") {
+                Ok(rel) => Path::new("/").join(rel),
+                Err(_) => p,
+            }
+        };
+        s.backups = backups_in(&seen)
+            .into_iter()
+            .map(|b| Backup {
+                path: named(b.path),
+                copies: b.copies.into_iter().map(named).collect(),
+                ..b
+            })
+            .collect();
     }
     let Some((device, read_only)) = mount_of(&mounts, "/boot") else {
         return s;
     };
     s.read_only = read_only;
+    s.unconfigured = !configured(&in_system(Path::new(crate::system::STICK)));
     if let Ok(c) = std::ffi::CString::new(
         in_system(Path::new("/boot"))
             .into_os_string()
@@ -569,6 +750,13 @@ mod tests {
         fs::create_dir_all(config.join("state/health")).unwrap();
         fs::write(config.join("state/notifications.json"), "[1]").unwrap();
         fs::write(config.join("state/health/disk.json"), "{}").unwrap();
+        fs::write(config.join("state/notifications.json.tmp"), "[half").unwrap();
+        assert!(
+            !unpack(&archive(&config, "config").unwrap())
+                .iter()
+                .any(|f| f.0.ends_with(".tmp")),
+            "half-written files are left out"
+        );
         assert!(
             back_up(&config, &dir, 2000).unwrap().is_none(),
             "records only"
@@ -592,6 +780,161 @@ mod tests {
     }
 
     #[test]
+    fn copies_on_several_disks_are_listed_once() {
+        let root = temp("copies");
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("hostname"), "tower\n").unwrap();
+        let dirs: Vec<PathBuf> = (1..=3)
+            .map(|d| root.join(format!("disk{d}")).join(BACKUP_DIR))
+            .collect();
+        for d in &dirs {
+            back_up(&config, d, 1000).unwrap().unwrap();
+        }
+        // Disk 3 also has an older one of its own.
+        fs::write(config.join("hostname"), "old\n").unwrap();
+        back_up(&config, &root.join("other"), 900).unwrap();
+        fs::rename(
+            root.join("other/stick-900.tar"),
+            dirs[2].join("stick-900.tar"),
+        )
+        .unwrap();
+        let list = backups_in(&dirs);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0].time, 1000);
+        assert_eq!(list[0].path, dirs[0].join("stick-1000.tar"));
+        assert_eq!(
+            list[0].copies,
+            [
+                dirs[1].join("stick-1000.tar"),
+                dirs[2].join("stick-1000.tar")
+            ]
+        );
+        assert_eq!(list[1].time, 900);
+        assert!(list[1].copies.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restores_a_backup() {
+        let root = temp("restore");
+        let old = root.join("old");
+        fs::create_dir_all(old.join("paritas")).unwrap();
+        fs::create_dir_all(old.join("state/health")).unwrap();
+        fs::create_dir_all(old.join("users")).unwrap();
+        fs::write(old.join("hostname"), "tower\n").unwrap();
+        fs::write(old.join("paritas/shares.json"), "{\"media\":{}}").unwrap();
+        fs::write(old.join("users/root"), "$6$hash").unwrap();
+        fs::write(old.join("state/health/sda.json"), "old health").unwrap();
+        let tar = archive(&old, "config").unwrap();
+        assert!(configured(&old));
+
+        // A new stick: keys and a certificate from its first boot, a
+        // record, no settings.
+        let new = root.join("new");
+        fs::create_dir_all(new.join("ssh")).unwrap();
+        fs::create_dir_all(new.join("state")).unwrap();
+        fs::create_dir_all(new.join("paritas")).unwrap();
+        fs::write(new.join("ssh/ssh_host_ed25519_key"), "new key").unwrap();
+        fs::write(new.join("state/notifications.json"), "[new]").unwrap();
+        fs::write(new.join("state/web-cert.pem"), "new cert").unwrap();
+        fs::create_dir_all(new.join("samba")).unwrap();
+        fs::write(new.join("samba/secrets.tdb"), "made by smbd").unwrap();
+        assert!(
+            !configured(&new),
+            "keys, a certificate and Samba's files are not settings"
+        );
+
+        let r = restore(&tar, &new).unwrap();
+        assert_eq!(r.written, 4);
+        assert_eq!(fs::read_to_string(new.join("hostname")).unwrap(), "tower\n");
+        assert_eq!(
+            fs::read_to_string(new.join("paritas/shares.json")).unwrap(),
+            "{\"media\":{}}"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("state/health/sda.json")).unwrap(),
+            "old health"
+        );
+        // The new stick's own settings that the backup lacks go; its
+        // records stay.
+        assert_eq!(r.removed, 3);
+        assert!(!new.join("samba/secrets.tdb").exists());
+        assert!(!new.join("ssh/ssh_host_ed25519_key").exists());
+        assert!(!new.join("state/web-cert.pem").exists());
+        assert_eq!(
+            fs::read_to_string(new.join("state/notifications.json")).unwrap(),
+            "[new]"
+        );
+        assert!(configured(&new));
+        assert_eq!(settings(&archive(&new, "config").unwrap()), settings(&tar));
+        let leftovers: Vec<_> = fs::read_dir(&new)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".restore"))
+            .collect();
+        assert!(leftovers.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A ustar header for `name`, of type `kind` and `size` bytes, with its
+    /// checksum.
+    fn raw_header(name: &str, kind: u8, size: usize) -> Vec<u8> {
+        let mut h = Vec::new();
+        header(&mut h, name, size as u64, 0, kind, 0o600).unwrap();
+        h
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_backup() {
+        let root = temp("refuse");
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("hostname"), "keep\n").unwrap();
+        let end = vec![0u8; 1024];
+        let file = |name: &str| {
+            let mut t = raw_header(name, b'0', 1);
+            t.push(b'x');
+            t.resize(t.len().next_multiple_of(512), 0);
+            t.extend_from_slice(&end);
+            t
+        };
+        for (tar, why) in [
+            (file("config/../escape"), "not in the settings folder"),
+            (file("/etc/passwd"), "not in the settings folder"),
+            (file("other/file"), "not in the settings folder"),
+            (file("config//x"), "not in the settings folder"),
+            (
+                {
+                    let mut t = raw_header("config/link", b'2', 0);
+                    t.extend_from_slice(&end);
+                    t
+                },
+                "neither a file nor a folder",
+            ),
+            (file("config/x")[..600].to_vec(), "ends early"),
+            (b"PK\x03\x04 a zip file".repeat(40), "not a tar archive"),
+            (
+                {
+                    let mut t = raw_header("config", b'5', 0);
+                    t.extend_from_slice(&end);
+                    t
+                },
+                "holds no settings",
+            ),
+        ] {
+            let e = restore(&tar, &config).unwrap_err();
+            assert!(e.contains(why), "{e} (wanted: {why})");
+        }
+        assert_eq!(
+            fs::read_to_string(config.join("hostname")).unwrap(),
+            "keep\n"
+        );
+        assert!(!root.join("escape").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn mounts() {
         let m = "/dev/sdb1 /boot vfat rw,noatime 0 0\n\
                  /dev/ublkb1 /mnt/disk2 xfs rw 0 0\n\
@@ -608,8 +951,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            backup_dir(m, root).unwrap(),
-            Path::new("/mnt/disk1").join(BACKUP_DIR)
+            backup_dirs(m, root),
+            [
+                Path::new("/mnt/disk1").join(BACKUP_DIR),
+                Path::new("/mnt/disk2").join(BACKUP_DIR),
+                Path::new("/mnt/disk10").join(BACKUP_DIR)
+            ]
         );
         assert_eq!(mount_of(m, "/boot"), Some(("/dev/sdb1".into(), false)));
         let ro = format!("{m}/dev/sdb1 /boot vfat ro,noatime 0 0\n");

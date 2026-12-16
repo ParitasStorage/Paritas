@@ -139,12 +139,10 @@ const WRITE_RETRY_PAUSE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(500)
 };
 
-/// A member I/O that takes longer than this is counted as slow. The
-/// kernel's own timeouts (30 seconds per command for SATA and SAS, then
-/// its error handling) end a request that never completes, with an error
-/// that the policies here deal with; this only notices a disk that
-/// answers, but slowly, which usually means it is retrying bad sectors or
-/// its link is failing.
+/// A member I/O that takes longer than this is counted as slow: a disk
+/// that answers, but slowly, which usually means it is retrying bad
+/// sectors or its link is failing. One that does not answer at all is
+/// given up on later (see [`crate::deadline`]), and fails the disk.
 /// (Shorter in tests.)
 pub const SLOW_IO: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(50)
@@ -269,6 +267,8 @@ struct State {
     /// Bytes of data slots lost (see [`paritas_core::format::lost`]).
     /// Locked after the state, never before.
     lost: Mutex<Lost>,
+    /// Why each member failed since start, in words.
+    failures: BTreeMap<Member, String>,
 }
 
 /// The dirty bitmap's bits, readable without the tracker.
@@ -346,22 +346,12 @@ impl State {
         let Some(disk) = self.disks.remove(&member) else {
             return false;
         };
-        // A disk that went away (unplugged, or its cable, hub or controller
-        // failed) fails its I/O with whatever the kernel picks, such as "No
-        // space left on device": say what happened instead.
-        if disk.path().starts_with("/dev") && !disk.path().exists() {
-            eprintln!(
-                "paritasd: {} failed: {} disappeared (unplugged, or its cable, hub or \
-                 controller failed); continuing without it",
-                crate::names::member_name(member),
-                disk.path().display()
-            );
-        } else {
-            eprintln!(
-                "paritasd: {} failed ({why}); continuing without it",
-                crate::names::member_name(member)
-            );
-        }
+        let reason = failure_reason(disk.path(), why);
+        eprintln!(
+            "paritasd: {} failed: {reason}; continuing without it",
+            crate::names::member_name(member)
+        );
+        self.failures.insert(member, reason);
         let entry = self
             .sb
             .members
@@ -581,6 +571,31 @@ impl Drop for RangeGuard<'_> {
     fn drop(&mut self) {
         self.table.held.lock().unwrap().unlock(self.range.clone());
         self.table.released.notify_all();
+    }
+}
+
+/// Why a member's disk was failed, in words, from the error that failed it.
+fn failure_reason(path: &std::path::Path, why: &Error) -> String {
+    // A disk that went away (unplugged, or its cable, hub or controller
+    // failed) fails its I/O with whatever the kernel picks, such as "No
+    // space left on device": say what happened instead.
+    if path.starts_with("/dev") && !path.exists() {
+        format!(
+            "{} disappeared (unplugged, or its cable, hub or controller failed)",
+            path.display()
+        )
+    } else if why.is_hung() {
+        format!(
+            "{} stopped answering (a {} had no answer in {} s)",
+            path.display(),
+            match why {
+                Error::Io { action, .. } => action,
+                _ => "request",
+            },
+            crate::deadline::IO_DEADLINE.as_secs()
+        )
+    } else {
+        why.to_string()
     }
 }
 
@@ -1073,6 +1088,7 @@ impl Array {
             dirty: dirty.clone(),
             slow: slow.clone(),
             lost: Mutex::new(lost),
+            failures: BTreeMap::new(),
         };
         state.write_superblock()?;
         state.write_record(&mut state.record.lock().unwrap())?;
@@ -1398,6 +1414,12 @@ impl Array {
     /// Failed writes retried on each member since start.
     pub fn write_errors(&self) -> BTreeMap<Member, u64> {
         self.write_errors.lock().unwrap().clone()
+    }
+
+    /// Why each member that failed since start failed, in words. A member
+    /// listed may since have been replaced or brought back.
+    pub fn failures(&self) -> BTreeMap<Member, String> {
+        self.state().failures.clone()
     }
 
     /// Slow I/Os on each member since start (see [`SLOW_IO`]).
@@ -1874,6 +1896,21 @@ impl Array {
     #[doc(hidden)]
     pub fn inject_slow_disk(&self, member: Member, delay: std::time::Duration) {
         self.state().faults.set(member, Fault::Slow(delay));
+    }
+
+    /// Makes every I/O to `member`'s disk wait `stall` before it starts,
+    /// and gives up on it after `deadline`, as on a disk that hangs (see
+    /// [`crate::deadline`]). For tests.
+    #[doc(hidden)]
+    pub fn inject_hung_disk(
+        &self,
+        member: Member,
+        stall: std::time::Duration,
+        deadline: std::time::Duration,
+    ) {
+        if let Some(d) = self.state().disks.get(&member) {
+            d.device().simulate_hang(stall, deadline);
+        }
     }
 
     /// Makes every write to `member` fail, while reads succeed. For tests.
@@ -3085,6 +3122,42 @@ mod tests {
             MemberState::Active,
             "only counted"
         );
+        array.stop().unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_hangs_is_failed_after_the_deadline() {
+        use std::time::{Duration, Instant};
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.write(1, MIB, &[5; 4096], false).unwrap();
+        array.write(2, MIB, &[6; 4096], false).unwrap();
+
+        // A data disk stops answering: a read of it gives up after the
+        // deadline and is served from parity, without the disk.
+        let stall = Duration::from_secs(5);
+        let deadline = Duration::from_millis(200);
+        array.inject_hung_disk(Member::Data(1), stall, deadline);
+        let started = Instant::now();
+        assert_eq!(read_slot_at(&array, 1, MIB, 4096), vec![5; 4096]);
+        assert!(started.elapsed() < stall, "{:?}", started.elapsed());
+        assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
+        assert!(array.write_errors().is_empty(), "not retried");
+        let why = &array.failures()[&Member::Data(1)];
+        assert!(why.contains("stopped answering"), "{why}");
+
+        // A parity disk that hangs under a write: the write ends without it.
+        array.inject_hung_disk(Member::Parity(0), stall, deadline);
+        let started = Instant::now();
+        array.write(2, MIB, &[7; 4096], false).unwrap();
+        assert!(started.elapsed() < stall, "{:?}", started.elapsed());
+        assert_eq!(
+            member_state(&array, Member::Parity(0)),
+            MemberState::Missing
+        );
+        assert_eq!(read_slot_at(&array, 2, MIB, 4096), vec![7; 4096]);
+        assert_eq!(read_slot_at(&array, 1, MIB, 4096), vec![5; 4096]);
         array.stop().unwrap();
     }
 

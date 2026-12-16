@@ -492,6 +492,8 @@ impl<'a> App<'a> {
                 | "/api/system"
                 | "/api/system/root-password"
                 | "/api/stick/backup"
+                | "/api/stick/restore"
+                | "/api/system/restart"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -690,6 +692,29 @@ impl<'a> App<'a> {
             "/api/stick/backup" => {
                 log(req, "back up the stick's settings");
                 Reply::done(self.backend.backup_stick())
+            }
+            "/api/stick/restore" => {
+                let Some(path) = body["path"].as_str() else {
+                    return Reply::error(400, "give path");
+                };
+                // Only a backup the server lists: not any file of the system.
+                let listed = match self.backend.stick() {
+                    Ok(s) => s
+                        .backups
+                        .iter()
+                        .flat_map(|b| std::iter::once(&b.path).chain(&b.copies))
+                        .any(|p| p.as_os_str() == path),
+                    Err(e) => return Reply::error(500, &e),
+                };
+                if !listed {
+                    return Reply::error(400, "not a backup of the stick on the array");
+                }
+                log(req, &format!("restore the stick's settings from {path}"));
+                Reply::done(self.backend.restore_stick(std::path::Path::new(path)))
+            }
+            "/api/system/restart" => {
+                log(req, "restart the system");
+                Reply::done(self.backend.restart())
             }
             "/api/system/root-password" => {
                 let Some(password) = body["password"].as_str() else {

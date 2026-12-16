@@ -138,8 +138,11 @@ function healthCell(m) {
   const lostLine = lost
     ? el('div', { className: 'problem crit-text' }, `${human(lost)} could not be rebuilt and ${lost === 1 ? 'is' : 'are'} lost: files there read with an error until rewritten (paritas lost lists them)`)
     : null;
-  const errors = lines.length || lostLine
-    ? el('div', {}, ...(lines.length ? [el('div', { className: 'problem warn-text' }, lines.join('; '))] : []), ...(lostLine ? [lostLine] : []))
+  const failedLine = m.failed
+    ? el('div', { className: 'problem crit-text' }, `Taken out of the array: ${m.failed}`)
+    : null;
+  const errors = lines.length || lostLine || failedLine
+    ? el('div', {}, ...(failedLine ? [failedLine] : []), ...(lines.length ? [el('div', { className: 'problem warn-text' }, lines.join('; '))] : []), ...(lostLine ? [lostLine] : []))
     : null;
   if (!h) return el('td', { className: errors ? 'health' : 'health muted' }, errors || '—');
   const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
@@ -791,8 +794,10 @@ function renderLocks() {
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
     $('dash-clock').hidden = true;
+    $('dash-restore').hidden = true;
     dashNotify = null;
     dashSystem = null;
+    dashStick = null;
   }
 }
 
@@ -1271,6 +1276,7 @@ async function logout() {
 // notification settings (for "Getting started") and the system (its clock).
 let dashNotify = null;
 let dashSystem = null;
+let dashStick = null;
 // The page's preferences kept on the server: Getting started hidden,
 // optional steps skipped.
 let dashPrefs = null;
@@ -1283,12 +1289,14 @@ async function refreshDashboard(force) {
   if (!force && Date.now() - dashReadAt < DASH_EVERY_MS) return;
   dashReadAt = Date.now();
   try {
-    const [notify, system, prefs] = await Promise.all([
+    const [notify, system, prefs, stick] = await Promise.all([
       fetch('/api/notify', { cache: 'no-store' }),
       fetch('/api/system', { cache: 'no-store' }),
       fetch('/api/prefs', { cache: 'no-store' }),
+      fetch('/api/stick', { cache: 'no-store' }),
     ]);
     if (!session.logged_in) return;
+    dashStick = stick.ok ? (await stick.json()).stick : null;
     dashNotify = notify.ok ? (await notify.json()).notify : null;
     dashPrefs = prefs.ok ? (await prefs.json()).prefs : { getting_started_hidden: false, skipped_steps: [] };
     dashSystem = system.ok ? (await system.json()).system : null;
@@ -1315,6 +1323,16 @@ function renderDashboard() {
   if (clockWrong) {
     $('dash-clock-text').textContent =
       `The server’s clock is ${duration(Math.abs(skew))} ${skew < 0 ? 'behind' : 'ahead of'} this computer’s.`;
+  }
+
+  // A new stick, with backups of the settings on the array.
+  const offer = session.logged_in && dashStick && dashStick.unconfigured && (dashStick.backups || []).length
+    ? dashStick.backups[0]
+    : null;
+  $('dash-restore').hidden = !offer;
+  if (offer) {
+    $('dash-restore-text').textContent =
+      `This USB stick has no settings yet, and a backup of them was found on the array (made ${new Date(offer.time * 1000).toLocaleString()}).`;
   }
 
   const s = body && body.running ? body.status : null;
@@ -2616,14 +2634,65 @@ function renderStick(s) {
   if (s.written != null) facts.push(['Written', `${human(s.written)} since the system started`]);
   $('stick-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
   const list = s.backups || [];
+  const offer = s.unconfigured && list.length ? list[0] : null;
+  $('stick-offer').hidden = !offer;
+  if (offer) {
+    $('stick-offer-text').textContent =
+      `This stick has no settings yet. The newest backup on the array was made ${new Date(offer.time * 1000).toLocaleString()}: restore it to carry on as before.`;
+    $('stick-offer-restore').onclick = () => askRestore(offer);
+  }
   $('stick-backups').replaceChildren(
     ...(list.length
-      ? list.map((b) =>
-          el('li', {}, el('span', {}, new Date(b.time * 1000).toLocaleString()), ' ', el('span', { className: 'muted' }, `${human(b.bytes)} · ${b.path}`)),
-        )
+      ? list.map((b) => {
+          const where = [b.path, ...(b.copies || [])].map((p) => (p.match(/\/disk(\d+)\//) || [])[1]).filter(Boolean);
+          const button = el('button', { type: 'button', className: 'button small secondary' }, 'Restore');
+          button.addEventListener('click', () => askRestore(b));
+          return el(
+            'li',
+            { className: 'with-action' },
+            el(
+              'span',
+              {},
+              el('span', {}, new Date(b.time * 1000).toLocaleString()),
+              ' ',
+              el('span', { className: 'muted' }, `${human(b.bytes)} · on ${where.length > 1 ? 'disks' : 'disk'} ${where.join(', ') || '?'}`),
+            ),
+            button,
+          );
+        })
       : [el('li', { className: 'muted' }, 'None yet: the first is made 10 minutes after the array starts.')]),
   );
 }
+
+function askRestore(backup) {
+  $('restore-intro').textContent = `The backup made ${new Date(backup.time * 1000).toLocaleString()} (${backup.path}).`;
+  $('restore-error').textContent = '';
+  $('restore-form').dataset.path = backup.path;
+  $('restore-dialog').showModal();
+}
+
+$('restore-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('restore-submit').disabled = true;
+  const [ok, body] = await post('/api/stick/restore', { path: $('restore-form').dataset.path });
+  $('restore-submit').disabled = false;
+  if (!ok) {
+    $('restore-error').textContent = capitalise(body.error || 'The settings could not be restored.');
+    return;
+  }
+  $('restore-dialog').close();
+  $('stick-restored').hidden = false;
+  showNotice('ok', capitalise(body.done));
+  refreshStick();
+});
+
+$('stick-restart').addEventListener('click', async () => {
+  if (!window.confirm('Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.')) return;
+  $('stick-restart').disabled = true;
+  const [ok, body] = await post('/api/system/restart', {});
+  $('stick-restart').disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The system could not be restarted.'));
+});
 
 $('stick-backup').addEventListener('click', async () => {
   $('stick-backup').disabled = true;

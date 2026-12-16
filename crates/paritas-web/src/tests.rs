@@ -151,6 +151,46 @@ fn stick() {
         403,
         "a backup needs the CSRF token"
     );
+
+    // Restoring: only a backup the server lists, on any disk it is on.
+    let s = json(&read("/api/stick"));
+    let newest = &s["stick"]["backups"][0];
+    let copy = newest["copies"][0].as_str().unwrap().to_string();
+    let restore = |path: &str| {
+        let body = serde_json::json!({ "path": path }).to_string();
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/stick/restore", Box::leak(body.into_boxed_str()))
+        })
+    };
+    let r = restore(newest["path"].as_str().unwrap());
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert!(json(&r)["done"].as_str().unwrap().contains("restart"));
+    assert_eq!(restore(&copy).status, 200);
+    for other in [
+        "/etc/shadow",
+        "/mnt/disk1/.paritas/stick-backups/stick-1.tar",
+        "",
+    ] {
+        let r = restore(other);
+        assert_eq!(r.status, 400, "{other}");
+    }
+    assert_eq!(
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..post("/api/stick/restore", "{}")
+        })
+        .status,
+        403,
+        "a restore needs the CSRF token"
+    );
+    let r = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        ..post("/api/system/restart", "{}")
+    });
+    assert_eq!(r.status, 200, "{:?}", json(&r));
 }
 
 /// The page's preferences are kept by the backend, and checked.

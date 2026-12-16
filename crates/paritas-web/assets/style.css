@@ -1333,3 +1333,4 @@ tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
 .plain-list li { padding: 0.45rem 0; border-top: 1px solid var(--border); font-size: 0.88rem; overflow-wrap: anywhere; }
 .plain-list li:first-child { border-top: 0; }
 #stick-facts { margin-top: 0.8rem; }
+.plain-list li.with-action { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem 1rem; flex-wrap: wrap; }

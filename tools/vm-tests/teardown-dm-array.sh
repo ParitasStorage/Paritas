@@ -1,6 +1,9 @@
 #!/bin/sh
 # Removes the throwaway array made by setup-dm-array.sh (unmounting and
 # stopping it first if it is being served).
+# A suspended disk (hang-test.sh) holds whatever waits on it, the server
+# included: let it answer first.
+for n in ftp1 ftp2 ftd1 ftd2 ftd3 ftn1 ftn2 ftnq; do dmsetup resume $n 2>/dev/null; done
 for i in 0 1 2; do umount -l /mnt/ft$i 2>/dev/null; done
 umount -l /mnt/ftnfs 2>/dev/null
 # The server's own mounts, only where they hold array devices or shares.

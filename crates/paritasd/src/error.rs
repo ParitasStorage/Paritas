@@ -55,15 +55,22 @@ pub(crate) const WRITE: &str = "write";
 
 impl Error {
     /// Whether this is a device read that failed, as from an unreadable
-    /// sector (as opposed to a write, flush, or anything else).
+    /// sector (as opposed to a write, flush, or anything else). Not one
+    /// that hung (see [`is_hung`](Self::is_hung)).
     pub fn is_read_error(&self) -> bool {
-        matches!(self, Error::Io { action, .. } if *action == READ)
+        matches!(self, Error::Io { action, .. } if *action == READ) && !self.is_hung()
     }
 
     /// Whether this is a device write that failed (not a flush, nor
-    /// anything else).
+    /// anything else). Not one that hung (see [`is_hung`](Self::is_hung)).
     pub fn is_write_error(&self) -> bool {
-        matches!(self, Error::Io { action, .. } if *action == WRITE)
+        matches!(self, Error::Io { action, .. } if *action == WRITE) && !self.is_hung()
+    }
+
+    /// Whether the device did not answer in time (see [`crate::deadline`]):
+    /// it hangs, and asking it again would wait as long.
+    pub fn is_hung(&self) -> bool {
+        matches!(self, Error::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut)
     }
 
     /// Whether the device is gone (unplugged, or removed by the kernel):

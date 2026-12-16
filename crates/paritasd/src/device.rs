@@ -6,19 +6,24 @@
 //! refuses if the disk or any of its partitions is mounted or claimed (for
 //! example by md, LVM or another Paritas process).
 //!
-//! Buffers that are not aligned for direct I/O are bounced through an aligned
-//! copy, so callers need not care.
+//! Reads, writes and flushes run on a worker thread, through an aligned
+//! buffer of their own, and are given up after a deadline (see
+//! [`crate::deadline`]): a disk that hangs fails with an error (see
+//! [`Error::is_hung`]) instead of holding its caller.
 //!
 //! A member disk's partitions are made read-only ([`BlockDevice::protect_partitions`]):
 //! writing to one directly (mounting its filesystem is enough) would change
 //! the data under parity without updating it. Paritas writes through the
 //! whole disk, which the flag does not affect.
 
-use crate::aligned::{AlignedBuf, is_aligned};
+use crate::aligned::AlignedBuf;
 use crate::{Error, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Logical block size assumed for plain files.
 pub const FILE_BLOCK_SIZE: u32 = 512;
@@ -26,11 +31,15 @@ pub const FILE_BLOCK_SIZE: u32 = 512;
 /// An open block device (or file).
 #[derive(Debug)]
 pub struct BlockDevice {
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
     size: u64,
     logical_block_size: u32,
     is_block_device: bool,
+    /// How long an I/O may take, in milliseconds (see [`crate::deadline`]).
+    deadline_ms: AtomicU64,
+    /// A delay before every I/O, in milliseconds, to simulate a hang in tests.
+    stall_ms: Arc<AtomicU64>,
 }
 
 impl BlockDevice {
@@ -62,11 +71,13 @@ impl BlockDevice {
             FILE_BLOCK_SIZE
         };
         Ok(BlockDevice {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             size,
             logical_block_size,
             is_block_device,
+            deadline_ms: AtomicU64::new(crate::deadline::IO_DEADLINE.as_millis() as u64),
+            stall_ms: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -114,31 +125,70 @@ impl BlockDevice {
         Ok(())
     }
 
+    /// Makes every I/O wait `stall` first and give up after `deadline`
+    /// (zero: never), to simulate a disk that hangs. For tests.
+    #[doc(hidden)]
+    pub fn simulate_hang(&self, stall: Duration, deadline: Duration) {
+        self.stall_ms
+            .store(stall.as_millis() as u64, Ordering::SeqCst);
+        self.deadline_ms
+            .store(deadline.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Runs `op` with the file on a worker thread, waiting for it up to the
+    /// deadline: past that, fails with a timeout (see [`Error::is_hung`]).
+    fn within<T: Send + 'static>(
+        &self,
+        action: &'static str,
+        op: impl FnOnce(&File) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst));
+        let file = self.file.clone();
+        let stall = self.stall_ms.clone();
+        let r = crate::deadline::within(deadline, move || {
+            let stall = stall.load(Ordering::SeqCst);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_millis(stall));
+            }
+            op(&file)
+        });
+        match r {
+            Some(r) => r.map_err(Error::io(&self.path, action)),
+            None => Err(Error::Io {
+                path: self.path.clone(),
+                action,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no answer in {} s: the disk hangs",
+                        deadline.as_secs_f64().round()
+                    ),
+                ),
+            }),
+        }
+    }
+
     /// Reads exactly `buf.len()` bytes at `offset`. Both must be multiples of
     /// the logical block size.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         self.check_range(offset, buf.len(), "read")?;
-        if is_aligned(buf, self.logical_block_size as usize) {
-            sys::read_exact_at(&self.file, buf, offset)
-        } else {
-            let mut bounce = AlignedBuf::zeroed(buf.len());
-            sys::read_exact_at(&self.file, &mut bounce, offset)
-                .inspect(|_| buf.copy_from_slice(&bounce))
-        }
-        .map_err(Error::io(&self.path, crate::error::READ))
+        let len = buf.len();
+        let data = self.within(crate::error::READ, move |file| {
+            let mut data = AlignedBuf::zeroed(len);
+            sys::read_exact_at(file, &mut data, offset).map(|()| data)
+        })?;
+        buf.copy_from_slice(&data);
+        Ok(())
     }
 
     /// Writes all of `buf` at `offset`. Both must be multiples of the logical
     /// block size. Not durable until [`flush`](Self::flush).
     pub fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         self.check_range(offset, buf.len(), "write")?;
-        if is_aligned(buf, self.logical_block_size as usize) {
-            sys::write_all_at(&self.file, buf, offset)
-        } else {
-            let bounce = AlignedBuf::padded_copy(buf, self.logical_block_size as usize);
-            sys::write_all_at(&self.file, &bounce, offset)
-        }
-        .map_err(Error::io(&self.path, crate::error::WRITE))
+        let data = AlignedBuf::padded_copy(buf, self.logical_block_size as usize);
+        self.within(crate::error::WRITE, move |file| {
+            sys::write_all_at(file, &data, offset)
+        })
     }
 
     /// Writes zeros over `[offset, offset + len)`.
@@ -156,9 +206,7 @@ impl BlockDevice {
 
     /// Makes every completed write durable (fdatasync, which flushes the disk's cache).
     pub fn flush(&self) -> Result<()> {
-        self.file
-            .sync_data()
-            .map_err(Error::io(&self.path, "flush"))
+        self.within("flush", |file| file.sync_data())
     }
 
     /// Asks the kernel to re-read the partition table, so partition devices
