@@ -225,6 +225,20 @@ echo new > /mnt/user/backup/new
 paritas share set empty > /dev/null
 expect_ok "an empty share is removed" "share empty removed" paritas share remove empty
 [ ! -e /mnt/disk1/empty ] && pass "its folders are gone" || fail "folder left"
+# A share with files is removed with them only when asked; a file outside
+# it (on the same disks) is untouched.
+paritas share set scratch > /dev/null
+echo gone > /mnt/user/scratch/a && mkdir -p /mnt/disk2/scratch && echo gone > /mnt/disk2/scratch/b
+echo kept > /mnt/disk1/outside-scratch
+expect_refused "a share with files needs --delete-files" "not empty" paritas share remove scratch
+expect_ok "a share is removed with its files" "with its files on 2 disks" \
+  paritas share remove scratch --delete-files
+[ ! -e /mnt/disk1/scratch ] && [ ! -e /mnt/disk2/scratch ] && [ ! -e /mnt/user/scratch ] \
+  && [ "$(cat /mnt/disk1/outside-scratch)" = kept ] \
+  && pass "its files are gone from every disk, and nothing else" || fail "share files left, or too much removed"
+rm -f /mnt/disk1/outside-scratch
+expect_ok "a share name cannot reach outside the disks" "cannot be a share name" \
+  api /api/share/remove '{"name":"../disk2","delete_files":true}'
 # System settings: shown, but never changed off the Paritas OS (this VM is
 # set up with its own tools).
 expect_ok "the system's settings are shown" "not the Paritas OS" paritas system show

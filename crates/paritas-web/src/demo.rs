@@ -44,6 +44,8 @@ const TB: u64 = 1_000_000_000_000;
 #[derive(Clone, Debug, Default)]
 struct State {
     stopped: bool,
+    /// Whether the share found on disk 1 was removed with its files.
+    found_removed: bool,
     /// Members whose health counts were acknowledged.
     acked: std::collections::BTreeSet<String>,
     /// A parity check started in the demo: its policy, when it started
@@ -500,6 +502,7 @@ impl Demo {
             contents,
             // The demo's members are whole terabytes: a disk gives its size.
             data_bytes: Some(tb * TB),
+            health: None,
         };
         let mut disks = vec![
             disk(
@@ -541,6 +544,37 @@ impl Demo {
         }
         let used = state.replaced.as_ref().map(|(p, _)| p);
         disks.retain(|d| !state.detached.contains(&d.path) && Some(&d.path) != used);
+        // Health, as the server reads it for disks it can read: the used
+        // 4 TB disk has a few reallocated sectors, the USB one hides SMART.
+        for d in &mut disks {
+            if matches!(
+                d.contents,
+                DiskContents::InUse { .. } | DiskContents::Unreadable { .. }
+            ) {
+                continue;
+            }
+            d.health = if d.transport.as_deref() == Some("usb") {
+                usb_disk()
+            } else if d.contents == DiskContents::Data {
+                Some(DiskHealth {
+                    state: HealthState::Warning,
+                    problems: vec!["12 reallocated sectors".into()],
+                    temperature: Some(37),
+                    reallocated: Some(12),
+                    rotational: Some(true),
+                    checked_at: 1_797_000_000,
+                    ..DiskHealth::default()
+                })
+            } else {
+                Some(DiskHealth {
+                    state: HealthState::Ok,
+                    temperature: Some(31),
+                    rotational: Some(true),
+                    checked_at: 1_797_000_000,
+                    ..DiskHealth::default()
+                })
+            };
+        }
         disks
     }
 }
@@ -954,7 +988,7 @@ impl Backend for Demo {
             .into_iter()
             .map(|(c, files)| (c, files, true))
             .collect();
-        if !all.iter().any(|(c, ..)| c.name == FOUND) {
+        if !state.found_removed && !all.iter().any(|(c, ..)| c.name == FOUND) {
             all.push((
                 ShareConfig {
                     name: FOUND.into(),
@@ -1059,7 +1093,7 @@ impl Backend for Demo {
         Ok(message)
     }
 
-    fn remove_share(&self, name: &str) -> Result<String, String> {
+    fn remove_share(&self, name: &str, delete_files: bool) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         let shares = state.shares.get_or_insert_with(initial_shares);
         let files = match shares.iter().find(|(c, _)| c.name == name) {
@@ -1067,13 +1101,20 @@ impl Backend for Demo {
             None if name == FOUND => true,
             None => return Err(format!("there is no share {name}")),
         };
-        if files {
+        if files && !delete_files {
             return Err(format!(
                 "share {name} is not empty (/mnt/disk1/{name} has files): move or delete them first"
             ));
         }
         shares.retain(|(c, _)| c.name != name);
-        Ok(format!("share {name} removed"))
+        if name == FOUND {
+            state.found_removed = true;
+        }
+        Ok(if files {
+            format!("share {name} removed, with its files on 1 disk (demo: nothing is deleted)")
+        } else {
+            format!("share {name} removed")
+        })
     }
 
     fn users(&self) -> Result<Vec<String>, String> {
@@ -1523,7 +1564,7 @@ mod tests {
         assert_eq!(backup.on_disks, ["disk 1", "disk 2"]);
         assert!(backup.space.unwrap().free > 0);
         assert!(
-            demo.remove_share("media")
+            demo.remove_share("media", false)
                 .unwrap_err()
                 .contains("not empty")
         );
@@ -1541,7 +1582,7 @@ mod tests {
         };
         assert!(demo.save_share(new).unwrap().contains("created"));
         assert_eq!(names(&demo), ["backup", "docs", "isos", "media"]);
-        demo.remove_share("docs").unwrap();
+        demo.remove_share("docs", false).unwrap();
         assert!(!names(&demo).contains(&"docs".to_owned()));
     }
 

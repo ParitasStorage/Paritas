@@ -160,6 +160,9 @@ enum ShareCommand {
     Remove {
         /// The share's name.
         name: String,
+        /// Delete its files too, on every disk: they cannot be got back.
+        #[arg(long)]
+        delete_files: bool,
     },
 }
 
@@ -2038,10 +2041,12 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                 None => Err("paritas serve stopped".into()),
             }
         }
-        ShareCommand::Remove { name } => match ask_server(&Request::RemoveShare { name })? {
-            Some(r) => done(r),
-            None => Err("shares need the array served: start `paritas serve` first".into()),
-        },
+        ShareCommand::Remove { name, delete_files } => {
+            match ask_server(&Request::RemoveShare { name, delete_files })? {
+                Some(r) => done(r),
+                None => Err("shares need the array served: start `paritas serve` first".into()),
+            }
+        }
     }
 }
 

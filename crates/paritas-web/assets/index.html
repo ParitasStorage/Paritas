@@ -374,6 +374,7 @@
               <th scope="col">Serial</th>
               <th scope="col" class="num">Size</th>
               <th scope="col">Connection</th>
+              <th scope="col">Health</th>
               <th scope="col">Contents</th>
               <th scope="col"><span class="visually-hidden">Actions</span></th>
             </tr>
@@ -574,6 +575,11 @@
         <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
       </a>
     </nav>
+    <div class="callout info with-action settings-start" id="settings-start" hidden>
+      <p>The Dashboard’s <strong>Getting started</strong> list is hidden, or some of its
+        steps were skipped.</p>
+      <button type="button" class="button small" id="settings-start-show">Show Getting started again</button>
+    </div>
   </div>
 
   <!-- Settings › Notifications -->
@@ -958,6 +964,22 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="format-submit">Format</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="share-delete-dialog" aria-labelledby="share-delete-title">
+  <form id="share-delete-form">
+    <h2 id="share-delete-title">Delete the share and its files?</h2>
+    <p id="share-delete-intro"></p>
+    <p class="callout warn">Its files are deleted from every disk, and cannot be got back:
+      parity protects against a failed disk, not against deleting. Copy anything to keep first.</p>
+    <label for="share-delete-word" id="share-delete-label"></label>
+    <input type="text" id="share-delete-word" autocomplete="off" spellcheck="false" required>
+    <p class="form-error" id="share-delete-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="share-delete-submit">Delete share and files</button>
     </div>
   </form>
 </dialog>

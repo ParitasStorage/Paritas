@@ -78,6 +78,7 @@ pub fn inventory(
         bytes,
         contents,
         data_bytes: None,
+        health: None,
     };
     let mut out = Vec::new();
     for path in candidates()? {

@@ -75,7 +75,7 @@ pub trait Backend: Send + Sync {
     /// Creates a share or changes its settings.
     fn save_share(&self, config: ShareConfig) -> Result<String, String>;
     /// Removes an empty share.
-    fn remove_share(&self, name: &str) -> Result<String, String>;
+    fn remove_share(&self, name: &str, delete_files: bool) -> Result<String, String>;
     /// The users who may use the shares.
     fn users(&self) -> Result<Vec<String>, String>;
     /// Adds a user.
@@ -308,8 +308,11 @@ mod socket {
             self.done(&Request::SaveShare { config })
         }
 
-        fn remove_share(&self, name: &str) -> Result<String, String> {
-            self.done(&Request::RemoveShare { name: name.into() })
+        fn remove_share(&self, name: &str, delete_files: bool) -> Result<String, String> {
+            self.done(&Request::RemoveShare {
+                name: name.into(),
+                delete_files,
+            })
         }
 
         fn users(&self) -> Result<Vec<String>, String> {
@@ -469,7 +472,7 @@ impl Backend for SocketBackend {
         Err("needs Linux".into())
     }
 
-    fn remove_share(&self, _: &str) -> Result<String, String> {
+    fn remove_share(&self, _: &str, _: bool) -> Result<String, String> {
         Err("needs Linux".into())
     }
 

@@ -77,8 +77,8 @@ unseen.
   tracked*.
 - Shares: *A share's used space is not shown*, *A share's files cannot be
   browsed from the web page*, *No high-water allocation*, *Keeping
-  folders together is all or nothing*, *Removing a share needs it empty*,
-  *Shares cannot be renamed*, *SMB permissions are share-wide*.
+  folders together is all or nothing*, *Shares cannot be renamed*, *SMB
+  permissions are share-wide*.
 - Checks: *A parity check's findings name bytes, not files*,
   *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
@@ -346,9 +346,10 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   unless asked (`paritas health`), so none are told then.
 - **Health limits are global.** Temperature limits are per kind of disk
   (hard disk, SSD), not per disk, and the attributes watched are fixed.
-- **Disks outside the array are not watched.** Spares, unassigned disks and
-  the boot drive are only read by `paritas health <disk>`; the web page's
-  disk list does not show their health.
+- **Disks outside the array are not watched.** Unassigned disks' health
+  shows on their page, read when it lists them, but nothing reads them on
+  a schedule or notifies when one gets worse, and the boot drive is only
+  read by `paritas health <disk>`.
 - **No SNMP monitoring** (roadmap). Monitoring systems (LibreNMS,
   Zabbix, PRTG, Observium, Nagios) read servers over SNMP; Paritas offers nothing to them, only its own page and
   notifications. Wanted:
@@ -543,8 +544,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **mergerfs is an outside dependency.** It is in Debian, but a missing
   binary only shows as a mount error per share. Checking for it at start,
   and the minimal OS image, will need to include it.
-- **Removing a share needs it empty.** The web page could offer to delete
-  its files, with a confirmation.
 
 - **Filesystems are found by `blkid`.** A device whose contents `blkid`
   does not recognise counts as empty and can be formatted, which is why
@@ -641,10 +640,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **"In use" is detected by an exclusive open.** The disk list marks a disk
   in use when the kernel refuses to open it exclusively; it names the
   devices built on it, but not the mount point of a mounted partition.
-- **Unassigned disks show no health.** The disk list hides read-only loop
-  devices and eMMC boot areas, and shows serial numbers and connections,
-  but not SMART health (see also "Disks outside the array are not
-  watched").
 - **The web interface polls.** Every open page asks for status every 2
   seconds, and each request opens a connection to the control socket. Fine
   for a few viewers; events (server-sent events fed by the control API)
@@ -779,10 +774,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   check's progress and unread notifications, but the count of unassigned
   disks only once that page has been opened (listing the disks reads
   them, so it is not polled from other pages).
-- **Getting started comes back only from the Dashboard.** Its steps can
-  be skipped and the panel hidden, kept on the server for every computer;
-  *Show Getting started* is a button on the Dashboard only, not also
-  under Settings.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

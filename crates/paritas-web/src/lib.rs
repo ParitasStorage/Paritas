@@ -45,7 +45,7 @@
 //! | `POST /api/rescan` | Looks for disks put in since. Logged in. |
 //! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). Logged in. |
 //! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
-//! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share. Logged in. |
+//! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share; with `"delete_files":true`, one with files, deleting them. Logged in. |
 //! | `GET /api/users` | `{"users":["alice",…]}`: who may use the shares. Logged in. |
 //! | `POST /api/user/add`, `/api/user/password` | `{"name":"alice","password":"…"}`. Logged in. |
 //! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
@@ -604,8 +604,15 @@ impl<'a> App<'a> {
                 let Some(name) = body["name"].as_str() else {
                     return Reply::error(400, "give name");
                 };
-                log(req, &format!("remove share {name:?}"));
-                Reply::done(self.backend.remove_share(name))
+                let delete_files = body["delete_files"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "remove share {name:?}{}",
+                        if delete_files { " with its files" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.remove_share(name, delete_files))
             }
             "/api/user/add" | "/api/user/password" => {
                 let (Some(name), Some(password)) =

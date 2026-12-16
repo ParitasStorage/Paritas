@@ -137,6 +137,27 @@ pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Reads the health of `disks` (member name, disk) into the cache, keeping
 /// the last reading of a disk that has spun down; adds it to the disk's
 /// history, and tells of changes worth telling.
+/// Reads the health of the disks in `disks` that are not in use by the
+/// system (the boot stick is not worth it) and could be read.
+fn unassigned_health(
+    mut disks: Vec<crate::control::DiskInfo>,
+    limits: &crate::health::Limits,
+) -> Vec<crate::control::DiskInfo> {
+    use crate::control::DiskContents;
+    for d in &mut disks {
+        if matches!(
+            d.contents,
+            DiskContents::InUse { .. } | DiskContents::Unreadable { .. }
+        ) {
+            continue;
+        }
+        let mut h = crate::health::read(&d.path, limits);
+        h.attributes.clear();
+        d.health = Some(h);
+    }
+    disks
+}
+
 fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     use crate::health::HealthState;
     for (member, path) in disks {
@@ -426,7 +447,7 @@ impl Shared<'_> {
             } => self.parity_check(&action, policy.as_deref(), every_days),
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
-            Request::RemoveShare { name } => self.remove_share(&name),
+            Request::RemoveShare { name, delete_files } => self.remove_share(&name, delete_files),
             Request::Users => {
                 return match crate::users::list() {
                     Ok(u) => Response::Users(u),
@@ -488,10 +509,12 @@ impl Shared<'_> {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
                 let uuid = self.array.superblock().array_uuid;
-                return match self
-                    .disks
-                    .get(|| crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string()))
-                {
+                let limits = self.options.limits;
+                return match self.disks.get(|| {
+                    crate::scan::inventory(uuid, &in_use)
+                        .map(|d| unassigned_health(d, &limits))
+                        .map_err(|e| e.to_string())
+                }) {
                     Ok(disks) => Response::Disks(disks),
                     Err(e) => Response::Error(e),
                 };
@@ -1017,7 +1040,9 @@ impl Shared<'_> {
         Ok(message)
     }
 
-    fn remove_share(&self, name: &str) -> std::result::Result<String, String> {
+    fn remove_share(&self, name: &str, delete_files: bool) -> std::result::Result<String, String> {
+        // A name that could reach outside a disk's root never gets this far.
+        crate::shares::check_name(name)?;
         let mut file = SharesFile::load(&self.shares_file)?;
         let disks = self.mounted_disks();
         let folders: Vec<PathBuf> = disks
@@ -1028,7 +1053,7 @@ impl Shared<'_> {
         if file.get(name).is_none() && folders.is_empty() {
             return Err(format!("there is no share {name}"));
         }
-        for dir in &folders {
+        for dir in folders.iter().filter(|_| !delete_files) {
             let entries = std::fs::read_dir(crate::shares::host_path(dir))
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
             if entries.count() > 0 {
@@ -1062,10 +1087,23 @@ impl Shared<'_> {
             let _ = std::fs::remove_dir(crate::shares::host_path(&point));
         }
         for dir in &folders {
-            std::fs::remove_dir(crate::shares::host_path(dir))
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            let host = crate::shares::host_path(dir);
+            // remove_dir_all does not follow symbolic links out of it.
+            let removed = if delete_files {
+                std::fs::remove_dir_all(&host)
+            } else {
+                std::fs::remove_dir(&host)
+            };
+            removed.map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let message = format!("share {name} removed");
+        let message = if delete_files && !folders.is_empty() {
+            format!(
+                "share {name} removed, with its files on {}",
+                plural_disks(folders.len())
+            )
+        } else {
+            format!("share {name} removed")
+        };
         eprintln!("paritasd: {message}");
         Ok(message)
     }
@@ -1949,6 +1987,7 @@ impl Idle<'_> {
                 return match self.disks.get(|| {
                     let (uuid, in_use) = find.array_disks();
                     crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
+                        .map(|d| unassigned_health(d, &self.options.limits))
                         .map_err(|e| e.to_string())
                 }) {
                     Ok(disks) => Response::Disks(disks),
@@ -2611,4 +2650,12 @@ fn capitalise_first(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+fn plural_disks(n: usize) -> String {
+    if n == 1 {
+        "1 disk".into()
+    } else {
+        format!("{n} disks")
+    }
 }

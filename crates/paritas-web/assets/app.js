@@ -742,7 +742,7 @@ function showRoute() {
   if (route === 'notifications') $('bell').setAttribute('aria-current', 'page');
   else $('bell').removeAttribute('aria-current');
   document.title = route === 'dashboard' ? 'Paritas' : `${PAGES[route].title} · Paritas`;
-  if (route === 'dashboard') {
+  if (route === 'dashboard' || route === 'settings') {
     renderDashboard();
     refreshDashboard(true);
   }
@@ -1252,7 +1252,8 @@ let dashReadAt = 0;
 const DASH_EVERY_MS = 60000;
 
 async function refreshDashboard(force) {
-  if (route !== 'dashboard' || !session.logged_in) return;
+  // Settings offers to bring Getting started back, so it reads the same.
+  if ((route !== 'dashboard' && route !== 'settings') || !session.logged_in) return;
   if (!force && Date.now() - dashReadAt < DASH_EVERY_MS) return;
   dashReadAt = Date.now();
   try {
@@ -1403,6 +1404,8 @@ function renderChecklist(body) {
   // hidden, it goes; hidden, it can be brought back from the page's head.
   $('dash-start').hidden = left === 0 || hidden || !dashPrefs;
   $('dash-start-show').hidden = !(hidden && left > 0);
+  // Settings brings it back too, skipped steps and all.
+  $('settings-start').hidden = !(dashPrefs && dashNotify && (hidden || skipped.size) && steps.some((st) => !st.done));
   $('dash-start-count').textContent = `${steps.length - left} of ${steps.length} done`;
   $('dash-checklist').replaceChildren(
     ...steps.map((st) => {
@@ -1879,12 +1882,44 @@ async function submitShare(event) {
 }
 
 async function removeShare(name) {
-  if (!window.confirm(`Remove share ${name}? Only an empty share can be removed.`)) return;
+  if (!window.confirm(`Remove share ${name}?`)) return;
   const [ok, body] = await post('/api/share/remove', { name });
+  if (!ok && /not empty/.test(body.error || '')) {
+    // It has files: say so, and ask for its name before deleting them.
+    $('share-delete-intro').textContent = `${capitalise(body.error.replace(/: move or delete them first$/, ''))}.`;
+    $('share-delete-label').textContent = `To delete share ${name} and everything in it, type its name`;
+    $('share-delete-word').value = '';
+    $('share-delete-error').textContent = '';
+    $('share-delete-form').dataset.name = name;
+    $('share-delete-dialog').showModal();
+    $('share-delete-word').focus();
+    return;
+  }
   showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The share could not be removed.'));
   lastSharesKey = '';
   refreshShares();
 }
+
+async function deleteShare(event) {
+  event.preventDefault();
+  const name = $('share-delete-form').dataset.name;
+  if ($('share-delete-word').value.trim() !== name) {
+    $('share-delete-error').textContent = `Type ${name} exactly to go on.`;
+    return;
+  }
+  $('share-delete-submit').disabled = true;
+  const [ok, body] = await post('/api/share/remove', { name, delete_files: true });
+  $('share-delete-submit').disabled = false;
+  if (!ok) {
+    $('share-delete-error').textContent = body.error || 'The share could not be removed.';
+    return;
+  }
+  $('share-delete-dialog').close();
+  showNotice('ok', capitalise(body.done));
+  lastSharesKey = '';
+  refreshShares();
+}
+$('share-delete-form').addEventListener('submit', deleteShare);
 
 // --- Users ---
 
@@ -2184,7 +2219,7 @@ function renderUnassigned(disks) {
   lastUnassignedKey = key;
   if (!disks.length) {
     $('unassigned').replaceChildren(
-      el('tr', {}, el('td', { colSpan: 7, className: 'muted' }, 'Every disk attached is in the array.')),
+      el('tr', {}, el('td', { colSpan: 8, className: 'muted' }, 'Every disk attached is in the array.')),
     );
     return;
   }
@@ -2206,6 +2241,7 @@ function renderUnassigned(disks) {
         d.serial ? el('td', { className: 'mono' }, d.serial) : el('td', { className: 'muted' }, '—'),
         el('td', { className: 'num' }, d.bytes ? human(d.bytes) : '—'),
         linkCell,
+        healthCell({ health: d.health }),
         el('td', {}, tone ? el('span', { className: `badge ${tone}` }, what) : what),
         el('td', { className: 'actions' }, canAdd && usable(d) ? addButton(d) : null),
       );
@@ -3524,3 +3560,10 @@ renderThemeSwitch();
 
 $('dash-start-hide').addEventListener('click', () => savePrefs((p) => (p.getting_started_hidden = true)));
 $('dash-start-show').addEventListener('click', () => savePrefs((p) => (p.getting_started_hidden = false)));
+$('settings-start-show').addEventListener('click', async () => {
+  await savePrefs((p) => {
+    p.getting_started_hidden = false;
+    p.skipped_steps = [];
+  });
+  location.hash = '#/dashboard';
+});

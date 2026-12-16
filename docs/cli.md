@@ -352,14 +352,20 @@ The **Dashboard**, the first page, shows the server at a glance, each part
 leading to its page: the array's health, the space used, how many disks
 can fail, the disks needing attention, the shares, each disk with its
 health, temperature and space, and the latest notifications. On a new
-system it lists the first steps (choose the password, create the array,
-format a disk, make a share, choose where notifications go) until all are
-done, and it warns when the server's clock is far from the browser's.
+system it lists the first steps (create the array, format a disk, make a
+share, choose where notifications go) until all are done: the last two can
+be skipped, and the list hidden; that is kept on the server
+(`web-ui.json` in the state folder), and *Show Getting started* on the
+Dashboard or on Settings brings it back. It also warns when the server's
+clock is far from the browser's. The header's sun/moon button switches
+between the light and dark look, or follows the computer's setting.
 
 Logged in, **Storage › Unassigned disks** lists the disks not in the array:
 every disk attached that is not in the array, with its model, serial
 number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
-speed, marked *Slow* at USB 2 speed) and what is on it: blank, data, a
+speed, marked *Slow* at USB 2 speed), its health (read with the list, as
+for array disks, without waking a disk that spun down; not for a disk in
+use or unreadable) and what is on it: blank, data, a
 member of this or another array, in use (such as the boot stick), or
 unreadable. *Look for new disks* asks the controllers to look again, as
 `paritas rescan` does. The list is shown with the array stopped, or with
@@ -420,7 +426,9 @@ Logged in, it can also:
 - **Manage shares**, as `paritas share` does: the Shares page lists them
   (to anyone who can see the page) with their free space and settings;
   logged in, *New share…*, *Edit…* and *Remove* create, change and remove
-  them, including who may use them over SMB and NFS.
+  them, including who may use them over SMB and NFS. *Remove* on a share
+  with files says so, and deletes them only once the share's name is
+  typed (as `remove --delete-files`).
 - **Manage users** (logged in), on the Users page: add users, change their
   passwords and remove them, and see the shares each may use over SMB.
 - **Change the system's settings** (logged in), on Settings › System, as
@@ -653,7 +661,7 @@ type the disk's name to confirm; `--yes` skips that, and is needed without
 a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
 
-### `paritas share list | set <NAME> [OPTIONS] | remove <NAME>`
+### `paritas share list | set <NAME> [OPTIONS] | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -676,8 +684,10 @@ disk (and is lost at stop).
   have letters, digits, spaces, `.`, `-` and `_` (up to 64 characters, not
   starting with `.`; `user` and `lost+found` are taken).
 - **`remove <NAME>`** removes a share whose folders hold nothing: its folder
-  on each disk, its mount and its settings. One with files is refused:
-  move or delete them first.
+  on each disk, its mount and its settings. One with files is refused,
+  unless `--delete-files`: then its folder on every disk is deleted with
+  everything in it, which cannot be undone (parity protects against a
+  failed disk, not against deleting).
 
 | Option of `set` | Meaning |
 | --- | --- |

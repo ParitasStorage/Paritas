@@ -126,10 +126,14 @@ pub enum Request {
         /// Its settings.
         config: crate::shares::ShareConfig,
     },
-    /// Remove an empty share: its folder on each disk, and its settings.
+    /// Remove a share: its folder on each disk, and its settings. Refused
+    /// while it holds files, unless `delete_files`.
     RemoveShare {
         /// Its name.
         name: String,
+        /// Delete its files too, on every disk.
+        #[serde(default)]
+        delete_files: bool,
     },
     /// The users who may use the shares (see [`crate::users`]).
     Users,
@@ -676,6 +680,10 @@ pub struct DiskInfo {
     /// metadata besides). `None` if it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_bytes: Option<u64>,
+    /// Its health, read when the list was made (a disk that spun down is
+    /// not woken for it); `None` if not read, as for a disk in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::health::DiskHealth>,
 }
 
 /// What is on a disk.
