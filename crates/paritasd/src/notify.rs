@@ -453,13 +453,17 @@ impl Settings {
         Ok(self)
     }
 
-    /// Reads the settings at `path`; the defaults if there are none.
+    /// Reads the settings at `path`; the defaults if there are none. If a
+    /// power cut left them missing or broken, their copy is read (see
+    /// [`crate::record`]).
     pub fn load(path: &Path) -> Result<Settings, String> {
         match std::fs::read(path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+            Ok(bytes) => serde_json::from_slice(&bytes).or_else(|e| {
+                crate::record::load(path).ok_or_else(|| format!("{}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(crate::record::load(path).unwrap_or_default())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     }
@@ -473,29 +477,10 @@ impl Settings {
     }
 }
 
-/// Writes `bytes` to `path` through a temporary file, readable by its owner
-/// only.
+/// Writes `bytes` to `path` so that a power cut cannot lose it, readable
+/// by its owner only.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-    }
-    let tmp = path.with_extension("new");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        let mut file = options.open(&tmp).map_err(fail)?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(fail)?;
-    }
-    std::fs::rename(&tmp, path).map_err(fail)
+    crate::record::save(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The settings as shown: secrets hidden, with how sending last went.
@@ -793,10 +778,7 @@ impl Notifier {
     /// A notifier keeping its settings at `settings` and its history at
     /// `history`, read now.
     pub fn new(settings: PathBuf, history: PathBuf) -> Arc<Notifier> {
-        let list: Vec<Notification> = std::fs::read(&history)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let list: Vec<Notification> = crate::record::load(&history).unwrap_or_default();
         let next_id = list.iter().map(|n| n.id).max().unwrap_or(0) + 1;
         Arc::new(Notifier {
             settings_path: Some(settings),

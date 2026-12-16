@@ -13,11 +13,10 @@ tests on the hardware board, where a disk that drops out and comes back,
 more disks lost than parity covers, and parity checks while served were
 done. Revisit as the tests on real hardware go on.
 
-**1. Now: data safety.** Without these, data can be lost or damage go
-unseen.
-
-1. *Real power-loss testing.* Pull the plug under load, the failure most
-   home servers meet; resets and kills pass, power cuts are untested.
+**1. Now: data safety.** Nothing open. Power cuts under load passed on
+the test board on 2026-12-16 (seven, including one during the resync at
+start and four during a parity check); what is left of that is *Power
+cuts were tried on one board only*, below.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
@@ -299,11 +298,14 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
-- **Real power-loss testing.** Crash recovery has been tested with
-  `SIGKILL`, simulated crashes, and immediate resets (sysrq `b`) under
-  load on the test board, but not with power actually cut, which also
-  loses the disks' unflushed write caches: pull the plug on the test board
-  while writing, and on a VM with its host's caches off.
+- **Power cuts were tried on one board only.** Seven cuts through a
+  smart outlet on the test board (USB sticks behind a hub, and its eMMC),
+  under load: every finished file read back exactly, the regions being
+  written were resynced at start, and a parity check under way went on
+  where it was. Not tried: SATA disks with their write caches on, a VM
+  with its host's caches off, and many cuts in a row (a script could run
+  hundreds through the outlet overnight). The test USB sticks may not
+  honour flushes as disks do.
 - **Points of failure are not shown** (roadmap). Parity covers disks
   failing, but not what the disks share: a controller, a USB hub, a SAS
   expander or enclosure, a power supply, the boot stick. Wanted: a

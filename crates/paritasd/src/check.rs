@@ -233,9 +233,8 @@ impl Checks {
     /// Books kept in `file` (read now if it exists), or in memory only.
     pub fn new(file: Option<PathBuf>) -> Checks {
         let book = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .as_deref()
+            .and_then(crate::record::load)
             .unwrap_or_default();
         Checks {
             file,
@@ -278,11 +277,9 @@ impl Checks {
     fn save(&self, book: &Book) {
         *self.saved.lock().unwrap() = Some(std::time::Instant::now());
         let Some(file) = &self.file else { return };
-        let tmp = file.with_extension("json.tmp");
         let r = serde_json::to_vec_pretty(book)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+            .and_then(|bytes| crate::record::save(file, &bytes).map_err(|e| e.to_string()));
         let mut complained = self.complained.lock().unwrap();
         match r {
             Err(e) if !complained.is_some_and(|t| t.elapsed() < COMPLAIN_EVERY) => {
@@ -470,20 +467,22 @@ impl Checks {
     }
 
     /// Whether the schedule wants a check started now. Without a due date
-    /// yet (the first time), sets one.
+    /// yet (the first time), sets one. Asked between every two steps of
+    /// the server's work, so the books are saved only when it sets one:
+    /// they live on the USB stick.
     pub fn due(&self) -> bool {
-        self.change(|b| {
-            if b.running.is_some() || b.every_days == 0 {
-                return false;
+        let mut book = self.book.lock().unwrap();
+        if book.running.is_some() || book.every_days == 0 {
+            return false;
+        }
+        match book.next_due {
+            Some(t) => t <= now(),
+            None => {
+                book.next_due = Some(now() + u64::from(book.every_days) * 86_400);
+                self.save(&book);
+                false
             }
-            match b.next_due {
-                Some(t) => t <= now(),
-                None => {
-                    b.next_due = Some(now() + u64::from(b.every_days) * 86_400);
-                    false
-                }
-            }
-        })
+        }
     }
 }
 
@@ -522,6 +521,15 @@ mod tests {
         let checks = Checks::new(Some(file.clone()));
         assert!(!checks.due(), "the first time sets a due date");
         assert!(checks.book().next_due.is_some());
+        // Asking again changes nothing, so writes nothing: the books are
+        // on the USB stick, and the server asks between every two steps.
+        std::fs::remove_file(&file).unwrap();
+        assert!(!checks.due());
+        assert!(
+            !file.exists(),
+            "asking whether a check is due wrote the books"
+        );
+        checks.change(|_| {});
         checks.start("a", 100, Policy::Report, false).unwrap();
         assert!(checks.start("a", 100, Policy::Report, false).is_err());
         checks.pause(true).unwrap();

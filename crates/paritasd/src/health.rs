@@ -482,9 +482,8 @@ impl Acknowledgements {
     /// Kept in `file` (read now if it exists), or nowhere if `None`.
     pub fn new(file: Option<std::path::PathBuf>) -> Acknowledgements {
         let acks = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .as_deref()
+            .and_then(crate::record::load)
             .unwrap_or_default();
         Acknowledgements {
             file,
@@ -510,10 +509,8 @@ impl Acknowledgements {
             None => new.remove(serial),
         };
         if let Some(file) = &self.file {
-            let tmp = file.with_extension("json.tmp");
             let bytes = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
-            std::fs::write(&tmp, bytes)
-                .and_then(|()| std::fs::rename(&tmp, file))
+            crate::record::save(file, &bytes)
                 .map_err(|e| format!("cannot keep the acknowledged health counts: {e}"))?;
         }
         *acks = new;

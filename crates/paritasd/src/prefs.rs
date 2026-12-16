@@ -105,9 +105,8 @@ impl Prefs {
     /// Reads `file` (an unreadable or missing one gives the defaults).
     pub fn new(file: Option<PathBuf>) -> Prefs {
         let prefs = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .as_deref()
+            .and_then(crate::record::load)
             .unwrap_or_default();
         Prefs {
             file,
@@ -125,10 +124,8 @@ impl Prefs {
         new.check()?;
         let mut prefs = self.prefs.lock().unwrap();
         if let Some(file) = &self.file {
-            let tmp = file.with_extension("json.tmp");
             let bytes = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
-            std::fs::write(&tmp, bytes)
-                .and_then(|()| std::fs::rename(&tmp, file))
+            crate::record::save(file, &bytes)
                 .map_err(|e| format!("cannot keep the web page's settings: {e}"))?;
         }
         *prefs = new.clone();

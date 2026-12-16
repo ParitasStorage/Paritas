@@ -28,6 +28,7 @@ pub mod member;
 pub mod names;
 pub mod notify;
 pub mod prefs;
+pub mod record;
 pub mod runtime;
 pub mod scan;
 #[cfg(target_os = "linux")]
