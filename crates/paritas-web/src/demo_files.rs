@@ -1,10 +1,11 @@
 //! The demo's files: a made-up tree in memory, for the file browser.
 //! Folders can be made, renamed, copied, moved and deleted; files can be
-//! downloaded (their contents made up) but not uploaded.
+//! downloaded (their contents made up) but not uploaded. What is deleted
+//! goes to a hidden place, `trash`, to undo.
 
 use paritasd::files::{
-    Conflict, EntryKind, FileEntry, FileJob, FileJobs, FileOp, FileRoot, JobState, OpKind,
-    check_name, check_path, keep_both_name,
+    Conflict, EntryKind, FileEntry, FileJob, FileJobs, FileOp, FileRoot, JobState, Loc, OpKind,
+    UndoStep, check_name, check_path, keep_both_name,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -293,7 +294,116 @@ impl DemoFiles {
             return Err(format!("{name}: something has that name already"));
         }
         Self::relocate(&mut tree, (place, &rel), (place, &to), false);
-        Ok(format!("{} renamed to {name}", name_of(&rel)))
+        let message = format!("{} renamed to {name}", name_of(&rel));
+        drop(tree);
+        let loc = |path: &str| Loc {
+            place: place.into(),
+            path: path.into(),
+        };
+        self.jobs.record(
+            OpKind::Rename,
+            format!("Renaming {} to {name}", name_of(&rel)),
+            message.clone(),
+            vec![UndoStep::Back {
+                from: loc(&to),
+                to: loc(&rel),
+            }],
+        );
+        Ok(message)
+    }
+
+    /// Undoes job `id`.
+    pub fn undo(&self, id: u64) -> Result<String, String> {
+        let (steps, what) = self.jobs.take_undo(id)?;
+        let what = format!("Undoing: {what}");
+        let (undo_id, _) = self.jobs.start(OpKind::Undo, what.clone());
+        let mut tree = self.tree.lock().unwrap();
+        let mut failed = Vec::new();
+        let mut done = 0;
+        for step in steps.iter().rev() {
+            match step {
+                UndoStep::Back { from, to } => {
+                    if tree.contains_key(&(to.place.clone(), to.path.clone())) {
+                        failed.push(format!("{}: something has that name again", to.path));
+                    } else {
+                        done += Self::relocate(
+                            &mut tree,
+                            (&from.place, &from.path),
+                            (&to.place, &to.path),
+                            false,
+                        );
+                    }
+                }
+                UndoStep::Remove { at } => {
+                    let keys: Vec<_> = tree
+                        .keys()
+                        .filter(|(p, path)| {
+                            p == &at.place
+                                && (path == &at.path || path.starts_with(&format!("{}/", at.path)))
+                        })
+                        .cloned()
+                        .collect();
+                    done += keys.len() as u64;
+                    for k in keys {
+                        tree.remove(&k);
+                    }
+                }
+            }
+        }
+        self.jobs.update(undo_id, |j| {
+            j.items_done = done;
+            j.items_total = done;
+        });
+        if failed.is_empty() {
+            self.jobs.end(undo_id, JobState::Done, "undone".into());
+        } else {
+            self.jobs.end(
+                undo_id,
+                JobState::Failed,
+                format!("undone in part: {}", failed.join("; ")),
+            );
+        }
+        Ok(format!("{what} (job {undo_id})"))
+    }
+
+    /// The disks holding `path` of `place`: in the demo, Disk 1 for what
+    /// it has, and a Disk 2 made up for the rest.
+    pub fn locate(&self, place: &str, path: &str) -> Result<Vec<FileRoot>, String> {
+        let rel = check_path(path)?.to_string_lossy().replace('\\', "/");
+        let tree = self.tree.lock().unwrap();
+        if !tree.contains_key(&(place.to_string(), rel.clone())) {
+            return Err(format!("{rel}: not found"));
+        }
+        let Some(share) = place.strip_prefix("share/") else {
+            return Ok(self
+                .roots()
+                .into_iter()
+                .filter(|r| r.place == place)
+                .collect());
+        };
+        let on_disk1 = tree.contains_key(&("disk/1".to_string(), join(share, &rel)));
+        let mut out: Vec<FileRoot> = self
+            .roots()
+            .into_iter()
+            .filter(|r| r.place == "disk/1" && on_disk1)
+            .collect();
+        let has_others = tree
+            .get(&(place.to_string(), rel.clone()))
+            .is_some_and(|(n, _)| *n == Node::Dir)
+            || !on_disk1;
+        if has_others {
+            out.push(FileRoot {
+                place: "disk/2".into(),
+                label: "Disk 2".into(),
+                path: "/mnt/disk2".into(),
+                fs: "xfs".into(),
+                device: None,
+                disk: None,
+                bytes: 8_000 * GIB,
+                free: 4_800 * GIB,
+            });
+        }
+        Ok(out)
     }
 
     pub fn op(&self, op: FileOp) -> Result<String, String> {
@@ -334,6 +444,7 @@ impl DemoFiles {
             OpKind::Copy => "Copying",
             OpKind::Move => "Moving",
             OpKind::Delete => "Deleting",
+            _ => return Err("copy, move or delete only".into()),
         };
         let to = match op.kind {
             OpKind::Delete => String::new(),
@@ -358,8 +469,21 @@ impl DemoFiles {
         let (id, _) = self.jobs.start(op.kind, what.clone());
         let mut skipped = Vec::new();
         let mut done = 0;
-        for rel in &items {
+        let mut undo = Vec::new();
+        let loc = |place: &str, path: &str| Loc {
+            place: place.into(),
+            path: path.into(),
+        };
+        for (k, rel) in items.iter().enumerate() {
             match op.kind {
+                OpKind::Delete if !op.permanent => {
+                    let kept = format!("{id}/{k}");
+                    done += Self::relocate(&mut tree, (&op.place, rel), ("trash", &kept), false);
+                    undo.push(UndoStep::Back {
+                        from: loc("trash", &kept),
+                        to: loc(&op.place, rel),
+                    });
+                }
                 OpKind::Delete => {
                     let keys: Vec<_> = tree
                         .keys()
@@ -389,19 +513,32 @@ impl DemoFiles {
                     if target.is_empty() {
                         continue;
                     }
+                    let made = join(&to_rel, &target);
                     done += Self::relocate(
                         &mut tree,
                         (&op.place, rel),
-                        (&to_place, &join(&to_rel, &target)),
+                        (&to_place, &made),
                         op.kind == OpKind::Copy,
                     );
+                    undo.push(if op.kind == OpKind::Copy {
+                        UndoStep::Remove {
+                            at: loc(&to_place, &made),
+                        }
+                    } else {
+                        UndoStep::Back {
+                            from: loc(&to_place, &made),
+                            to: loc(&op.place, rel),
+                        }
+                    });
                 }
+                _ => {}
             }
         }
         self.jobs.update(id, |j: &mut FileJob| {
             j.items_total = done;
             j.items_done = done;
             j.skipped = skipped;
+            j.undo = undo;
         });
         self.jobs.end(
             id,
@@ -463,6 +600,7 @@ mod tests {
             to_place: None,
             to_path: to.into(),
             conflict,
+            permanent: false,
         };
         f.op(op(OpKind::Copy, &["readme.txt"], "newer", Conflict::Refuse))
             .unwrap();
@@ -490,7 +628,18 @@ mod tests {
         f.op(op(OpKind::Delete, &["newer"], "", Conflict::Refuse))
             .unwrap();
         assert!(f.list("share/media", "newer").is_err());
-        assert_eq!(f.jobs().len(), 4);
+        // The rename and the four jobs; the deletion is undone.
+        let jobs = f.jobs();
+        assert_eq!(jobs.len(), 5);
+        assert!(jobs.iter().all(|j| j.undo_until.is_some()));
+        f.undo(jobs[0].id).unwrap();
+        assert_eq!(f.list("share/media", "newer/photos/2024").unwrap().len(), 2);
+        assert!(f.undo(jobs[0].id).is_err(), "undone once only");
+        // The move undone: the photos are back.
+        f.undo(jobs[1].id).unwrap();
+        assert_eq!(f.list("share/media", "photos/2024").unwrap().len(), 2);
+        let disks = f.locate("share/media", "films/Night Train.mp4").unwrap();
+        assert_eq!(disks[0].place, "disk/1");
         assert!(f.contents("share/media", "readme.txt").unwrap().1.len() == 1200);
         assert!(f.list("share/nothing", "").is_err());
     }

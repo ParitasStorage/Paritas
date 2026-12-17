@@ -6,54 +6,69 @@ it is done (the commit that does it should say so).
 
 ## Priorities
 
-Ranked by what it costs a user who trusts Paritas with their files.
-Entries are named by their titles below; anything not listed here is
-later. First pass 2026-12-14; revised the same day after the hub failure
-tests on the hardware board, where a disk that drops out and comes back,
-more disks lost than parity covers, and parity checks while served were
-done. Revisit as the tests on real hardware go on.
+Ranked by what it costs a user who trusts Paritas with their files, and
+then by what cannot be put right once a release is out. Entries are named
+by their titles below; anything not listed here is later. First pass
+2026-12-14; reranked 2026-12-17, once the file browser was done and the
+first release came next. The OS image's entries are in
+[ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md),
+which follows the same order.
 
-**1. Now: data safety.** Nothing open. Power cuts under load passed on
-the test board: seven on 2026-12-16 (including one during the resync at
-start and four during a parity check), then a series of 80 overnight
-(writes to the user share and an eMMC disk, a parity check running in 29,
-every file verified after each, and a full check at the end without a
-mismatch). What is left of that is *Power cuts were tried on one board
-only*, below.
+**1. Data safety.** Nothing known to lose data: power cuts under load
+passed on the test board (seven, then 80 overnight, every file verified
+after each, and a full check at the end without a mismatch), as did the
+hub failure tests and checks while served. What is left is silent: parity
+that may be wrong without anyone told.
 
-**2. Before a first release:** what a user expects of any NAS on day one
-(the OS image's own, such as publishing the release and firmware, are in
-[ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md)).
+1. *Parity in doubt is recomputed only at a start*: a disk rebuilt from
+   parity in doubt should name those places (and files), not succeed in
+   silence.
+2. *A member written to elsewhere is not noticed*: a data disk mounted in
+   another computer leaves parity wrong until a check finds it.
+3. *Power cuts were tried on one board only*: a SATA disk with its write
+   cache on, once one is on the board (see 2.3).
 
-1. *Spinning down has not been tried on a real hard disk*, with
-   *Detaching has not been tried on real hardware.* Power, heat and noise;
-   the main reason to choose an Unraid-style array over RAID.
-2. *A server that dies takes the shares with it.* It now recovers by
-   itself within a minute; ublk recovery would make it invisible.
-3. *A network change cannot lock you out safely.* A wrong address on a
+**2. Before a first release.** First what cannot be fixed afterwards, then
+what a user expects of any NAS on day one.
+
+1. *An older version may not read newer settings.* Settings files need a
+   format version from the first release on: a release without one can
+   never be told apart from the next. Small, and it cannot wait.
+2. *A network change cannot lock you out safely.* A wrong address on a
    headless box needs a monitor and keyboard to fix.
+3. *Spinning down has not been tried on a real hard disk*, with
+   *Detaching has not been tried on real hardware*. Power, heat and
+   noise: the main reason to choose an Unraid-style array over RAID. Needs
+   a SATA hard disk on the test board's SATA port.
+4. The OS image's: the release key off the dev VM, a watchdog for an
+   update that hangs, firmware for common NICs and HBAs, then publishing.
 
 **3. Soon after:** expected features, and polish.
 
-- Disks: *A member written to elsewhere is not noticed*, *Parity in doubt
-  is recomputed only at a start*, *A data disk cannot be emptied onto the
-  others*, then *Disks are added only with the array stopped, and none can
-  be taken out*
-  (emptying a disk and folding it out together retire a disk), *A
-  replacement disk's extra space is unused*, *Array disks do not show
-  their connection or serial*, *No schedule for SMART self-tests*, *Disks
-  outside the array are not watched*, *Some missing disks are not
-  tracked*.
-- Shares: *A share's used space is not shown*, *The file browser cannot
-  undo*, *Folders cannot be downloaded*, *No high-water allocation*, *Keeping
-  folders together is all or nothing*, *Shares cannot be renamed*, *SMB
-  permissions are share-wide*.
-- Checks: *A parity check's findings name bytes, not files*,
-  *Corrections trust parity*.
-- Web: *One web password, no users*, *The web certificate is
-  self-signed*, *The web interface polls*, *The web interface's script
-  has no automated tests*, *An open page never logs out*, *The chassis is
+- Safety: *Partitions are writable for a moment when udev remakes
+  them*, *Block size can change*, *Corrections trust parity*, *Stop
+  checks only mounts, holders and exclusive opens*.
+- Disks: *A data disk cannot be emptied onto the others*, then *Disks
+  are added only with the array stopped, and none can be taken out*
+  (emptying a disk and folding it out together retire a disk), *Array
+  disks do not show their connection or serial*, *No schedule for SMART
+  self-tests*, *Disks outside the array are not watched*, *A replacement
+  disk's extra space is unused*, *Some missing disks are not tracked*.
+- Server: *A server that dies takes the shares with it* (it recovers by
+  itself within a minute, tested under load; ublk recovery would make it
+  invisible, but is a large change, so it comes after the release).
+- Updates: *New releases are not announced*, *A release is held in memory
+  while it is installed*.
+- Web: *The web interface's script has no automated tests* (the page has
+  grown most, and is checked by hand), *Whoever reaches the console first
+  chooses the root password*, *One web password, no users*, *The web
+  certificate is self-signed*, *The web interface polls*, *The chassis is
   only a grid of bays*.
+- Shares and files: *A share's used space is not shown*, *A parity
+  check's findings name bytes, not files*, *No high-water allocation*,
+  *Keeping folders together is all or nothing*, *Shares cannot be
+  renamed*, *SMB permissions are share-wide*, *A download from a URL
+  cannot always be cancelled*, *A zip that fails part-way is cut short*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
@@ -289,12 +304,11 @@ ParitasOS's list; and last, *No scale-out*.
   stable name (for example a udev symlink per slot).
 - **Power cuts were tried on one board only.** Seven cuts through a
   smart outlet on the test board (USB sticks behind a hub, and its eMMC),
-  under load: every finished file read back exactly, the regions being
-  written were resynced at start, and a parity check under way went on
-  where it was. Not tried: SATA disks with their write caches on, a VM
-  with its host's caches off, and many cuts in a row (a script could run
-  hundreds through the outlet overnight). The test USB sticks may not
-  honour flushes as disks do.
+  under load, then 80 in a row overnight: every finished file read back
+  exactly, the regions being written were resynced at start, and a
+  parity check under way went on where it was. Not tried: SATA disks with
+  their write caches on, and a VM with its host's caches off. The test
+  USB sticks may not honour flushes as disks do.
 - **Points of failure are not shown** (roadmap). Parity covers disks
   failing, but not what the disks share: a controller, a USB hub, a SAS
   expander or enclosure, a power supply, the boot stick. Wanted: a
@@ -445,10 +459,10 @@ ParitasOS's list; and last, *No scale-out*.
   to one uid, would avoid that. Passwords pass through the control socket
   and `smbpasswd` on standard input (never on a command line), and are not
   checked for strength.
-- **Network sharing needs Samba and the NFS server set up by hand.**
-  Installing them and adding the include line to `smb.conf` is manual;
-  `share list` and the web page only warn. The minimal OS image should
-  ship both, configured.
+- **Network sharing needs Samba and the NFS server set up by hand** off
+  the Paritas OS (whose image ships both, configured): installing them
+  and adding the include line to `smb.conf` is manual; `share list` and
+  the web page only warn.
 - **Network sharing is not refused while clients are connected.** At stop,
   the shares are withdrawn from Samba and NFS and their connections closed
   before unmounting; a client in the middle of a copy sees it fail. Unraid
@@ -503,56 +517,48 @@ ParitasOS's list; and last, *No scale-out*.
   stops, and kept with when it was taken, so web polling never starts one
   and it does not wake spun-down disks unasked. XFS project quotas could
   give it at once later, at the cost of setting them up per share folder.
-- **The file browser cannot undo.** A move, rename or deletion made by
-  mistake in **Files** is final (deleting asks first). HexOS keeps ten
-  minutes of undo; deletions could go to a per-share trash folder first,
-  emptied after a while, and moves and renames be reversed from the jobs
-  list.
-- **Folders cannot be downloaded.** Only files are; several files are
-  downloaded one by one (the browser may ask to allow that). Streaming a
-  folder as a zip (no compression, so it costs no CPU) would do it.
-- **The file browser does not say which disk a file is on.** In a share,
-  the list merges the disks (as mergerfs does) without saying where each
-  file lives, which Unraid shows and which helps before pulling a disk.
-  The details panel could say, read from mergerfs's
-  `user.mergerfs.allpaths` attribute.
-- **Large folders are listed whole.** A folder of 100,000 files is read
-  and drawn at once; the list should be paged or drawn as it scrolls.
-  The columns' widths cannot be changed either (HexOS's can).
-- **Uploads end with the page.** An upload goes on while other pages are
-  shown, but closing or reloading the page cancels it (the page asks
-  first), and a cut-off upload is removed rather than resumed. Large
-  uploads over a flaky link would want resumable uploads (chunks,
-  continued where they stopped).
-- **No downloading from a URL, no writing an ISO to a disk.** HexOS's file
-  browser can fetch a file from the internet into a folder, and burn an
-  ISO to a USB stick; Paritas does neither.
-- **File jobs are kept in memory.** The last 20 finished copies, moves and
-  deletions are listed under Transfers until `paritas serve` restarts,
-  and a job running then is stopped half done (a move between disks
-  leaves the original whole, as it deletes only after copying; a copy
-  leaves the part copied). The journal logs each one as it starts.
 - **Every file is the administrator's.** The file browser works as root:
   anyone logged in to the web page can read, change and delete every file
   in every share, whatever the share's SMB permissions say. That is the
   one-administrator model (*One web password, no users*); with several
   web users, it should act as the user, within their share permissions.
-- **Disks mounted to browse are not watched.** An unassigned disk mounted
-  from **Storage › Unassigned disks** stays mounted until *Unmount*, or
-  the next start (it is not mounted again then). Pulling a USB disk out
-  while mounted leaves a dead mount until *Unmount*; it should be
-  noticed (the disk's removal event) and unmounted. Only ext4 has been
-  mounted so (on the dev VM); FAT, exFAT and NTFS (ntfs3, the kernel's
-  own driver, whose owners and permissions are made up) are untried.
+- **Undo lasts ten minutes, and the trash takes space meanwhile.** What is
+  deleted waits in `.paritas-trash` at the top of its disk, so deleting to
+  free space frees it only ten minutes later (or at once, with *Delete at
+  once*, which cannot be undone). Undoing a copy deletes the copy for good
+  (the page asks first). An undo fails, changing nothing more, if a name
+  it would put back has been taken since.
+- **A download from a URL cannot always be cancelled.** *Cancel* is seen
+  between reads; a server that stops sending in the middle of the body
+  holds the job (and its temporary file) until the connection drops, as
+  only connecting (30 s) and the reply's headers (60 s) have time limits.
+  It is not resumed either, and nothing checks it against a checksum.
+- **A zip that fails part-way is cut short.** A folder's zip is made as it
+  is sent, so an item that cannot be read (a disk error, a file removed
+  meanwhile) can only end the download early: the browser may keep a
+  truncated zip as if whole. Leaving the item out, with a note of it in
+  the zip, would be kinder.
+- **An image written to a disk is not read back.** *Write to a disk…*
+  writes and flushes it, but does not compare the disk with the image
+  afterwards, as some USB writers do.
+- **The demo does not make zips, fetch URLs or write images.** These
+  answer with an error in `paritas web --demo`, so the page's handling of
+  them is tried on the dev VM only.
+- **Disks mounted to browse are watched by polling.** An unassigned disk
+  pulled out while mounted is noticed within 30 seconds by comparing the
+  mounts with the block devices, not from the kernel's removal event;
+  until then the dead mount gives I/O errors. Only ext4 has been mounted
+  so (on the dev VM); FAT, exFAT and NTFS (ntfs3, the kernel's own driver,
+  whose owners and permissions are made up) are untried, on the board too.
 - **Shares cannot be renamed** from Paritas; rename the folder on each
   disk with the array served, then restart.
 - **mergerfs runs with `cache.files=off`.** Safe, but reads and writes go
   through FUSE without the page cache; `cache.files=auto-full` and FUSE
   passthrough (mergerfs 2.40 and kernel 6.9 have it) would be faster, and
   need measuring.
-- **mergerfs is an outside dependency.** It is in Debian, but a missing
-  binary only shows as a mount error per share. Checking for it at start,
-  and the minimal OS image, will need to include it.
+- **mergerfs is an outside dependency.** The OS image ships it; elsewhere
+  a missing binary only shows as a mount error per share. Checking for it
+  at start would say so plainly.
 
 - **Filesystems are found by `blkid`.** A device whose contents `blkid`
   does not recognise counts as empty and can be formatted, which is why
@@ -618,12 +624,6 @@ ParitasOS's list; and last, *No scale-out*.
   sessions already logged in.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
-- **An open page never logs out.** The page asks for the state every few
-  seconds, which counts as use, so the idle time (*Log out after*, in
-  Settings › System) runs only once the page is closed; a page left open
-  on an unattended computer stays logged in for the session's 12 hours.
-  Counting only what a person does (clicks, keys) would make the setting
-  mean what it says.
 - **Spinning down has not been tried on a real hard disk.** The server
   spins idle disks down (`paritas spin-down`), but the test board has only
   USB flash sticks and an eMMC, which refuse the command (the sticks

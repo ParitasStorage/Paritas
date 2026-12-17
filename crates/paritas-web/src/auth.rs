@@ -284,11 +284,19 @@ impl Auth {
 
     /// The CSRF token of a live session, which this request keeps alive.
     pub fn session(&self, session: &str) -> Option<String> {
+        self.session_seen(session, true)
+    }
+
+    /// The CSRF token of a live session; `used` (a person did something,
+    /// rather than the page asking on its own) keeps it alive.
+    pub fn session_seen(&self, session: &str, used: bool) -> Option<String> {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get_mut(session) {
             Some(s) if self.live(s, now) => {
-                s.last_seen = now;
+                if used {
+                    s.last_seen = now;
+                }
                 Some(s.csrf.clone())
             }
             Some(_) => {
@@ -367,6 +375,17 @@ mod tests {
         assert!(a.session(&session).is_some(), "within the time set");
         a.age(&session, Duration::from_secs(6 * 60), Duration::ZERO);
         assert_eq!(a.session(&session), None, "after the time set");
+        let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
+            panic!()
+        };
+        a.age(&session, Duration::from_secs(4 * 60), Duration::ZERO);
+        assert!(a.session_seen(&session, false).is_some());
+        a.age(&session, Duration::from_secs(2 * 60), Duration::ZERO);
+        assert_eq!(
+            a.session_seen(&session, false),
+            None,
+            "asking on its own keeps no session alive"
+        );
         a.set_logout_after(0);
         let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
             panic!()

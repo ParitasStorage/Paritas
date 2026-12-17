@@ -242,6 +242,60 @@ pub enum Request {
         /// The upload.
         temp: String,
     },
+    /// Add to an upload not finished: answered with [`Response::Opened`],
+    /// the file open at its end and its size so far.
+    ResumeUpload {
+        /// The place.
+        place: String,
+        /// The upload, as [`Response::Opened`] named it.
+        temp: String,
+    },
+    /// Undo a copy, move, deletion or rename, within ten minutes of it.
+    UndoFileJob {
+        /// Its number.
+        id: u64,
+    },
+    /// The array's disks holding a file, or parts of a folder, of a share:
+    /// answered with [`Response::FileRoots`].
+    LocateFile {
+        /// The place.
+        place: String,
+        /// The file or folder.
+        path: String,
+    },
+    /// Open a zip of files and folders, made as it is read: answered with
+    /// [`Response::Opened`] (its size unknown, 0).
+    OpenZip {
+        /// The place.
+        place: String,
+        /// What goes in it.
+        items: Vec<String>,
+    },
+    /// Download a file from a URL into a folder, in the background.
+    FetchUrl {
+        /// The place.
+        place: String,
+        /// The folder.
+        #[serde(default)]
+        path: String,
+        /// Where from: an `http://` or `https://` address.
+        url: String,
+        /// What to do if the name is taken.
+        #[serde(default)]
+        conflict: crate::files::Conflict,
+    },
+    /// Write a disk image (`.iso`, `.img`) onto a whole unassigned disk,
+    /// in the background, replacing everything on it.
+    WriteImage {
+        /// The place.
+        place: String,
+        /// The image.
+        path: String,
+        /// The disk, as the disk list names it.
+        disk: PathBuf,
+        /// The disk's name again, as the person typed it, to confirm.
+        confirm: String,
+    },
     /// Mount an unassigned disk's filesystems, to browse them, at
     /// `/mnt/disks/<label>`.
     MountDisk {
@@ -402,6 +456,7 @@ impl Request {
                 | Request::FileRoots
                 | Request::ListFiles { .. }
                 | Request::FileJobs
+                | Request::LocateFile { .. }
                 | Request::System
                 | Request::Notifications
                 | Request::NotifySettings

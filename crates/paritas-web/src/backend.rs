@@ -156,6 +156,47 @@ pub trait Backend: Send + Sync {
     fn abort_upload(&self, _place: &str, _temp: &str) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
+    /// Opens an upload not finished to add to it: the file, at its end,
+    /// and its size so far.
+    fn resume_upload(&self, _place: &str, _temp: &str) -> Result<(std::fs::File, u64), String> {
+        Err(FILES_HERE.into())
+    }
+    /// Undoes a job, within ten minutes of it.
+    fn undo_file_job(&self, _id: u64) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// The array's disks holding `path` of share `place`.
+    fn locate_file(
+        &self,
+        _place: &str,
+        _path: &str,
+    ) -> Result<Vec<paritasd::files::FileRoot>, String> {
+        Err(FILES_HERE.into())
+    }
+    /// A zip of `items`, made as it is read, and its name.
+    fn open_zip(&self, _place: &str, _items: &[String]) -> Result<(crate::Reader, String), String> {
+        Err(FILES_HERE.into())
+    }
+    /// Starts downloading `url` into folder `path`.
+    fn fetch_url(
+        &self,
+        _place: &str,
+        _path: &str,
+        _url: &str,
+        _conflict: paritasd::files::Conflict,
+    ) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Starts writing image `path` onto unassigned disk `disk`.
+    fn write_image(
+        &self,
+        _place: &str,
+        _path: &str,
+        _disk: &Path,
+        _confirm: &str,
+    ) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
     /// Mounts an unassigned disk's filesystems to browse them.
     fn mount_disk(&self, _disk: &Path) -> Result<String, String> {
         Err(FILES_HERE.into())
@@ -625,6 +666,79 @@ mod socket {
             self.done(&Request::AbortUpload {
                 place: place.into(),
                 temp: temp.into(),
+            })
+        }
+
+        fn resume_upload(&self, place: &str, temp: &str) -> Result<(std::fs::File, u64), String> {
+            let o = self.opened(&Request::ResumeUpload {
+                place: place.into(),
+                temp: temp.into(),
+            })?;
+            let file = o.file.take().ok_or("the server passed no file")?;
+            Ok((std::fs::File::from(file), o.bytes))
+        }
+
+        fn undo_file_job(&self, id: u64) -> Result<String, String> {
+            self.done(&Request::UndoFileJob { id })
+        }
+
+        fn locate_file(
+            &self,
+            place: &str,
+            path: &str,
+        ) -> Result<Vec<paritasd::files::FileRoot>, String> {
+            let req = Request::LocateFile {
+                place: place.into(),
+                path: path.into(),
+            };
+            match self.ask(&req)? {
+                Some(Response::FileRoots(r)) => Ok(r),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn open_zip(
+            &self,
+            place: &str,
+            items: &[String],
+        ) -> Result<(crate::Reader, String), String> {
+            let o = self.opened(&Request::OpenZip {
+                place: place.into(),
+                items: items.to_vec(),
+            })?;
+            let file = o.file.take().ok_or("the server passed no file")?;
+            Ok((Box::new(std::fs::File::from(file)), o.name))
+        }
+
+        fn fetch_url(
+            &self,
+            place: &str,
+            path: &str,
+            url: &str,
+            conflict: paritasd::files::Conflict,
+        ) -> Result<String, String> {
+            self.done(&Request::FetchUrl {
+                place: place.into(),
+                path: path.into(),
+                url: url.into(),
+                conflict,
+            })
+        }
+
+        fn write_image(
+            &self,
+            place: &str,
+            path: &str,
+            disk: &Path,
+            confirm: &str,
+        ) -> Result<String, String> {
+            self.done(&Request::WriteImage {
+                place: place.into(),
+                path: path.into(),
+                disk: disk.into(),
+                confirm: confirm.into(),
             })
         }
 

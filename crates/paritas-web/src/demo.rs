@@ -701,6 +701,42 @@ impl Backend for Demo {
         Err("the demo keeps no uploads".into())
     }
 
+    fn undo_file_job(&self, id: u64) -> Result<String, String> {
+        self.files.undo(id)
+    }
+
+    fn locate_file(
+        &self,
+        place: &str,
+        path: &str,
+    ) -> Result<Vec<paritasd::files::FileRoot>, String> {
+        self.files.locate(place, path)
+    }
+
+    fn open_zip(&self, _place: &str, _items: &[String]) -> Result<(crate::Reader, String), String> {
+        Err("the demo makes no zips: folders download on a real server".into())
+    }
+
+    fn fetch_url(
+        &self,
+        _place: &str,
+        _path: &str,
+        _url: &str,
+        _conflict: paritasd::files::Conflict,
+    ) -> Result<String, String> {
+        Err("the demo downloads nothing from the internet".into())
+    }
+
+    fn write_image(
+        &self,
+        _place: &str,
+        _path: &str,
+        _disk: &Path,
+        _confirm: &str,
+    ) -> Result<String, String> {
+        Err("the demo writes no disks".into())
+    }
+
     fn mount_disk(&self, disk: &Path) -> Result<String, String> {
         self.files.mount(disk, true)
     }

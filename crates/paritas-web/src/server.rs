@@ -288,6 +288,7 @@ async fn handle(
                     header("Cookie"),
                     header(crate::CSRF_HEADER),
                 );
+                let background = header(crate::BACKGROUND_HEADER).is_some();
                 tokio::task::spawn_blocking(move || {
                     app.respond(&HttpRequest {
                         method: &method,
@@ -299,6 +300,7 @@ async fn handle(
                         csrf: csrf.as_deref(),
                         body: &body,
                         remote: Some(remote),
+                        background,
                     })
                 })
                 .await
@@ -402,8 +404,14 @@ async fn file_upload(
         }
     }
     drop(tx);
-    let written = writer.await;
-    let whole = whole && matches!(written, Ok(Ok(n)) if n == declared);
+    let written = match writer.await {
+        Ok(Ok(n)) => n,
+        _ => {
+            whole = false;
+            0
+        }
+    };
+    let whole = whole && written == declared;
     tokio::task::spawn_blocking(move || {
         app.file_upload_end(
             &HttpRequest {
@@ -415,6 +423,7 @@ async fn file_upload(
             },
             &upload,
             whole,
+            written,
         )
     })
     .await
@@ -454,6 +463,7 @@ async fn upload(
         csrf: None,
         body,
         remote: Some(remote),
+        background: false,
     };
     let allowed = {
         let app = app.clone();
@@ -565,7 +575,9 @@ fn response(reply: Reply, hsts: bool) -> Response<Body> {
         builder = builder.header("Allow", "GET, HEAD, POST");
     }
     if let Some(stream) = reply.stream {
-        builder = builder.header(CONTENT_LENGTH, stream.bytes);
+        if let Some(bytes) = stream.bytes {
+            builder = builder.header(CONTENT_LENGTH, bytes);
+        }
         return builder
             .body(file_body(stream.file))
             .expect("valid response");

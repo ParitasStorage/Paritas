@@ -17,6 +17,23 @@ const STATES = {
 
 const $ = (id) => document.getElementById(id);
 
+// Requests made while nobody uses the page (no click, key or touch for a
+// minute) say so, and do not keep the login alive: the time set under
+// Settings › System › Log out counts from the last thing a person did.
+let lastUse = Date.now();
+for (const kind of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) {
+  window.addEventListener(kind, () => (lastUse = Date.now()), { capture: true, passive: true });
+}
+const pageFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  if (Date.now() - lastUse > 60_000) {
+    const headers = new Headers(init.headers || {});
+    headers.set('X-Paritas-Background', '1');
+    init = { ...init, headers };
+  }
+  return pageFetch(input, init);
+};
+
 function human(bytes) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let v = bytes;

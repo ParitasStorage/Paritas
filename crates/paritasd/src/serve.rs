@@ -223,6 +223,11 @@ fn answer_files(
             | Request::StartUpload { .. }
             | Request::FinishUpload { .. }
             | Request::AbortUpload { .. }
+            | Request::ResumeUpload { .. }
+            | Request::UndoFileJob { .. }
+            | Request::LocateFile { .. }
+            | Request::OpenZip { .. }
+            | Request::FetchUrl { .. }
     );
     if !is_file_request {
         return Err(Box::new(req));
@@ -254,7 +259,7 @@ fn answer_files(
             done(files::make_folder(root, &place, &path, &name))
         }
         Request::RenameFile { place, path, name } => {
-            done(files::rename(root, &place, &path, &name))
+            done(files::rename(root, &options.files, &place, &path, &name))
         }
         Request::FileOp { op } => done(files::start_job(root, &options.files, op)),
         Request::FileJobs => Response::FileJobs(options.files.list()),
@@ -266,15 +271,52 @@ fn answer_files(
             name,
             bytes,
         } => opened(
-            files::start_upload(root, &place, &path, &name, bytes).map(|(fd, temp)| (fd, temp, 0)),
+            files::start_upload(root, &place, &path, &name, bytes).map(|(fd, temp)| {
+                options.files.upload_seen(&place, &temp);
+                (fd, temp, 0)
+            }),
         ),
+        Request::ResumeUpload { place, temp } => {
+            opened(files::resume_upload(root, &place, &temp).map(|(fd, size)| {
+                options.files.upload_seen(&place, &temp);
+                (fd, temp.clone(), size)
+            }))
+        }
         Request::FinishUpload {
             place,
             temp,
             name,
             conflict,
-        } => done(files::finish_upload(root, &place, &temp, &name, conflict)),
-        Request::AbortUpload { place, temp } => done(files::abort_upload(root, &place, &temp)),
+        } => {
+            let r = files::finish_upload(root, &place, &temp, &name, conflict);
+            options.files.upload_ended(&place, &temp);
+            done(r)
+        }
+        Request::AbortUpload { place, temp } => {
+            options.files.upload_ended(&place, &temp);
+            done(files::abort_upload(root, &place, &temp))
+        }
+        Request::UndoFileJob { id } => done(files::undo_job(root, &options.files, id)),
+        Request::LocateFile { place, path } => match files::locate(root, &place, &path) {
+            Ok(r) => Response::FileRoots(r),
+            Err(e) => Response::Error(e),
+        },
+        Request::OpenZip { place, items } => {
+            opened(files::open_zip(root, &place, &items).map(|(fd, name)| (fd, name, 0)))
+        }
+        Request::FetchUrl {
+            place,
+            path,
+            url,
+            conflict,
+        } => done(files::start_fetch(
+            root,
+            &options.files,
+            &place,
+            &path,
+            &url,
+            conflict,
+        )),
         _ => unreachable!("file requests only"),
     })
 }
@@ -341,15 +383,18 @@ fn mount_unassigned(
         let point = root.join(crate::files::UNASSIGNED_DIR).join(&name);
         // FAT, exFAT and NTFS have no owners: their files are root's and the
         // users group's, which may write to them.
-        let options = match fs.as_str() {
+        let mount_options = match fs.as_str() {
             "vfat" | "exfat" | "ntfs3" => {
                 let gid = crate::exports::lookup_id("/etc/group", "users").unwrap_or(100);
                 format!("noatime,uid=0,gid={gid},umask=0002")
             }
             _ => "noatime".to_string(),
         };
-        crate::fs::mount_with(&dev, &point, &fs, &options)
+        crate::fs::mount_with(&dev, &point, &fs, &mount_options)
             .map_err(|e| format!("{}: {e}", dev.display()))?;
+        if let Some(uuid) = crate::files::fs_uuid(&dev) {
+            options.files.set_mounted(&uuid, true);
+        }
         mounted.push((name, point.display().to_string()));
     }
     Ok(format!(
@@ -369,13 +414,21 @@ fn unmount_unassigned(options: &ServeOptions, disk: &Path) -> std::result::Resul
         .mount_root
         .as_deref()
         .ok_or("this server mounts no disks (started with --no-mount)")?;
-    let points: Vec<PathBuf> = crate::files::roots(root)
+    let mounted: Vec<crate::files::FileRoot> = crate::files::roots(root)
         .into_iter()
         .filter(|r| r.place.starts_with("unassigned/") && r.disk.as_deref() == Some(disk))
-        .map(|r| r.path)
         .collect();
-    if points.is_empty() {
+    if mounted.is_empty() {
         return Err(format!("{} is not mounted to browse", disk.display()));
+    }
+    let mut points = Vec::new();
+    for r in mounted {
+        // What was deleted there leaves with the disk otherwise.
+        crate::files::empty_trash(&r.path);
+        if let Some(uuid) = r.device.as_deref().and_then(crate::files::fs_uuid) {
+            options.files.set_mounted(&uuid, false);
+        }
+        points.push(r.path);
     }
     for p in &points {
         crate::fs::unmount(p).map_err(|e| {
@@ -387,6 +440,111 @@ fn unmount_unassigned(options: &ServeOptions, disk: &Path) -> std::result::Resul
         let _ = std::fs::remove_dir(crate::shares::host_path(p));
     }
     Ok(format!("{} unmounted", disk.display()))
+}
+
+/// Writes disk image `path` of `place` onto unassigned disk `disk`, one
+/// of `disks`: blank, or holding data that is not in use, and named again
+/// in `confirm`.
+#[cfg(target_os = "linux")]
+fn write_image(
+    options: &ServeOptions,
+    disks: std::result::Result<Vec<crate::control::DiskInfo>, String>,
+    place: &str,
+    path: &str,
+    disk: &Path,
+    confirm: &str,
+) -> std::result::Result<String, String> {
+    use crate::control::DiskContents;
+    let root = options
+        .mount_root
+        .as_deref()
+        .ok_or("this server mounts no disks (started with --no-mount)")?;
+    if confirm.trim() != disk.to_string_lossy() {
+        return Err(format!(
+            "type the disk's name ({}) to confirm: everything on it is replaced",
+            disk.display()
+        ));
+    }
+    let info = disks?
+        .into_iter()
+        .find(|d| d.path == disk)
+        .ok_or_else(|| format!("{} is not an unassigned disk", disk.display()))?;
+    match &info.contents {
+        DiskContents::Blank | DiskContents::Data => {}
+        DiskContents::InUse { why } => {
+            return Err(format!(
+                "{}: in use ({why}); unmount it first",
+                disk.display()
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "{}: an array's disk: an image is never written to it",
+                disk.display()
+            ));
+        }
+    }
+    crate::files::start_write(root, &options.files, place, path, disk, info.bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_image(
+    _: &ServeOptions,
+    _: std::result::Result<Vec<crate::control::DiskInfo>, String>,
+    _: &str,
+    _: &str,
+    _: &Path,
+    _: &str,
+) -> std::result::Result<String, String> {
+    Err("images are written on Linux only".into())
+}
+
+/// Mounts again the disks mounted to browse when the server last ran, if
+/// they are attached and still unassigned (`disks`).
+#[cfg(target_os = "linux")]
+fn mount_again(options: &ServeOptions, disks: &[crate::control::DiskInfo]) {
+    let mut done = Vec::new();
+    for uuid in options.files.mounts() {
+        let Some(disk) = crate::files::by_uuid(&uuid).and_then(|d| crate::files::whole_disk(&d))
+        else {
+            continue;
+        };
+        if done.contains(&disk) {
+            continue;
+        }
+        done.push(disk.clone());
+        match mount_unassigned(options, Ok(disks.to_vec()), &disk) {
+            Ok(m) => eprintln!("{}: {m} again, to browse", disk.display()),
+            Err(e) => eprintln!("{}: not mounted again to browse: {e}", disk.display()),
+        }
+    }
+}
+
+/// Keeps the file browser tidy in the background (see
+/// [`crate::files::housekeeping`]), telling of disks unplugged while
+/// mounted.
+#[cfg(target_os = "linux")]
+fn file_housekeeping(options: &ServeOptions) {
+    let Some(root) = options.mount_root.clone() else {
+        return;
+    };
+    let files = options.files.clone();
+    let notifier = options.notifier.clone();
+    let _ = thread::Builder::new()
+        .name("paritas-files-tidy".into())
+        .spawn(move || {
+            loop {
+                for line in crate::files::housekeeping(&root, &files) {
+                    eprintln!("{line}");
+                    notifier.notify(
+                        crate::notify::Level::Warning,
+                        "A disk was unplugged while mounted",
+                        &line,
+                    );
+                }
+                thread::sleep(Duration::from_secs(30));
+            }
+        });
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -828,7 +986,12 @@ impl Shared<'_> {
             | Request::OpenFile { .. }
             | Request::StartUpload { .. }
             | Request::FinishUpload { .. }
-            | Request::AbortUpload { .. } => unreachable!("answered by answer_common"),
+            | Request::AbortUpload { .. }
+            | Request::ResumeUpload { .. }
+            | Request::UndoFileJob { .. }
+            | Request::LocateFile { .. }
+            | Request::OpenZip { .. }
+            | Request::FetchUrl { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
@@ -854,6 +1017,20 @@ impl Shared<'_> {
             }
             Request::UnmountDisk { disk } => {
                 let r = unmount_unassigned(self.options, &disk);
+                self.disks.forget();
+                r
+            }
+            Request::WriteImage {
+                place,
+                path,
+                disk,
+                confirm,
+            } => {
+                let in_use: Vec<PathBuf> =
+                    self.array.devices().into_iter().map(|(_, p)| p).collect();
+                let uuid = self.array.superblock().array_uuid;
+                let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
+                let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
                 self.disks.forget();
                 r
             }
@@ -2478,6 +2655,20 @@ impl Idle<'_> {
                 self.disks.forget();
                 r
             }
+            Request::WriteImage {
+                place,
+                path,
+                disk,
+                confirm,
+            } => {
+                let find = self.find.lock().unwrap().clone();
+                let (uuid, in_use) = find.array_disks();
+                let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
+                    .map_err(|e| e.to_string());
+                let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
+                self.disks.forget();
+                r
+            }
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -2570,7 +2761,12 @@ impl Idle<'_> {
             | Request::OpenFile { .. }
             | Request::StartUpload { .. }
             | Request::FinishUpload { .. }
-            | Request::AbortUpload { .. } => unreachable!("answered by answer_common"),
+            | Request::AbortUpload { .. }
+            | Request::ResumeUpload { .. }
+            | Request::UndoFileJob { .. }
+            | Request::LocateFile { .. }
+            | Request::OpenZip { .. }
+            | Request::FetchUrl { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
             } if action == "schedule" => schedule_checks(&self.options.checks, every_days),
@@ -2901,6 +3097,14 @@ pub fn daemon(
             "{} was left mounted by a server that ended without stopping: taken off",
             point.display()
         );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (uuid, in_use) = find.array_disks();
+        if let Ok(disks) = crate::scan::inventory(uuid.unwrap_or_default(), &in_use) {
+            mount_again(options, &disks);
+        }
+        file_housekeeping(options);
     }
     let idle = Idle {
         find: Mutex::new(find.clone()),

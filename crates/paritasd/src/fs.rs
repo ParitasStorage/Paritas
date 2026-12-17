@@ -278,6 +278,14 @@ mod sys {
         run(&mut cmd, "umount").map(drop)
     }
 
+    /// Unmounts `point` in the system's mount namespace at once, even if
+    /// in use (`umount -l`): for a disk that is gone.
+    pub fn unmount_lazy(point: &Path) -> Result<(), String> {
+        let mut cmd = host_command("umount")?;
+        cmd.arg("-l").arg(point);
+        run(&mut cmd, "umount").map(drop)
+    }
+
     /// Takes off, in this process's own mount namespace, every mount an
     /// array server makes (see [`array_mounts_in`]). A server's private
     /// namespace starts as a copy of the system's: if an earlier server

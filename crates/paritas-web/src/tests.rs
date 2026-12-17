@@ -1438,8 +1438,26 @@ fn files() {
         .map(|e| e["name"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(names, ["readme (1).txt", "readme.txt"]);
+    // The rename made before is listed too, to undo.
     let jobs = json(&get_("/api/files/jobs"));
-    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 3);
+    assert!(jobs["jobs"][0]["undo_until"].as_u64().unwrap() > jobs["now"].as_u64().unwrap());
+    let last = jobs["jobs"][0]["id"].as_u64().unwrap();
+    let undo = format!(r#"{{"id":{last}}}"#);
+    assert_eq!(post_("/api/files/undo", &undo).status, 200);
+    assert_eq!(post_("/api/files/undo", &undo).status, 409, "once only");
+    let names: Vec<String> = json(&get_("/api/files/list?place=share/media&path=newer"))["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["readme.txt"], "the copy kept beside is gone");
+    let r = get_("/api/files/where?place=share/media&path=films/Night%20Train.mp4");
+    assert_eq!(json(&r)["roots"][0]["place"], "disk/1");
+    let r = get_("/api/files/zip?place=share/media&item=films");
+    assert_eq!(r.status, 409, "the demo makes no zips");
+    assert_eq!(get_("/api/files/zip?place=share/media").status, 400);
     assert_eq!(
         post_("/api/files/op", r#"{"op":{"kind":"explode"}}"#).status,
         400
@@ -1452,7 +1470,7 @@ fn files() {
     assert_eq!(r.download.as_deref(), Some("readme.txt"));
     assert!(!r.inline);
     let mut stream = r.stream.unwrap();
-    assert_eq!(stream.bytes, 1200);
+    assert_eq!(stream.bytes, Some(1200));
     let mut data = Vec::new();
     stream.file.read_to_end(&mut data).unwrap();
     assert_eq!(data.len(), 1200);

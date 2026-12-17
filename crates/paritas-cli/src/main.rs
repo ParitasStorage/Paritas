@@ -1630,6 +1630,9 @@ fn serve(
         spin_down: Arc::new(paritasd::spindown::SpinDown::new(Some(
             state_dir.join("spin-down.json"),
         ))),
+        files: Arc::new(paritasd::files::FileJobs::new(Some(
+            state_dir.join("file-browser.json"),
+        ))),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {

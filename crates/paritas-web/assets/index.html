@@ -511,11 +511,13 @@
           <button type="button" class="button small secondary" data-fb-act="details">Details</button>
           <button type="button" class="button small secondary" id="fb-clear">Clear</button>
         </div>
+        <p class="callout info fb-note" id="fb-note" hidden></p>
         <p class="form-error" id="fb-error" role="alert"></p>
         <div class="fb-list" id="fb-list" tabindex="0" role="grid" aria-label="Files" aria-multiselectable="true"></div>
         <div class="fb-drop" id="fb-drop" hidden><p>Drop to upload here</p></div>
         <input type="file" id="fb-file-input" multiple hidden>
         <input type="file" id="fb-folder-input" webkitdirectory multiple hidden>
+        <input type="file" id="fb-resume-input" hidden>
       </section>
       <aside class="fb-details panel" id="fb-details" aria-label="Details" hidden>
         <div class="fb-details-head">
@@ -1054,9 +1056,9 @@
             <option value="1440">After a day without use</option>
             <option value="0">Never</option>
           </select>
-          <p class="field-note" id="web-logout-note">Counted from when the page was last open: an open
-            page stays logged in. A login also ends 12 hours after logging in, and when the
-            server restarts.</p>
+          <p class="field-note" id="web-logout-note">Counted from the last click, key or touch on the
+            page: a page left open on its own is logged out too (an upload going keeps it in). A
+            login also ends 12 hours after logging in, and when the web server restarts.</p>
         </div>
       </div>
       <p class="callout warn" id="web-logout-never" hidden>Anyone who can use a browser that
@@ -1411,12 +1413,51 @@
   <form id="fb-delete-form">
     <h2 id="fb-delete-title">Delete?</h2>
     <p id="fb-delete-intro"></p>
-    <p class="callout warn">Deleted files cannot be got back: parity protects against a failed
-      disk, not against deleting.</p>
+    <p id="fb-delete-undo">For 10 minutes, <strong>Undo</strong> under <em>Transfers</em> (or
+      Ctrl+Z) puts it back; until then it still takes its space.</p>
+    <label class="check-line"><input type="checkbox" id="fb-delete-now"> Delete at once, freeing
+      the space: it cannot be undone</label>
+    <p class="callout warn" id="fb-delete-final" hidden>Deleted at once, files cannot be got back:
+      parity protects against a failed disk, not against deleting.</p>
     <p class="form-error" id="fb-delete-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="submit" class="button secondary" value="cancel" autofocus>Cancel</button>
       <button type="submit" class="button danger" value="delete" id="fb-delete-submit">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-url-dialog" class="wide" aria-labelledby="fb-url-title">
+  <form id="fb-url-form">
+    <h2 id="fb-url-title">Download from a URL</h2>
+    <p id="fb-url-intro"></p>
+    <label for="fb-url">Address</label>
+    <input type="url" id="fb-url" autocomplete="off" spellcheck="false" maxlength="8192"
+      placeholder="https://example.com/file.iso" required>
+    <p class="field-note">The server downloads it, so it keeps going when this page is closed. It
+      is saved under the last part of the address; a name taken gets a number added.</p>
+    <p class="form-error" id="fb-url-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="fb-url-cancel">Cancel</button>
+      <button type="submit" class="button primary" id="fb-url-submit">Download</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-write-dialog" class="wide" aria-labelledby="fb-write-title">
+  <form id="fb-write-form">
+    <h2 id="fb-write-title">Write to a disk</h2>
+    <p id="fb-write-intro"></p>
+    <label for="fb-write-disk">Disk</label>
+    <select id="fb-write-disk" required></select>
+    <p class="callout crit">Everything on the disk is replaced by the image, at once and for
+      good. Only unassigned disks not in use are listed; unmount one first to see it.</p>
+    <label for="fb-write-confirm">Type the disk's name (<strong id="fb-write-name">the disk</strong>) to confirm</label>
+    <input type="text" id="fb-write-confirm" autocomplete="off" spellcheck="false" required>
+    <p class="form-error" id="fb-write-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="fb-write-cancel">Cancel</button>
+      <button type="submit" class="button danger" id="fb-write-submit">Write the image</button>
     </div>
   </form>
 </dialog>

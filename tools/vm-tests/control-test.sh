@@ -278,6 +278,12 @@ up() {
     -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ft-up.bin \
     "http://127.0.0.1:18080/api/files/upload?place=share%2Fmedia&path=fb&name=$1&conflict=${2:-refuse}"
 }
+# up_to PLACE PATH NAME: uploads /tmp/ft-up.bin there.
+up_to() {
+  curl -s -b $jar -H 'Host: localhost' -H 'Origin: http://localhost' -H "X-Paritas-CSRF: $csrf" \
+    -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ft-up.bin \
+    "http://127.0.0.1:18080/api/files/upload?place=$1&path=$2&name=$3"
+}
 expect_ok "upload a file into a new folder" '"name":"up.bin"' up 'in%2Fup.bin'
 [ "$(sha256sum < /mnt/user/media/fb/in/up.bin)" = "$upsum" ] && pass "it arrives whole" \
   || fail "uploaded file differs"
@@ -287,21 +293,45 @@ expect_ok "an upload never overwrites" "error" up 'in%2Fup.bin'
 expect_ok "but is kept beside when asked" '"name":"up (1).bin"' up 'in%2Fup.bin' keep-both
 ls -a /mnt/user/media/fb/in | grep -q paritas-upload && fail "an upload's temporary file is left" \
   || pass "no temporary files are left"
-# An upload cut off keeps nothing.
-python3 - "$csrf" << 'EOF'
+# An upload goes in parts: an empty first one names it; one cut off is
+# kept, and goes on from where the server's copy ends.
+head -c 10M /dev/urandom > /tmp/ft-cut.bin
+cutsum=$(sha256sum < /tmp/ft-cut.bin)
+part() { # part OFFSET LENGTH [ID]
+  tail -c +$(($1 + 1)) /tmp/ft-cut.bin | head -c $2 > /tmp/ft-part.bin
+  curl -s -b $jar -H 'Host: localhost' -H 'Origin: http://localhost' -H "X-Paritas-CSRF: $csrf" \
+    -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ft-part.bin \
+    "http://127.0.0.1:18080/api/files/upload?place=share%2Fmedia&path=fb&name=cut.bin&size=10485760&offset=$1${3:+&id=$3}"
+}
+upid=$(part 0 0 | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+[ -n "$upid" ] && pass "an upload is named by an empty first part" || fail "no upload id"
+python3 - "$csrf" "$upid" << 'EOF2'
 import socket, sys, time
 s = socket.create_connection(("127.0.0.1", 18080))
 cookie = [l.split("\t") for l in open("/tmp/ft-web.jar") if "paritas_session" in l][0]
-s.sendall(("POST /api/files/upload?place=share%2Fmedia&path=fb&name=cut.bin HTTP/1.1\r\n"
+s.sendall(("POST /api/files/upload?place=share%2Fmedia&path=fb&name=cut.bin&size=10485760&offset=0&id="
+           + sys.argv[2] + " HTTP/1.1\r\n"
            "Host: localhost\r\nOrigin: http://localhost\r\nX-Paritas-CSRF: " + sys.argv[1] + "\r\n"
            "Cookie: paritas_session=" + cookie[6].strip() + "\r\n"
-           "Content-Length: 10000000\r\n\r\n").encode() + b"x" * 100000)
+           "Content-Length: 10485760\r\n\r\n").encode() + open("/tmp/ft-cut.bin", "rb").read(300000))
 time.sleep(1)
 s.close()
-EOF
+EOF2
 sleep 2
-[ ! -e /mnt/user/media/fb/cut.bin ] && ! ls -a /mnt/user/media/fb | grep -q paritas-upload \
-  && pass "an upload cut off leaves nothing" || fail "a cut-off upload left: $(ls -a /mnt/user/media/fb)"
+got=$(api "/api/files/upload?place=share%2Fmedia&id=$upid" | python3 -c 'import json,sys; print(json.load(sys.stdin)["received"])')
+[ "$got" -gt 0 ] && [ "$got" -le 300000 ] && [ ! -e /mnt/user/media/fb/cut.bin ] \
+  && pass "an upload cut off is kept, unnamed ($got bytes)" || fail "cut-off upload: $got"
+expect_ok "a part not where the upload ends is refused, saying where it does" "\"received\":$got" \
+  part 0 1000 "$upid"
+expect_ok "the rest finishes it" '"name":"cut.bin"' part "$got" $((10485760 - got)) "$upid"
+[ "$(sha256sum < /mnt/user/media/fb/cut.bin)" = "$cutsum" ] && pass "resumed whole" \
+  || fail "resumed upload differs"
+upid=$(part 0 0 | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+expect_ok "an upload not finished can be removed" "removed" \
+  api /api/files/upload/abort "{\"place\":\"share/media\",\"id\":\"$upid\"}"
+ls -a /mnt/user/media/fb | grep -q paritas-upload && fail "an upload's file is left" \
+  || pass "and leaves nothing"
+rm -f /tmp/ft-cut.bin /tmp/ft-part.bin
 curl -s -b $jar -H 'Host: localhost' -D /tmp/ft-head.txt -o /tmp/ft-down.bin \
   'http://127.0.0.1:18080/api/files/download?place=share%2Fmedia&path=fb%2Fin%2Fup%20(1).bin'
 [ "$(sha256sum < /tmp/ft-down.bin)" = "$upsum" ] && pass "download it whole" || fail "download differs"
@@ -336,7 +366,128 @@ expect_ok "delete the copy" "job" api /api/files/op \
 jobs_done && [ ! -e /mnt/user/backup/in ] && pass "and the copy" || fail "delete the copy"
 expect_ok "a share itself is not deleted" "error" api /api/files/op \
   '{"op":{"kind":"delete","place":"share/backup","items":[""]}}'
-rm -f /tmp/ft-up.bin /tmp/ft-down.bin /tmp/ft-head.txt
+# Undo: a deletion goes to a trash on the disk, put back by undoing it; a
+# rename, a move between disks and a copy are undone too.
+lastjob() { # lastjob PREFIX: the newest job whose description starts so
+  api /api/files/jobs | python3 -c 'import json,sys; print(next(j["id"] for j in json.load(sys.stdin)["jobs"] if j["what"].startswith(sys.argv[1])))' "$1"
+}
+mkdir -p /mnt/user/media/fbundo && echo one > /mnt/user/media/fbundo/one.txt
+expect_ok "delete, to undo" "kept\|job" api /api/files/op \
+  '{"op":{"kind":"delete","place":"share/media","items":["fbundo"]}}'
+jobs_done && [ ! -e /mnt/user/media/fbundo ] && ls -d /mnt/disk*/.paritas-trash/*/0/fbundo > /dev/null 2>&1 \
+  && pass "gone from the share, kept in its disk's trash" || fail "delete to the trash"
+api '/api/files/list?place=disk/1&path=' | grep -q paritas-trash && fail "the trash is listed" \
+  || pass "the trash is not listed"
+expect_ok "nor opened" '"error"' api '/api/files/list?place=disk/1&path=.paritas-trash'
+grep -q '"undo"' $state/file-browser.json && pass "the jobs are kept in the state folder" \
+  || fail "no file-browser.json"
+id=$(lastjob "Deleting fbundo")
+expect_ok "undo it" "job" api /api/files/undo "{\"id\":$id}"
+jobs_done && [ "$(cat /mnt/user/media/fbundo/one.txt)" = one ] && pass "it is back" || fail "undo a deletion"
+expect_ok "a job is undone once only" "cannot be undone" api /api/files/undo "{\"id\":$id}"
+expect_ok "rename" "renamed" api /api/files/rename \
+  '{"place":"share/media","path":"fbundo/one.txt","name":"two.txt"}'
+expect_ok "undo the rename" "job" api /api/files/undo "{\"id\":$(lastjob 'Renaming one.txt')}"
+jobs_done && [ -f /mnt/user/media/fbundo/one.txt ] && [ ! -e /mnt/user/media/fbundo/two.txt ] \
+  && pass "the old name is back" || fail "undo a rename"
+from=$(ls -d /mnt/disk*/media/fbundo | head -1 | sed 's|/mnt/disk\([0-9]*\)/.*|\1|')
+to=$((3 - from))
+expect_ok "a share's file says which disk holds it" "\"place\":\"disk/$from\"" \
+  api '/api/files/where?place=share/media&path=fbundo/one.txt'
+expect_ok "move it to the other disk" "job" api /api/files/op \
+  "{\"op\":{\"kind\":\"move\",\"place\":\"disk/$from\",\"items\":[\"media/fbundo\"],\"to_place\":\"disk/$to\",\"to_path\":\"media\"}}"
+jobs_done && [ -f /mnt/disk$to/media/fbundo/one.txt ] && pass "moved" || fail "move"
+expect_ok "undo the move" "job" api /api/files/undo "{\"id\":$(lastjob 'Moving 1 item')}"
+jobs_done && [ -f /mnt/disk$from/media/fbundo/one.txt ] && [ ! -e /mnt/disk$to/media/fbundo ] \
+  && pass "back on its disk" || fail "undo a move between disks"
+expect_ok "copy it" "job" api /api/files/op \
+  '{"op":{"kind":"copy","place":"share/media","items":["fbundo"],"to_place":"share/backup","to_path":""}}'
+jobs_done
+expect_ok "undo the copy" "job" api /api/files/undo "{\"id\":$(lastjob 'Copying 1 item to backup')}"
+jobs_done && [ ! -e /mnt/user/backup/fbundo ] && [ -f /mnt/user/media/fbundo/one.txt ] \
+  && pass "the copy is gone, the original kept" || fail "undo a copy"
+# On an array disk: nothing at its top, and no name another disk has in the
+# same folder of the share (the share would show only one).
+echo on-1 > /mnt/disk1/media/fbdup.txt
+expect_ok "a folder at a disk's top is refused" "holds the shares' folders" \
+  api /api/files/folder '{"place":"disk/2","path":"","name":"newshare"}'
+expect_ok "a name another disk has is refused" "Disk 1 has" \
+  api /api/files/folder '{"place":"disk/2","path":"media","name":"fbdup.txt"}'
+echo x > /tmp/ft-up.bin
+expect_ok "an upload of it too" "Disk 1 has that name" up_to disk%2F2 media fbdup.txt
+expect_ok "and an upload to a disk's top" "holds the shares' folders" up_to disk%2F2 "" x.txt
+mkdir -p /mnt/disk2/media/fbcp && echo x > /mnt/disk2/media/fbcp/fbdup.txt
+expect_ok "a copy onto a name on another disk is refused" "fbdup.txt (on Disk 1)" api /api/files/op \
+  '{"op":{"kind":"copy","place":"disk/2","items":["media/fbcp/fbdup.txt"],"to_place":"disk/2","to_path":"media"}}'
+expect_ok "kept beside when asked" "job" api /api/files/op \
+  '{"op":{"kind":"copy","place":"disk/2","items":["media/fbcp/fbdup.txt"],"to_place":"disk/2","to_path":"media","conflict":"keep-both"}}'
+jobs_done && [ -f "/mnt/disk2/media/fbdup (1).txt" ] && [ ! -e /mnt/disk2/media/fbdup.txt ] \
+  && pass "under a name no disk has" || fail "keep both across disks"
+rm -rf /mnt/disk1/media/fbdup.txt /mnt/disk2/media/fbcp "/mnt/disk2/media/fbdup (1).txt"
+# A folder downloads as a zip, made as it is sent.
+head -c 5M /dev/urandom > /mnt/user/media/fbundo/big.bin
+bigsum=$(sha256sum < /mnt/user/media/fbundo/big.bin)
+curl -s -b $jar -H 'Host: localhost' -D /tmp/ft-head.txt -o /tmp/ft.zip \
+  'http://127.0.0.1:18080/api/files/zip?place=share%2Fmedia&item=fbundo'
+python3 - "$bigsum" << 'EOF2' && pass "a folder downloads as a zip, whole" || fail "zip download"
+import hashlib, sys, zipfile
+z = zipfile.ZipFile("/tmp/ft.zip")
+assert z.testzip() is None
+assert sorted(z.namelist()) == ["fbundo/", "fbundo/big.bin", "fbundo/one.txt"], z.namelist()
+assert hashlib.sha256(z.read("fbundo/big.bin")).hexdigest() + "  -" == sys.argv[1]
+assert z.read("fbundo/one.txt") == b"one\n"
+EOF2
+grep -qi '^content-disposition: attachment; filename="fbundo.zip"' /tmp/ft-head.txt \
+  && pass "named after the folder" || fail "zip headers: $(cat /tmp/ft-head.txt)"
+# A download from a URL, by the server, as a job.
+mkdir -p /tmp/ft-srv && cp /mnt/user/media/fbundo/big.bin "/tmp/ft-srv/got it.bin"
+(cd /tmp/ft-srv && exec python3 -m http.server 18097 --bind 127.0.0.1) > /dev/null 2>&1 &
+srvpid=$!
+sleep 1
+expect_ok "download from a URL" "Downloading got it.bin" api /api/files/fetch \
+  '{"place":"share/media","path":"fbundo","url":"http://127.0.0.1:18097/got%20it.bin"}'
+jobs_done && [ "$(sha256sum < "/mnt/user/media/fbundo/got it.bin")" = "$bigsum" ] \
+  && pass "it arrives whole, named from the URL" || { api /api/files/jobs; fail "download from a URL"; }
+expect_ok "only http and https" "http:// or https://" api /api/files/fetch \
+  '{"place":"share/media","path":"fbundo","url":"file:///etc/passwd"}'
+expect_ok "a URL that fails ends the job, keeping nothing" "job" api /api/files/fetch \
+  '{"place":"share/media","path":"fbundo","url":"http://127.0.0.1:18097/missing.bin"}'
+jobs_done && api /api/files/jobs | grep -q '"state":"failed"' && ! ls -a /mnt/user/media/fbundo | grep -q paritas-upload \
+  && pass "it fails cleanly" || fail "a failed download"
+kill $srvpid; rm -rf /tmp/ft-srv
+expect_ok "delete at once" "job" api /api/files/op \
+  '{"op":{"kind":"delete","place":"share/media","items":["fbundo"],"permanent":true}}'
+jobs_done && [ ! -e /mnt/user/media/fbundo ] && pass "deleted" || fail "permanent delete"
+expect_ok "with nothing to undo" "cannot be undone" api /api/files/undo "{\"id\":$(lastjob 'Deleting fbundo')}"
+# The trash is emptied once nothing can be undone with it.
+mkdir -p /mnt/disk1/.paritas-trash/1-old/0 && touch -d '1 hour ago' /mnt/disk1/.paritas-trash/1-old
+for i in $(seq 1 45); do [ -e /mnt/disk1/.paritas-trash/1-old ] || break; sleep 1; done
+[ ! -e /mnt/disk1/.paritas-trash/1-old ] && pass "an old trash is emptied" || fail "trash kept"
+# A disk image is written to the dev VM's spare test disk (only that disk,
+# only if it exists, never the disk holding /), then mounted to browse.
+spare=$(readlink -f /dev/testdisk/spare1 2> /dev/null || true)
+rootdisk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)
+if [ -b "$spare" ] && [ "$spare" != "$rootdisk" ]; then
+  truncate -s 64M /tmp/ft.img && mkfs.ext4 -q -L FTIMG /tmp/ft.img \
+    && echo inside > /tmp/ft-hello.txt && debugfs -w -R "write /tmp/ft-hello.txt hello.txt" /tmp/ft.img > /dev/null 2>&1
+  mkdir -p /mnt/user/media/fbimg && cp /tmp/ft.img /mnt/user/media/fbimg/ft.img
+  img='"place":"share/media","path":"fbimg/ft.img"'
+  expect_ok "an image is not written without the disk's name typed" "type the disk's name" \
+    api /api/files/write "{$img,\"disk\":\"$spare\",\"confirm\":\"\"}"
+  expect_ok "nor to an array's disk" "not an unassigned disk" \
+    api /api/files/write "{$img,\"disk\":\"/dev/mapper/ftd1\",\"confirm\":\"/dev/mapper/ftd1\"}"
+  expect_ok "write an image to the spare disk" "Writing ft.img" \
+    api /api/files/write "{$img,\"disk\":\"$spare\",\"confirm\":\"$spare\"}"
+  jobs_done && cmp -s -n 67108864 "$spare" /tmp/ft.img && pass "it is on the disk, byte for byte" \
+    || fail "image write"
+  udevadm settle
+  expect_ok "mount it to browse" "mounted at /mnt/disks/FTIMG" api /api/disk/mount "{\"disk\":\"$spare\"}"
+  expect_ok "an image is not written to a disk in use" "in use" \
+    api /api/files/write "{$img,\"disk\":\"$spare\",\"confirm\":\"$spare\"}"
+  expect_ok "its files are listed" '"name":"hello.txt"' api '/api/files/list?place=unassigned/FTIMG&path='
+  rm -rf /tmp/ft.img /tmp/ft-hello.txt /mnt/user/media/fbimg
+fi
+rm -f /tmp/ft-up.bin /tmp/ft-down.bin /tmp/ft-head.txt /tmp/ft.zip
 # System settings: shown, but never changed off the Paritas OS (this VM is
 # set up with its own tools).
 expect_ok "the system's settings are shown" "not the Paritas OS" paritas system show
@@ -479,6 +630,19 @@ expect_ok "rescan for new disks" "disk controller" api /api/rescan '{}'
 spare=$(readlink -f /dev/testdisk/spare1 2> /dev/null || true)
 rootdisk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)
 if [ -b "$spare" ] && [ "$spare" != "$rootdisk" ]; then
+  # Unplugged while mounted to browse (as the kernel sees a USB disk pulled
+  # out): noticed, unmounted, and told.
+  if findmnt /mnt/disks/FTIMG > /dev/null; then
+    echo 1 > "/sys/block/${spare##*/}/device/delete"
+    for i in $(seq 1 45); do findmnt /mnt/disks/FTIMG > /dev/null || break; sleep 1; done
+    findmnt /mnt/disks/FTIMG > /dev/null && fail "a dead mount is left" \
+      || pass "a disk unplugged while mounted to browse is unmounted"
+    told "unplugged while mounted" && pass "and told" || fail "no notice of the unplugged disk"
+    api /api/rescan '{}' > $out
+    for i in $(seq 1 10); do [ -b /dev/testdisk/spare1 ] && break; sleep 1; done
+    udevadm settle
+    spare=$(readlink -f /dev/testdisk/spare1)
+  fi
   expect_ok "spin down and detach the spare disk from the web" "spun down and detached" \
     api /api/detach "{\"disk\":\"$spare\"}"
   [ ! -e "/sys/block/${spare##*/}" ] && pass "the spare disk is gone" || fail "spare still attached"
@@ -601,6 +765,13 @@ sleep 1
   || fail "not mounted by the service"
 (cd /mnt/user && sha256sum --quiet -c /tmp/ft-share.sha256) \
   && pass "the service mounted the shares at start" || fail "shares not mounted by the service"
+# The disk mounted to browse before is mounted again at the start.
+if [ -b /dev/testdisk/spare1 ] && [ "$(blkid -s LABEL -o value /dev/testdisk/spare1)" = FTIMG ]; then
+  findmnt /mnt/disks/FTIMG > /dev/null && pass "a disk mounted to browse is mounted again at the start" \
+    || fail "not mounted again"
+  umount /mnt/disks/FTIMG && rmdir /mnt/disks/FTIMG
+  wipefs -qa /dev/testdisk/spare1
+fi
 systemctl start paritas-web
 sleep 1
 expect_ok "the sandboxed web service shows the array" '"running":true' web 18081

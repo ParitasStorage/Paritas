@@ -11,6 +11,14 @@
 //! cancelled; a move between filesystems copies, makes sure the copy is on
 //! the disk and complete, and only then removes the original.
 //!
+//! A deletion puts what it deletes in a trash folder on the same disk
+//! (`.paritas-trash` at the top of the filesystem), where it stays
+//! [`UNDO_SECS`] seconds; a deletion, move, copy or rename can be undone in
+//! that time ([`undo_job`]). On an array disk, nothing is put at the top
+//! (each folder there is a share), and no name is taken that another disk
+//! has in the same folder of the share, which the share would show only
+//! once.
+//!
 //! New files and folders take their folder's owner and group, and its
 //! permissions: in a share (owned by root and `users`, writable by the
 //! group) they are writable by every user, as files written over SMB are;
@@ -27,6 +35,17 @@ pub const UNASSIGNED_DIR: &str = "disks";
 
 /// The prefix of an upload's file until it is complete.
 pub const UPLOAD_PREFIX: &str = ".paritas-upload-";
+
+/// The folder at the top of a filesystem holding what was deleted, until
+/// it can no longer be undone.
+pub const TRASH_DIR: &str = ".paritas-trash";
+
+/// How long a job can be undone, in seconds.
+pub const UNDO_SECS: u64 = 600;
+
+/// How long an upload not finished is kept to resume, in seconds since
+/// its last part.
+pub const UPLOAD_KEEP_SECS: u64 = 24 * 3600;
 
 /// Filesystems an unassigned disk is mounted with, as `blkid` names them,
 /// and the type `mount` is given.
@@ -115,6 +134,41 @@ pub enum OpKind {
     Move,
     /// Delete the items.
     Delete,
+    /// A rename (made at once, listed to be undone).
+    Rename,
+    /// A download from a URL into a folder.
+    Fetch,
+    /// A disk image written to a disk.
+    Write,
+    /// Undoing another job.
+    Undo,
+}
+
+/// A file or folder in a place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loc {
+    /// The place.
+    pub place: String,
+    /// The path in it.
+    pub path: String,
+}
+
+/// One step of undoing a job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoStep {
+    /// Move what is at `from` back to `to`.
+    Back {
+        /// Where it is now.
+        from: Loc,
+        /// Where it was.
+        to: Loc,
+    },
+    /// Delete a copy made.
+    Remove {
+        /// The copy.
+        at: Loc,
+    },
 }
 
 /// A copy, move or deletion asked for.
@@ -135,6 +189,10 @@ pub struct FileOp {
     /// What to do with names taken there.
     #[serde(default)]
     pub conflict: Conflict,
+    /// For a deletion: delete at once, freeing the space, rather than
+    /// keep what is deleted to undo.
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 /// Where a job is.
@@ -183,6 +241,15 @@ pub struct FileJob {
     /// When it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<u64>,
+    /// Until when it can be undone, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_until: Option<u64>,
+    /// How to undo it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo: Vec<UndoStep>,
+    /// The trash folders holding what it deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trash: Vec<Loc>,
 }
 
 /// The longest path accepted, in bytes.
@@ -217,6 +284,9 @@ pub fn check_path(path: &str) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         check_name(part).map_err(|e| format!("{path:?}: {e}"))?;
+        if out.as_os_str().is_empty() && part == TRASH_DIR {
+            return Err(format!("{TRASH_DIR} holds what was deleted, to undo it"));
+        }
         out.push(part);
     }
     Ok(out)
@@ -348,11 +418,38 @@ pub fn mount_name(label: Option<&str>, device: &Path) -> String {
     if name.is_empty() { "disk".into() } else { name }
 }
 
-/// The copies, moves and deletions: those going, and the last finished.
+/// The copies, moves and deletions: those going, and the last finished;
+/// the uploads not finished; the disks mounted to browse. Kept in a file,
+/// if given, across restarts.
 #[derive(Debug, Default)]
 pub struct FileJobs {
     next: AtomicU64,
     jobs: Mutex<Vec<(FileJob, Arc<AtomicBool>)>>,
+    uploads: Mutex<Vec<PendingUpload>>,
+    mounts: Mutex<Vec<String>>,
+    file: Option<PathBuf>,
+}
+
+/// An upload not finished, to resume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpload {
+    /// The place.
+    pub place: String,
+    /// Its hidden file, as the place's path.
+    pub temp: String,
+    /// When a part of it last came, in seconds since 1970.
+    pub seen: u64,
+}
+
+/// What [`FileJobs`] keeps in its file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    jobs: Vec<FileJob>,
+    #[serde(default)]
+    uploads: Vec<PendingUpload>,
+    #[serde(default)]
+    mounts: Vec<String>,
 }
 
 /// How many finished jobs are kept to show.
@@ -365,6 +462,59 @@ fn now() -> u64 {
 }
 
 impl FileJobs {
+    /// The jobs kept in `file` (none if it is `None` or missing); a job
+    /// that was going when the server ended is marked stopped.
+    pub fn new(file: Option<PathBuf>) -> FileJobs {
+        let saved: Saved = file
+            .as_deref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let mut jobs = saved.jobs;
+        for j in &mut jobs {
+            if j.state == JobState::Running {
+                j.state = JobState::Failed;
+                j.message = Some("stopped half way: the server ended".into());
+                j.ended = Some(now());
+                if !j.undo.is_empty() {
+                    j.undo_until = Some(now() + UNDO_SECS);
+                }
+            }
+        }
+        let next = jobs.iter().map(|j| j.id).max().unwrap_or(0);
+        FileJobs {
+            next: AtomicU64::new(next),
+            jobs: Mutex::new(
+                jobs.into_iter()
+                    .map(|j| (j, Arc::new(AtomicBool::new(false))))
+                    .collect(),
+            ),
+            uploads: Mutex::new(saved.uploads),
+            mounts: Mutex::new(saved.mounts),
+            file,
+        }
+    }
+
+    /// Writes the file, if there is one (whole, then renamed over).
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let saved = Saved {
+            jobs: self.list().into_iter().rev().collect(),
+            uploads: self.uploads.lock().unwrap().clone(),
+            mounts: self.mounts.lock().unwrap().clone(),
+        };
+        let Ok(text) = serde_json::to_string_pretty(&saved) else {
+            return;
+        };
+        let temp = file.with_extension("json.new");
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&temp, text).is_ok() {
+            let _ = std::fs::rename(&temp, file);
+        }
+    }
+
     /// Every job, newest first.
     pub fn list(&self) -> Vec<FileJob> {
         let jobs = self.jobs.lock().unwrap();
@@ -389,37 +539,44 @@ impl FileJobs {
     pub fn start(&self, kind: OpKind, what: String) -> (u64, Arc<AtomicBool>) {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let stop = Arc::new(AtomicBool::new(false));
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.push((
-            FileJob {
-                id,
-                kind,
-                what,
-                state: JobState::Running,
-                items_done: 0,
-                items_total: 0,
-                bytes_done: 0,
-                bytes_total: 0,
-                skipped: Vec::new(),
-                message: None,
-                started: now(),
-                ended: None,
-            },
-            stop.clone(),
-        ));
-        // Finished ones beyond the last few go.
-        let finished = jobs
-            .iter()
-            .filter(|(j, _)| j.state != JobState::Running)
-            .count();
-        let mut extra = finished.saturating_sub(KEEP_FINISHED);
-        jobs.retain(|(j, _)| {
-            if extra > 0 && j.state != JobState::Running {
-                extra -= 1;
-                return false;
-            }
-            true
-        });
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            jobs.push((
+                FileJob {
+                    id,
+                    kind,
+                    what,
+                    state: JobState::Running,
+                    items_done: 0,
+                    items_total: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    skipped: Vec::new(),
+                    message: None,
+                    started: now(),
+                    ended: None,
+                    undo_until: None,
+                    undo: Vec::new(),
+                    trash: Vec::new(),
+                },
+                stop.clone(),
+            ));
+            // Finished ones beyond the last few go, but not those that can
+            // still be undone (their trash is kept for them).
+            let t = now();
+            let goes =
+                |j: &FileJob| j.state != JobState::Running && j.undo_until.is_none_or(|u| u <= t);
+            let finished = jobs.iter().filter(|(j, _)| goes(j)).count();
+            let mut extra = finished.saturating_sub(KEEP_FINISHED);
+            jobs.retain(|(j, _)| {
+                if extra > 0 && goes(j) {
+                    extra -= 1;
+                    return false;
+                }
+                true
+            });
+        }
+        self.save();
         (id, stop)
     }
 
@@ -431,13 +588,189 @@ impl FileJobs {
         }
     }
 
-    /// Ends job `id`.
+    /// Changes job `id`, and keeps the change in the file.
+    pub fn update_saved(&self, id: u64, change: impl FnOnce(&mut FileJob)) {
+        self.update(id, change);
+        self.save();
+    }
+
+    /// Ends job `id`; what it did can be undone for [`UNDO_SECS`] if it
+    /// says how.
     pub fn end(&self, id: u64, state: JobState, message: String) {
-        self.update(id, |j| {
+        self.update_saved(id, |j| {
             j.state = state;
             j.message = Some(message);
             j.ended = Some(now());
+            if !j.undo.is_empty() {
+                j.undo_until = Some(now() + UNDO_SECS);
+            }
         });
+    }
+
+    /// Lists a change made at once (a rename) as a finished job, to undo.
+    pub fn record(&self, kind: OpKind, what: String, message: String, undo: Vec<UndoStep>) {
+        let (id, _) = self.start(kind, what);
+        self.update(id, |j| {
+            j.items_done = 1;
+            j.items_total = 1;
+            j.undo = undo;
+        });
+        self.end(id, JobState::Done, message);
+    }
+
+    /// Takes job `id`'s steps to undo it, once: what it did and its name.
+    pub fn take_undo(&self, id: u64) -> Result<(Vec<UndoStep>, String), String> {
+        let taken = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let (j, _) = jobs
+                .iter_mut()
+                .find(|(j, _)| j.id == id)
+                .ok_or_else(|| format!("there is no job {id}"))?;
+            if j.state == JobState::Running {
+                return Err(format!("job {id} is still going: cancel it first"));
+            }
+            match j.undo_until {
+                Some(until) if until >= now() && !j.undo.is_empty() => {}
+                Some(_) if !j.undo.is_empty() => {
+                    return Err(format!("job {id} can no longer be undone"));
+                }
+                _ => return Err(format!("job {id} cannot be undone")),
+            }
+            j.undo_until = None;
+            (std::mem::take(&mut j.undo), j.what.clone())
+        };
+        self.save();
+        Ok(taken)
+    }
+
+    /// The trash folders still wanted: of jobs going, or that can be
+    /// undone.
+    pub fn trash_kept(&self) -> Vec<Loc> {
+        let t = now();
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(j, _)| j.state == JobState::Running || j.undo_until.is_some_and(|u| u >= t))
+            .flat_map(|(j, _)| j.trash.clone())
+            .collect()
+    }
+
+    /// Notes an upload begun or continued.
+    pub fn upload_seen(&self, place: &str, temp: &str) {
+        {
+            let mut ups = self.uploads.lock().unwrap();
+            ups.retain(|u| !(u.place == place && u.temp == temp));
+            ups.push(PendingUpload {
+                place: place.into(),
+                temp: temp.into(),
+                seen: now(),
+            });
+        }
+        self.save();
+    }
+
+    /// Forgets an upload finished or removed.
+    pub fn upload_ended(&self, place: &str, temp: &str) {
+        self.uploads
+            .lock()
+            .unwrap()
+            .retain(|u| !(u.place == place && u.temp == temp));
+        self.save();
+    }
+
+    /// Takes the uploads not continued for [`UPLOAD_KEEP_SECS`].
+    pub fn stale_uploads(&self) -> Vec<PendingUpload> {
+        let t = now();
+        let stale: Vec<PendingUpload> = {
+            let mut ups = self.uploads.lock().unwrap();
+            let (old, keep) = ups
+                .drain(..)
+                .partition(|u: &PendingUpload| u.seen + UPLOAD_KEEP_SECS < t);
+            *ups = keep;
+            old
+        };
+        if !stale.is_empty() {
+            self.save();
+        }
+        stale
+    }
+
+    /// The filesystems (by UUID) mounted to browse, to mount again at the
+    /// next start.
+    pub fn mounts(&self) -> Vec<String> {
+        self.mounts.lock().unwrap().clone()
+    }
+
+    /// Notes a filesystem mounted (`true`) or unmounted to browse.
+    pub fn set_mounted(&self, uuid: &str, mounted: bool) {
+        {
+            let mut m = self.mounts.lock().unwrap();
+            m.retain(|u| u != uuid);
+            if mounted {
+                m.push(uuid.into());
+            }
+        }
+        self.save();
+    }
+}
+
+/// The civil date and time (UTC) of `secs` since 1970: year, month, day,
+/// hour, minute, second.
+pub fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        month,
+        day,
+        (rest / 3600) as u32,
+        (rest / 60 % 60) as u32,
+        (rest % 60) as u32,
+    )
+}
+
+/// The name a URL's file is saved as: its path's last part, decoded, or
+/// `download`.
+pub fn url_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+    let last = path
+        .split_once('/')
+        .map_or("", |(_, p)| p)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let bytes = last.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let name = String::from_utf8_lossy(&out).trim().to_string();
+    if check_name(&name).is_ok() {
+        name
+    } else {
+        "download".into()
     }
 }
 
@@ -447,7 +780,7 @@ pub use sys::*;
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, CString, OsStr};
     use std::io::{self, Read, Write};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -676,6 +1009,7 @@ mod sys {
     struct Place {
         root: FileRoot,
         fd: OwnedFd,
+        mount_root: PathBuf,
     }
 
     fn open_place(mount_root: &Path, place: &str) -> Result<Place, String> {
@@ -706,7 +1040,27 @@ mod sys {
             root,
             // SAFETY: a new descriptor.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            mount_root: mount_root.to_path_buf(),
         })
+    }
+
+    /// The array's disks, open.
+    fn array_disks(mount_root: &Path) -> Vec<Place> {
+        roots_in(
+            &std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default(),
+            mount_root,
+        )
+        .into_iter()
+        .filter(|r| r.place.starts_with("disk/"))
+        .filter_map(|r| open_place(mount_root, &r.place).ok())
+        .collect()
+    }
+
+    /// Whether `rel` is in `dir`'s filesystem tree: its kind, if so (not
+    /// following a link at its end).
+    fn kind_beneath(dir: BorrowedFd, rel: &Path) -> Option<EntryKind> {
+        let fd = beneath(dir, rel, libc::O_PATH | libc::O_NOFOLLOW, 0).ok()?;
+        fstat(fd.as_fd()).ok().map(|st| kind_of(st.st_mode))
     }
 
     impl Place {
@@ -741,6 +1095,56 @@ mod sys {
             Ok((dir, cstr(Path::new(name)).map_err(|e| e.to_string())?))
         }
 
+        fn is_disk(&self) -> bool {
+            self.root.place.starts_with("disk/")
+        }
+
+        /// The share's name, for a share.
+        fn share(&self) -> Option<&str> {
+            self.root.place.strip_prefix("share/")
+        }
+
+        /// Refuses putting something in folder `folder` of an array disk's
+        /// top: each folder there is a share.
+        fn may_hold(&self, folder: &Path) -> Result<(), String> {
+            if self.is_disk() && folder.as_os_str().is_empty() {
+                return Err(format!(
+                    "the top of {} holds the shares' folders: open a share's folder \
+                     (a share is made on the Shares page)",
+                    self.root.label
+                ));
+            }
+            Ok(())
+        }
+
+        /// For an array disk: another disk (not `except`) that has `name`
+        /// in folder `folder` of the share, which the share would then show
+        /// once. A folder there is fine for a folder made (`dir_ok`): the
+        /// share shows the two as one.
+        fn elsewhere(
+            &self,
+            folder: &Path,
+            name: &str,
+            dir_ok: bool,
+            except: Option<&str>,
+        ) -> Option<String> {
+            if !self.is_disk() {
+                return None;
+            }
+            let rel = folder.join(name);
+            array_disks(&self.mount_root)
+                .into_iter()
+                .filter(|d| {
+                    d.root.place != self.root.place && Some(d.root.place.as_str()) != except
+                })
+                .find(|d| match kind_beneath(d.fd.as_fd(), &rel) {
+                    Some(EntryKind::Dir) => !dir_ok,
+                    Some(_) => true,
+                    None => false,
+                })
+                .map(|d| d.root.label)
+        }
+
         /// Refuses changing what must stay: a share's own folder on an
         /// array disk (removed with the share), and mergerfs' control file.
         fn changeable(&self, rel: &Path) -> Result<(), String> {
@@ -773,7 +1177,8 @@ mod sys {
             if rel.as_os_str().is_empty() && place.starts_with("share/") && text == ".mergerfs" {
                 continue;
             }
-            if text.starts_with(UPLOAD_PREFIX) {
+            if text.starts_with(UPLOAD_PREFIX) || (rel.as_os_str().is_empty() && text == TRASH_DIR)
+            {
                 continue;
             }
             let Ok(st) = stat_in(dir.as_fd(), &name) else {
@@ -809,6 +1214,12 @@ mod sys {
         check_name(name)?;
         let rel = check_path(path)?;
         let p = open_place(mount_root, place)?;
+        p.may_hold(&rel)?;
+        if let Some(disk) = p.elsewhere(&rel, name, true, None) {
+            return Err(format!(
+                "{name}: {disk} has a file of that name in the same folder of the share"
+            ));
+        }
         let dir = p.dir(&rel)?;
         let c = cstr(Path::new(name)).map_err(|e| e.to_string())?;
         let target = rel.join(name);
@@ -819,9 +1230,11 @@ mod sys {
         Ok(format!("folder {name} made"))
     }
 
-    /// Renames `path` to `name`, in the same folder.
+    /// Renames `path` to `name`, in the same folder; listed in `jobs` to
+    /// undo.
     pub fn rename(
         mount_root: &Path,
+        jobs: &FileJobs,
         place: &str,
         path: &str,
         name: &str,
@@ -835,12 +1248,36 @@ mod sys {
         if old == new {
             return Ok("the name is unchanged".into());
         }
+        let folder = rel.parent().unwrap_or(Path::new(""));
+        if let Some(disk) = p.elsewhere(folder, name, false, None) {
+            return Err(format!(
+                "{name}: {disk} has that name in the same folder of the share"
+            ));
+        }
         rename_noreplace(dir.as_fd(), &old, dir.as_fd(), &new)
             .map_err(|e| p.err(&rel.with_file_name(name), e))?;
-        Ok(format!(
-            "{} renamed to {name}",
-            rel.file_name().unwrap_or_default().to_string_lossy()
-        ))
+        let was = rel
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let message = format!("{was} renamed to {name}");
+        jobs.record(
+            OpKind::Rename,
+            format!("Renaming {was} to {name}"),
+            message.clone(),
+            vec![UndoStep::Back {
+                from: Loc {
+                    place: place.into(),
+                    path: rel.with_file_name(name).to_string_lossy().into_owned(),
+                },
+                to: Loc {
+                    place: place.into(),
+                    path: rel.to_string_lossy().into_owned(),
+                },
+            }],
+        );
+        Ok(message)
     }
 
     /// Opens file `path` to read it: the file, its name and its size.
@@ -899,6 +1336,7 @@ mod sys {
             return Err("give the file's name".into());
         }
         let p = open_place(mount_root, place)?;
+        p.may_hold(&rel)?;
         if bytes + (16 << 20) > p_free(&p) {
             return Err(format!(
                 "{} has {} MiB free; the file needs {} MiB",
@@ -961,7 +1399,18 @@ mod sys {
                 keep_both_name(&want, n)
             };
             let c = cstr(Path::new(&candidate)).map_err(|e| e.to_string())?;
-            match rename_noreplace(dir.as_fd(), &temp_c, dir.as_fd(), &c) {
+            let renamed = match p.elsewhere(&folder, &candidate, false, None) {
+                Some(disk) if conflict == Conflict::Refuse => {
+                    // SAFETY: a C string, an open descriptor.
+                    unsafe { libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0) };
+                    return Err(format!(
+                        "{candidate}: {disk} has that name in the same folder of the share"
+                    ));
+                }
+                Some(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                None => rename_noreplace(dir.as_fd(), &temp_c, dir.as_fd(), &c),
+            };
+            match renamed {
                 Ok(()) => return Ok(candidate),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match conflict {
                     Conflict::KeepBoth if n < 10_000 => n += 1,
@@ -1003,6 +1452,34 @@ mod sys {
         check(unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) })
             .map_err(|e| p.err(&rel, e))?;
         Ok("upload removed".into())
+    }
+
+    /// Opens an upload not finished (`temp`, from [`start_upload`]) to
+    /// add to it: the file, at its end, and its size so far.
+    pub fn resume_upload(
+        mount_root: &Path,
+        place: &str,
+        temp: &str,
+    ) -> Result<(OwnedFd, u64), String> {
+        let rel = check_upload(temp)?;
+        let p = open_place(mount_root, place)?;
+        let fd = beneath(
+            p.fd.as_fd(),
+            &rel,
+            libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "the upload is gone (removed after a day unfinished, \
+                                        or cancelled): start it again"
+                .to_string(),
+            _ => p.err(&rel, e),
+        })?;
+        let st = fstat(fd.as_fd()).map_err(|e| p.err(&rel, e))?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err("not an upload".into());
+        }
+        Ok((fd, st.st_size as u64))
     }
 
     /// A job's view of its progress, and whether to stop.
@@ -1230,10 +1707,14 @@ mod sys {
         };
         let (what, dest) = match op.kind {
             OpKind::Delete => (format!("Deleting {}", short_list(&items)), None),
+            OpKind::Rename | OpKind::Fetch | OpKind::Write | OpKind::Undo => {
+                return Err("copy, move or delete only".into());
+            }
             OpKind::Copy | OpKind::Move => {
                 let to_place = op.to_place.clone().unwrap_or_else(|| op.place.clone());
                 let to_rel = check_path(&op.to_path)?;
                 let dst = open_place(mount_root, &to_place)?;
+                dst.may_hold(&to_rel)?;
                 let to_dir = dst.dir(&to_rel)?;
                 for rel in &items {
                     if to_place == op.place {
@@ -1248,14 +1729,17 @@ mod sys {
                     }
                 }
                 if op.conflict == Conflict::Refuse {
+                    let except = (op.kind == OpKind::Move).then_some(op.place.as_str());
                     let taken: Vec<String> = items
                         .iter()
                         .filter_map(|rel| {
                             let name = rel.file_name()?;
                             let n = cstr(Path::new(name)).ok()?;
-                            exists_in(to_dir.as_fd(), &n)
-                                .ok()?
-                                .then(|| name.to_string_lossy().into_owned())
+                            let text = name.to_string_lossy().into_owned();
+                            if let Some(disk) = dst.elsewhere(&to_rel, &text, false, except) {
+                                return Some(format!("{text} (on {disk})"));
+                            }
+                            exists_in(to_dir.as_fd(), &n).ok()?.then_some(text)
                         })
                         .collect();
                     if !taken.is_empty() {
@@ -1282,6 +1766,7 @@ mod sys {
         let jobs2 = jobs.clone();
         let conflict = op.conflict;
         let kind = op.kind;
+        let permanent = op.permanent;
         std::thread::Builder::new()
             .name("paritas-files".into())
             .spawn(move || {
@@ -1291,7 +1776,7 @@ mod sys {
                     stop: &stop,
                     durable: false,
                 };
-                let result = run_job(&ctl, kind, &src, &items, dest.as_ref(), conflict);
+                let result = run_job(&ctl, kind, &src, &items, dest.as_ref(), conflict, permanent);
                 let (state, message) = match result {
                     Ok(m) => (JobState::Done, m),
                     Err(e) if e.0 == io::ErrorKind::Interrupted => (JobState::Cancelled, e.1),
@@ -1321,6 +1806,7 @@ mod sys {
         items: &[PathBuf],
         dest: Option<&(Place, PathBuf)>,
         conflict: Conflict,
+        permanent: bool,
     ) -> Result<String, JobError> {
         let fail = |rel: &Path, e: io::Error| (e.kind(), src.err(rel, e));
         // Counted first, for the progress shown.
@@ -1336,11 +1822,33 @@ mod sys {
             j.bytes_total = if kind == OpKind::Delete { 0 } else { total.1 };
         });
         let mut done = 0;
-        for rel in items {
+        let trash_name = {
+            let mut random = [0u8; 4];
+            let _ = getrandom::fill(&mut random);
+            format!(
+                "{}-{}-{:02x}{:02x}{:02x}{:02x}",
+                now(),
+                ctl.id,
+                random[0],
+                random[1],
+                random[2],
+                random[3]
+            )
+        };
+        let undo = |step: UndoStep| ctl.jobs.update_saved(ctl.id, |j| j.undo.push(step));
+        let loc = |p: &Place, rel: &Path| Loc {
+            place: p.root.place.clone(),
+            path: rel.to_string_lossy().into_owned(),
+        };
+        let except = (kind == OpKind::Move).then_some(src.root.place.as_str());
+        for (k, rel) in items.iter().enumerate() {
             let (dir, name) = src.parent(rel).map_err(|e| (io::ErrorKind::Other, e))?;
             match (kind, dest) {
-                (OpKind::Delete, _) => {
+                (OpKind::Delete, _) if permanent => {
                     delete_item(ctl, dir.as_fd(), &name).map_err(|e| fail(rel, e))?;
+                }
+                (OpKind::Delete, _) => {
+                    trash_item(ctl, src, rel, &trash_name, k).map_err(|e| fail(rel, e))?;
                 }
                 (_, Some((dst, to_rel))) => {
                     let to_dir = dst.dir(to_rel).map_err(|e| (io::ErrorKind::Other, e))?;
@@ -1354,7 +1862,9 @@ mod sys {
                     let mut n = 0;
                     loop {
                         let c = cstr(Path::new(&target)).map_err(|e| fail(rel, e))?;
-                        if !exists_in(to_dir.as_fd(), &c).map_err(|e| fail(rel, e))? {
+                        if !exists_in(to_dir.as_fd(), &c).map_err(|e| fail(rel, e))?
+                            && dst.elsewhere(to_rel, &target, false, except).is_none()
+                        {
                             break;
                         }
                         match conflict {
@@ -1381,9 +1891,14 @@ mod sys {
                         continue;
                     }
                     let to_c = cstr(Path::new(&target)).map_err(|e| fail(rel, e))?;
+                    let made = loc(dst, &to_rel.join(&target));
                     if kind == OpKind::Move {
                         match rename_noreplace(dir.as_fd(), &name, to_dir.as_fd(), &to_c) {
                             Ok(()) => {
+                                undo(UndoStep::Back {
+                                    from: made,
+                                    to: loc(src, rel),
+                                });
                                 let (i, b) = count(to_dir.as_fd(), &to_c).unwrap_or((1, 0));
                                 ctl.jobs.update(ctl.id, |j| {
                                     j.items_done += i;
@@ -1440,16 +1955,24 @@ mod sys {
                         delete_item(&keep_going, dir.as_fd(), &name).map_err(|e| fail(rel, e))?;
                         // Deleting counted items again: put the count back.
                         ctl.jobs.update(ctl.id, |j| j.items_done = before);
+                        undo(UndoStep::Back {
+                            from: made,
+                            to: loc(src, rel),
+                        });
                     } else {
-                        copy_item(
+                        let copied = copy_item(
                             ctl,
                             dir.as_fd(),
                             &name,
                             to_dir.as_fd(),
                             &to_c,
                             Path::new(&target),
-                        )
-                        .map_err(|e| fail(rel, e))?;
+                        );
+                        // A folder copied in part is removed by undoing too.
+                        if copied.is_ok() || exists_in(to_dir.as_fd(), &to_c).unwrap_or(false) {
+                            undo(UndoStep::Remove { at: made });
+                        }
+                        copied.map_err(|e| fail(rel, e))?;
                     }
                 }
                 _ => unreachable!("a copy or move has a destination"),
@@ -1459,7 +1982,9 @@ mod sys {
         let verb = match kind {
             OpKind::Copy => "copied",
             OpKind::Move => "moved",
-            OpKind::Delete => "deleted",
+            OpKind::Delete if permanent => "deleted",
+            OpKind::Delete => "deleted (kept 10 minutes to undo)",
+            _ => "done",
         };
         Ok(format!(
             "{} {verb}",
@@ -1469,6 +1994,678 @@ mod sys {
                 format!("{done} items")
             }
         ))
+    }
+
+    /// Where `rel` in `src` really is: for a share, its path on each disk
+    /// holding a part of it; otherwise itself.
+    fn holders(src: &Place, rel: &Path) -> Vec<(Place, PathBuf)> {
+        let Some(share) = src.share() else {
+            return open_place(&src.mount_root, &src.root.place)
+                .map(|p| vec![(p, rel.to_path_buf())])
+                .unwrap_or_default();
+        };
+        let on_disk = Path::new(share).join(rel);
+        array_disks(&src.mount_root)
+            .into_iter()
+            .filter(|d| kind_beneath(d.fd.as_fd(), &on_disk).is_some())
+            .map(|d| (d, on_disk.clone()))
+            .collect()
+    }
+
+    /// Puts `rel` in `src` in the trash, on each disk holding it (in
+    /// `<top>/.paritas-trash/<trash>/<k>/`), noting how to put it back.
+    fn trash_item(ctl: &Ctl, src: &Place, rel: &Path, trash: &str, k: usize) -> io::Result<()> {
+        ctl.stopped()?;
+        let holders = holders(src, rel);
+        if holders.is_empty() {
+            // Not on any disk mounted: deleted as it is seen.
+            let (dir, name) = src.parent(rel).map_err(io::Error::other)?;
+            return delete_item(ctl, dir.as_fd(), &name);
+        }
+        for (p, on_disk) in holders {
+            let folder = Path::new(TRASH_DIR).join(trash);
+            let kept = Loc {
+                place: p.root.place.clone(),
+                path: folder.to_string_lossy().into_owned(),
+            };
+            // Listed first, so the trash is never emptied under the job.
+            ctl.jobs.update_saved(ctl.id, |j| {
+                if !j.trash.contains(&kept) {
+                    j.trash.push(kept.clone());
+                }
+            });
+            let (dir, name) = p.parent(&on_disk).map_err(io::Error::other)?;
+            let (items, _) = count(dir.as_fd(), &name)?;
+            let bin = make_dirs(&p, &folder.join(k.to_string())).map_err(io::Error::other)?;
+            match rename_noreplace(dir.as_fd(), &name, bin.as_fd(), &name) {
+                Ok(()) => {
+                    let from = folder
+                        .join(k.to_string())
+                        .join(Path::new(OsStr::from_bytes(name.to_bytes())));
+                    ctl.jobs.update_saved(ctl.id, |j| {
+                        j.items_done += items;
+                        j.undo.push(UndoStep::Back {
+                            from: Loc {
+                                place: p.root.place.clone(),
+                                path: from.to_string_lossy().into_owned(),
+                            },
+                            to: Loc {
+                                place: p.root.place.clone(),
+                                path: on_disk.to_string_lossy().into_owned(),
+                            },
+                        });
+                    });
+                }
+                // Another filesystem mounted inside: deleted.
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                    delete_item(ctl, dir.as_fd(), &name)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the folder holding `loc` and its name, without the checks
+    /// for paths a person gives (the trash is reached so).
+    fn open_loc(mount_root: &Path, loc: &Loc) -> Result<(Place, PathBuf), String> {
+        let p = open_place(mount_root, &loc.place)?;
+        let mut rel = PathBuf::new();
+        for part in loc.path.split('/').filter(|x| !x.is_empty()) {
+            if part == "." || part == ".." {
+                return Err(format!("{}: not a path", loc.path));
+            }
+            rel.push(part);
+        }
+        Ok((p, rel))
+    }
+
+    /// Moves what is at `from` back to `to`, making `to`'s folders if they
+    /// are gone; between filesystems, copied (to the disk) then removed.
+    fn put_back(ctl: &Ctl, mount_root: &Path, from: &Loc, to: &Loc) -> Result<(), String> {
+        let (fp, frel) = open_loc(mount_root, from)?;
+        let (tp, trel) = open_loc(mount_root, to)?;
+        let (fdir, fname) = fp.parent(&frel)?;
+        let tdir = make_dirs(&tp, trel.parent().unwrap_or(Path::new("")))?;
+        let tname =
+            cstr(Path::new(trel.file_name().unwrap_or_default())).map_err(|e| e.to_string())?;
+        let shown = format!("{}/{}", tp.root.label, trel.display());
+        let (items, bytes) = count(fdir.as_fd(), &fname).map_err(|e| fp.err(&frel, e))?;
+        ctl.jobs.update(ctl.id, |j| {
+            j.items_total += items;
+            j.bytes_total += bytes;
+        });
+        match rename_noreplace(fdir.as_fd(), &fname, tdir.as_fd(), &tname) {
+            Ok(()) => {
+                ctl.jobs.update(ctl.id, |j| j.items_done += items);
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(format!("{shown}: something has that name again"));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+            Err(e) => return Err(format!("{shown}: {e}")),
+        }
+        let durable = Ctl {
+            durable: true,
+            ..*ctl
+        };
+        if let Err(e) = copy_item(&durable, fdir.as_fd(), &fname, tdir.as_fd(), &tname, &trel) {
+            let _ = delete_item(
+                &Ctl {
+                    stop: &AtomicBool::new(false),
+                    ..*ctl
+                },
+                tdir.as_fd(),
+                &tname,
+            );
+            return Err(format!("{shown}: {e}"));
+        }
+        delete_item(
+            &Ctl {
+                stop: &AtomicBool::new(false),
+                ..*ctl
+            },
+            fdir.as_fd(),
+            &fname,
+        )
+        .map_err(|e| fp.err(&frel, e))
+    }
+
+    /// Undoes job `id` in the background, if it can still be: puts back
+    /// what it deleted or moved, names back what it renamed, deletes what
+    /// it copied. Returns what was started.
+    pub fn undo_job(mount_root: &Path, jobs: &Arc<FileJobs>, id: u64) -> Result<String, String> {
+        let (steps, what) = jobs.take_undo(id)?;
+        let what = format!("Undoing: {what}");
+        let (undo_id, stop) = jobs.start(OpKind::Undo, what.clone());
+        let jobs2 = jobs.clone();
+        let root = mount_root.to_path_buf();
+        std::thread::Builder::new()
+            .name("paritas-undo".into())
+            .spawn(move || {
+                let ctl = Ctl {
+                    jobs: &jobs2,
+                    id: undo_id,
+                    stop: &stop,
+                    durable: false,
+                };
+                let mut failed = Vec::new();
+                // Last done, first undone.
+                for step in steps.iter().rev() {
+                    if ctl.stopped().is_err() {
+                        failed.push("cancelled before the end".to_string());
+                        break;
+                    }
+                    let result = match step {
+                        UndoStep::Back { from, to } => put_back(&ctl, &root, from, to),
+                        UndoStep::Remove { at } => open_loc(&root, at).and_then(|(p, rel)| {
+                            let (dir, name) = p.parent(&rel)?;
+                            delete_item(&ctl, dir.as_fd(), &name).map_err(|e| p.err(&rel, e))
+                        }),
+                    };
+                    if let Err(e) = result {
+                        failed.push(e);
+                    }
+                }
+                let (state, message) = if failed.is_empty() {
+                    (JobState::Done, "undone".to_string())
+                } else {
+                    (
+                        JobState::Failed,
+                        format!("undone in part: {}", failed.join("; ")),
+                    )
+                };
+                jobs2.end(undo_id, state, message);
+            })
+            .map_err(|e| format!("cannot start the job: {e}"))?;
+        Ok(format!("{what} (job {undo_id})"))
+    }
+
+    /// The array's disks holding `path` (in part, for a folder) of share
+    /// `place`; for a disk, the disk itself.
+    pub fn locate(mount_root: &Path, place: &str, path: &str) -> Result<Vec<FileRoot>, String> {
+        let rel = check_path(path)?;
+        let p = open_place(mount_root, place)?;
+        kind_beneath(p.fd.as_fd(), &rel)
+            .ok_or_else(|| p.err(&rel, io::ErrorKind::NotFound.into()))?;
+        let places: Vec<String> = holders(&p, &rel)
+            .into_iter()
+            .map(|(d, _)| d.root.place)
+            .collect();
+        Ok(roots(mount_root)
+            .into_iter()
+            .filter(|r| places.contains(&r.place))
+            .collect())
+    }
+
+    /// Opens a zip of `items` (paths in `place`, folders whole), made as
+    /// it is read: the reading end of a pipe, and the zip's name. Files are
+    /// stored, not compressed (no time spent, and most large files are
+    /// compressed already).
+    pub fn open_zip(
+        mount_root: &Path,
+        place: &str,
+        items: &[String],
+    ) -> Result<(OwnedFd, String), String> {
+        if items.is_empty() {
+            return Err("choose something first".into());
+        }
+        let p = open_place(mount_root, place)?;
+        let mut rels = Vec::new();
+        for item in items {
+            let rel = check_path(item)?;
+            if rel.as_os_str().is_empty() {
+                return Err("choose what is in a folder".into());
+            }
+            kind_beneath(p.fd.as_fd(), &rel)
+                .ok_or_else(|| p.err(&rel, io::ErrorKind::NotFound.into()))?;
+            rels.push(rel);
+        }
+        let name = match rels.as_slice() {
+            [one] => format!(
+                "{}.zip",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            many => {
+                let folder = many[0].parent().and_then(|f| f.file_name());
+                format!(
+                    "{}.zip",
+                    folder.map_or_else(
+                        || p.root.label.clone(),
+                        |f| f.to_string_lossy().into_owned()
+                    )
+                )
+            }
+        };
+        let mut fds = [0; 2];
+        // SAFETY: an array of two descriptors.
+        check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })
+            .map_err(|e| e.to_string())?;
+        // SAFETY: new descriptors, owned here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        std::thread::Builder::new()
+            .name("paritas-zip".into())
+            .spawn(move || {
+                let mut zip = zip::ZipWriter::new_stream(std::fs::File::from(write));
+                for rel in &rels {
+                    let Ok((dir, name)) = p.parent(rel) else {
+                        continue;
+                    };
+                    let inside = PathBuf::from(rel.file_name().unwrap_or_default());
+                    if let Err(e) = zip_item(&mut zip, dir.as_fd(), &name, &inside) {
+                        // The zip ends cut short: the browser's download fails.
+                        eprintln!("zip of {}/{}: {e}", p.root.label, rel.display());
+                        return;
+                    }
+                }
+                if let Err(e) = zip.finish() {
+                    eprintln!("zip of {}: {e}", p.root.label);
+                }
+            })
+            .map_err(|e| format!("cannot start making the zip: {e}"))?;
+        Ok((read, name))
+    }
+
+    type Zip = zip::ZipWriter<zip::write::StreamWriter<std::fs::File>>;
+
+    fn zip_options(st: &libc::stat, bytes: u64) -> zip::write::SimpleFileOptions {
+        let (y, mo, d, h, mi, s) = civil(st.st_mtime);
+        let time = zip::DateTime::from_date_and_time(
+            y.clamp(1980, 2107) as u16,
+            mo as u8,
+            d as u8,
+            h as u8,
+            mi as u8,
+            s as u8,
+        )
+        .unwrap_or_default();
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .last_modified_time(time)
+            .unix_permissions(st.st_mode & 0o7777)
+            .large_file(bytes >= u32::MAX as u64)
+    }
+
+    fn zip_item(zip: &mut Zip, dir: BorrowedFd, name: &CStr, inside: &Path) -> io::Result<()> {
+        let st = stat_in(dir, name)?;
+        let path = inside.to_string_lossy().into_owned();
+        match kind_of(st.st_mode) {
+            EntryKind::Dir => {
+                zip.add_directory(format!("{path}/"), zip_options(&st, 0))
+                    .map_err(io::Error::other)?;
+                let sub = open_in(dir, name, libc::O_DIRECTORY | libc::O_RDONLY, 0)?;
+                let mut names = names(sub.as_fd())?;
+                names.sort();
+                for n in names {
+                    let text = n.to_string_lossy().into_owned();
+                    if text.starts_with(UPLOAD_PREFIX) {
+                        continue;
+                    }
+                    zip_item(zip, sub.as_fd(), &n, &inside.join(&text))?;
+                }
+            }
+            EntryKind::File => {
+                let file = open_in(dir, name, libc::O_RDONLY, 0)?;
+                zip.start_file(path, zip_options(&st, st.st_size as u64))
+                    .map_err(io::Error::other)?;
+                io::copy(&mut std::fs::File::from(file), zip)?;
+            }
+            EntryKind::Link => {
+                let mut buf = vec![0u8; 4096];
+                // SAFETY: the buffer is as long as said.
+                let n = unsafe {
+                    libc::readlinkat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n >= 0 {
+                    buf.truncate(n as usize);
+                    zip.add_symlink(path, String::from_utf8_lossy(&buf), zip_options(&st, 0))
+                        .map_err(io::Error::other)?;
+                }
+            }
+            EntryKind::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Starts downloading `url` (http or https) into folder `path` of
+    /// `place`, in the background, as a job: saved under its name in the
+    /// URL, hidden until complete. Returns what was started.
+    pub fn start_fetch(
+        mount_root: &Path,
+        jobs: &Arc<FileJobs>,
+        place: &str,
+        path: &str,
+        url: &str,
+        conflict: Conflict,
+    ) -> Result<String, String> {
+        let url = url.trim();
+        let scheme_ok = ["http://", "https://"]
+            .iter()
+            .any(|s| url.len() > s.len() && url[..s.len()].eq_ignore_ascii_case(s));
+        if !scheme_ok || url.len() > 8192 || url.chars().any(char::is_whitespace) {
+            return Err("give an http:// or https:// address".into());
+        }
+        let name = url_name(url);
+        let (file, temp) = start_upload(mount_root, place, path, &name, 0)?;
+        let p = open_place(mount_root, place)?;
+        let where_to = if path.trim_matches('/').is_empty() {
+            p.root.label.clone()
+        } else {
+            format!("{}/{}", p.root.label, path.trim_matches('/'))
+        };
+        let what = format!("Downloading {name} to {where_to}");
+        let (id, stop) = jobs.start(OpKind::Fetch, what.clone());
+        let (jobs2, root, place, url) = (
+            jobs.clone(),
+            mount_root.to_path_buf(),
+            place.to_string(),
+            url.to_string(),
+        );
+        std::thread::Builder::new()
+            .name("paritas-fetch".into())
+            .spawn(move || {
+                let ctl = Ctl {
+                    jobs: &jobs2,
+                    id,
+                    stop: &stop,
+                    durable: false,
+                };
+                let result = fetch(&ctl, &p, &url, std::fs::File::from(file))
+                    .and_then(|()| finish_upload(&root, &place, &temp, &name, conflict));
+                let (state, message) = match result {
+                    Ok(got) => (JobState::Done, format!("{got} downloaded")),
+                    Err(e) => {
+                        let _ = abort_upload(&root, &place, &temp);
+                        let cancelled = stop.load(Ordering::SeqCst);
+                        (
+                            if cancelled {
+                                JobState::Cancelled
+                            } else {
+                                JobState::Failed
+                            },
+                            if cancelled {
+                                "cancelled".to_string()
+                            } else {
+                                e
+                            },
+                        )
+                    }
+                };
+                jobs2.update(id, |j| j.items_done = j.items_total);
+                jobs2.end(id, state, message);
+            })
+            .map_err(|e| format!("cannot start the job: {e}"))?;
+        Ok(format!("{what} (job {id})"))
+    }
+
+    fn fetch(ctl: &Ctl, p: &Place, url: &str, mut file: std::fs::File) -> Result<(), String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .into();
+        let mut resp = agent
+            .get(url)
+            .header("User-Agent", "Paritas")
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
+        let total = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let free = p_free(p);
+        if total > 0 && total + (16 << 20) > free {
+            return Err(format!(
+                "{} has {} MiB free; the file has {} MiB",
+                p.root.label,
+                free >> 20,
+                total >> 20
+            ));
+        }
+        ctl.jobs.update(ctl.id, |j| {
+            j.items_total = 1;
+            j.bytes_total = total;
+        });
+        let mut body = resp.body_mut().with_config().limit(u64::MAX).reader();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        loop {
+            ctl.stopped().map_err(|e| e.to_string())?;
+            let n = body.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            done += n as u64;
+            ctl.bytes(n as u64);
+            // Stopped before the disk is full.
+            if done % (256 << 20) < n as u64 && p_free(p) < (64 << 20) {
+                return Err(format!(
+                    "{} is nearly full: the download stopped",
+                    p.root.label
+                ));
+            }
+        }
+        if total > 0 && done != total {
+            return Err(format!("{url}: {done} bytes came of {total}"));
+        }
+        if total == 0 {
+            ctl.jobs.update(ctl.id, |j| j.bytes_total = done);
+        }
+        file.sync_all().map_err(|e| e.to_string())
+    }
+
+    /// Starts writing file `path` of `place` (a disk image: `.iso`, `.img`)
+    /// onto the whole of `disk`, `disk_bytes` long, in the background. The
+    /// caller has checked the disk is neither the array's nor in use; it is
+    /// opened exclusively, so nothing can mount it meanwhile.
+    pub fn start_write(
+        mount_root: &Path,
+        jobs: &Arc<FileJobs>,
+        place: &str,
+        path: &str,
+        disk: &Path,
+        disk_bytes: u64,
+    ) -> Result<String, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (image, name, bytes) = open_file(mount_root, place, path)?;
+        if bytes == 0 {
+            return Err(format!("{name} is empty"));
+        }
+        if bytes > disk_bytes {
+            return Err(format!(
+                "{name} ({} MiB) is larger than {} ({} MiB)",
+                bytes >> 20,
+                disk.display(),
+                disk_bytes >> 20
+            ));
+        }
+        let device = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
+            .open(disk)
+            .map_err(|e| format!("{}: {e} (in use?)", disk.display()))?;
+        let what = format!("Writing {name} to {}", disk.display());
+        let (id, stop) = jobs.start(OpKind::Write, what.clone());
+        jobs.update(id, |j| {
+            j.items_total = 1;
+            j.bytes_total = bytes;
+        });
+        let jobs2 = jobs.clone();
+        let shown = disk.display().to_string();
+        std::thread::Builder::new()
+            .name("paritas-write".into())
+            .spawn(move || {
+                let ctl = Ctl {
+                    jobs: &jobs2,
+                    id,
+                    stop: &stop,
+                    durable: false,
+                };
+                let mut from = std::fs::File::from(image);
+                let mut to = device;
+                let mut buf = vec![0u8; 4 << 20];
+                let result = (|| -> io::Result<()> {
+                    loop {
+                        ctl.stopped()?;
+                        let n = from.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        to.write_all(&buf[..n])?;
+                        ctl.bytes(n as u64);
+                    }
+                    to.sync_all()
+                })();
+                let (state, message) = match result {
+                    Ok(()) => (JobState::Done, format!("{name} written to {shown}")),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => (
+                        JobState::Cancelled,
+                        format!("cancelled: {shown} holds part of the image"),
+                    ),
+                    Err(e) => (
+                        JobState::Failed,
+                        format!("{shown}: {e}; it holds part of the image"),
+                    ),
+                };
+                jobs2.update(id, |j| j.items_done = 1);
+                jobs2.end(id, state, message);
+            })
+            .map_err(|e| format!("cannot start the job: {e}"))?;
+        Ok(format!("{what} (job {id})"))
+    }
+
+    /// Unmounts what is mounted on `point` at once, even in use (its disk
+    /// is gone).
+    fn unmount_gone(point: &Path) {
+        let _ = crate::fs::unmount_lazy(point);
+        let _ = std::fs::remove_dir(crate::shares::host_path(point));
+    }
+
+    /// The UUID of the filesystem on `device`, from `/dev/disk/by-uuid`.
+    pub fn fs_uuid(device: &Path) -> Option<String> {
+        let device = std::fs::canonicalize(device).ok()?;
+        std::fs::read_dir("/dev/disk/by-uuid")
+            .ok()?
+            .flatten()
+            .find(|e| std::fs::canonicalize(e.path()).ok().as_deref() == Some(device.as_path()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+    }
+
+    /// The device with filesystem `uuid`, if attached.
+    pub fn by_uuid(uuid: &str) -> Option<PathBuf> {
+        if uuid.contains('/') {
+            return None;
+        }
+        std::fs::canonicalize(Path::new("/dev/disk/by-uuid").join(uuid)).ok()
+    }
+
+    /// Housekeeping, every little while: empties the trash of what can no
+    /// longer be undone, removes uploads left a day unfinished, and
+    /// unmounts the disks mounted to browse that were unplugged. Returns a
+    /// line for each disk unplugged so.
+    pub fn housekeeping(mount_root: &Path, jobs: &FileJobs) -> Vec<String> {
+        let kept = jobs.trash_kept();
+        let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+        let quiet = AtomicBool::new(false);
+        for root in roots_in(&info, mount_root) {
+            if root.place.starts_with("share/") {
+                continue;
+            }
+            let Ok(p) = open_place(mount_root, &root.place) else {
+                continue;
+            };
+            let Ok(trash) = beneath(
+                p.fd.as_fd(),
+                Path::new(TRASH_DIR),
+                libc::O_DIRECTORY | libc::O_RDONLY | libc::O_NOFOLLOW,
+                0,
+            ) else {
+                continue;
+            };
+            let ctl = Ctl {
+                jobs,
+                id: 0,
+                stop: &quiet,
+                durable: false,
+            };
+            let mut left = 0;
+            for name in names(trash.as_fd()).unwrap_or_default() {
+                let at = Loc {
+                    place: root.place.clone(),
+                    path: format!("{TRASH_DIR}/{}", name.to_string_lossy()),
+                };
+                // Made a moment ago: its job may not be listed yet.
+                let young = stat_in(trash.as_fd(), &name)
+                    .is_ok_and(|st| (now() as i64) - st.st_mtime < 120);
+                if kept.contains(&at) || young {
+                    left += 1;
+                    continue;
+                }
+                let _ = delete_item(&ctl, trash.as_fd(), &name);
+            }
+            if left == 0 {
+                let c = cstr(Path::new(TRASH_DIR)).expect("no NUL");
+                // SAFETY: a C string, an open descriptor.
+                unsafe { libc::unlinkat(p.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) };
+            }
+        }
+        for up in jobs.stale_uploads() {
+            let _ = abort_upload(mount_root, &up.place, &up.temp);
+        }
+        let mut gone = Vec::new();
+        for line in info.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let fields: Vec<&str> = left.split(' ').collect();
+            let (Some(numbers), Some(point)) = (fields.get(2), fields.get(4)) else {
+                continue;
+            };
+            let point = PathBuf::from(unescape(point));
+            if point.parent() != Some(&mount_root.join(UNASSIGNED_DIR)) {
+                continue;
+            }
+            let source = right.split(' ').nth(1).map(unescape).unwrap_or_default();
+            let Some(dev_name) = Path::new(&source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            // Gone, or another disk under its name. (A btrfs mount shows
+            // numbers of its own, not its device's.)
+            let now_numbers = std::fs::read_to_string(format!("/sys/class/block/{dev_name}/dev"))
+                .map(|s| s.trim().to_string())
+                .ok();
+            let gone_now = match now_numbers {
+                None => true,
+                Some(n) => !numbers.starts_with("0:") && n != *numbers,
+            };
+            if gone_now {
+                unmount_gone(&point);
+                gone.push(format!(
+                    "{} ({source}) was unplugged while mounted to browse: it was unmounted. \
+                     Files being written to it then may be incomplete.",
+                    point.display()
+                ));
+            }
+        }
+        gone
+    }
+
+    /// Empties the trash at the top of `point` (an unassigned disk's
+    /// mount, before it is unmounted).
+    pub fn empty_trash(point: &Path) {
+        let _ = std::fs::remove_dir_all(crate::shares::host_path(&point.join(TRASH_DIR)));
     }
 
     /// Partitions (or whole disks) on `disk` holding a filesystem that can
@@ -1595,5 +2792,93 @@ mod tests {
         }
         assert!(jobs.list().len() <= KEEP_FINISHED + 1);
         assert!(jobs.cancel(999).is_err());
+    }
+
+    #[test]
+    fn jobs_undone_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("paritas-jobs-{}", std::process::id()));
+        let file = dir.join("file-browser.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let jobs = FileJobs::new(Some(file.clone()));
+        let at = |path: &str| Loc {
+            place: "share/media".into(),
+            path: path.into(),
+        };
+        jobs.record(
+            OpKind::Rename,
+            "Renaming a to b".into(),
+            "a renamed to b".into(),
+            vec![UndoStep::Back {
+                from: at("b"),
+                to: at("a"),
+            }],
+        );
+        let (going, _) = jobs.start(OpKind::Delete, "Deleting c".into());
+        jobs.update_saved(going, |j| {
+            j.trash.push(Loc {
+                place: "disk/1".into(),
+                path: format!("{TRASH_DIR}/x"),
+            })
+        });
+        jobs.upload_seen("share/media", ".paritas-upload-00");
+        jobs.set_mounted("1234-ABCD", true);
+        assert_eq!(jobs.trash_kept().len(), 1, "a job going keeps its trash");
+
+        // Kept across a restart: a job going then is marked stopped.
+        let again = FileJobs::new(Some(file.clone()));
+        let list = again.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].state, JobState::Failed);
+        assert_eq!(again.mounts(), ["1234-ABCD"]);
+        assert!(again.stale_uploads().is_empty(), "seen a moment ago");
+        let renamed = list[1].id;
+        assert!(list[1].undo_until.is_some());
+        let (steps, what) = again.take_undo(renamed).unwrap();
+        assert_eq!((steps.len(), what.as_str()), (1, "Renaming a to b"));
+        assert!(again.take_undo(renamed).is_err(), "once only");
+        let (next, _) = again.start(OpKind::Copy, "Copying".into());
+        assert!(next > renamed, "numbers go on after a restart");
+        again.set_mounted("1234-ABCD", false);
+        assert!(FileJobs::new(Some(file.clone())).mounts().is_empty());
+
+        // Many jobs later, one that can still be undone is kept.
+        again.record(
+            OpKind::Rename,
+            "Renaming d to e".into(),
+            "d renamed to e".into(),
+            vec![UndoStep::Back {
+                from: at("e"),
+                to: at("d"),
+            }],
+        );
+        for n in 0..KEEP_FINISHED + 5 {
+            again.record(
+                OpKind::Rename,
+                format!("job {n}"),
+                "done".into(),
+                Vec::new(),
+            );
+        }
+        let list = again.list();
+        assert!(list.iter().any(|j| j.what == "Renaming d to e"));
+        assert!(!list.iter().any(|j| j.what == "job 0"), "the oldest go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dates_and_url_names() {
+        assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil(1_765_000_000), (2025, 12, 6, 5, 46, 40));
+        assert_eq!(civil(951_782_400), (2000, 2, 29, 0, 0, 0));
+        assert_eq!(
+            url_name("https://example.com/isos/debian%2013.iso?x=1#y"),
+            "debian 13.iso"
+        );
+        assert_eq!(url_name("https://example.com/"), "download");
+        assert_eq!(url_name("https://example.com"), "download");
+        assert_eq!(url_name("http://example.com/a/..%2F..%2Fetc"), "download");
+        assert_eq!(url_name("http://example.com/%zz"), "%zz");
+        assert!(check_path(".paritas-trash/x").is_err());
+        assert!(check_path("a/.paritas-trash").is_ok());
     }
 }

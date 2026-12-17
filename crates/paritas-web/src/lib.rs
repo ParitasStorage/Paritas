@@ -102,6 +102,10 @@ const COOKIE: &str = "paritas_session";
 /// The header carrying the CSRF token.
 pub(crate) const CSRF_HEADER: &str = "X-Paritas-CSRF";
 
+/// The header the page sends on requests it makes on its own (polling),
+/// which do not count as use for logging out an idle session.
+pub(crate) const BACKGROUND_HEADER: &str = "X-Paritas-Background";
+
 /// Largest request body accepted.
 pub(crate) const MAX_BODY: u64 = 16 << 10;
 
@@ -148,6 +152,9 @@ pub struct HttpRequest<'a> {
     pub body: &'a [u8],
     /// Who sent it, for the log.
     pub remote: Option<SocketAddr>,
+    /// Sent by the page on its own (polling), not for something a person
+    /// did: it does not keep the session alive.
+    pub background: bool,
 }
 
 /// An answer, before it is sent.
@@ -166,10 +173,10 @@ pub struct Reply {
     /// Shown in the browser rather than saved (an image's thumbnail).
     pub inline: bool,
     /// A file whose contents are the body, sent as they are read.
-    pub stream: Option<Stream>,
+    pub stream: Option<Box<Stream>>,
 }
 
-/// A file being uploaded into a folder.
+/// A part of a file being uploaded into a folder.
 #[derive(Debug)]
 pub(crate) struct Upload {
     place: String,
@@ -177,6 +184,10 @@ pub(crate) struct Upload {
     name: String,
     temp: String,
     conflict: paritasd::files::Conflict,
+    /// The whole file's size.
+    size: u64,
+    /// Where this part starts.
+    offset: u64,
 }
 
 /// What a download reads from.
@@ -186,13 +197,13 @@ pub type Reader = Box<dyn std::io::Read + Send>;
 pub struct Stream {
     /// The file, read from its start.
     pub file: Reader,
-    /// Its size.
-    pub bytes: u64,
+    /// Its size, if known (a zip made as it is sent is not).
+    pub bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for Stream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Stream({} bytes)", self.bytes)
+        write!(f, "Stream({:?} bytes)", self.bytes)
     }
 }
 
@@ -322,6 +333,13 @@ impl Reply {
         self.set_cookie = Some(cookie);
         self
     }
+}
+
+/// Seconds since 1970.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Today's date in UTC, as `YYYY-MM-DD`.
@@ -548,7 +566,13 @@ impl<'a> App<'a> {
                     }
                 }
             },
-            "/api/files/roots" | "/api/files/list" | "/api/files/jobs" | "/api/files/download"
+            "/api/files/roots"
+            | "/api/files/list"
+            | "/api/files/jobs"
+            | "/api/files/download"
+            | "/api/files/zip"
+            | "/api/files/where"
+            | "/api/files/upload"
                 if self.logged_in(req).is_none() =>
             {
                 Reply::error(401, "log in first")
@@ -569,9 +593,57 @@ impl<'a> App<'a> {
                 }
             }
             "/api/files/jobs" => match self.backend.file_jobs() {
-                Ok(j) => Reply::json(200, json!({ "jobs": j })),
+                Ok(j) => Reply::json(200, json!({ "jobs": j, "now": unix_now() })),
                 Err(why) => Reply::error(502, &why),
             },
+            "/api/files/where" => {
+                let q = query(req.url);
+                let (Some(place), Some(path)) = (param(&q, "place"), param(&q, "path")) else {
+                    return Reply::error(400, "give place and path");
+                };
+                match self.backend.locate_file(place, path) {
+                    Ok(r) => Reply::json(200, json!({ "roots": r })),
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
+            "/api/files/zip" => {
+                let q = query(req.url);
+                let place = param(&q, "place");
+                let items: Vec<String> = q
+                    .iter()
+                    .filter(|(k, _)| k == "item")
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                let Some(place) = place.filter(|_| !items.is_empty()) else {
+                    return Reply::error(400, "give place and item");
+                };
+                match self.backend.open_zip(place, &items) {
+                    Ok((file, name)) => {
+                        log(
+                            req,
+                            &format!("download {} item(s) of {place} as {name}", items.len()),
+                        );
+                        let mut r = Reply::new(200, "application/zip", Vec::new());
+                        r.download = Some(name);
+                        r.stream = Some(Box::new(Stream { file, bytes: None }));
+                        r
+                    }
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
+            "/api/files/upload" => {
+                // How much of an upload not finished has come.
+                let q = query(req.url);
+                let (Some(place), Some(id)) = (param(&q, "place"), param(&q, "id")) else {
+                    return Reply::error(400, "give place and id");
+                };
+                match self.backend.resume_upload(place, id) {
+                    Ok((_, received)) => {
+                        Reply::json(200, json!({ "id": id, "received": received }))
+                    }
+                    Err(why) => Reply::error(404, &why),
+                }
+            }
             "/api/files/download" => {
                 let q = query(req.url);
                 let (Some(place), Some(path)) = (param(&q, "place"), param(&q, "path")) else {
@@ -587,7 +659,10 @@ impl<'a> App<'a> {
                         let mut r = Reply::new(200, kind, Vec::new());
                         r.inline = shown && kind != "application/octet-stream";
                         r.download = Some(name);
-                        r.stream = Some(Stream { file, bytes });
+                        r.stream = Some(Box::new(Stream {
+                            file,
+                            bytes: Some(bytes),
+                        }));
                         r
                     }
                     Err(why) => Reply::error(409, &why),
@@ -676,6 +751,10 @@ impl<'a> App<'a> {
             | "/api/files/rename"
             | "/api/files/op"
             | "/api/files/cancel"
+            | "/api/files/undo"
+            | "/api/files/fetch"
+            | "/api/files/write"
+            | "/api/files/upload/abort"
             | "/api/disk/mount"
             | "/api/disk/unmount"
             | "/api/system/root-password"
@@ -693,7 +772,8 @@ impl<'a> App<'a> {
         if !self.logins_allowed() {
             return None;
         }
-        self.auth.session(req.cookie.and_then(session_cookie)?)
+        self.auth
+            .session_seen(req.cookie.and_then(session_cookie)?, !req.background)
     }
 
     fn session_info(&self, req: &HttpRequest) -> Reply {
@@ -759,9 +839,11 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    /// Starts uploading a file into a folder (`req`'s URL gives `place`,
-    /// `path`, `name` and `conflict`), once checked: the file to fill, and
-    /// what [`App::file_upload_end`] needs.
+    /// Starts receiving a part of a file uploaded into a folder, `bytes`
+    /// long, once checked (`req`'s URL gives `place`, `path`, `name`,
+    /// `conflict`, the file's `size`, and for a part after the first, its
+    /// `offset` and the upload's `id`): the file to fill, at the part's
+    /// place, and what [`App::file_upload_end`] needs.
     pub(crate) fn file_upload_start(
         &self,
         req: &HttpRequest,
@@ -778,10 +860,36 @@ impl<'a> App<'a> {
             "skip" => paritasd::files::Conflict::Skip,
             _ => paritasd::files::Conflict::Refuse,
         };
-        let (file, temp) = self
-            .backend
-            .start_upload(place, path, name, bytes)
-            .map_err(|e| Reply::error(409, &e))?;
+        let number = |key: &str| param(&q, key).and_then(|v| v.parse::<u64>().ok());
+        let size = number("size").unwrap_or(bytes);
+        let offset = number("offset").unwrap_or(0);
+        if offset.checked_add(bytes).is_none_or(|end| end > size) {
+            return Err(Reply::error(400, "the part goes past the file's size"));
+        }
+        let (file, temp) = match param(&q, "id") {
+            Some(id) => {
+                let (file, received) = self
+                    .backend
+                    .resume_upload(place, id)
+                    .map_err(|e| Reply::error(404, &e))?;
+                if received != offset {
+                    return Err(Reply::json(
+                        409,
+                        json!({
+                            "error": format!("{received} bytes have come, not {offset}"),
+                            "id": id,
+                            "received": received,
+                        }),
+                    ));
+                }
+                (file, id.to_string())
+            }
+            None if offset == 0 => self
+                .backend
+                .start_upload(place, path, name, size)
+                .map_err(|e| Reply::error(409, &e))?,
+            None => return Err(Reply::error(400, "give the upload's id")),
+        };
         Ok((
             file,
             Upload {
@@ -790,16 +898,35 @@ impl<'a> App<'a> {
                 name: name.into(),
                 temp,
                 conflict,
+                size,
+                offset,
             },
         ))
     }
 
-    /// Ends an upload: names the file if `ok` (it was received whole),
-    /// removes it otherwise.
-    pub(crate) fn file_upload_end(&self, req: &HttpRequest, up: &Upload, ok: bool) -> Reply {
-        if !ok {
-            let _ = self.backend.abort_upload(&up.place, &up.temp);
-            return Reply::error(400, "the upload was cut off; nothing was kept");
+    /// Ends a part of an upload, `written` bytes of it received (all of it
+    /// if `whole`): the file is named once all of it has come; an upload
+    /// cut off is kept to resume.
+    pub(crate) fn file_upload_end(
+        &self,
+        req: &HttpRequest,
+        up: &Upload,
+        whole: bool,
+        written: u64,
+    ) -> Reply {
+        let received = up.offset + written;
+        if !whole {
+            return Reply::json(
+                400,
+                json!({
+                    "error": "the upload was cut off; send the rest to resume it",
+                    "id": up.temp,
+                    "received": received,
+                }),
+            );
+        }
+        if received < up.size {
+            return Reply::json(200, json!({ "id": up.temp, "received": received }));
         }
         match self
             .backend
@@ -809,7 +936,7 @@ impl<'a> App<'a> {
                 log(req, &format!("upload {} to {}/{}", got, up.place, up.path));
                 Reply::json(
                     200,
-                    json!({ "done": format!("{got} uploaded"), "name": got }),
+                    json!({ "done": format!("{got} uploaded"), "name": got, "received": received }),
                 )
             }
             Err(why) => Reply::error(409, &why),
@@ -886,6 +1013,10 @@ impl<'a> App<'a> {
                 | "/api/files/rename"
                 | "/api/files/op"
                 | "/api/files/cancel"
+                | "/api/files/undo"
+                | "/api/files/fetch"
+                | "/api/files/write"
+                | "/api/files/upload/abort"
                 | "/api/disk/mount"
                 | "/api/disk/unmount"
                 | "/api/system"
@@ -1120,6 +1251,48 @@ impl<'a> App<'a> {
                     ),
                 );
                 Reply::done(self.backend.file_op(op))
+            }
+            "/api/files/undo" => {
+                let Some(id) = body["id"].as_u64() else {
+                    return Reply::error(400, "give id");
+                };
+                log(req, &format!("undo file job {id}"));
+                Reply::done(self.backend.undo_file_job(id))
+            }
+            "/api/files/fetch" => {
+                let (Some(place), Some(url)) = (body["place"].as_str(), body["url"].as_str())
+                else {
+                    return Reply::error(400, "give place, path and url");
+                };
+                let at = body["path"].as_str().unwrap_or("");
+                let conflict = match body["conflict"].as_str().unwrap_or("refuse") {
+                    "keep-both" => paritasd::files::Conflict::KeepBoth,
+                    "skip" => paritasd::files::Conflict::Skip,
+                    _ => paritasd::files::Conflict::Refuse,
+                };
+                log(req, &format!("download {url} to {place}/{at}"));
+                Reply::done(self.backend.fetch_url(place, at, url, conflict))
+            }
+            "/api/files/write" => {
+                let (Some(place), Some(at), Some(disk)) = (
+                    body["place"].as_str(),
+                    body["path"].as_str(),
+                    body["disk"].as_str(),
+                ) else {
+                    return Reply::error(400, "give place, path and disk");
+                };
+                let confirm = body["confirm"].as_str().unwrap_or("");
+                log(req, &format!("write image {place}/{at} to {disk}"));
+                Reply::done(
+                    self.backend
+                        .write_image(place, at, Path::new(disk), confirm),
+                )
+            }
+            "/api/files/upload/abort" => {
+                let (Some(place), Some(id)) = (body["place"].as_str(), body["id"].as_str()) else {
+                    return Reply::error(400, "give place and id");
+                };
+                Reply::done(self.backend.abort_upload(place, id))
             }
             "/api/files/cancel" => {
                 let Some(id) = body["id"].as_u64() else {

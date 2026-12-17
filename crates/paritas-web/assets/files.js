@@ -23,6 +23,11 @@
   let listError = '';
   let loading = 0;
   let detailsOpen = false;
+  // Entries are drawn a page at a time, more as the list is scrolled.
+  const PAGE = 300;
+  let drawn = PAGE;
+  // Which disks hold an item of a share, once asked.
+  const located = new Map();
 
   // Uploads (in this page, until it is closed) and the server's jobs.
   const uploads = [];
@@ -213,6 +218,8 @@
       selected = new Set();
       anchor = null;
       cursor = 0;
+      drawn = PAGE;
+      located.clear();
     }
     place = pl;
     path = p;
@@ -261,12 +268,69 @@
     cursor = Math.min(cursor, Math.max(0, shown.length - 1));
     const list = $('fb-list');
     list.className = `fb-list ${view.mode}`;
+    for (const [k, w] of Object.entries(view.widths || {})) list.style.setProperty(`--fb-w-${k}`, `${w}px`);
     const r = rootOf(place);
-    $('fb-new-folder').disabled = !r;
-    $('fb-upload').disabled = !r;
+    const diskTop = isDiskTop(place, path);
+    $('fb-new-folder').disabled = !r || diskTop;
+    $('fb-upload').disabled = !r || diskTop;
+    renderNote(r);
     if (view.mode === 'list') renderRows(list);
     else renderTiles(list);
     renderSelection();
+  }
+
+  // The top of an array disk holds one folder per share: nothing goes
+  // there but through the Shares page.
+  const isDiskTop = (pl, p) => (pl || '').startsWith('disk/') && !p;
+
+  function renderNote(r) {
+    const note = $('fb-note');
+    let text = '';
+    if (r && place.startsWith('disk/')) {
+      text = path
+        ? `This is ${r.label} itself, not the share: what is put here goes on this disk, whatever the share's choice of disks and minimum free space. A name another disk has in the same folder is refused, as the share would show only one of them.`
+        : `Each folder here is a share's part on ${r.label}. Open one to add files; a new share is made on the Shares page.`;
+    }
+    note.textContent = text;
+    note.hidden = !text;
+  }
+
+  // How many entries to draw: a page more than asked, and the one the
+  // cursor is on.
+  const drawCount = () => Math.min(shown.length, Math.max(drawn, cursor + 1));
+
+  // The line at the end of a list drawn in part; drawing more when seen.
+  let moreObserver = null;
+  function moreLine(onSeen) {
+    const line = el('div', { className: 'fb-more-entries muted' }, `${(shown.length - drawCount()).toLocaleString()} more…`);
+    moreObserver?.disconnect();
+    if ('IntersectionObserver' in window) {
+      moreObserver = new IntersectionObserver((seen) => {
+        if (!seen.some((x) => x.isIntersecting)) return;
+        moreObserver.disconnect();
+        onSeen();
+      });
+      moreObserver.observe(line);
+    }
+    line.addEventListener('click', onSeen);
+    return line;
+  }
+
+  // Draws the next page of entries after the ones drawn, into `into`.
+  function drawMore(into, make) {
+    const from = drawCount();
+    drawn = from + PAGE;
+    const to = drawCount();
+    into.querySelector('.fb-more-entries')?.remove();
+    for (let i = from; i < to; i++) into.append(make(shown[i], i));
+    if (to < shown.length) into.append(moreLine(() => drawMore(into, make)));
+  }
+
+  // Draws up to entry i, for the keyboard.
+  function drawUpTo(i) {
+    if ($('fb-list').querySelector(`[data-index="${i}"]`)) return;
+    drawn = Math.max(drawn, i + 1);
+    render();
   }
 
   function renderPlaces() {
@@ -318,6 +382,43 @@
     );
   }
 
+  // A column's width is changed by dragging its right edge (a double click
+  // puts it back).
+  function resizer(key) {
+    const grip = el('span', { className: 'fb-resize', title: 'Drag to change the width; double-click to reset' });
+    grip.setAttribute('aria-hidden', 'true');
+    grip.addEventListener('click', (ev) => ev.stopPropagation());
+    grip.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      if (view.widths) delete view.widths[key];
+      $('fb-list').style.removeProperty(`--fb-w-${key}`);
+      saveView();
+    });
+    grip.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const cell = grip.parentElement;
+      const start = cell.getBoundingClientRect().width;
+      const x0 = ev.clientX;
+      grip.setPointerCapture(ev.pointerId);
+      const moveTo = (e) => {
+        const w = Math.round(Math.max(56, Math.min(480, start + e.clientX - x0)));
+        $('fb-list').style.setProperty(`--fb-w-${key}`, `${w}px`);
+        view.widths = { ...(view.widths || {}), [key]: w };
+      };
+      grip.addEventListener('pointermove', moveTo);
+      grip.addEventListener(
+        'pointerup',
+        () => {
+          grip.removeEventListener('pointermove', moveTo);
+          saveView();
+        },
+        { once: true },
+      );
+    });
+    return grip;
+  }
+
   function headCell(label, key, extra) {
     const b = el('button', { type: 'button', className: 'fb-sort' }, label);
     if (view.sort === key) {
@@ -333,7 +434,9 @@
       saveView();
       render();
     });
-    return el('div', { className: `fb-cell ${extra || ''}`, role: 'columnheader' }, b);
+    const cell = el('div', { className: `fb-cell ${extra || ''}`, role: 'columnheader' }, b);
+    if (key !== 'name') cell.append(resizer(key));
+    return cell;
   }
 
   function allBox() {
@@ -343,7 +446,7 @@
     box.indeterminate = !box.checked && shown.some((e) => selected.has(e.name));
     box.addEventListener('change', () => {
       selected = box.checked ? new Set(shown.map((e) => e.name)) : new Set();
-      render();
+      marks();
     });
     return box;
   }
@@ -359,44 +462,52 @@
       headCell('Modified', 'date', 'fb-c-date'),
       el('div', { className: 'fb-cell fb-c-more', role: 'columnheader' }, el('span', { className: 'visually-hidden' }, 'Actions')),
     );
-    const rows = shown.map((e, i) =>
-      item(
-        e,
-        i,
-        'fb-row',
-        el('div', { className: 'fb-cell fb-c-check', role: 'gridcell' }, rowBox(e)),
-        el('div', { className: 'fb-cell fb-c-name', role: 'gridcell' }, icon(typeOf(e)), el('span', { className: 'fb-name', title: e.name }, displayName(e))),
-        el('div', { className: 'fb-cell fb-c-size num', role: 'gridcell' }, e.kind === 'dir' ? '—' : human(e.bytes)),
-        el('div', { className: 'fb-cell fb-c-type', role: 'gridcell' }, typeLabel(e)),
-        el('div', { className: 'fb-cell fb-c-date', role: 'gridcell' }, when(e.modified)),
-        el('div', { className: 'fb-cell fb-c-more', role: 'gridcell' }, moreButton(e)),
-      ),
-    );
+    const rows = shown.slice(0, drawCount()).map(rowNode);
+    if (rows.length < shown.length) rows.push(moreLine(() => drawMore(list, rowNode)));
     list.replaceChildren(head, ...(rows.length ? rows : [emptyNote()]));
+  }
+
+  function rowNode(e, i) {
+    return item(
+      e,
+      i,
+      'fb-row',
+      el('div', { className: 'fb-cell fb-c-check', role: 'gridcell' }, rowBox(e)),
+      el('div', { className: 'fb-cell fb-c-name', role: 'gridcell' }, icon(typeOf(e)), el('span', { className: 'fb-name', title: e.name }, displayName(e))),
+      el('div', { className: 'fb-cell fb-c-size num', role: 'gridcell' }, e.kind === 'dir' ? '—' : human(e.bytes)),
+      el('div', { className: 'fb-cell fb-c-type', role: 'gridcell' }, typeLabel(e)),
+      el('div', { className: 'fb-cell fb-c-date', role: 'gridcell' }, when(e.modified)),
+      el('div', { className: 'fb-cell fb-c-more', role: 'gridcell' }, moreButton(e)),
+    );
   }
 
   function renderTiles(list) {
     const bar = el('div', { className: 'fb-tiles-head' }, el('label', { className: 'check-line' }, allBox(), ' Select all'));
-    const tiles = shown.map((e, i) => {
-      let pic = icon(typeOf(e), 44);
-      if (isImage(e)) {
-        const fallback = pic;
-        pic = el('img', { src: downloadUrl(join(path, e.name), true), alt: '', loading: 'lazy', className: 'fb-thumb' });
-        // Not an image after all (or unreadable): its icon.
-        pic.addEventListener('error', () => pic.replaceWith(fallback), { once: true });
-      }
-      return item(
-        e,
-        i,
-        'fb-tile',
-        rowBox(e),
-        moreButton(e),
-        el('div', { className: 'fb-tile-pic' }, pic),
-        el('span', { className: 'fb-name', title: e.name }, displayName(e)),
-        el('span', { className: 'fb-tile-meta' }, e.kind === 'dir' ? 'Folder' : human(e.bytes)),
-      );
-    });
-    list.replaceChildren(bar, el('div', { className: 'fb-tiles' }, ...(tiles.length ? tiles : [emptyNote()])));
+    const box = el('div', { className: 'fb-tiles' });
+    const tiles = shown.slice(0, drawCount()).map(tileNode);
+    if (tiles.length < shown.length) tiles.push(moreLine(() => drawMore(box, tileNode)));
+    box.append(...(tiles.length ? tiles : [emptyNote()]));
+    list.replaceChildren(bar, box);
+  }
+
+  function tileNode(e, i) {
+    let pic = icon(typeOf(e), 44);
+    if (isImage(e)) {
+      const fallback = pic;
+      pic = el('img', { src: downloadUrl(join(path, e.name), true), alt: '', loading: 'lazy', className: 'fb-thumb' });
+      // Not an image after all (or unreadable): its icon.
+      pic.addEventListener('error', () => pic.replaceWith(fallback), { once: true });
+    }
+    return item(
+      e,
+      i,
+      'fb-tile',
+      rowBox(e),
+      moreButton(e),
+      el('div', { className: 'fb-tile-pic' }, pic),
+      el('span', { className: 'fb-name', title: e.name }, displayName(e)),
+      el('span', { className: 'fb-tile-meta' }, e.kind === 'dir' ? 'Folder' : human(e.bytes)),
+    );
   }
 
   function emptyNote() {
@@ -417,7 +528,7 @@
       if (box.checked) selected.add(e.name);
       else selected.delete(e.name);
       anchor = e.name;
-      render();
+      marks();
     });
     return box;
   }
@@ -431,7 +542,7 @@
       if (!selected.has(e.name)) {
         selected = new Set([e.name]);
         anchor = e.name;
-        render();
+        marks();
       }
       const r = b.getBoundingClientRect();
       itemMenu(r.left, r.bottom);
@@ -455,7 +566,7 @@
         anchor = e.name;
       }
       cursor = i;
-      render();
+      marks();
       itemMenu(ev.clientX, ev.clientY);
     });
     node.addEventListener('dragstart', (ev) => {
@@ -482,7 +593,7 @@
         if (selected.has(e.name)) selected.delete(e.name);
         else selected.add(e.name);
         anchor = e.name;
-        render();
+        marks();
       }, 500);
     });
     const cancelPress = () => {
@@ -501,11 +612,24 @@
 
   function markSelected() {
     for (const node of $('fb-list').querySelectorAll('[data-index]')) {
-      const e = shown[Number(node.dataset.index)];
+      const i = Number(node.dataset.index);
+      const e = shown[i];
       node.setAttribute('aria-selected', String(selected.has(e.name)));
+      node.classList.toggle('fb-cursor', i === cursor);
       const box = node.querySelector('.fb-check');
       if (box) box.checked = selected.has(e.name);
     }
+  }
+
+  // The choice or the cursor changed: marked without drawing the list again.
+  function marks() {
+    markSelected();
+    const all = $('fb-list').querySelector('.fb-head .fb-check, .fb-tiles-head .fb-check');
+    if (all) {
+      all.checked = shown.length > 0 && shown.every((e) => selected.has(e.name));
+      all.indeterminate = !all.checked && shown.some((e) => selected.has(e.name));
+    }
+    renderSelection();
   }
 
   function pick(e, i, ev) {
@@ -523,7 +647,7 @@
       selected = new Set([e.name]);
       anchor = e.name;
     }
-    render();
+    marks();
     $('fb-list').focus({ preventScroll: true });
   }
 
@@ -537,7 +661,7 @@
     $('fb-selcount').textContent = sel.length === 1 ? sel[0].name : `${sel.length} selected`;
     const bar = $('fb-selbar');
     bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1;
-    bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file');
+    bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file' || e.kind === 'dir');
     renderDetails();
   }
 
@@ -566,6 +690,7 @@
       if (e.kind !== 'dir') row('Size', `${human(e.bytes)} (${e.bytes.toLocaleString()} bytes)`);
       row('Modified', when(e.modified));
       row('Location', `${r ? r.path : place}/${join(path, e.name)}`);
+      if (place.startsWith('share/')) row(e.kind === 'dir' ? 'On disks' : 'On disk', onDisks(join(path, e.name)));
     } else if (sel.length > 1) {
       const files = sel.filter((e) => e.kind !== 'dir');
       body.push(el('p', { className: 'fb-details-name' }, `${sel.length} items`));
@@ -584,6 +709,30 @@
     $('fb-details-body').replaceChildren(...body);
   }
 
+  // The disks holding an item of a share, as text filled in once known.
+  function onDisks(p) {
+    const key = `${place}\u0000${p}`;
+    const out = el('span', { className: 'muted' }, 'Looking…');
+    const fill = (roots) => {
+      out.className = '';
+      out.textContent = roots.length ? roots.map((r) => r.label).join(', ') : 'None mounted';
+    };
+    if (located.has(key)) {
+      fill(located.get(key));
+      return out;
+    }
+    const at = place;
+    getJson(`/api/files/where?${new URLSearchParams({ place: at, path: p })}`).then(([ok, body]) => {
+      if (!ok) {
+        out.textContent = body.error || 'Unknown';
+        return;
+      }
+      located.set(`${at}\u0000${p}`, body.roots || []);
+      fill(body.roots || []);
+    });
+    return out;
+  }
+
   // --- Actions ---
 
   function open(e) {
@@ -591,19 +740,30 @@
     else if (e.kind === 'file') download([e]);
   }
 
+  // One file downloads as it is; a folder, or several items, as one zip
+  // made as it downloads (its size unknown until the end).
   function download(list) {
-    const files = list.filter((e) => e.kind === 'file');
-    if (files.length < list.length) {
-      showNotice('warn', 'Folders are not downloaded: open one and download its files, or reach it over the network (SMB).');
+    const items = list.filter((e) => e.kind === 'file' || e.kind === 'dir');
+    if (!items.length) return;
+    let href;
+    let name;
+    if (items.length === 1 && items[0].kind === 'file') {
+      href = downloadUrl(join(path, items[0].name));
+      name = items[0].name;
+    } else {
+      const q = new URLSearchParams({ place });
+      for (const e of items) q.append('item', join(path, e.name));
+      href = `/api/files/zip?${q}`;
+      if (href.length > 7000) {
+        showNotice('warn', 'Too many items chosen to download at once: choose fewer, or their folder.');
+        return;
+      }
+      name = '';
     }
-    files.forEach((e, i) => {
-      setTimeout(() => {
-        const a = el('a', { href: downloadUrl(join(path, e.name)), download: e.name, hidden: true });
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }, i * 400);
-    });
+    const a = el('a', { href, download: name, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
   }
 
   // The name dialog: a new folder, or a new name.
@@ -660,6 +820,8 @@
     selected = new Set([name]);
     anchor = name;
     refresh();
+    // A rename is listed to undo.
+    if (naming.kind === 'rename') pollJobs(true);
   }
 
   // Asks what to do with names taken: 'keep-both', 'skip', or null.
@@ -694,6 +856,7 @@
       return false;
     }
     selected = new Set();
+    awaiting = true;
     pollJobs(true);
     $('fb-transfers').hidden = false;
     return true;
@@ -708,6 +871,9 @@
       ? `${plural(folders, 'folder is', 'folders are')} deleted with everything in ${folders === 1 ? 'it' : 'them'}.`
       : '';
     $('fb-delete-error').textContent = '';
+    $('fb-delete-now').checked = false;
+    $('fb-delete-final').hidden = true;
+    $('fb-delete-undo').hidden = false;
     $('fb-delete-dialog').returnValue = '';
     $('fb-delete-dialog').showModal();
   }
@@ -720,8 +886,116 @@
       return;
     }
     const items = chosen().map((e) => join(path, e.name));
+    const permanent = $('fb-delete-now').checked;
     d.close();
-    await runOp({ kind: 'delete', place, items, to_path: '' });
+    await runOp({ kind: 'delete', place, items, to_path: '', permanent });
+  }
+
+  // --- Undo ---
+
+  // The server's clock less this one's, in seconds, to tell how long a job
+  // can still be undone.
+  let skew = 0;
+  const serverNow = () => Date.now() / 1000 + skew;
+  const undoable = (j) => j.state !== 'running' && j.undo_until && j.undo_until > serverNow();
+
+  async function undo(j) {
+    if (j.kind === 'copy' && !window.confirm(`Undo the copy: delete the ${j.items_done === 1 ? 'copy' : 'copies'} made (${j.what})?`)) return;
+    const [ok, body] = await post('/api/files/undo', { id: j.id });
+    if (!ok) showNotice('crit', body.error || 'Not undone.');
+    else awaiting = true;
+    $('fb-transfers').hidden = false;
+    pollJobs(true);
+  }
+
+  // Ctrl+Z: the last thing that can still be undone.
+  function undoLatest() {
+    const j = jobs.find(undoable);
+    if (j) undo(j);
+    else showNotice('info', 'Nothing to undo: changes can be undone for 10 minutes.');
+  }
+
+  // --- Download from a URL ---
+
+  let fetching = null;
+
+  function openUrl() {
+    if (!rootOf(place) || isDiskTop(place, path)) return;
+    fetching = { place, path };
+    const r = rootOf(place);
+    $('fb-url-intro').textContent = `Into ${r.label}${path ? `/${path}` : ''}.`;
+    $('fb-url-error').textContent = '';
+    $('fb-url').value = '';
+    $('fb-url-dialog').showModal();
+  }
+
+  async function submitUrl(ev) {
+    ev.preventDefault();
+    if (!fetching) return;
+    $('fb-url-submit').disabled = true;
+    const [ok, body] = await post('/api/files/fetch', { ...fetching, url: $('fb-url').value.trim(), conflict: 'keep-both' });
+    $('fb-url-submit').disabled = false;
+    if (!ok) {
+      $('fb-url-error').textContent = body.error || 'Not started.';
+      return;
+    }
+    $('fb-url-dialog').close();
+    $('fb-transfers').hidden = false;
+    pollJobs(true);
+  }
+
+  // --- Writing a disk image ---
+
+  const isDiskImage = (e) => e.kind === 'file' && ['iso', 'img'].includes(extOf(e.name));
+  let writing = null;
+
+  async function openWrite(e) {
+    writing = { place, path: join(path, e.name), disks: [] };
+    $('fb-write-intro').textContent = `${e.name} (${human(e.bytes)}) is written onto the whole disk, as a USB installer is made.`;
+    $('fb-write-error').textContent = '';
+    $('fb-write-confirm').value = '';
+    $('fb-write-name').textContent = 'the disk';
+    const select = $('fb-write-disk');
+    select.replaceChildren(el('option', { value: '' }, 'Looking for disks…'));
+    $('fb-write-dialog').showModal();
+    const [ok, body] = await getJson('/api/disks');
+    if (!ok) {
+      select.replaceChildren(el('option', { value: '' }, body.error || 'Cannot list the disks.'));
+      return;
+    }
+    const usable = (body.disks || []).filter((d) => ['blank', 'data'].includes(d.contents?.kind) && d.bytes >= e.bytes);
+    writing.disks = usable;
+    select.replaceChildren(
+      ...(usable.length
+        ? [el('option', { value: '' }, 'Choose a disk'), ...usable.map((d) => el('option', { value: d.path }, `${d.path} · ${[d.model, human(d.bytes)].filter(Boolean).join(' · ')}${d.contents.kind === 'data' ? ' · has data' : ' · blank'}`))]
+        : [el('option', { value: '' }, `No unassigned disk of ${human(e.bytes)} or more, not in use`)]),
+    );
+  }
+
+  async function submitWrite(ev) {
+    ev.preventDefault();
+    if (!writing) return;
+    const disk = $('fb-write-disk').value;
+    const confirm = $('fb-write-confirm').value.trim();
+    $('fb-write-error').textContent = '';
+    if (!disk) {
+      $('fb-write-error').textContent = 'Choose a disk.';
+      return;
+    }
+    if (confirm !== disk) {
+      $('fb-write-error').textContent = `Type ${disk} to confirm.`;
+      return;
+    }
+    $('fb-write-submit').disabled = true;
+    const [ok, body] = await post('/api/files/write', { place: writing.place, path: writing.path, disk, confirm });
+    $('fb-write-submit').disabled = false;
+    if (!ok) {
+      $('fb-write-error').textContent = body.error || 'Not started.';
+      return;
+    }
+    $('fb-write-dialog').close();
+    $('fb-transfers').hidden = false;
+    pollJobs(true);
   }
 
   // --- Choosing a folder (Copy to, Move to) ---
@@ -828,6 +1102,10 @@
         if (d.place === pl && d.items.every((i) => parentOf(i) === p)) return;
         dropMenu(ev.clientX, ev.clientY, d, pl, p);
       } else if (ev.dataTransfer.types.includes('Files')) {
+        if (isDiskTop(pl, p)) {
+          showNotice('warn', 'Open a share\'s folder on the disk to upload into it.');
+          return;
+        }
         dropped(ev.dataTransfer, pl, p);
       }
     });
@@ -874,21 +1152,59 @@
     }
   }
 
+  // Uploads go in parts; a part cut off is sent again from where the
+  // server's copy ends, after a pause. An upload not finished is noted in
+  // this browser, to resume when the same file is chosen again (the server
+  // keeps it a day).
+  const PART = 16 << 20;
+  const RETRIES = 8;
+  const keyOf = (file, name, pl, p) => [pl, p, name, file.size, file.lastModified].join('\u0000');
+
+  function pending() {
+    return stored('files.uploads', []);
+  }
+
+  function notePending(u) {
+    const list = pending().filter((x) => x.key !== u.key);
+    if (u.upId && !['done', 'cancelled'].includes(u.state)) {
+      list.push({ key: u.key, place: u.place, path: u.path, name: u.name, size: u.file.size, conflict: u.conflict, id: u.upId, sent: u.sent });
+    }
+    store('files.uploads', list.slice(-50));
+  }
+
   // Adds [file, relative name] pairs to the upload queue, into folder p of
-  // place pl; asks first if names are taken in the folder shown.
+  // place pl; asks first if names are taken in the folder shown. One cut
+  // off before (the same file, to the same folder) goes on where it ended.
   async function queue(files, pl, p) {
     if (!files.length) return;
+    const before = new Map(pending().map((x) => [x.key, x]));
     let conflict = 'refuse';
     if (pl === place && p === path) {
       const here = new Set(entries.map((e) => e.name));
-      const taken = [...new Set(files.map(([, n]) => n.split('/')[0]))].filter((n) => here.has(n));
+      const fresh = files.filter(([f, n]) => !before.has(keyOf(f, n, pl, p)));
+      const taken = [...new Set(fresh.map(([, n]) => n.split('/')[0]))].filter((n) => here.has(n));
       if (taken.length) {
         conflict = await askConflict(taken);
         if (!conflict) return;
       }
     }
     for (const [file, name] of files) {
-      uploads.push({ id: nextUpload++, file, name, place: pl, path: p, conflict, state: 'waiting', sent: 0, error: '', xhr: null });
+      const key = keyOf(file, name, pl, p);
+      const old = before.get(key);
+      const busy = uploads.find((u) => u.key === key && ['waiting', 'sending', 'paused'].includes(u.state));
+      if (busy) {
+        busy.file = file;
+        if (busy.state === 'paused') {
+          busy.state = 'waiting';
+          busy.tries = 0;
+        }
+        continue;
+      }
+      uploads.push({
+        id: nextUpload++, key, file, name, place: pl, path: p, conflict: old?.conflict || conflict,
+        state: 'waiting', sent: 0, part: 0, upId: old?.id || null, tries: 0, error: '', xhr: null,
+        resumed: Boolean(old),
+      });
     }
     $('fb-transfers').hidden = false;
     pump();
@@ -897,22 +1213,47 @@
 
   function pump() {
     const running = uploads.filter((u) => u.state === 'sending').length;
-    for (const u of uploads.filter((x) => x.state === 'waiting').slice(0, Math.max(0, MAX_PARALLEL - running))) send(u);
+    for (const u of uploads.filter((x) => x.state === 'waiting').slice(0, Math.max(0, MAX_PARALLEL - running))) start(u);
   }
 
-  function send(u) {
+  // Starts (or goes on with) an upload: first asks how much of it the
+  // server has, if it began before.
+  async function start(u) {
     u.state = 'sending';
-    const q = new URLSearchParams({ place: u.place, path: u.path, name: u.name, conflict: u.conflict });
+    renderTransfers();
+    if (u.upId) {
+      const [ok, body] = await getJson(`/api/files/upload?${new URLSearchParams({ place: u.place, id: u.upId })}`);
+      if (ok) u.sent = body.received;
+      else if (u.resumed) {
+        // Gone on the server (a day old, or removed): from the start.
+        u.upId = null;
+        u.sent = 0;
+      }
+    }
+    sendPart(u);
+  }
+
+  function sendPart(u) {
+    if (u.state !== 'sending') return;
+    const size = u.file.size;
+    // The first request sends nothing, to get the upload's name on the
+    // server: a first part cut off can then be resumed too.
+    const end = u.upId || !size ? Math.min(size, u.sent + PART) : 0;
+    const q = new URLSearchParams({ place: u.place, path: u.path, name: u.name, conflict: u.conflict, size, offset: u.sent });
+    if (u.upId) q.set('id', u.upId);
     const xhr = new XMLHttpRequest();
     u.xhr = xhr;
+    u.part = 0;
     xhr.open('POST', `/api/files/upload?${q}`);
     xhr.setRequestHeader('X-Paritas-CSRF', session.csrf || '');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (ev) => {
-      u.sent = ev.loaded;
+      u.part = ev.loaded;
       renderTransfersSoon();
     };
     xhr.onload = () => {
+      u.xhr = null;
+      u.part = 0;
       let body = {};
       try {
         body = JSON.parse(xhr.responseText);
@@ -920,35 +1261,83 @@
         body = { error: `The web server answered ${xhr.status}.` };
       }
       if (xhr.status === 401) endSession();
-      if (xhr.status === 200) {
+      if (body.id) u.upId = body.id;
+      if (typeof body.received === 'number') u.sent = body.received;
+      if (xhr.status === 200 && body.name) {
         u.state = 'done';
-        u.sent = u.file.size;
+        u.sent = size;
         u.got = body.name;
-      } else {
-        u.state = 'failed';
-        u.error = capitalise(body.error || 'not uploaded.');
+        notePending(u);
+        finished(u);
+        return;
       }
+      if (xhr.status === 200 || (xhr.status === 409 && typeof body.received === 'number')) {
+        u.tries = 0;
+        notePending(u);
+        sendPart(u);
+        return;
+      }
+      if (xhr.status === 400 && body.id) {
+        // Cut off on the way: the rest, after a pause.
+        retry(u, body.error);
+        return;
+      }
+      u.state = 'failed';
+      u.error = capitalise(body.error || 'not uploaded.');
+      if (u.upId) discard(u);
       finished(u);
     };
     xhr.onerror = () => {
-      u.state = 'failed';
-      u.error = 'Lost contact with the web server.';
-      finished(u);
+      u.xhr = null;
+      u.part = 0;
+      retry(u, 'Lost contact with the web server.');
     };
     xhr.onabort = () => {
-      u.state = 'cancelled';
-      finished(u);
+      u.xhr = null;
     };
-    xhr.send(u.file);
+    xhr.send(u.file.slice(u.sent, end));
     renderTransfers();
   }
 
+  // Tries a part again after a pause that grows; after a few, waits for
+  // Resume.
+  function retry(u, why) {
+    if (u.state !== 'sending') return;
+    u.tries += 1;
+    notePending(u);
+    if (u.tries > RETRIES) {
+      u.state = 'paused';
+      u.error = `${why} Paused: Resume goes on where it stopped.`;
+      finished(u);
+      return;
+    }
+    u.error = `${why} Trying again…`;
+    renderTransfers();
+    setTimeout(() => {
+      if (u.state === 'sending') start(u);
+    }, Math.min(30_000, 1000 * 2 ** (u.tries - 1)));
+  }
+
+  // Removes an upload's part on the server, and forgets it here.
+  function discard(u) {
+    if (u.upId) post('/api/files/upload/abort', { place: u.place, id: u.upId });
+    u.upId = null;
+    notePending(u);
+  }
+
+  function cancel(u) {
+    const was = u.state;
+    u.state = 'cancelled';
+    if (u.xhr) u.xhr.abort();
+    if (was !== 'waiting' || u.upId) discard(u);
+    finished(u);
+  }
+
   function finished(u) {
-    u.xhr = null;
     pump();
     renderTransfers();
     // The folder shown got a file, or a folder of them.
-    if (route === 'files' && u.place === place && u.path === path) refreshSoon();
+    if (u.state === 'done' && route === 'files' && u.place === place && u.path === path) refreshSoon();
   }
 
   let refreshTimer = null;
@@ -987,7 +1376,9 @@
           ? `${human(j.bytes_done)} of ${human(j.bytes_total)}`
           : j.items_total
             ? `${j.items_done} of ${j.items_total} items`
-            : 'Counting…'
+            : j.kind === 'fetch'
+              ? `${human(j.bytes_done)} so far`
+              : 'Counting…'
         : `${j.message || capitalise(j.state)}${j.skipped?.length ? ` · left out: ${j.skipped.join(', ')}` : ''}`;
       let action = null;
       if (busy) {
@@ -997,26 +1388,46 @@
           await post('/api/files/cancel', { id: j.id });
           pollJobs(true);
         });
+      } else if (undoable(j)) {
+        const left = Math.max(1, Math.round((j.undo_until - serverNow()) / 60));
+        action = el('button', { type: 'button', className: 'button small secondary', title: `For ${left} more minute${left === 1 ? '' : 's'}` }, 'Undo');
+        action.addEventListener('click', () => {
+          action.disabled = true;
+          undo(j);
+        });
       }
       const tone = busy ? 'busy' : j.state === 'done' ? 'ok' : j.state === 'cancelled' ? '' : 'crit';
       rows.push(progressRow(j.what, detail, j.bytes_total ? j.bytes_done : j.items_done, j.bytes_total || j.items_total, tone, action));
     }
     for (const u of [...uploads].reverse()) {
       const where = `${rootOf(u.place)?.label || u.place}${u.path ? `/${u.path}` : ''}`;
+      const sent = u.sent + (u.part || 0);
       let detail;
       let tone = '';
       let action = null;
       if (u.state === 'sending' || u.state === 'waiting') {
         tone = 'busy';
-        detail = u.state === 'waiting' ? `Waiting · to ${where}` : `${human(u.sent)} of ${human(u.file.size)} · to ${where}`;
+        detail =
+          u.state === 'waiting'
+            ? `Waiting · to ${where}`
+            : `${human(sent)} of ${human(u.file.size)} · to ${where}${u.error ? ` · ${u.error}` : ''}`;
         action = el('button', { type: 'button', className: 'button small secondary' }, 'Cancel');
-        action.addEventListener('click', () => {
-          if (u.xhr) u.xhr.abort();
-          else {
-            u.state = 'cancelled';
-            renderTransfers();
-          }
+        action.addEventListener('click', () => cancel(u));
+      } else if (u.state === 'paused') {
+        tone = 'crit';
+        detail = `${human(u.sent)} of ${human(u.file.size)} · ${u.error}`;
+        action = el('span', { className: 'fb-actions' });
+        const go = el('button', { type: 'button', className: 'button small secondary' }, 'Resume');
+        go.addEventListener('click', () => {
+          u.state = 'waiting';
+          u.tries = 0;
+          u.error = '';
+          pump();
+          renderTransfers();
         });
+        const stop = el('button', { type: 'button', className: 'button small secondary' }, 'Cancel');
+        stop.addEventListener('click', () => cancel(u));
+        action.append(go, stop);
       } else if (u.state === 'done') {
         tone = 'ok';
         detail = `Uploaded to ${where}${u.got && u.got !== u.name.split('/').pop() ? ` as ${u.got}` : ''}`;
@@ -1024,7 +1435,35 @@
         tone = 'crit';
         detail = u.error;
       } else detail = 'Cancelled';
-      rows.push(progressRow(`Upload ${u.name}`, detail, u.sent, u.file.size, tone, action));
+      rows.push(progressRow(`Upload ${u.name}`, detail, sent, u.file.size, tone, action));
+    }
+    // Cut off in an earlier visit: resumed by choosing the same file.
+    const here = new Set(uploads.map((u) => u.key));
+    for (const x of pending().filter((x) => !here.has(x.key))) {
+      const where = `${rootOf(x.place)?.label || x.place}${x.path ? `/${x.path}` : ''}`;
+      const action = el('span', { className: 'fb-actions' });
+      const go = el('button', { type: 'button', className: 'button small secondary' }, 'Resume…');
+      go.addEventListener('click', () => {
+        resuming = x;
+        $('fb-resume-input').click();
+      });
+      const drop = el('button', { type: 'button', className: 'button small secondary' }, 'Discard');
+      drop.addEventListener('click', () => {
+        post('/api/files/upload/abort', { place: x.place, id: x.id });
+        store('files.uploads', pending().filter((y) => y.key !== x.key));
+        renderTransfers();
+      });
+      action.append(go, drop);
+      rows.push(
+        progressRow(
+          `Upload ${x.name}`,
+          `Cut off at ${human(x.sent || 0)} of ${human(x.size)} · to ${where} · choose the same file to go on`,
+          x.sent || 0,
+          x.size,
+          'crit',
+          action,
+        ),
+      );
     }
     $('fb-queue').replaceChildren(...rows);
     $('fb-transfers').hidden = !rows.length;
@@ -1032,9 +1471,12 @@
     setMark('files', active ? String(active) : '', active ? 'busy' : '');
   }
 
+  // The upload of an earlier visit to resume, once its file is chosen.
+  let resuming = null;
+
   function clearFinished() {
     for (let i = uploads.length - 1; i >= 0; i--) {
-      if (!['sending', 'waiting'].includes(uploads[i].state)) uploads.splice(i, 1);
+      if (!['sending', 'waiting', 'paused'].includes(uploads[i].state)) uploads.splice(i, 1);
     }
     cleared = new Set(jobs.filter((j) => j.state !== 'running').map((j) => j.id));
     jobs = jobs.filter((j) => j.state === 'running');
@@ -1042,6 +1484,8 @@
   }
 
   let cleared = new Set();
+  // A job started here: the folder is read again once none is going.
+  let awaiting = false;
 
   // The server's jobs: read every second while one runs, else on the page.
   async function pollJobs(now) {
@@ -1050,9 +1494,12 @@
     if (!now && route !== 'files' && !jobs.some((j) => j.state === 'running')) return;
     const [ok, body] = await getJson('/api/files/jobs');
     if (ok) {
+      if (body.now) skew = body.now - Date.now() / 1000;
       const before = new Map(jobs.map((j) => [j.id, j.state]));
       jobs = (body.jobs || []).filter((j) => !cleared.has(j.id));
-      const ended = jobs.some((j) => before.get(j.id) === 'running' && j.state !== 'running');
+      const going = jobs.some((j) => j.state === 'running');
+      const ended = jobs.some((j) => before.get(j.id) === 'running' && j.state !== 'running') || (awaiting && !going);
+      if (!going) awaiting = false;
       if (ended && route === 'files') refresh();
       renderTransfers();
     }
@@ -1061,6 +1508,7 @@
   }
 
   window.addEventListener('beforeunload', (ev) => {
+    // Closing pauses them: each can be resumed by choosing its file again.
     if (uploads.some((u) => u.state === 'sending' || u.state === 'waiting')) {
       ev.preventDefault();
       ev.returnValue = '';
@@ -1134,19 +1582,29 @@
     const one = sel.length === 1 ? sel[0] : null;
     const items = [];
     if (one && one.kind === 'dir') items.push(['Open', () => open(one), true]);
-    if (sel.some((e) => e.kind === 'file')) items.push(['Download', () => download(sel), !one || one.kind !== 'dir']);
+    if (one && one.kind === 'file') items.push(['Download', () => download(sel), true]);
+    if (sel.some((e) => e.kind === 'file' || e.kind === 'dir') && !(one && one.kind === 'file')) {
+      items.push([one ? 'Download as a zip' : 'Download as one zip', () => download(sel), !one]);
+    }
     if (one) items.push(['Rename…', () => openName('rename', one)]);
     items.push(['Copy to…', () => openChoose('copy')], ['Move to…', () => openChoose('move')], null);
+    if (one && isDiskImage(one)) items.push(['Write to a disk…', () => openWrite(one)], null);
     items.push(['Delete…', askDelete], null, ['Details', () => setDetails(true)]);
     showMenu(x, y, items);
   }
 
   function folderMenu(x, y) {
+    const writable = rootOf(place) && !isDiskTop(place, path);
     showMenu(x, y, [
-      ['New folder…', () => openName('folder'), true],
-      ['Upload files…', () => $('fb-file-input').click()],
-      ['Upload a folder…', () => $('fb-folder-input').click()],
-      null,
+      ...(writable
+        ? [
+            ['New folder…', () => openName('folder'), true],
+            ['Upload files…', () => $('fb-file-input').click()],
+            ['Upload a folder…', () => $('fb-folder-input').click()],
+            ['Download from a URL…', openUrl],
+            null,
+          ]
+        : []),
       ['Select all', () => {
         selected = new Set(shown.map((e) => e.name));
         render();
@@ -1187,6 +1645,11 @@
   // --- Keyboard ---
 
   $('fb-list').addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
+      ev.preventDefault();
+      undoLatest();
+      return;
+    }
     if (!shown.length && !['Backspace'].includes(ev.key)) return;
     const cols = view.mode === 'icons' ? tilesPerRow() : 1;
     const move = (to) => {
@@ -1202,7 +1665,8 @@
         anchor = shown[to].name;
       }
       cursor = to;
-      render();
+      drawUpTo(to);
+      marks();
       $('fb-list').querySelector('.fb-cursor')?.scrollIntoView({ block: 'nearest' });
     };
     const e = shown[cursor];
@@ -1226,7 +1690,7 @@
         if (selected.has(e.name)) selected.delete(e.name);
         else selected.add(e.name);
         anchor = e.name;
-        render();
+        marks();
         return;
       case 'Enter':
         ev.preventDefault();
@@ -1246,7 +1710,7 @@
         return;
       case 'Escape':
         selected = new Set();
-        render();
+        marks();
         return;
       case 'ContextMenu':
       case 'F10':
@@ -1264,7 +1728,7 @@
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
           ev.preventDefault();
           selected = new Set(shown.map((x) => x.name));
-          render();
+          marks();
         }
     }
   });
@@ -1287,7 +1751,7 @@
     // A click on nothing clears the choice.
     if (ev.target === $('fb-list') || ev.target.classList.contains('fb-tiles') || ev.target.classList.contains('fb-empty')) {
       selected = new Set();
-      render();
+      marks();
     }
   });
   $('fb-list').addEventListener('contextmenu', (ev) => {
@@ -1319,6 +1783,10 @@
     $('fb-drop').hidden = true;
     if (!ev.dataTransfer.types.includes('Files') || !rootOf(place)) return;
     ev.preventDefault();
+    if (isDiskTop(place, path)) {
+      showNotice('warn', 'Open a share\'s folder on the disk to upload into it.');
+      return;
+    }
     dropped(ev.dataTransfer, place, path);
   });
   // Dropped anywhere else on the page, a file is not opened in its place.
@@ -1333,6 +1801,22 @@
     const files = [...ev.target.files].map((f) => [f, f.name]);
     ev.target.value = '';
     queue(files, place, path);
+  });
+  $('fb-resume-input').addEventListener('change', (ev) => {
+    const file = ev.target.files[0];
+    ev.target.value = '';
+    const x = resuming;
+    resuming = null;
+    if (!file || !x) return;
+    const name = x.name.split('/').pop();
+    if (file.name !== name || file.size !== x.size) {
+      showNotice('crit', `That is not ${name} (${human(x.size)}): choose the same file.`);
+      return;
+    }
+    // The browser may give another date: the note is moved to this one.
+    const key = keyOf(file, x.name, x.place, x.path);
+    store('files.uploads', [...pending().filter((y) => y.key !== x.key), { ...x, key }]);
+    queue([[file, x.name]], x.place, x.path);
   });
   $('fb-folder-input').addEventListener('change', (ev) => {
     const files = [...ev.target.files].map((f) => [f, f.webkitRelativePath || f.name]);
@@ -1350,12 +1834,13 @@
     showMenu(x, y, [
       ['Upload files…', () => $('fb-file-input').click(), true],
       ['Upload a folder…', () => $('fb-folder-input').click()],
+      ['Download from a URL…', openUrl],
     ]);
   });
   $('fb-view').addEventListener('click', (ev) => viewMenu(...below(ev.currentTarget)));
   $('fb-clear').addEventListener('click', () => {
     selected = new Set();
-    render();
+    marks();
   });
   $('fb-details-close').addEventListener('click', () => setDetails(false));
   $('fb-transfers-clear').addEventListener('click', clearFinished);
@@ -1377,6 +1862,17 @@
     }
   });
   $('fb-delete-form').addEventListener('submit', submitDelete);
+  $('fb-delete-now').addEventListener('change', () => {
+    $('fb-delete-final').hidden = !$('fb-delete-now').checked;
+    $('fb-delete-undo').hidden = $('fb-delete-now').checked;
+  });
+  $('fb-url-form').addEventListener('submit', submitUrl);
+  $('fb-url-cancel').addEventListener('click', () => $('fb-url-dialog').close());
+  $('fb-write-form').addEventListener('submit', submitWrite);
+  $('fb-write-cancel').addEventListener('click', () => $('fb-write-dialog').close());
+  $('fb-write-disk').addEventListener('change', () => {
+    $('fb-write-name').textContent = $('fb-write-disk').value || 'the disk';
+  });
   $('fb-choose-form').addEventListener('submit', submitChoose);
 
   // For app.js: show the page, forget it at logout, and keep jobs read.

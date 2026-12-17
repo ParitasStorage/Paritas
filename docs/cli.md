@@ -434,42 +434,73 @@ so the Dashboard opens with them on every computer.
 unassigned disks mounted to browse them, picked on its left (with each
 one's free space); the path above the list leads back up. The list shows
 names, sizes, types and when each was last changed, folders first,
-sorted by any of those (click a column's name), or as icons (with
-thumbnails of pictures); *View* also shows or hides file extensions and
-hidden files, which the browser remembers. Click, Ctrl-click and
+sorted by any of those (click a column's name; drag a column's edge to
+widen it), or as icons (with thumbnails of pictures); *View* also shows or
+hides file extensions and hidden files, which the browser remembers, with
+the columns' widths. A folder of thousands of entries is drawn a few
+hundred at a time, more as the list scrolls (or the keys reach them). Click, Ctrl-click and
 Shift-click choose files (a long press on a phone), as do the boxes and
 the arrow keys (Space, Enter to open, Backspace to go up, Delete, F2 to
 rename, Ctrl-A); the bar above the list, the right-click menu (or
 Shift-F10) and each row's ⋮ button then download, rename, copy or move
 to a folder chosen in a dialog, delete (asked first), or show the
-details on the right. Renaming chooses the name without its extension,
+details on the right (for a file in a share, which disk holds it). Renaming chooses the name without its extension,
 and asks before changing the extension. Dragging files onto a folder, a
 part of the path or a place offers to move or copy them there. *Upload*
 (or the right-click menu) uploads files or a whole folder, as does
 dropping them from the computer onto the list or onto a folder; uploads
 go on while other pages are open, with their progress under
-**Transfers**, and can be cancelled. Downloads are files only.
+**Transfers**, and can be cancelled. An upload is sent in parts of 16 MiB:
+when the connection drops it tries again, then waits paused (*Resume*);
+one left by a page closed or reloaded is listed under **Transfers** with
+*Resume…* (choose the same file again: it goes on from where the server's
+copy ends) or *Discard*. An upload not finished is kept, unnamed, for a
+day. One file downloads as it is; a folder, or several items, download as
+one zip made as it is sent (*Download as a zip*). *Download from a URL…*
+has the server fetch an `http://` or `https://` address into the folder,
+as a job, named from the address. *Write to a disk…*, on a disk image
+(`.iso`, `.img`), writes it onto a whole unassigned disk that is blank or
+holds data but is not in use (for a USB installer), after its name is
+typed to confirm.
 
 Nothing is ever overwritten: when a name is taken where something goes,
 the page asks whether to keep both (the new one gets a number, as in
 `movie (1).mp4`) or skip those. Copies, moves and deletions are done by
 the server, in the background, shown under **Transfers** with their
-progress and a *Cancel*. A move between two disks copies, makes sure the
+progress and a *Cancel*; the list of jobs is kept in the state folder
+(`file-browser.json`), so it survives a restart (a job cut off by one
+is marked failed). For 10 minutes *Undo* under **Transfers** (or Ctrl+Z)
+puts back a deletion, a rename or a move, or removes a copy: what is
+deleted goes to a hidden `.paritas-trash` folder at the top of its disk
+(still taking its space, and never listed) and is emptied after that;
+*Delete at once* in the delete dialog frees the space instead, for good. A move between two disks copies, makes sure the
 copy is on the disk and whole, and only then deletes the original. Every
 path stays inside its place: a link pointing out of a share is shown but
 never followed. A share itself, and a share's folder at the top of a
 disk, are changed on the Shares page only. New folders and files get the
 owner and permissions of the folder they are in.
 
+A disk of the array can be browsed and written to on its own, as when a
+file must be on a given disk. That is safe for parity (every write goes
+through the array), but bypasses the share's choice of disks and its
+minimum free space, so the page says so. Nothing can be put at a disk's
+top (each folder there is a share's part), and a name another disk already
+has in the same folder of the share is refused, from an upload, a new
+folder, a rename, a copy or a move (keeping both picks a name no disk
+has): the share would show only one of them.
+
 An unassigned disk with data on it has *Mount to browse* on **Storage ›
 Unassigned disks**: its filesystems (XFS, ext4, Btrfs, FAT, exFAT, NTFS)
 are mounted at `/mnt/disks/<label>` and appear in Files; *Unmount* there
-takes them away again (they are not mounted again at the next start).
+takes them away again. A disk still mounted to browse when the server
+stops is mounted again at its next start. A disk unplugged while mounted
+is noticed within half a minute: it is unmounted, and a warning says so.
 
 When a session ends (by default 30 minutes after the page was closed, or
-the server restarted), the page goes to the login page, saying the session
-has ended, as soon as it
-next asks the server anything. The header's sun/moon button switches
+left open with nobody using it: the updates a page asks for itself after a
+minute without a click, a key or the mouse moving do not keep a session
+alive; or the server restarted), the page goes to the login page, saying
+the session has ended, as soon as it next asks the server anything. The header's sun/moon button switches
 between the light and dark look, or follows the computer's setting.
 
 Logged in, **Storage › Unassigned disks** lists the disks not in the array:
