@@ -112,6 +112,12 @@ enum SystemCommand {
     /// Show the USB stick the system starts from: read-only or not, I/O
     /// errors, space, and the backups of its settings on the array.
     Stick,
+    /// List the logs kept on the stick from earlier boots (and this one's
+    /// warnings so far), or print one: by its name, or `last`, the newest.
+    Logs {
+        /// The log to print.
+        log: Option<String>,
+    },
     /// Back up the stick's settings (its config folder) to the array now,
     /// as paritas serve does daily when they changed; or, with --to,
     /// write a backup to a file (a tar archive) instead.
@@ -2132,6 +2138,36 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
     }
 }
 
+fn print_logs(kept: &[paritasd::logs::LogFile]) {
+    if kept.is_empty() {
+        println!(
+            "no logs are kept: on Paritas OS each boot's are on the stick, in {}",
+            paritasd::logs::DIR
+        );
+        return;
+    }
+    println!("{:<34} {:<24} {:>9}  WHAT", "LOG", "BOOT STARTED", "SIZE");
+    for l in kept {
+        println!(
+            "{:<34} {:<24} {:>9}  {}",
+            l.name,
+            l.boot,
+            paritasd::notify::human_bytes(l.bytes),
+            if l.whole {
+                "the whole log, kept at shutdown"
+            } else if l.this_boot {
+                "this boot's warnings and errors so far"
+            } else {
+                "warnings and errors only: it ended without a shutdown (a power cut, a hang)"
+            }
+        );
+    }
+    println!(
+        "`paritas system logs NAME` prints one (`last`: the newest of an earlier boot); \
+         `journalctl -b` shows all of this boot's"
+    );
+}
+
 fn read_new_password(stdin: bool, whose: &str) -> Result<String, Box<dyn std::error::Error>> {
     if stdin {
         let mut line = String::new();
@@ -2625,6 +2661,26 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             print_system(&info()?);
             return Ok(());
         }
+        SystemCommand::Logs { log } => {
+            let dir = Path::new(paritasd::logs::DIR);
+            let kept = paritasd::logs::list(dir);
+            match log {
+                None => print_logs(&kept),
+                Some(name) => {
+                    let name = if name == "last" {
+                        kept.iter()
+                            .find(|l| !l.this_boot)
+                            .ok_or("no logs of an earlier boot are kept")?
+                            .name
+                            .clone()
+                    } else {
+                        name
+                    };
+                    print!("{}", paritasd::logs::read_text(dir, &name)?);
+                }
+            }
+            return Ok(());
+        }
         SystemCommand::Stick => {
             let s = match ask_server(&Request::Stick)? {
                 Some(Response::Stick(s)) => s,
@@ -2907,6 +2963,7 @@ fn web(
         "off" => false,
         _ => !local,
     };
+    let mut trusted = false;
     let config = if https && demo && cert.is_none() {
         let loaded = paritas_web::tls::in_memory()?;
         println!("certificate fingerprint (SHA-256): {}", loaded.fingerprint);
@@ -2920,10 +2977,17 @@ fn web(
             println!("made a self-signed certificate: {}", cert.display());
         }
         println!("certificate fingerprint (SHA-256): {}", loaded.fingerprint);
-        println!(
-            "  browsers warn about a self-signed certificate: check that the fingerprint \
-             they show matches this one before going on"
-        );
+        if loaded.trusted {
+            // Browsers may then refuse plain HTTP, and a certificate
+            // they do not trust, for this host for a year.
+            println!("  signed by a certificate authority: browsers are told to use HTTPS only");
+            trusted = true;
+        } else {
+            println!(
+                "  browsers warn about a self-signed certificate: check that the fingerprint \
+                 they show matches this one before going on"
+            );
+        }
         Some(loaded.config)
     } else {
         None
@@ -2981,7 +3045,7 @@ fn web(
     }
     // The server's threads need the backend for as long as the process runs.
     let backend: &'static dyn Backend = Box::leak(backend);
-    let app = std::sync::Arc::new(App::new(backend, auth, local, https, demo));
+    let app = std::sync::Arc::new(App::new(backend, auth, local, https, demo).with_hsts(trusted));
     server.run(app, &stop)?;
     Ok(())
 }

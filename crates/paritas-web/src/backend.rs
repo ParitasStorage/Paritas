@@ -190,6 +190,18 @@ pub trait Backend: Send + Sync {
     fn spin_down_now(&self, _disks: Vec<String>) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// The logs kept on the stick (see [`paritasd::logs`]), newest first.
+    fn logs(&self) -> Result<Vec<paritasd::logs::LogFile>, String> {
+        Err("needs Linux".into())
+    }
+    /// A kept log's file, by name.
+    fn log_file(&self, _name: &str) -> Result<Vec<u8>, String> {
+        Err("needs Linux".into())
+    }
+    /// This boot's log so far.
+    fn current_log(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Where an uploaded release is kept until it is installed: a folder
     /// of the web server's own, in memory.
     fn upload_dir(&self) -> Option<PathBuf> {
@@ -539,6 +551,22 @@ mod socket {
 
         fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {
             self.done(&Request::SpinDownNow { disks })
+        }
+
+        // The web server runs on the same system, as root: it reads the
+        // stick and the journal itself.
+        fn logs(&self) -> Result<Vec<paritasd::logs::LogFile>, String> {
+            Ok(paritasd::logs::list(std::path::Path::new(
+                paritasd::logs::DIR,
+            )))
+        }
+
+        fn log_file(&self, name: &str) -> Result<Vec<u8>, String> {
+            paritasd::logs::read(std::path::Path::new(paritasd::logs::DIR), name)
+        }
+
+        fn current_log(&self) -> Result<String, String> {
+            paritasd::logs::current(100_000)
         }
 
         fn upload_dir(&self) -> Option<PathBuf> {

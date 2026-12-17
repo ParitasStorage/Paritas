@@ -1853,6 +1853,8 @@ pub fn serve(
     for t in threads {
         let _ = t.join();
     }
+    // A check's progress is saved only now and then while it runs.
+    options.checks.save_now();
     let array = Arc::into_inner(array)
         .ok_or_else(|| Error::State("array still in use after the devices stopped".into()))?;
     match failure {
@@ -2922,20 +2924,26 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(10);
 fn watch(shared: &Shared<'_>) {
     use crate::notify::{Snapshot, changes, settle_usage};
     let notifier = &shared.options.notifier;
-    let mut last: Option<Snapshot> = None;
     // Compared first with the stick as it should be, so that one already
     // read-only, gone or nearly full is told at once.
     let mut stick = crate::stick::status(None).as_if_well();
     let started = Instant::now();
     let mut backed_up: Option<Instant> = None;
     let mut backup_failed = false;
+    // What an earlier server told of this array is not told again: a
+    // restart while it is unprotected does not say so once more.
+    let array_uuid = shared.status().array_uuid;
+    let mut last: Option<Snapshot> = notifier.last_told(&array_uuid);
+    notifier.resume();
     while !shared.finished.load(Ordering::SeqCst) {
         let settings = notifier.settings().unwrap_or_default();
-        let mut snap = Snapshot::of(&shared.status());
+        let status = shared.status();
+        let mut snap = Snapshot::of(&status);
         settle_usage(last.as_ref(), &mut snap, &settings);
         for (level, subject, body) in changes(last.as_ref(), &snap, &settings) {
             notifier.notify(level, subject, body);
         }
+        notifier.told(&status.array_uuid, &snap, &settings);
         last = Some(snap);
         let now = crate::stick::status(None);
         for (level, subject, body) in crate::stick::changes(&stick, &now) {

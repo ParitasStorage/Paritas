@@ -24,10 +24,32 @@ const LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// At most this many sessions; logging in beyond it ends the oldest.
 const MAX_SESSIONS: usize = 64;
 
-/// After this many failed logins within [`FAILURE_WINDOW`], further
-/// attempts are refused until the window has passed.
+/// After this many failed logins from one address within
+/// [`FAILURE_WINDOW`], further attempts from it are refused until the
+/// window has passed. An IPv6 address counts with its /64 network, which
+/// one machine may pick addresses from.
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+/// After this many failed logins from anywhere within [`FAILURE_WINDOW`],
+/// logins from addresses that failed are refused too: guessing from many
+/// addresses at once stays slow, while one that has not failed can still
+/// log in.
+const MAX_FAILURES_ALL: usize = 30;
+
+/// Where failed logins come from, as counted (see [`MAX_FAILURES`]).
+fn source_of(ip: Option<std::net::IpAddr>) -> Option<[u8; 8]> {
+    match ip? {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Some([0, 0, 0, 4, o[0], o[1], o[2], o[3]])
+        }
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => source_of(Some(v4.into())),
+            None => Some(v6.octets()[..8].try_into().expect("8 bytes")),
+        },
+    }
+}
 
 /// Where the password comes from.
 #[derive(Clone, Debug)]
@@ -133,7 +155,9 @@ pub enum Login {
 pub struct Auth {
     source: PasswordSource,
     sessions: Mutex<HashMap<String, Session>>,
-    failures: Mutex<VecDeque<Instant>>,
+    /// Failed logins in the last [`FAILURE_WINDOW`], oldest first, and
+    /// where from (`None`: unknown).
+    failures: Mutex<VecDeque<(Instant, Option<[u8; 8]>)>>,
     /// Held while the first password is set, so two cannot race.
     setting_up: Mutex<()>,
 }
@@ -181,18 +205,29 @@ impl Auth {
         self.login(password).map(Some)
     }
 
-    /// Tries to log in.
+    /// Tries to log in, from an unknown address.
     pub fn login(&self, password: &str) -> Result<Login, String> {
+        self.login_from(None, password)
+    }
+
+    /// Tries to log in from `from`.
+    pub fn login_from(
+        &self,
+        from: Option<std::net::IpAddr>,
+        password: &str,
+    ) -> Result<Login, String> {
         let now = Instant::now();
+        let source = source_of(from);
         {
             let mut failures = self.failures.lock().unwrap();
             while failures
                 .front()
-                .is_some_and(|t| now.duration_since(*t) > FAILURE_WINDOW)
+                .is_some_and(|(t, _)| now.duration_since(*t) > FAILURE_WINDOW)
             {
                 failures.pop_front();
             }
-            if failures.len() >= MAX_FAILURES {
+            let mine = failures.iter().filter(|(_, s)| *s == source).count();
+            if mine >= MAX_FAILURES || (mine > 0 && failures.len() >= MAX_FAILURES_ALL) {
                 return Ok(Login::TooMany);
             }
         }
@@ -200,7 +235,7 @@ impl Auth {
             return Ok(Login::NoPassword);
         };
         if !verify_password(&hash, password)? {
-            self.failures.lock().unwrap().push_back(now);
+            self.failures.lock().unwrap().push_back((now, source));
             return Ok(Login::Wrong);
         }
         let (session, csrf) = (token(), token());
@@ -316,10 +351,59 @@ mod tests {
         }
         assert_eq!(a.login("hunter22").unwrap(), Login::TooMany);
         // Once the window has passed, logins work again.
-        for t in a.failures.lock().unwrap().iter_mut() {
+        for (t, _) in a.failures.lock().unwrap().iter_mut() {
             *t -= FAILURE_WINDOW + Duration::from_secs(1);
         }
         assert!(matches!(a.login("hunter22").unwrap(), Login::Ok { .. }));
+    }
+
+    #[test]
+    fn failures_count_by_address() {
+        let a = auth("hunter22");
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(a.login_from(ip("10.0.0.9"), "nope").unwrap(), Login::Wrong);
+        }
+        assert_eq!(
+            a.login_from(ip("10.0.0.9"), "hunter22").unwrap(),
+            Login::TooMany
+        );
+        assert_eq!(
+            a.login_from(ip("::ffff:10.0.0.9"), "hunter22").unwrap(),
+            Login::TooMany,
+            "the same address, mapped"
+        );
+        // Another address is not shut out by it.
+        assert!(matches!(
+            a.login_from(ip("10.0.0.7"), "hunter22").unwrap(),
+            Login::Ok { .. }
+        ));
+        // An IPv6 address counts with its /64.
+        for i in 0..MAX_FAILURES {
+            let addr = format!("2001:db8:1:2::{i:x}");
+            assert_eq!(a.login_from(ip(&addr), "nope").unwrap(), Login::Wrong);
+        }
+        assert_eq!(
+            a.login_from(ip("2001:db8:1:2::99"), "hunter22").unwrap(),
+            Login::TooMany
+        );
+        assert!(matches!(
+            a.login_from(ip("2001:db8:1:3::1"), "hunter22").unwrap(),
+            Login::Ok { .. }
+        ));
+        // Many addresses failing at once: those that failed wait, others
+        // still log in.
+        for i in 0..MAX_FAILURES_ALL {
+            let _ = a.login_from(ip(&format!("10.1.{}.{}", i / 200, i % 200)), "nope");
+        }
+        assert_eq!(
+            a.login_from(ip("10.1.0.1"), "hunter22").unwrap(),
+            Login::TooMany
+        );
+        assert!(matches!(
+            a.login_from(ip("10.2.0.1"), "hunter22").unwrap(),
+            Login::Ok { .. }
+        ));
     }
 
     #[test]

@@ -248,7 +248,14 @@ pub struct App<'a> {
     /// Served over HTTPS: allow logging in, and mark the cookie `Secure`.
     tls: bool,
     demo: bool,
+    /// Browsers are told to use HTTPS only (HSTS): with a certificate they
+    /// trust, never a self-signed one, which they could no longer accept.
+    pub(crate) hsts: bool,
 }
+
+/// The `Strict-Transport-Security` header sent with [`App::with_hsts`]: a
+/// year, this host only.
+pub(crate) const HSTS: (&str, &str) = ("Strict-Transport-Security", "max-age=31536000");
 
 impl<'a> App<'a> {
     /// The interface for `backend`, with logins checked by `auth`. `local`
@@ -267,7 +274,15 @@ impl<'a> App<'a> {
             local,
             tls,
             demo,
+            hsts: false,
         }
+    }
+
+    /// Tells browsers to use HTTPS only (see [`HSTS`]): for a certificate
+    /// they trust (see [`tls::Tls::trusted`]).
+    pub fn with_hsts(mut self, on: bool) -> App<'a> {
+        self.hsts = on && self.tls;
+        self
     }
 
     /// Whether logging in is possible: over HTTPS, or on localhost.
@@ -353,6 +368,45 @@ impl<'a> App<'a> {
                     }
                     Err(why) => Reply::error(502, &why),
                 },
+            },
+            // The logs, logged in only: they say much about the system.
+            "/api/logs" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.logs() {
+                    Ok(logs) => Reply::json(200, json!({ "logs": logs })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/logs/current" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.current_log() {
+                    Ok(text) => {
+                        let mut r = Reply::new(200, "text/plain; charset=utf-8", text);
+                        r.download = Some(format!("paritas-log-{}.txt", today()));
+                        r
+                    }
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            p if p.starts_with("/api/logs/") => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let name = &p["/api/logs/".len()..];
+                    match self.backend.log_file(name) {
+                        Ok(data) => {
+                            let kind = if name.ends_with(".gz") {
+                                "application/gzip"
+                            } else {
+                                "text/plain; charset=utf-8"
+                            };
+                            let mut r = Reply::new(200, kind, data);
+                            r.download = Some(format!("paritas-{name}"));
+                            r
+                        }
+                        Err(why) if why.ends_with("no such log") => Reply::error(404, &why),
+                        Err(why) => Reply::error(502, &why),
+                    }
+                }
             },
             "/api/system" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
@@ -952,7 +1006,8 @@ impl<'a> App<'a> {
         let Some(password) = body["password"].as_str() else {
             return Reply::error(400, "give the password");
         };
-        match self.auth.login(password) {
+        let from = req.remote.map(|r| r.ip());
+        match self.auth.login_from(from, password) {
             Ok(Login::Ok { session, csrf }) => {
                 log(req, "logged in");
                 Reply::json(200, json!({ "logged_in": true, "csrf": csrf })).with_cookie(cookie(

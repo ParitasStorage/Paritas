@@ -381,9 +381,9 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Parity check**, **Unassigned disks**); **Shares**; **Users**;
+**Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Users**;
 **Notifications**; and **Settings** (**System**, **Notification
-delivery**). Each disk on the Array page leads to its own page (**Storage
+delivery**, **Update**, **Logs**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
 a parity check's progress, how many disks are unassigned and how many
@@ -518,6 +518,9 @@ Logged in, it can also:
   offered the newest there and on the Dashboard.
 - **Read notifications** (logged in), on the Notifications page: newest
   first, unread ones marked, to mark read or clear, as `paritas notify` does.
+- **Read the logs** (logged in), on Settings › Logs: download this boot's
+  log so far, or one kept on the stick from an earlier boot (as `paritas
+  system logs`).
 - **Choose where notifications go** (logged in), on Settings ›
   Notifications: email, push services and how full a disk may get, each
   destination with the least level it gets and how its last sending went;
@@ -552,10 +555,16 @@ keeps it in `/var/lib/paritas/web-cert.pem` and `web-key.pem` (root only)
 for the next starts. Its SHA-256 fingerprint is printed at each start
 (`journalctl -u paritas-web` under systemd): browsers warn about a
 self-signed certificate, so check that the fingerprint they show matches
-before going on. Delete both files to make a new one.
+before going on. Delete both files to make a new one. With a certificate
+of your own signed by a certificate authority (`--cert`), browsers are
+also told to use HTTPS only for this host for a year (HSTS,
+`Strict-Transport-Security`); never with a self-signed one, which they
+would then refuse to accept.
 
-Five wrong passwords within a
-minute block logging in for that minute. A session ends after 30 minutes
+Five wrong passwords from one address within a minute block logging in
+from it for that minute (an IPv6 address counts with its /64 network);
+other addresses can still log in. Once 30 have failed from anywhere
+within a minute, every address that failed waits too. A session ends after 30 minutes
 without a request, 12 hours after logging in, or when `paritas web`
 restarts. Logins, failed logins and actions are logged on stderr (the
 journal, under systemd).
@@ -729,15 +738,30 @@ server, the commands read and change the files directly.
 | `push add <SERVICE> [OPTIONS]` | Add a push destination: `ntfy` (`--url` the topic's address, such as `https://ntfy.sh/mytopic`; `--token` for a protected topic), `gotify` (`--url` the server, `--token` the application's), `pushover` (`--user` key, `--token` the application's), `telegram` (`--token` the bot's, `--chat` an id or `@channel`), `discord` or `slack` (`--url` the webhook), or `webhook` (`--url`: gets a JSON POST of `host`, `id`, `time`, `level`, `subject` and `body`). `--level` the least level sent (default warning). A `--token` of `-` is read from standard input. |
 | `push remove <NUMBER>` | Remove a push destination, numbered as `show` lists them. |
 | `disk-full [--warning <PCT>] [--alert <PCT>]` | When a data disk counts as full: a warning (default 90) and an alert (default 98); 0 turns either off. Told once each time a disk crosses the level, not again until it has dropped 2 points below it. |
-| `test` | Send a test to every destination and say how each went. |
+| `test` | Send a test to every destination and say how each went. A destination that gets it is sent what waits for it at once. |
 
 The settings are kept in `/etc/paritas/notify.json` (`serve
 --notify-file`), readable by root only, as they hold the mail password and
 push tokens; `show` and the web page never show these. Email goes over TLS
 (`starttls` or `tls`) checked against the public certificate authorities;
-`none` sends in clear, for a mail relay on the local network only. A
-destination that fails is tried once per notification, and the failure
-shown by `show` and on the web page.
+`none` sends in clear, for a mail relay on the local network only.
+
+A destination that fails (the mail server down, no network) is tried
+again by the server: after a minute, then 2, 5, 15 and 30 minutes, then
+every hour, for a day. Meanwhile new notifications for it wait their turn
+rather than each waiting for it to time out. Once it works again it gets
+what it missed: the one notification, marked as sent late, or a single
+summary listing them all ("3 notifications could not be sent earlier").
+What waits is kept with the history, so a restart, or a command such as
+`notify send` that ended without reaching it, loses nothing; `show` and
+the web page show how many wait and when they are tried next, and a
+`test` that gets through sends them at once.
+
+A server that restarts does not tell again what it told before: the
+state of the array last told of is kept (`notified-state.json` in the
+state folder), and the first look after a start is compared with it. A
+disk still missing, or protection still lost, is not notified again; what
+changed meanwhile is. "The array started" is still told at each start.
 
 ### `paritas smart show | test | ack <MEMBER> [--long | --abort | --undo]`
 
@@ -888,7 +912,7 @@ running, and otherwise changes the system directly.
   them off every share's lists (their files stay, owned by their old user
   number).
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP>] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP>] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -918,7 +942,22 @@ system is set up with its own tools.
 - **`root-password`** sets root's password, for logging in on the console
   (SSH takes keys only), asking twice (or reading one line from standard
   input with `--stdin`). At least 8 characters. Only its hash is kept on
-  the stick. Until it is set, the console logs in as root without one.
+  the stick. Until it is set, the console logs in as root without one, and
+  asks for one at once: no shell is given until it is chosen (three tries,
+  then it logs out). A login over SSH, which takes a key, is not asked.
+- **`logs`** lists the logs kept on the stick (on the Paritas OS, which
+  keeps its journal in RAM): for each of the last 10 boots, its warnings
+  and errors, written as they come, and its whole log, written at
+  shutdown. A boot with its warnings only ended without a shutdown (a power
+  cut, a hang, a crash). **`logs NAME`** prints one; **`logs last`** the
+  newest of an earlier boot. `journalctl -b` shows this boot's.
+
+  ```
+  LOG                                BOOT STARTED                  SIZE  WHAT
+  2026-12-17-091502-warnings.log     2026-12-17 09:15:02 UTC     1.2 KiB  this boot's warnings and errors so far
+  2026-12-16-213000.log.gz           2026-12-16 21:30:00 UTC   210.4 KiB  the whole log, kept at shutdown
+  2026-12-15-080000-warnings.log     2026-12-15 08:00:00 UTC     3.0 KiB  warnings and errors only: it ended without a shutdown (a power cut, a hang)
+  ```
 - **`stick`** shows the USB stick the system started from: its partition,
   whether it is read-only (the kernel makes a failing stick read-only:
   settings can then not be saved), space free, I/O errors and bytes
@@ -1038,7 +1077,7 @@ each region in 4 MiB pieces, so a request there waits for a piece, not
 for the whole region. One check runs at a time, and it waits (`(waiting: disk 2 is not in use)`)
 while a rebuild or fold runs or a disk is missing or out of date: it
 goes on once every disk is in use again, so no region is skipped. Its
-position is saved every 10 seconds in the state folder
+position is saved every 5 minutes in the state folder
 (`parity-checks.json`), so after a restart it goes on where it was. When
 it ends, a notification says what it found: an alert if parity
 disagreed with the data. The last 50 checks are kept.

@@ -29,20 +29,11 @@ only*, below.
 2. *Spinning down has not been tried on a real hard disk*, with
    *Detaching has not been tried on real hardware.* Power, heat and noise;
    the main reason to choose an Unraid-style array over RAID.
-3. *Notifications are sent once*, and *Every start repeats its
-   notifications.* Alerts must arrive, and must not drown.
-4. *Logs are lost at reboot.* After a crash there is nothing to look at.
-5. *Notifications and health history are written to the USB stick.*
-   Wear on the one device the system boots from (parity check records
-   too, every 10 seconds while one runs).
-6. *The console logs in as root without a password until one is set*,
-   *No HSTS*, and *The login rate limit is global.* Cheap security
-   basics.
-7. *A server that dies takes the shares with it.* It now recovers by
+3. *A server that dies takes the shares with it.* It now recovers by
    itself within a minute; ublk recovery would make it invisible.
-8. *A network change cannot lock you out safely.* A wrong address on a
+4. *A network change cannot lock you out safely.* A wrong address on a
    headless box needs a monitor and keyboard to fix.
-9. *Firmware is limited.* Common server NICs and HBAs must work out of
+5. *Firmware is limited.* Common server NICs and HBAs must work out of
    the box.
 
 **3. Soon after:** expected features, and polish.
@@ -400,13 +391,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   recovery (`UBLK_F_USER_RECOVERY`, with `_REISSUE`) would keep the
   devices and queue their I/O while a new server attaches to them, so
   filesystems and shares stay mounted and only stall.
-- **Every start repeats its notifications.** Each start of an array that
-  is not fully protected adds "The array started", "The array is
-  unprotected" and "rebuild started" again: a server restarted three
-  times in an hour (as in the crash tests) leaves nine, and a restart loop
-  would bury anything else. Repeats of an unresolved condition could be
-  folded into the earlier notification (with a count), and a restart
-  after a crash could say so in one.
 - **A check slows down by a fixed share.** While the shares are busy (a
   read or write in the last 2 seconds) a check takes at most about a
   fifth of the disks' time, at full speed otherwise. Neither the share
@@ -596,10 +580,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   trusted certificate (ACME for a domain the user owns, or a local CA the
   user installs once) would avoid that. It is also not renewed or rotated,
   and changing the host name leaves it naming the old one.
-- **No HSTS.** Over HTTPS the page does not send `Strict-Transport-Security`:
-  with a self-signed certificate, pinning HTTPS in the browser would make a
-  new certificate impossible to accept. Worth adding with trusted
-  certificates.
 - **HTTPS and HTTP share one port.** Plain HTTP to the HTTPS port is
   redirected, which needs a peek at the first byte; there is no separate
   port 80 redirect, so `http://nas/` without the port does not find it.
@@ -609,9 +589,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   sessions already logged in.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
-- **The login rate limit is global.** Five failures a minute, from anyone,
-  block logging in for everyone for that minute. Per-address limits matter
-  once logging in over the network is possible.
 - **Spinning down has not been tried on a real hard disk.** The server
   spins idle disks down (`paritas spin-down`), but the test board has only
   USB flash sticks and an eMMC, which refuse the command (the sticks
@@ -622,6 +599,17 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   stopped while the server runs (nothing of Paritas's own reads it: the
   health reading, the status, the stick backups), and to spin up for a
   read with no error reaching the filesystem.
+- **A restart loop still adds notices.** A restart no longer repeats what
+  was told before it (a disk still missing, protection still lost), but
+  each start still adds "The array started", and each unclean one "The
+  array was not stopped cleanly": a server restarting over and over adds
+  two a time. Repeats of the same notice could be folded into one, with a
+  count.
+- **Notifications that could not be sent are given up after a day.** A
+  destination down for longer gets nothing of that day (each stays in the
+  history), and the summary sent when it is back names only what was
+  still waiting. A daily summary of what was missed, or a second
+  destination tried when one fails, would cover a long outage.
 - **A slow flash stick is warned about as if it were failing.** In 80
   power cuts on the test board, the parity stick (a USB flash stick, its
   write cache off) took over 10 s for a few requests in 18 of them, while
@@ -652,6 +640,18 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   rescan), which accepts the commands but has nothing to spin. It needs a
   test with a real SATA disk in a hot-swap bay, including that the disk
   actually stops.
+- **A kernel panic's own message is not kept.** The logs on the stick
+  have each boot's warnings, written within 30 seconds of each, and the
+  whole log at shutdown; a panic or a hang leaves only the warnings before
+  it, not the panic's message. The kernel can save that in the firmware's
+  memory (`efi_pstore`), to be put on the stick at the next boot, but
+  writing to the firmware during a panic is risky on some boards. Nor can
+  logs be sent to a syslog server.
+- **Whoever reaches the console first chooses the root password.** A new
+  system asks for a root password at the first console login, before any
+  shell, as the web page does for its own at the first visit: either is
+  open to the first person there. A password printed on the stick, or set
+  when the stick is written, would close that.
 - **The kernel may wake a disk it detaches.** Detaching flushes and stops
   the disk, then the kernel's own removal flushes it again, which on some
   SATA disks spins them back up briefly before the kernel stops them again.
@@ -710,10 +710,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
   back as quickly not at all. Events could be sent where they happen instead.
-- **Notifications are sent once.** A destination that fails (mail server
-  down, no network) is not retried, and the notification is not sent
-  anywhere else; it is kept, and the failure shown. A retry with back-off,
-  and a summary of what was missed, would cover short outages.
 - **Mail and push TLS trust only the public authorities.** A mail server
   or self-hosted Gotify/ntfy with a certificate from a private CA cannot be
   used with TLS (only `--security none`, in clear). A setting to add a CA,
@@ -725,10 +721,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **The demo sends nothing.** `paritas web --demo` records test sends as if
   they went, so delivery to real services is only checked on the VM (with a
   local catcher, not the real services).
-- **Notifications and health history are written to the USB stick.** On
-  the Paritas OS `/var/lib/paritas` is on the stick: each notification and
-  each changed health reading rewrites or appends a small file. Small, but
-  stick wear should be watched as more state lands there.
 - **The boot hold is not a setting.** Whether a disk missing at boot
   holds the start (`serve --if-disks-missing hold`) is chosen in the
   systemd unit only; the web page could offer it (Unraid's "start array
@@ -830,11 +822,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **No legacy BIOS boot, no arm64.** Only UEFI x86-64 boots. Older servers
   without UEFI need a BIOS boot loader (GRUB's `i386-pc` or syslinux) on
   the stick; arm64 boards need their own build.
-- **The console logs in as root without a password until one is set.**
-  The web page warns, but a new system is open at its keyboard until
-  then. A first-boot setup (asking for the web and root passwords on the
-  console, or in the web page before anything else) would close that gap.
-  `passwd` on the console still works, but lasts only until reboot.
 - **A network change cannot lock you out safely.** A wrong fixed address
   or gateway set from the web page takes effect at once, and is kept; the
   only way back is the console, or editing `config/network/` on the stick
@@ -853,10 +840,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **No time servers setting.** The clock is set by `systemd-timesyncd`
   from Debian's NTP pool; a local time server cannot be chosen from the
   page.
-- **Logs are lost at reboot.** The journal lives in RAM. An option to keep
-  logs on the array or a pool, send them to a syslog server, or save the
-  last boot's log to the stick at shutdown (Unraid's "mirror syslog to
-  flash") would help find what went wrong.
 - **Stick backups stay on the server.** They are on every data disk now,
   but a fire, a theft or a lost array takes them all. Sending one off the
   server (by email, or to a share of another machine) would keep one

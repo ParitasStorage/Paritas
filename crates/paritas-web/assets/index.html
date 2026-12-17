@@ -81,6 +81,7 @@
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
+        <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
       </ul>
     </li>
   </ul>
@@ -638,11 +639,60 @@
         <span class="card-title">Update</span>
         <span class="card-text">The version running, new releases, and the previous version kept to start instead</span>
       </a>
+      <a class="card" href="#/settings/logs">
+        <span class="card-title">Logs</span>
+        <span class="card-text">The logs of this boot and of earlier ones, kept on the USB stick</span>
+      </a>
     </nav>
     <div class="callout info with-action settings-start" id="settings-start" hidden>
       <p>The Dashboard’s <strong>Getting started</strong> list is hidden, or some of its
         steps were skipped.</p>
       <button type="button" class="button small" id="settings-start-show">Show Getting started again</button>
+    </div>
+  </div>
+
+  <!-- Settings › Logs -->
+  <div class="page" data-page="settings/logs" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Logs</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the logs.</p>
+    </section>
+    <div class="stack" id="logs-page" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>This boot</h2>
+          <div class="panel-head-end">
+            <a class="button small secondary" href="/api/logs/current" download>Download</a>
+          </div>
+        </div>
+        <p class="muted">The system keeps its log in memory while it runs. Its warnings and errors are
+          also written to the USB stick as they come, and the whole log when the system shuts down,
+          so that they outlast a restart, a power cut or a hang.</p>
+      </section>
+      <section class="panel">
+        <h2>Kept on the stick</h2>
+        <p class="note" id="logs-note">Reading the logs kept…</p>
+        <div class="table-wrap" id="logs-table" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Boot started</th>
+                <th scope="col">What</th>
+                <th scope="col" class="num">Size</th>
+                <th scope="col"><span class="visually-hidden">Download</span></th>
+              </tr>
+            </thead>
+            <tbody id="logs-body"></tbody>
+          </table>
+        </div>
+        <p class="muted">The last 10 boots are kept. A boot with its warnings only ended without
+          shutting down: the power went, or the system hung or crashed.</p>
+      </section>
     </div>
   </div>
 

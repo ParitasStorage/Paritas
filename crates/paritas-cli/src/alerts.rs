@@ -416,9 +416,21 @@ fn print_settings(info: &notify::NotifyInfo) {
         info.deliveries
             .iter()
             .find(|d| d.destination == dest)
-            .map(|d| match &d.error {
-                None => format!("; last sent {}", notify::format_time(d.time)),
-                Some(e) => format!("; last sending failed {}: {e}", notify::format_time(d.time)),
+            .map(|d| {
+                let last = match &d.error {
+                    None => format!("; last sent {}", notify::format_time(d.time)),
+                    Some(e) => {
+                        format!("; last sending failed {}: {e}", notify::format_time(d.time))
+                    }
+                };
+                match (d.waiting, d.retry_at) {
+                    (0, _) => last,
+                    (n, Some(at)) => format!(
+                        "{last}; {n} waiting, tried again {}",
+                        notify::format_time(at)
+                    ),
+                    (n, None) => format!("{last}; {n} waiting"),
+                }
             })
             .unwrap_or_default()
     };

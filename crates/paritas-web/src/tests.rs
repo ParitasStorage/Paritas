@@ -99,8 +99,7 @@ fn nothing_without_a_login() {
     assert_eq!(get_in(&app, "/api/status").status, 200);
 }
 
-/// Updates: where they stand, the releases, installing one (by version,
-/// or uploaded), and going back to the previous version.
+/// Spinning down: the delays, and spinning disks down now.
 #[test]
 fn spin_down() {
     let demo = Demo::new();
@@ -161,6 +160,43 @@ fn spin_down() {
     assert!(member("disk 1")["down_since"].is_null());
 }
 
+/// The logs kept: listed and downloaded, logged in only.
+#[test]
+fn logs() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    for url in [
+        "/api/logs",
+        "/api/logs/current",
+        "/api/logs/2026-12-16-213000-warnings.log",
+    ] {
+        assert_eq!(app.respond(&get(url)).status, 401, "{url}");
+    }
+    let (cookie, _) = login(&app);
+    let fetch = |url: &'static str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get(url)
+        })
+    };
+    let list = json(&fetch("/api/logs"));
+    assert_eq!(list["logs"][0]["name"], "2026-12-16-213000-warnings.log");
+    assert_eq!(list["logs"][0]["whole"], false);
+    let r = fetch("/api/logs/2026-12-16-213000-warnings.log");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.download.as_deref(),
+        Some("paritas-2026-12-16-213000-warnings.log")
+    );
+    assert!(String::from_utf8_lossy(&r.body).contains("answering slowly"));
+    assert_eq!(fetch("/api/logs/../secrets").status, 404);
+    let r = fetch("/api/logs/current");
+    assert_eq!(r.status, 200);
+    assert!(r.download.unwrap().starts_with("paritas-log-"));
+}
+
+/// Updates: where they stand, the releases, installing one (by version,
+/// or uploaded), and going back to the previous version.
 #[test]
 fn updates() {
     let demo = Demo::new();
@@ -983,6 +1019,13 @@ fn over_https() {
         );
         assert!(session.starts_with("HTTP/1.1 200"), "{session}");
         assert!(session.contains(r#""login_allowed":true"#) && session.contains(r#""tls":true"#));
+        // A self-signed certificate: browsers are not told to insist on
+        // HTTPS, which would stop them accepting it.
+        assert!(
+            !session
+                .to_ascii_lowercase()
+                .contains("strict-transport-security")
+        );
         let login = tls_get(addr, &cert, &login_request("nas.lan"));
         assert!(login.starts_with("HTTP/1.1 200"), "{login}");
         let cookie = login

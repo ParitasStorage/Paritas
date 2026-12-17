@@ -30,6 +30,14 @@ pub const KEPT: &str = "********";
 /// How many notifications the history keeps.
 const HISTORY_LEN: usize = 200;
 
+/// How long after a destination failed it is tried again: longer after
+/// each failure in a row, then every hour.
+const RETRY_AFTER: [u64; 6] = [60, 120, 300, 900, 1800, 3600];
+
+/// How long a notification that could not be sent is tried again; after
+/// that it is only kept in the history.
+const RETRY_FOR: u64 = 24 * 3600;
+
 /// How long sending to one destination may take.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -86,6 +94,9 @@ pub struct Notification {
     /// Whether someone has seen it (marked it read).
     #[serde(default)]
     pub read: bool,
+    /// The destinations it could not be sent to yet, tried again later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsent: Vec<String>,
 }
 
 /// The history, as answered to a request.
@@ -491,7 +502,7 @@ pub struct NotifyInfo {
 }
 
 /// How sending to a destination last went.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
     /// The destination, as shown (`email`, `ntfy (ntfy.sh/topic)`, …).
     pub destination: String,
@@ -499,6 +510,16 @@ pub struct Delivery {
     pub time: u64,
     /// Why it failed; `None` if it was sent.
     pub error: Option<String>,
+    /// How many notifications wait to be sent there, after it failed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting: usize,
+    /// When they are tried next, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Seconds since 1970.
@@ -713,25 +734,53 @@ pub fn send_email(e: &Email, host: &str, n: &Notification) -> Result<(), String>
     })
 }
 
+/// Each destination of `settings`: how it is shown (its label, which
+/// names it in [`Delivery`] and [`Notification::unsent`]) and the lowest
+/// level it takes.
+pub fn destinations(settings: &Settings) -> Vec<(String, Level)> {
+    settings
+        .email
+        .iter()
+        .map(|e| ("email".to_owned(), e.level))
+        .chain(settings.push.iter().map(|p| (p.service.label(), p.level)))
+        .collect()
+}
+
 /// Sends `n` to each destination in `settings` that takes its level (all
 /// of them if `every`). Returns how each went.
 pub fn deliver(settings: &Settings, host: &str, n: &Notification, every: bool) -> Vec<Delivery> {
+    let labels: Vec<String> = destinations(settings)
+        .into_iter()
+        .filter(|(_, level)| every || n.level >= *level)
+        .map(|(label, _)| label)
+        .collect();
+    deliver_to(settings, host, n, &labels)
+}
+
+/// Sends `n` to the destinations of `settings` shown as `labels`, whatever
+/// the level. Returns how each went.
+fn deliver_to(
+    settings: &Settings,
+    host: &str,
+    n: &Notification,
+    labels: &[String],
+) -> Vec<Delivery> {
     // Each destination in its own thread: a slow one does not hold up the
     // others.
     std::thread::scope(|s| {
         let mut sends = Vec::new();
-        if let Some(e) = settings
-            .email
-            .as_ref()
-            .filter(|e| every || n.level >= e.level)
-        {
-            sends.push(("email".to_owned(), s.spawn(move || send_email(e, host, n))));
-        }
-        for p in settings.push.iter().filter(|p| every || n.level >= p.level) {
-            sends.push((
-                p.service.label(),
-                s.spawn(move || send_push(&p.service, host, n)),
-            ));
+        for label in labels {
+            if label == "email" {
+                if let Some(e) = &settings.email {
+                    sends.push((label.clone(), s.spawn(move || send_email(e, host, n))));
+                }
+            }
+            for p in settings.push.iter().filter(|p| &p.service.label() == label) {
+                sends.push((
+                    label.clone(),
+                    s.spawn(move || send_push(&p.service, host, n)),
+                ));
+            }
         }
         sends
             .into_iter()
@@ -742,9 +791,49 @@ pub fn deliver(settings: &Settings, host: &str, n: &Notification, every: bool) -
                     .join()
                     .unwrap_or_else(|_| Err("sending failed".into()))
                     .err(),
+                ..Delivery::default()
             })
             .collect()
     })
+}
+
+/// What to send to a destination that is back, for the notifications it
+/// missed (oldest first): the one itself, said to be late, or a summary.
+fn catch_up_message(missed: &[&Notification]) -> Notification {
+    let level = missed.iter().map(|n| n.level).max().unwrap_or(Level::Info);
+    if let [n] = missed {
+        let mut late = (*n).clone();
+        let note = format!(
+            "(Sent late: made {}, when it could not be sent.)",
+            format_time(n.time)
+        );
+        late.body = if late.body.is_empty() {
+            note
+        } else {
+            format!("{}\n\n{note}", late.body)
+        };
+        late.unsent.clear();
+        return late;
+    }
+    let mut body = String::new();
+    for n in missed {
+        body += &format!(
+            "- {} ({}): {}\n",
+            format_time(n.time),
+            n.level.name(),
+            n.subject
+        );
+    }
+    body += "\nThey could not be sent then; each is in the notifications list.";
+    Notification {
+        id: 0,
+        time: now(),
+        level,
+        subject: format!("{} notifications could not be sent earlier", missed.len()),
+        body,
+        read: false,
+        unsent: Vec::new(),
+    }
 }
 
 /// Keeps the history and sends notifications, in the background.
@@ -752,7 +841,42 @@ pub struct Notifier {
     settings_path: Option<PathBuf>,
     history_path: Option<PathBuf>,
     state: Mutex<State>,
-    queue: Mutex<Option<mpsc::Sender<Notification>>>,
+    queue: Mutex<Option<mpsc::Sender<Message>>>,
+    /// What was last told of the array, as kept (see [`Notifier::told`]).
+    told: Mutex<Option<Told>>,
+}
+
+/// To the sending thread.
+enum Message {
+    /// A new notification to send.
+    New(Notification),
+    /// Look again at what is due to be tried again.
+    Wake,
+}
+
+/// What the notifications last told of an array, kept across restarts so
+/// that a restart does not tell again what was told before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Told {
+    array: String,
+    snapshot: Snapshot,
+}
+
+/// A destination that failed: tried again at `at`.
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    failures: u32,
+    at: u64,
+}
+
+impl Retry {
+    fn after(failures: u32) -> Retry {
+        let i = (failures.max(1) as usize - 1).min(RETRY_AFTER.len() - 1);
+        Retry {
+            failures,
+            at: now() + RETRY_AFTER[i],
+        }
+    }
 }
 
 impl std::fmt::Debug for Notifier {
@@ -770,6 +894,8 @@ struct State {
     history: Vec<Notification>,
     next_id: u64,
     deliveries: BTreeMap<String, Delivery>,
+    /// Destinations that failed, by label: not sent to until tried again.
+    retry: BTreeMap<String, Retry>,
 }
 
 impl Notifier {
@@ -778,6 +904,18 @@ impl Notifier {
     pub fn new(settings: PathBuf, history: PathBuf) -> Arc<Notifier> {
         let list: Vec<Notification> = crate::record::load(&history).unwrap_or_default();
         let next_id = list.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        // What could not be sent before is tried again shortly after
+        // [`Notifier::resume`].
+        let mut retry = BTreeMap::new();
+        for label in list.iter().flat_map(|n| &n.unsent) {
+            retry.insert(
+                label.clone(),
+                Retry {
+                    failures: 1,
+                    at: now() + 30,
+                },
+            );
+        }
         Arc::new(Notifier {
             settings_path: Some(settings),
             history_path: Some(history),
@@ -785,8 +923,10 @@ impl Notifier {
                 history: list,
                 next_id,
                 deliveries: BTreeMap::new(),
+                retry,
             }),
             queue: Mutex::new(None),
+            told: Mutex::new(None),
         })
     }
 
@@ -800,6 +940,7 @@ impl Notifier {
                 ..State::default()
             }),
             queue: Mutex::new(None),
+            told: Mutex::new(None),
         })
     }
 
@@ -821,12 +962,21 @@ impl Notifier {
     ) {
         let n = self.keep(level, subject.into(), body.into());
         if self.settings_path.is_some() {
-            self.send_later(n);
+            self.post(Message::New(n));
+        }
+    }
+
+    /// Starts trying again to send what could not be sent before (by an
+    /// earlier server, or a command that ended): for the server, at start.
+    pub fn resume(self: &Arc<Self>) {
+        if self.settings_path.is_some() && !self.state.lock().unwrap().retry.is_empty() {
+            self.post(Message::Wake);
         }
     }
 
     /// Makes a notification and sends it at once, waiting: for a process
-    /// that ends right after. Says how sending went.
+    /// that ends right after. Says how sending went. What fails is tried
+    /// again by the server.
     pub fn notify_now(&self, level: Level, subject: &str, body: &str) -> Vec<Delivery> {
         let n = self.keep(level, subject.into(), body.into());
         let results = match self.settings() {
@@ -835,9 +985,11 @@ impl Notifier {
                 destination: "settings".into(),
                 time: now(),
                 error: Some(e),
+                ..Delivery::default()
             }],
         };
         self.record(&results);
+        self.mark_unsent(n.id, &results);
         results
     }
 
@@ -851,6 +1003,7 @@ impl Notifier {
             subject,
             body,
             read: false,
+            unsent: Vec::new(),
         };
         state.next_id += 1;
         eprintln!(
@@ -870,17 +1023,30 @@ impl Notifier {
         n
     }
 
-    fn send_later(self: &Arc<Self>, n: Notification) {
+    /// Hands `message` to the sending thread, started if needed.
+    fn post(self: &Arc<Self>, message: Message) {
         let mut queue = self.queue.lock().unwrap();
         if queue.is_none() {
-            let (tx, rx) = mpsc::channel::<Notification>();
+            let (tx, rx) = mpsc::channel::<Message>();
             let me = Arc::downgrade(self);
             let spawned = std::thread::Builder::new()
                 .name("notify".into())
                 .spawn(move || {
-                    while let Ok(n) = rx.recv() {
+                    loop {
+                        let wait = match me.upgrade() {
+                            Some(me) => me.next_retry_in(),
+                            None => break,
+                        };
+                        let message = match rx.recv_timeout(wait) {
+                            Ok(m) => Some(m),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                         let Some(me) = me.upgrade() else { break };
-                        me.send_now(&n);
+                        if let Some(Message::New(n)) = message {
+                            me.send_new(&n);
+                        }
+                        me.retry_due();
                     }
                 });
             if spawned.is_err() {
@@ -889,10 +1055,19 @@ impl Notifier {
             }
             *queue = Some(tx);
         }
-        let _ = queue.as_ref().unwrap().send(n);
+        let _ = queue.as_ref().unwrap().send(message);
     }
 
-    fn send_now(&self, n: &Notification) {
+    /// How long until a destination is due to be tried again.
+    fn next_retry_in(&self) -> Duration {
+        let state = self.state.lock().unwrap();
+        let next = state.retry.values().map(|r| r.at).min();
+        Duration::from_secs(next.map_or(3600, |at| at.saturating_sub(now()).clamp(1, 3600)))
+    }
+
+    /// Sends a new notification: not to a destination known to be failing
+    /// (it waits for that one to be tried again, in order).
+    fn send_new(&self, n: &Notification) {
         let settings = match self.settings() {
             Ok(s) => s,
             Err(e) => {
@@ -900,8 +1075,125 @@ impl Notifier {
                 return;
             }
         };
-        let results = deliver(&settings, &host_name(), n, false);
+        let (failing, labels): (Vec<String>, Vec<String>) = {
+            let state = self.state.lock().unwrap();
+            destinations(&settings)
+                .into_iter()
+                .filter(|(_, level)| n.level >= *level)
+                .map(|(label, _)| label)
+                .partition(|label| state.retry.contains_key(label))
+        };
+        let mut results = deliver_to(&settings, &host_name(), n, &labels);
         self.record(&results);
+        results.extend(failing.into_iter().map(|destination| Delivery {
+            destination,
+            error: Some("failing: waits to be tried again".into()),
+            ..Delivery::default()
+        }));
+        self.mark_unsent(n.id, &results);
+    }
+
+    /// Notes on notification `id` the destinations of `results` that
+    /// failed, and that they are to be tried again.
+    fn mark_unsent(&self, id: u64, results: &[Delivery]) {
+        let failed: Vec<&String> = results
+            .iter()
+            .filter(|d| d.error.is_some() && d.destination != "settings")
+            .map(|d| &d.destination)
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        for label in &failed {
+            if !state.retry.contains_key(*label) {
+                state.retry.insert((*label).clone(), Retry::after(1));
+            }
+        }
+        if let Some(n) = state.history.iter_mut().find(|n| n.id == id) {
+            for label in failed {
+                if !n.unsent.contains(label) {
+                    n.unsent.push(label.clone());
+                }
+            }
+        }
+        self.save_history(&state);
+    }
+
+    /// Tries again each failing destination that is due: what it missed is
+    /// sent, as a summary if there is more than one.
+    fn retry_due(&self) {
+        let due: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            let t = now();
+            state
+                .retry
+                .iter()
+                .filter(|(_, r)| r.at <= t)
+                .map(|(label, _)| label.clone())
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let Ok(settings) = self.settings() else {
+            return;
+        };
+        let known: Vec<String> = destinations(&settings)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        let host = host_name();
+        for label in due {
+            // Dropped from the settings, or nothing left to send: done.
+            let missed: Vec<Notification> = {
+                let mut state = self.state.lock().unwrap();
+                let oldest = now().saturating_sub(RETRY_FOR);
+                let mut gave_up = 0;
+                for n in &mut state.history {
+                    if n.unsent.contains(&label) && (!known.contains(&label) || n.time < oldest) {
+                        n.unsent.retain(|l| l != &label);
+                        gave_up += 1;
+                    }
+                }
+                if gave_up > 0 {
+                    eprintln!(
+                        "paritasd: {gave_up} notification(s) not sent to {label}: no longer                          tried"
+                    );
+                    self.save_history(&state);
+                }
+                let missed: Vec<Notification> = state
+                    .history
+                    .iter()
+                    .filter(|n| n.unsent.contains(&label))
+                    .cloned()
+                    .collect();
+                if missed.is_empty() {
+                    state.retry.remove(&label);
+                }
+                missed
+            };
+            if missed.is_empty() {
+                continue;
+            }
+            let refs: Vec<&Notification> = missed.iter().collect();
+            let message = catch_up_message(&refs);
+            let results = deliver_to(&settings, &host, &message, std::slice::from_ref(&label));
+            self.record(&results);
+            let sent = results.iter().all(|d| d.error.is_none());
+            let mut state = self.state.lock().unwrap();
+            if sent {
+                let ids: Vec<u64> = missed.iter().map(|n| n.id).collect();
+                for n in state.history.iter_mut().filter(|n| ids.contains(&n.id)) {
+                    n.unsent.retain(|l| l != &label);
+                }
+                state.retry.remove(&label);
+                self.save_history(&state);
+            } else {
+                let failures = state.retry.get(&label).map_or(1, |r| r.failures + 1);
+                state.retry.insert(label, Retry::after(failures));
+            }
+        }
     }
 
     fn record(&self, results: &[Delivery]) {
@@ -912,6 +1204,47 @@ impl Notifier {
             }
             state.deliveries.insert(d.destination.clone(), d.clone());
         }
+    }
+
+    /// What was last told of array `array` by an earlier server, to compare
+    /// the first look with (see [`changes`]); `None` if nothing was kept, or
+    /// for another array. Its counts since start are zero, as a new
+    /// server's are.
+    pub fn last_told(&self, array: &str) -> Option<Snapshot> {
+        let path = self.told_path()?;
+        let told: Told = crate::record::load(&path)?;
+        let out = (told.array == array).then(|| told.snapshot.clone());
+        *self.told.lock().unwrap() = Some(told);
+        out
+    }
+
+    /// Keeps `snap` as what was told of array `array`, if it says something
+    /// different from what is kept (counts since start aside, and usage by
+    /// the limit it is past): written seldom.
+    pub fn told(&self, array: &str, snap: &Snapshot, settings: &Settings) {
+        let Some(path) = self.told_path() else { return };
+        let new = Told {
+            array: array.to_owned(),
+            snapshot: snap.as_kept(),
+        };
+        let mut told = self.told.lock().unwrap();
+        let same = told.as_ref().is_some_and(|t| {
+            t.array == new.array && t.snapshot.same_story(&new.snapshot, settings)
+        });
+        if same {
+            return;
+        }
+        let bytes = serde_json::to_vec(&new).expect("serialises");
+        if let Err(e) = crate::record::save(&path, &bytes) {
+            eprintln!("paritasd: cannot keep what was told of the array: {e}");
+        }
+        *told = Some(new);
+    }
+
+    fn told_path(&self) -> Option<PathBuf> {
+        self.history_path
+            .as_ref()
+            .map(|h| h.with_file_name("notified-state.json"))
     }
 
     /// The history, newest first.
@@ -960,9 +1293,22 @@ impl Notifier {
     pub fn info(&self) -> Result<NotifyInfo, String> {
         let settings = self.settings()?.redacted();
         let state = self.state.lock().unwrap();
+        let deliveries = state
+            .deliveries
+            .values()
+            .map(|d| Delivery {
+                waiting: state
+                    .history
+                    .iter()
+                    .filter(|n| n.unsent.contains(&d.destination))
+                    .count(),
+                retry_at: state.retry.get(&d.destination).map(|r| r.at),
+                ..d.clone()
+            })
+            .collect();
         Ok(NotifyInfo {
             settings,
-            deliveries: state.deliveries.values().cloned().collect(),
+            deliveries,
         })
     }
 
@@ -1008,12 +1354,25 @@ impl Notifier {
             subject: "Test notification".into(),
             body: format!("Paritas on {host} can reach you here."),
             read: false,
+            unsent: Vec::new(),
         };
         let results = deliver(&settings, &host, &n, true);
         if results.is_empty() {
             return Err("nowhere to send to: set up email or a push service first".into());
         }
         self.record(&results);
+        // A failing destination that works again gets what it missed now.
+        {
+            let mut state = self.state.lock().unwrap();
+            for d in results.iter().filter(|d| d.error.is_none()) {
+                if let Some(r) = state.retry.get_mut(&d.destination) {
+                    r.at = now();
+                }
+            }
+        }
+        if let Some(tx) = self.queue.lock().unwrap().as_ref() {
+            let _ = tx.send(Message::Wake);
+        }
         let failed: Vec<String> = results
             .iter()
             .filter_map(|d| d.error.as_ref().map(|e| format!("{}: {e}", d.destination)))
@@ -1095,7 +1454,7 @@ fn bytes_text(n: u64) -> String {
 }
 
 /// One member, as far as notifications care.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberSnap {
     /// Its name, such as `disk 2`.
     pub name: String,
@@ -1114,7 +1473,7 @@ pub struct MemberSnap {
 }
 
 /// The array, as far as notifications care.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Its members.
     pub members: Vec<MemberSnap>,
@@ -1162,6 +1521,35 @@ impl Snapshot {
                 })
                 .collect(),
         }
+    }
+
+    /// As kept across a restart: the counts since start, which a new
+    /// server starts again from zero, are zero.
+    fn as_kept(&self) -> Snapshot {
+        let mut s = self.clone();
+        for m in &mut s.members {
+            m.read_errors = 0;
+            m.write_errors = 0;
+            m.slow_io = (0, 0);
+            m.failed = None;
+        }
+        s
+    }
+
+    /// Whether `other` (kept) would tell the same as this (kept): the same
+    /// members in the same states, the same protection, and each device's
+    /// usage past the same limit.
+    fn same_story(&self, other: &Snapshot, settings: &Settings) -> bool {
+        let levels = |s: &Snapshot| -> Vec<(String, u8)> {
+            s.usage
+                .iter()
+                .map(|(d, p)| (d.clone(), usage_level(*p, settings)))
+                .collect()
+        };
+        self.members == other.members
+            && self.redundancy == other.redundancy
+            && self.parity == other.parity
+            && levels(self) == levels(other)
     }
 
     /// What a healthy array of the same members looks like: what the first
@@ -1962,6 +2350,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Answers one HTTP request on `listener` with 200; gives its body.
+    fn catch_one(listener: std::net::TcpListener) -> std::thread::JoinHandle<String> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        return text[end + 4..].to_string();
+                    }
+                }
+                if n == 0 {
+                    return String::new();
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn failed_sends_are_tried_again() {
+        let dir = std::env::temp_dir().join(format!("paritas-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let catcher = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = catcher.local_addr().unwrap().port();
+        drop(catcher); // nothing listens: sending fails
+        let service = Service::Webhook {
+            url: format!("http://127.0.0.1:{port}/hook"),
+        };
+        let label = service.label();
+        let settings = Settings {
+            push: vec![Push {
+                id: 1,
+                service,
+                level: Level::Info,
+            }],
+            ..Settings::default()
+        };
+        let (file, history) = (dir.join("notify.json"), dir.join("history.json"));
+        std::fs::create_dir_all(&dir).unwrap();
+        settings.save(&file).unwrap();
+        // A command that ends right after: what fails is kept to send.
+        let n = Notifier::new(file.clone(), history.clone());
+        assert!(
+            n.notify_now(Level::Warning, "first", "a")[0]
+                .error
+                .is_some()
+        );
+        assert!(n.notify_now(Level::Alert, "second", "")[0].error.is_some());
+        // The server, later, has both to send, and waits for the
+        // destination's turn.
+        let n = Notifier::new(file, history);
+        let unsent = |n: &Notifier| {
+            n.list()
+                .notifications
+                .iter()
+                .filter(|x| x.unsent.contains(&label))
+                .count()
+        };
+        assert_eq!(unsent(&n), 2);
+        assert!(n.next_retry_in() > Duration::from_secs(1));
+        // Back: the two go as one summary, and are no longer waiting.
+        let got = catch_one(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
+        for r in n.state.lock().unwrap().retry.values_mut() {
+            r.at = 0;
+        }
+        n.retry_due();
+        let body = got.join().unwrap();
+        assert!(
+            body.contains("2 notifications could not be sent earlier"),
+            "{body}"
+        );
+        assert!(body.contains("first") && body.contains("second"), "{body}");
+        assert!(body.contains("\"level\":\"alert\""), "{body}");
+        assert_eq!(unsent(&n), 0);
+        assert!(n.state.lock().unwrap().retry.is_empty());
+        assert_eq!(n.info().unwrap().deliveries[0].waiting, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_missed_is_sent_late() {
+        let n = Notification {
+            id: 4,
+            time: 0,
+            level: Level::Warning,
+            subject: "Disk 2 is answering slowly".into(),
+            body: "Check it.".into(),
+            read: false,
+            unsent: vec!["email".into()],
+        };
+        let late = catch_up_message(&[&n]);
+        assert_eq!(late.subject, n.subject);
+        assert!(
+            late.body
+                .starts_with("Check it.\n\n(Sent late: made 1970-01-01")
+        );
+        assert!(late.unsent.is_empty());
+    }
+
+    #[test]
+    fn a_restart_does_not_tell_again() {
+        let dir = std::env::temp_dir().join(format!("paritas-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::default();
+        let mut degraded = snap();
+        degraded.members[1].state = "missing".into();
+        degraded.members[1].read_errors = 7;
+        degraded.redundancy = Some(0);
+        let n = Notifier::new(dir.join("notify.json"), dir.join("history.json"));
+        assert_eq!(n.last_told("a1"), None);
+        assert!(!changes(None, &degraded, &settings).is_empty());
+        n.told("a1", &degraded, &settings);
+        // A new server: nothing new to tell of the same array.
+        let n = Notifier::new(dir.join("notify.json"), dir.join("history.json"));
+        let kept = n.last_told("a1").unwrap();
+        assert_eq!(kept.members[1].read_errors, 0);
+        let mut again = degraded.clone();
+        again.members[1].read_errors = 0;
+        assert_eq!(
+            subjects(&changes(Some(&kept), &again, &settings)),
+            Vec::<String>::new()
+        );
+        // But what changed since is told; and another array is new.
+        let mut worse = again.clone();
+        worse.members[0].read_errors = 2;
+        assert_eq!(changes(Some(&kept), &worse, &settings).len(), 1);
+        assert_eq!(n.last_told("other"), None);
+        // Kept seldom: counts alone do not write it again.
+        let path = dir.join("notified-state.json");
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        n.told("a1", &worse, &settings);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn times_and_text() {
         assert_eq!(format_time(0), "1970-01-01 00:00 UTC");
@@ -1973,6 +2516,7 @@ mod tests {
             subject: "s".into(),
             body: "b".into(),
             read: false,
+            unsent: Vec::new(),
         };
         assert_eq!(
             message_text("tower", &n),

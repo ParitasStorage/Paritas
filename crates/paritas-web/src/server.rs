@@ -241,8 +241,13 @@ async fn handle(
     };
     let declared = header(CONTENT_LENGTH.as_str()).and_then(|n| n.parse::<u64>().ok());
     if parts.method == hyper::Method::POST && parts.uri.path() == UPLOAD_PATH {
-        return Ok(response(upload(&parts, body, declared, remote, app).await));
+        let hsts = app.hsts;
+        return Ok(response(
+            upload(&parts, body, declared, remote, app).await,
+            hsts,
+        ));
     }
+    let hsts = app.hsts;
     let declared_too_big = declared.is_some_and(|n| n > MAX_BODY);
     let reply = if declared_too_big {
         Reply::error(413, "request too large")
@@ -284,7 +289,7 @@ async fn handle(
             }
         }
     };
-    Ok(response(reply))
+    Ok(response(reply, hsts))
 }
 
 /// Receives a release zip (see [`App::upload_allowed`]): its body written
@@ -402,13 +407,16 @@ async fn upload(
     .unwrap_or_else(|_| Reply::error(500, "internal error"))
 }
 
-fn response(reply: Reply) -> Response<Full<Bytes>> {
+fn response(reply: Reply, hsts: bool) -> Response<Full<Bytes>> {
     let mut builder = Response::builder()
         .status(reply.status)
         .header("Content-Type", reply.content_type)
         .header("Cache-Control", "no-store");
     for (name, value) in SECURITY_HEADERS {
         builder = builder.header(name, value);
+    }
+    if hsts {
+        builder = builder.header(crate::HSTS.0, crate::HSTS.1);
     }
     if let Some(cookie) = &reply.set_cookie {
         builder = builder.header("Set-Cookie", cookie);

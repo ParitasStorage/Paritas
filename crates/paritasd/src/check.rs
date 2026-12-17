@@ -216,8 +216,10 @@ const PACE_GAP: f64 = 30.0;
 const PACE_SURE: f64 = 20.0;
 
 /// How often a check's progress is saved: losing a little of it to a crash
-/// only means checking a few regions again.
-const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// only means checking a few minutes of it again, and on Paritas OS each
+/// save is a write to the USB stick. A pause, a stop and the end are saved
+/// at once.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How often a record that cannot be saved (a read-only stick) is said so.
 const COMPLAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
@@ -272,6 +274,12 @@ impl Checks {
             self.save(&book);
         }
         out
+    }
+
+    /// Saves the books as they are: a check's latest progress too.
+    pub fn save_now(&self) {
+        let book = self.book.lock().unwrap();
+        self.save(&book);
     }
 
     fn save(&self, book: &Book) {

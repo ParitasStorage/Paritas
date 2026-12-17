@@ -25,6 +25,7 @@ pub mod fs;
 pub mod gpt;
 pub mod health;
 pub mod hotplug;
+pub mod logs;
 pub mod member;
 pub mod names;
 pub mod notify;

@@ -411,6 +411,7 @@ const PAGES = {
   'settings/system': { title: 'Settings › System' },
   'settings/notifications': { title: 'Settings › Notifications' },
   'settings/update': { title: 'Settings › Update' },
+  'settings/logs': { title: 'Settings › Logs' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
@@ -774,6 +775,7 @@ function showRoute() {
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
   if (route === 'settings/update') refreshUpdate(true);
+  if (route === 'settings/logs') refreshLogs();
   if (route === 'storage/spindown') renderSpin(true);
   refreshUnassigned(route === 'storage/unassigned');
   if (route === 'settings/notifications') loadNotify(false);
@@ -796,6 +798,7 @@ function renderLocks() {
   if (!session.logged_in) {
     $('notify-form').hidden = true;
     $('update-page').hidden = true;
+    $('logs-page').hidden = true;
     $('disk-panel').hidden = true;
     $('notes-panel').hidden = true;
     $('notes-actions').hidden = true;
@@ -2693,6 +2696,47 @@ async function refreshSystem(force) {
 
 // ----- Updates: the version running, releases, installing one -----
 
+// ----- Settings › Logs -----
+
+async function refreshLogs() {
+  if (!session.logged_in || route !== 'settings/logs') {
+    $('logs-page').hidden = true;
+    return;
+  }
+  $('logs-page').hidden = false;
+  try {
+    const response = await fetch('/api/logs', { cache: 'no-store' });
+    const body = await response.json();
+    if (!response.ok) {
+      $('logs-note').hidden = false;
+      $('logs-note').textContent = capitalise(body.error || 'Cannot read the logs kept.');
+      $('logs-table').hidden = true;
+      return;
+    }
+    renderLogs(body.logs);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+}
+
+function renderLogs(logs) {
+  $('logs-note').hidden = logs.length > 0;
+  $('logs-note').textContent = 'No logs are kept yet: the first is written when the system shuts down, or at its first warning.';
+  $('logs-table').hidden = logs.length === 0;
+  $('logs-body').replaceChildren(
+    ...logs.map((l) =>
+      el(
+        'tr',
+        null,
+        el('td', null, l.boot),
+        el('td', null, l.whole ? 'The whole log' : l.this_boot ? 'This boot’s warnings and errors so far' : 'Warnings and errors: it ended without a shutdown'),
+        el('td', { className: 'num' }, human(l.bytes)),
+        el('td', null, el('a', { href: `/api/logs/${encodeURIComponent(l.name)}`, download: '' }, 'Download')),
+      ),
+    ),
+  );
+}
+
 let releasesRead = false;
 
 async function refreshUpdate(entered) {
@@ -3390,7 +3434,12 @@ function showDelivery(node, label) {
     return;
   }
   const when = new Date(d.time * 1000).toLocaleString();
-  node.textContent = d.error ? `Last sending failed (${when}): ${d.error}` : `Last sent ${when}.`;
+  let text = d.error ? `Last sending failed (${when}): ${d.error}` : `Last sent ${when}.`;
+  if (d.waiting) {
+    const again = d.retry_at ? `, tried again at ${new Date(d.retry_at * 1000).toLocaleTimeString()}` : '';
+    text += ` ${d.waiting} notification${d.waiting === 1 ? '' : 's'} waiting${again}.`;
+  }
+  node.textContent = text;
   node.className = `delivery field-wide ${d.error ? 'crit' : 'ok'}`;
 }
 

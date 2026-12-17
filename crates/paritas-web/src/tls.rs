@@ -21,6 +21,46 @@ pub struct Tls {
     pub fingerprint: String,
     /// Whether it was made just now.
     pub created: bool,
+    /// Whether it is signed by someone else (a certificate authority), so
+    /// that browsers can trust it: not self-signed.
+    pub trusted: bool,
+}
+
+/// Reads a DER element's header at the start of `der`: its tag, and its
+/// contents and what follows it.
+fn der_element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (first as usize, rest)
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+        (len, &rest[n..])
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+/// Whether the certificate `der` names itself as its issuer: self-signed.
+/// `None` if it cannot be read.
+pub fn self_signed(der: &[u8]) -> Option<bool> {
+    let (_, cert, _) = der_element(der)?;
+    let (_, tbs, _) = der_element(cert)?;
+    let mut rest = tbs;
+    let mut fields = Vec::new();
+    while let Some((tag, contents, next)) = der_element(rest) {
+        fields.push((tag, contents));
+        rest = next;
+    }
+    // [0] version (optional), serial, signature algorithm, issuer,
+    // validity, subject.
+    let skip = usize::from(fields.first()?.0 == 0xa0);
+    let issuer = fields.get(skip + 2)?.1;
+    let subject = fields.get(skip + 4)?.1;
+    Some(issuer == subject)
 }
 
 fn fail(path: &Path, what: &str, e: impl std::fmt::Display) -> String {
@@ -112,6 +152,7 @@ pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
         return Err(fail(cert, "read", "no certificate in it"));
     };
     let fingerprint = fingerprint(first.as_ref());
+    let trusted = self_signed(first.as_ref()) == Some(false);
     let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| fail(key, "read", e))?;
     let config = server_config(certs, key_der)
         .map_err(|e| format!("{} and {}: {e}", cert.display(), key.display()))?;
@@ -119,6 +160,7 @@ pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
         config,
         fingerprint,
         created,
+        trusted,
     })
 }
 
@@ -134,6 +176,7 @@ pub fn in_memory() -> Result<Tls, String> {
         config: server_config(certs, key)?,
         fingerprint,
         created: true,
+        trusted: false,
     })
 }
 
@@ -166,6 +209,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_by_an_authority_is_trusted() {
+        let (mine, _) = make_certificate().unwrap();
+        let der = |pem: &str| {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(self_signed(der(&mine).as_ref()), Some(true));
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "Home CA");
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(vec!["nas.home".to_owned()]).unwrap();
+        leaf.distinguished_name
+            .push(rcgen::DnType::CommonName, "nas.home");
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        assert_eq!(self_signed(cert.der().as_ref()), Some(false));
+        assert_eq!(self_signed(b"\x30\x03\x02\x01"), None);
+    }
+
+    #[test]
     fn made_and_kept() {
         let dir = std::env::temp_dir().join(format!("paritas-tls-{}", std::process::id()));
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
@@ -173,6 +241,7 @@ mod tests {
         let first = load(&cert, &key, true).unwrap();
         assert!(first.created);
         assert_eq!(first.fingerprint.len(), 32 * 3 - 1);
+        assert!(!first.trusted, "self-signed");
         let again = load(&cert, &key, true).unwrap();
         assert!(!again.created, "kept for the next start");
         assert_eq!(again.fingerprint, first.fingerprint);

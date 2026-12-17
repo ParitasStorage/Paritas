@@ -27,6 +27,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// The demo's logs kept from earlier boots: name, when the boot started,
+/// and the text.
+const DEMO_LOGS: [(&str, &str, &str); 2] = [
+    (
+        "2026-12-16-213000-warnings.log",
+        "2026-12-16 21:30:00 UTC",
+        "2026-12-16T23:58:12+0000 paritas[790]: paritasd: warning: Disk 3 is answering slowly\n",
+    ),
+    (
+        "2026-12-15-080000-warnings.log",
+        "2026-12-15 08:00:00 UTC",
+        "2026-12-15T08:00:31+0000 kernel: usb 2-1.4: reset high-speed USB device\n",
+    ),
+];
+
 /// The demo's password.
 pub const PASSWORD: &str = "demo";
 
@@ -99,6 +114,7 @@ fn initial_notifications() -> Vec<Notification> {
         subject: subject.into(),
         body: body.into(),
         read,
+        unsent: Vec::new(),
     };
     vec![
         n(1, 9 * 86_400, Level::Info, "The array started", "", true),
@@ -285,6 +301,7 @@ fn settle_tests(state: &mut State) {
                 }
             ),
             read: false,
+            unsent: Vec::new(),
         });
         state.tests_done.entry(member).or_default().insert(0, entry);
     }
@@ -1387,6 +1404,7 @@ impl Backend for Demo {
                 destination: label.clone(),
                 time: now,
                 error: None,
+                ..Delivery::default()
             });
         }
         Ok(format!(
@@ -1546,6 +1564,35 @@ impl Backend for Demo {
             .map(|d| paritasd::names::parse_member(d).map(paritasd::names::member_name))
             .collect::<Result<Vec<_>, _>>()?;
         self.spin.set(&names, minutes)
+    }
+
+    fn logs(&self) -> Result<Vec<paritasd::logs::LogFile>, String> {
+        Ok(DEMO_LOGS
+            .iter()
+            .map(|(name, boot, text)| paritasd::logs::LogFile {
+                name: (*name).into(),
+                boot: (*boot).into(),
+                whole: false,
+                bytes: text.len() as u64,
+                this_boot: false,
+            })
+            .collect())
+    }
+
+    fn log_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        DEMO_LOGS
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, _, text)| text.as_bytes().to_vec())
+            .ok_or_else(|| format!("{name}: no such log"))
+    }
+
+    fn current_log(&self) -> Result<String, String> {
+        Ok(
+            "2026-12-17T08:00:01+0000 systemd[1]: Started paritas.service - Paritas parity array.\n\
+             2026-12-17T08:00:04+0000 paritas[812]: The array started\n"
+                .into(),
+        )
     }
 
     fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {
