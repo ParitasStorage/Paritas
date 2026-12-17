@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// The project's releases (GitHub's API).
-pub const RELEASES_URL: &str = "https://api.github.com/repos/wrcrooks/Paritas/releases";
+pub const RELEASES_URL: &str = "https://api.github.com/repos/ParitasStorage/ParitasOS/releases";
 
 /// The public keys releases are signed with (minisign's format; one or
 /// more).
