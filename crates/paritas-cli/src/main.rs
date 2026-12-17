@@ -120,6 +120,12 @@ enum SystemCommand {
         #[arg(long)]
         stdin: bool,
     },
+    /// Keep a network change made with `set` (or from the web page): until
+    /// then it is undone after two minutes, at the server's next start, or
+    /// at the next boot.
+    ConfirmNetwork,
+    /// Undo a network change not yet confirmed, now.
+    RevertNetwork,
     /// Show the USB stick the system starts from: read-only or not, I/O
     /// errors, space, and the backups of its settings on the array.
     Stick,
@@ -490,10 +496,17 @@ enum Command {
         action: alerts::SmartCommand,
     },
     /// List the bytes of data disks that could not be rebuilt (another disk
-    /// could not be read there, beyond what parity covers), and the files
-    /// that use them where the filesystem tells (XFS, with xfs_io). They
-    /// read as errors until written again. Needs paritas serve.
-    Lost,
+    /// could not be read there, beyond what parity covers), and those
+    /// rebuilt from parity a crash left in doubt (so possibly wrong), with
+    /// the files that use them where the filesystem tells (XFS, with
+    /// xfs_io). Lost bytes read as errors until written again. Needs
+    /// paritas serve.
+    Lost {
+        /// Take a disk's data rebuilt from parity in doubt as checked (its
+        /// files compared with a backup, or rewritten): no longer listed.
+        #[arg(long, value_name = "DISK")]
+        checked: Option<String>,
+    },
     /// Spin a disk down and detach it from the system, so that it can be
     /// pulled out of a hot-swap bay. Refused for a disk in use (mounted, in
     /// the running array, or under another device). SCSI and SATA disks
@@ -595,7 +608,10 @@ fn main() -> ExitCode {
         Command::System { action } => system_cmd(action),
         Command::Notify { action } => alerts::notify_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
-        Command::Lost => lost_cmd(),
+        Command::Lost { checked: None } => lost_cmd(),
+        Command::Lost {
+            checked: Some(member),
+        } => lost_checked(member),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::SpinDown { action } => spin_down(action),
@@ -1633,6 +1649,12 @@ fn serve(
         files: Arc::new(paritasd::files::FileJobs::new(Some(
             state_dir.join("file-browser.json"),
         ))),
+        suspects: Arc::new(paritasd::suspect::Suspects::new(Some(
+            state_dir.join("suspect.json"),
+        ))),
+        signatures: Arc::new(paritasd::elsewhere::Signatures::new(Some(
+            state_dir.join("filesystems.json"),
+        ))),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
@@ -2330,6 +2352,14 @@ fn user_local(_: Request) -> CmdResult {
     Err("users need Linux".into())
 }
 
+/// `paritas lost --checked DISK`.
+fn lost_checked(member: String) -> CmdResult {
+    match ask_server(&Request::CheckedSuspect { member })? {
+        Some(r) => done(r),
+        None => Err("paritas serve is not running: it keeps what was rebuilt".into()),
+    }
+}
+
 /// `paritas lost`.
 fn lost_cmd() -> CmdResult {
     let Some(status) = server_status()? else {
@@ -2337,6 +2367,40 @@ fn lost_cmd() -> CmdResult {
     };
     let mut any = false;
     for m in &status.members {
+        if !m.suspect.is_empty() {
+            any = true;
+            let bytes: u64 = m.suspect.iter().map(|[a, b]| b - a).sum();
+            println!(
+                "{}: {} rebuilt from parity a crash left in doubt: it may be wrong",
+                capitalise_first(&m.name),
+                human(bytes)
+            );
+            for [a, b] in &m.suspect {
+                println!("  bytes {a}..{b}");
+            }
+            let device = status.devices.iter().find(|d| d.name == m.name);
+            match device.and_then(|d| d.mount_point.clone()) {
+                Some(mount) => match files_using(&mount, &m.suspect) {
+                    Ok(files) if files.is_empty() => {
+                        println!("  no file uses them (free space, or filesystem metadata)")
+                    }
+                    Ok(files) => {
+                        println!("  files using them (compare them with a backup):");
+                        for f in files {
+                            println!("    {}", f.display());
+                        }
+                    }
+                    Err(e) => println!("  which files use them is not known: {e}"),
+                },
+                None => {
+                    println!("  which files use them is not known: its filesystem is not mounted")
+                }
+            }
+            println!(
+                "  once checked: paritas lost --checked {}",
+                m.name.replace(' ', "")
+            );
+        }
         if m.lost.is_empty() {
             continue;
         }
@@ -2853,6 +2917,8 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
         SystemCommand::RootPassword { stdin } => Request::SetRootPassword {
             password: read_new_password(stdin, "root")?,
         },
+        SystemCommand::ConfirmNetwork => Request::ConfirmNetwork,
+        SystemCommand::RevertNetwork => Request::RevertNetwork,
     };
     match ask_server(&request)? {
         Some(response) => done(response),
@@ -2885,6 +2951,16 @@ fn print_system(info: &paritasd::system::SystemInfo) {
                 println!("DNS:        {}", dns.join(", "));
             }
         }
+    }
+    if let Some(p) = &info.pending_network {
+        let left = if p.until == 0 {
+            "at the server's next start or the next boot".to_string()
+        } else {
+            format!("in {} s", p.until.saturating_sub(info.time))
+        };
+        println!(
+            "  waiting to be confirmed: undone {left} (paritas system confirm-network keeps it)"
+        );
     }
     for i in &info.interfaces {
         let link = if i.up { "up" } else { "down" };
@@ -2925,7 +3001,20 @@ fn system_local_info() -> Result<paritasd::system::SystemInfo, Box<dyn std::erro
 #[cfg(target_os = "linux")]
 fn system_local(request: Request) -> CmdResult {
     let message = match request {
-        Request::SetSystem { settings } => paritasd::system::apply(settings)?,
+        Request::SetSystem { settings } => {
+            let done = paritasd::system::apply(settings)?;
+            // No server here to undo it in two minutes: the next start or
+            // boot does.
+            done.replace(
+                &format!(
+                    "within {} seconds, from wherever the server can be reached, or it is undone",
+                    paritasd::system::CONFIRM_SECS
+                ),
+                "with `paritas system confirm-network`, or it is undone at the server's next start or the next boot",
+            )
+        }
+        Request::ConfirmNetwork => paritasd::system::confirm_network()?,
+        Request::RevertNetwork => paritasd::system::revert_network()?,
         Request::SetRootPassword { password } => {
             paritasd::system::set_root_password(&password)?;
             "root's password set".into()
@@ -3338,6 +3427,13 @@ fn print_live(s: &ArrayStatus) {
         if !m.lost.is_empty() {
             let bytes: u64 = m.lost.iter().map(|[a, b]| b - a).sum();
             notes.push(format!("{} lost (paritas lost)", human(bytes)));
+        }
+        if !m.suspect.is_empty() {
+            let bytes: u64 = m.suspect.iter().map(|[a, b]| b - a).sum();
+            notes.push(format!(
+                "{} rebuilt from parity in doubt, may be wrong (paritas lost)",
+                human(bytes)
+            ));
         }
         if m.slow_io.count > 0 {
             notes.push(format!(

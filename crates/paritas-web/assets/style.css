@@ -1446,3 +1446,6 @@ tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
   .fb-transfer progress { grid-column: 1 / -1; grid-row: 2; }
 }
 .fb-selbar .button.small.danger { background: var(--crit); color: var(--on-crit); border-color: transparent; }
+.net-pending { margin: 0 0 1rem; display: grid; gap: 0.4rem; }
+.net-pending p { margin: 0; }
+.net-pending .actions { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }

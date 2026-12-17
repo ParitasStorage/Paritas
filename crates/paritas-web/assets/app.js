@@ -155,11 +155,15 @@ function healthCell(m) {
   const lostLine = lost
     ? el('div', { className: 'problem crit-text' }, `${human(lost)} could not be rebuilt and ${lost === 1 ? 'is' : 'are'} lost: files there read with an error until rewritten (paritas lost lists them)`)
     : null;
+  const suspect = (m.suspect || []).reduce((sum, [a, b]) => sum + (b - a), 0);
+  const suspectLine = suspect
+    ? el('div', { className: 'problem warn-text' }, `${human(suspect)} rebuilt from parity a crash left in doubt, and may be wrong: check the files there against a backup (paritas lost lists them)`)
+    : null;
   const failedLine = m.failed
     ? el('div', { className: 'problem crit-text' }, `Taken out of the array: ${m.failed}`)
     : null;
-  const errors = lines.length || lostLine || failedLine
-    ? el('div', {}, ...(failedLine ? [failedLine] : []), ...(lines.length ? [el('div', { className: 'problem warn-text' }, lines.join('; '))] : []), ...(lostLine ? [lostLine] : []))
+  const errors = lines.length || lostLine || suspectLine || failedLine
+    ? el('div', {}, ...(failedLine ? [failedLine] : []), ...(lines.length ? [el('div', { className: 'problem warn-text' }, lines.join('; '))] : []), ...(lostLine ? [lostLine] : []), ...(suspectLine ? [suspectLine] : []))
     : null;
   if (!h) return el('td', { className: errors ? 'health' : 'health muted' }, errors || '—');
   const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
@@ -1181,6 +1185,7 @@ async function loadSession() {
   if (lastStatus) render(lastStatus);
   else renderAccount();
   refreshSystem(true);
+  refreshPendingNetwork(true);
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
   if (route === 'disk') refreshDisk(true);
@@ -3431,6 +3436,80 @@ function fillSystem(info) {
   syncNetwork();
 }
 
+// ----- A network change waiting to be confirmed, shown on every page -----
+
+// When it is undone, by this computer's clock; null when none waits.
+let netDeadline = null;
+let netPending = null;
+let netHost = '';
+let netReadAt = 0;
+let netTimer = null;
+const NET_EVERY_MS = 30000;
+
+async function refreshPendingNetwork(force) {
+  if (!session.logged_in) {
+    showPendingNetwork(null);
+    return;
+  }
+  // Read often while one waits, else now and then (another page, or the
+  // shell, may have changed the network).
+  if (!force && !netPending && Date.now() - netReadAt < NET_EVERY_MS) return;
+  netReadAt = Date.now();
+  try {
+    const response = await fetch('/api/system', { cache: 'no-store' });
+    if (!response.ok) return;
+    const info = (await response.json()).system;
+    netHost = info.settings.hostname;
+    showPendingNetwork(info.pending_network || null, info.time);
+  } catch {
+    // Unreachable: perhaps the address changed. The countdown goes on.
+  }
+}
+
+function showPendingNetwork(pending, serverTime) {
+  netPending = pending;
+  netDeadline = pending ? Date.now() + Math.max(0, pending.until - serverTime) * 1000 : null;
+  clearInterval(netTimer);
+  netTimer = pending ? setInterval(drawPendingNetwork, 1000) : null;
+  drawPendingNetwork();
+}
+
+function networkWords(n) {
+  return n.mode === 'static' ? `${n.address} on ${n.interface}` : 'DHCP';
+}
+
+function drawPendingNetwork() {
+  const p = netPending;
+  $('net-pending').hidden = !p;
+  if (!p) return;
+  const left = Math.max(0, Math.round((netDeadline - Date.now()) / 1000));
+  $('net-pending-text').textContent = left
+    ? `The network is now set to ${networkWords(p.new)}. Unless kept, it goes back to ${networkWords(p.old)} in ${left} s.`
+    : `The time is up: the network goes back to ${networkWords(p.old)}.`;
+  // Where to keep it from, when this page's address no longer works.
+  const port = location.port ? `:${location.port}` : '';
+  const at = p.new.mode === 'static' ? p.new.address.split('/')[0] : `${netHost}.local`;
+  const url = `${location.protocol}//${at.includes(':') ? `[${at}]` : at}${port}/`;
+  $('net-pending-where').replaceChildren(
+    'If this page stops answering, open ',
+    el('a', { href: url }, url),
+    ', log in, and keep them there. Kept, they stay after a restart; otherwise a restart goes back too.',
+  );
+  if (!left) {
+    clearInterval(netTimer);
+    netTimer = null;
+    setTimeout(() => refreshPendingNetwork(true), 3000);
+  }
+}
+
+async function answerPendingNetwork(keep) {
+  const [ok, body] = await post(keep ? '/api/system/network/confirm' : '/api/system/network/revert', {});
+  if (!ok) showNotice('crit', capitalise(body.error || 'That did not work.'));
+  else showNotice('ok', capitalise(body.done));
+  await refreshPendingNetwork(true);
+  refreshSystem(true);
+}
+
 async function submitSystem(event) {
   event.preventDefault();
   if (!systemChanged()) return;
@@ -3448,6 +3527,7 @@ async function submitSystem(event) {
   syncSystemActions();
   showNotice('ok', capitalise(body.done));
   refreshSystem(true);
+  refreshPendingNetwork(true);
 }
 
 function resetSystem() {
@@ -4331,6 +4411,8 @@ $('system-panel').addEventListener('change', syncSystemActions);
 $('system-reset').addEventListener('click', resetSystem);
 $('root-form').addEventListener('submit', submitRoot);
 $('system-network').addEventListener('change', syncNetwork);
+$('net-keep').addEventListener('click', () => answerPendingNetwork(true));
+$('net-revert').addEventListener('click', () => answerPendingNetwork(false));
 $('notify-form').addEventListener('submit', applyNotify);
 $('notify-form').addEventListener('input', notifyChanged);
 $('notify-form').addEventListener('change', notifyChanged);
@@ -4373,6 +4455,7 @@ async function refresh() {
       await refreshNotes(false);
       await refreshDisk(false);
       await refreshDashboard(false);
+      await refreshPendingNetwork(false);
       renderDashboard();
       $('updated').textContent = `Updated ${new Date().toLocaleTimeString()}`;
     }

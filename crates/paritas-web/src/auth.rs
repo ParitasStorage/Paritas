@@ -95,6 +95,8 @@ pub fn check_new_password(password: &str) -> Result<(), String> {
 /// Stores `hash` in `path`, readable by its owner only, replacing any
 /// password there.
 pub fn write_password_file(path: &Path, hash: &str) -> Result<(), String> {
+    // Not over settings a newer version wrote (see its module).
+    paritasd::settings_format::check(Path::new(paritasd::system::STICK))?;
     let fail = |what: &str, e: std::io::Error| format!("{}: {what}: {e}", path.display());
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| fail("create its directory", e))?;

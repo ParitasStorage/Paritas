@@ -320,6 +320,11 @@ pub enum Request {
         /// The new settings, all of them.
         settings: crate::system::SystemSettings,
     },
+    /// Keep the network change waiting to be confirmed (see
+    /// [`crate::system`]).
+    ConfirmNetwork,
+    /// Undo the network change waiting to be confirmed, now.
+    RevertNetwork,
     /// Set root's password (on the Paritas OS only).
     SetRootPassword {
         /// The password.
@@ -440,9 +445,35 @@ pub enum Request {
         #[serde(default)]
         undo: bool,
     },
+    /// Take a member's data rebuilt from parity in doubt as checked (see
+    /// [`crate::suspect`]).
+    CheckedSuspect {
+        /// The member, by name.
+        member: String,
+    },
 }
 
 impl Request {
+    /// Whether it changes settings kept on the stick (refused while they
+    /// are in a newer format: see [`crate::settings_format`]).
+    pub fn changes_settings(&self) -> bool {
+        matches!(
+            self,
+            Request::SaveShare { .. }
+                | Request::RemoveShare { .. }
+                | Request::AddUser { .. }
+                | Request::SetPassword { .. }
+                | Request::RemoveUser { .. }
+                | Request::SetUserShares { .. }
+                | Request::SetSystem { .. }
+                | Request::ConfirmNetwork
+                | Request::SetRootPassword { .. }
+                | Request::SetSpinDown { .. }
+                | Request::SetWebPrefs { .. }
+                | Request::SetNotifySettings { .. }
+        )
+    }
+
     /// Whether answering it changes nothing (on the disks or in the
     /// settings), so what was read from the disks can be reused.
     pub fn only_reads(&self) -> bool {
@@ -963,6 +994,10 @@ pub struct MemberStatus {
     /// lost: they read as errors until written (data disks only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<[u64; 2]>,
+    /// Byte ranges of its data region rebuilt from parity in doubt, so
+    /// possibly wrong, until checked (see [`crate::suspect`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspect: Vec<[u64; 2]>,
     /// Why its operation is set aside, if it could not go on (see
     /// [`Array::set_aside`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1127,6 +1162,8 @@ impl ArrayStatus {
                         .unwrap_or_default(),
                     Member::Parity(_) => Vec::new(),
                 },
+                // Filled in by the server, which keeps them.
+                suspect: Vec::new(),
                 set_aside: set_aside.get(&e.member).cloned(),
                 failed: e
                     .state
@@ -1617,6 +1654,7 @@ mod tests {
             write_errors: 0,
             slow_io: Default::default(),
             lost: Vec::new(),
+            suspect: Vec::new(),
             set_aside: None,
             failed: None,
             health: None,

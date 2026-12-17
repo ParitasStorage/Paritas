@@ -158,7 +158,10 @@ Starts the array, then:
    places are kept as *parity in doubt*, recomputed at the first start
    that has every data disk back, with a warning (and a notification)
    until then, since the missing disk's data there, read from parity, may
-   be wrong;
+   be wrong. A disk rebuilt meanwhile (replacing the missing one) gets its
+   data there from that parity: `paritas serve` keeps those places, told
+   when the rebuild starts and listed by `paritas lost` with the files
+   using them, until checked;
 2. runs pending operations (parity builds, rebuilds, folds) to completion,
    showing progress and speed (any set aside, see *Operations that cannot
    go on* above, are left as they are);
@@ -190,7 +193,16 @@ not after the resync, which can take hours after a crash. A region keeps
 its mark until it is resynced, so a crash meanwhile resyncs what was
 left, and so does a stop (which then counts as unclean). `status` shows
 how far either is (`health` line), and a notification says when it is
-done, with what it corrected. Requests are answered while the array
+done, with what it corrected.
+
+A data disk is a plain filesystem, which another computer could mount
+and write to while the array is stopped, leaving parity wrong where it
+wrote. So at each clean stop the server keeps a fingerprint of each data
+disk's filesystem superblock (XFS, ext4, Btrfs: a mount that writes
+changes it; a read-only one does not), in `filesystems.json` in the state
+folder; at the next start, before mounting, a disk whose superblock
+differs was written to elsewhere: a notification says so, and a parity
+check rewriting parity from the data starts by itself. Requests are answered while the array
 starts: `status` says it is starting, and changes wait until it has.
 
 While serving, pending operations (parity builds, rebuilds) run in the
@@ -503,6 +515,11 @@ alive; or the server restarted), the page goes to the login page, saying
 the session has ended, as soon as it next asks the server anything. The header's sun/moon button switches
 between the light and dark look, or follows the computer's setting.
 
+After a network change on **Settings › System**, every page shows how
+long it has until it is undone, with *Keep these settings* and *Go back
+now*, and the address to open if this one stops answering (the new fixed
+address, or `<name>.local` for DHCP): log in there and keep them.
+
 Logged in, **Storage › Unassigned disks** lists the disks not in the array:
 every disk attached that is not in the array, with its model, serial
 number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
@@ -670,11 +687,14 @@ or with `--stdin` reads one line from standard input. It must have at least
 without restarting `paritas web`; sessions already logged in stay logged
 in.
 
-### `paritas lost`
+### `paritas lost [--checked <DISK>]`
 
 Lists the bytes of each data disk that a rebuild could not give back (see
 `paritas serve`): another disk could not be read there, beyond what parity
-covers. Then, for each disk, the files that use them, as the filesystem
+covers; and those a rebuild took from parity that a crash left in doubt
+(see `paritas run`), which may be wrong though they read without error,
+kept (in `suspect.json` in the state folder) until **`--checked
+<DISK>`** says the files there were compared with a backup or rewritten. Then, for each disk, the files that use them, as the filesystem
 tells (`xfs_io`'s `fsmap`: XFS, which has the reverse map it needs by
 default, and ext4), or that no file does (free space, or filesystem
 metadata). Those files read with an error where the bytes are lost:
@@ -998,16 +1018,24 @@ running, and otherwise changes the system directly.
   first: users see only the shares they are given. Also on the web page's
   **Users**.
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
 root's console password. Each change is applied at once and kept on the
 USB stick, in the files of its `config` folder, so it survives reboots and
-updates. Goes through `paritas serve` if it is running, and otherwise
+updates; a network change only once confirmed (below). Goes through `paritas serve` if it is running, and otherwise
 changes the system directly. Off the Paritas OS (a Debian system running
 Paritas), the settings are shown but every change is refused: such a
 system is set up with its own tools.
+
+The settings folder says which format its files are in (`format.json`,
+written by the server at its start). A version that finds settings
+written by a newer one, in a format it does not know (after going back
+to an earlier version), uses them but changes none: each change is
+refused, saying so, with a notification at the start, until the newer
+version is back or a backup made before is restored, as writing a file
+would drop what the newer version put in it.
 
 - **`show`** prints the settings, the wired network interfaces (with MAC
   address, link and addresses), whether root has a password, and the SSH
@@ -1024,7 +1052,14 @@ system is set up with its own tools.
 
   Everything is checked before anything is changed. The network is changed
   last: a client connected through an address that changes loses its
-  connection.
+  connection. A network change is put in effect at once but kept on the
+  stick only once confirmed (**`confirm-network`**), from wherever the
+  server can still be reached, as routers do: not confirmed within 2
+  minutes, it is undone by itself, with a notification (and so at the
+  server's next start, or the next boot, if it is not running).
+  **`revert-network`** undoes it at once. `show` says when one waits.
+- **`confirm-network`** keeps the network change waiting on the stick;
+  **`revert-network`** undoes it now.
 - **`root-password`** sets root's password, for logging in on the console
   (SSH takes keys only), asking twice (or reading one line from standard
   input with `--stdin`). At least 8 characters. Only its hash is kept on
@@ -1088,8 +1123,9 @@ system is set up with its own tools.
   written, each whole or not at all, and settings the backup does not
   have are removed); the system's own records not in it are kept. Asks
   first (type `restore`) unless `--yes`. The archive is checked before
-  anything is written: only files and folders, all inside `config/`.
-  The settings are used once the system restarts. Through `paritas
+  anything is written: only files and folders, all inside `config/`; a
+  backup made by a newer version, in a settings format this one does not
+  know, is refused. The settings are used once the system restarts. Through `paritas
   serve` if it runs, else directly.
 
   To move to a new stick: write it without settings (`paritas-usb

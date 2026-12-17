@@ -15,6 +15,14 @@
 //!
 //! Elsewhere (a Debian system running Paritas, the dev VM) the system is
 //! set up with its own tools: the settings are shown but not changed.
+//!
+//! A network change could leave the server out of reach (a wrong address
+//! or gateway on a box with no screen), so it is applied to the running
+//! system only, and kept on the stick once confirmed ([`confirm_network`])
+//! from wherever the server can still be reached. Not confirmed within
+//! [`CONFIRM_SECS`], it is undone ([`network_due`]); a server that restarts
+//! meanwhile undoes it at its start ([`settle_network`]), and a reboot
+//! starts from the stick's settings anyway.
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -49,6 +57,20 @@ pub enum Network {
         #[serde(default)]
         dns: Vec<String>,
     },
+}
+
+/// How long a network change waits to be confirmed before it is undone.
+pub const CONFIRM_SECS: u64 = 120;
+
+/// A network change in effect but not yet confirmed: undone at `until`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNetwork {
+    /// The settings it goes back to (those on the stick).
+    pub old: Network,
+    /// The settings in effect.
+    pub new: Network,
+    /// When it is undone, in seconds since 1970.
+    pub until: u64,
 }
 
 /// The settings that can be changed.
@@ -100,6 +122,9 @@ pub struct SystemInfo {
     /// Whether NTP keeps the clock right (then it cannot be set by hand).
     #[serde(default)]
     pub clock_synced: bool,
+    /// A network change waiting to be confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_network: Option<PendingNetwork>,
 }
 
 /// The earliest and latest times the clock may be set to: from 2025 to 2100.
@@ -584,6 +609,129 @@ mod sys {
             timezones: timezones(),
             time: now(),
             clock_synced: clock_synced(),
+            pending_network: waiting(&PENDING.lock().unwrap()).ok(),
+        }
+    }
+
+    /// The network change waiting to be confirmed.
+    static PENDING: std::sync::Mutex<Option<PendingNetwork>> = std::sync::Mutex::new(None);
+
+    fn running_network() -> PathBuf {
+        host(&format!("/etc/systemd/network/{NETWORK_FILE}"))
+    }
+
+    fn stick_network() -> PathBuf {
+        stick(&format!("network/{NETWORK_FILE}"))
+    }
+
+    /// Puts `new` in effect on the running system (not the stick).
+    fn run_network(old: &Network, new: &Network) -> Result<(), String> {
+        let etc = running_network();
+        match network_file(new) {
+            Some(text) => write(&etc, &text, 0o644)?,
+            None => remove(&etc)?,
+        }
+        host_run("networkctl", &["reload"])?;
+        for network in [old, new] {
+            if let Network::Static { interface, .. } = network {
+                // Not found (unplugged, renamed) is no error here.
+                let _ = host_run("networkctl", &["reconfigure", interface]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps `network` on the stick.
+    fn keep_network(network: &Network) -> Result<(), String> {
+        match network_file(network) {
+            Some(text) => write(&stick_network(), &text, 0o644),
+            None => remove(&stick_network()),
+        }
+    }
+
+    /// The network change waiting: this process's, or one made by
+    /// another (`paritas system set` with no server running), seen as the
+    /// running system's settings differing from the stick's.
+    fn waiting(pending: &Option<PendingNetwork>) -> Result<PendingNetwork, String> {
+        if let Some(p) = pending {
+            return Ok(p.clone());
+        }
+        let (running, kept) = (read(&running_network()), read(&stick_network()));
+        if !managed() || running == kept {
+            return Err("no network change is waiting to be confirmed".into());
+        }
+        Ok(PendingNetwork {
+            old: parse_network_file(&kept),
+            new: parse_network_file(&running),
+            until: 0,
+        })
+    }
+
+    /// Confirms the network change waiting: kept on the stick.
+    pub fn confirm_network() -> Result<String, String> {
+        let mut pending = PENDING.lock().unwrap();
+        keep_network(&waiting(&pending)?.new)?;
+        *pending = None;
+        Ok("the network settings are kept".into())
+    }
+
+    /// Undoes the network change waiting, now.
+    pub fn revert_network() -> Result<String, String> {
+        let mut pending = PENDING.lock().unwrap();
+        let p = waiting(&pending)?;
+        *pending = None;
+        run_network(&p.new, &p.old)?;
+        Ok("the network settings went back".into())
+    }
+
+    /// Undoes the network change waiting if its time is up: says so.
+    pub fn network_due() -> Option<String> {
+        let mut pending = PENDING.lock().unwrap();
+        if now() < pending.as_ref()?.until {
+            return None;
+        }
+        let p = pending.take()?;
+        Some(match run_network(&p.new, &p.old) {
+            Ok(()) => format!(
+                "The network change ({}) was not confirmed within {} seconds: it was undone.",
+                network_words(&p.new),
+                CONFIRM_SECS
+            ),
+            Err(e) => format!(
+                "The network change ({}) was not confirmed, and could not be undone: {e}. \
+                 Restarting the server undoes it.",
+                network_words(&p.new)
+            ),
+        })
+    }
+
+    /// At the server's start: a network change not confirmed before (the
+    /// running system's settings differ from the stick's) is undone.
+    pub fn settle_network() -> Option<String> {
+        if !managed() {
+            return None;
+        }
+        let running = read(&running_network());
+        let kept = read(&stick_network());
+        if running == kept {
+            return None;
+        }
+        let (old, new) = (parse_network_file(&kept), parse_network_file(&running));
+        Some(match run_network(&new, &old) {
+            Ok(()) => format!(
+                "A network change ({}) was not confirmed before the server restarted: it was undone.",
+                network_words(&new)
+            ),
+            Err(e) => format!("A network change was not confirmed, and could not be undone: {e}."),
+        })
+    }
+
+    fn network_words(network: &Network) -> String {
+        match network {
+            Network::Dhcp => "DHCP".to_string(),
+            Network::Static {
+                interface, address, ..
+            } => format!("{address} on {interface}"),
         }
     }
 
@@ -647,37 +795,37 @@ mod sys {
         }
 
         // The network last: the answer may not reach a client whose
-        // address it changes.
+        // address it changes. In effect at once, but kept on the stick
+        // only once confirmed (see the module).
+        let mut confirm = false;
         if new.network != old.network {
-            let etc = host(&format!("/etc/systemd/network/{NETWORK_FILE}"));
-            let on_stick = stick(&format!("network/{NETWORK_FILE}"));
-            match network_file(&new.network) {
-                Some(text) => {
-                    write(&on_stick, &text, 0o644)?;
-                    write(&etc, &text, 0o644)?;
-                }
-                None => {
-                    remove(&on_stick)?;
-                    remove(&etc)?;
-                }
+            let mut pending = PENDING.lock().unwrap();
+            // A change while one waits goes back to where the first would.
+            let back_to = pending
+                .as_ref()
+                .map_or_else(|| old.network.clone(), |p| p.old.clone());
+            run_network(&old.network, &new.network)?;
+            if new.network == back_to {
+                *pending = None;
+            } else {
+                *pending = Some(PendingNetwork {
+                    old: back_to,
+                    new: new.network.clone(),
+                    until: now() + CONFIRM_SECS,
+                });
+                confirm = true;
             }
-            host_run("networkctl", &["reload"])?;
-            for network in [&old.network, &new.network] {
-                if let Network::Static { interface, .. } = network {
-                    // Not found (unplugged, renamed) is no error here.
-                    let _ = host_run("networkctl", &["reconfigure", interface]);
-                }
-            }
-            changed.push(match &new.network {
-                Network::Dhcp => "network: DHCP".to_string(),
-                Network::Static {
-                    interface, address, ..
-                } => format!("network: {address} on {interface}"),
-            });
+            changed.push(format!("network: {}", network_words(&new.network)));
         }
 
         Ok(if changed.is_empty() {
             "nothing changed".into()
+        } else if confirm {
+            format!(
+                "set {}: confirm the network change within {CONFIRM_SECS} seconds, \
+                 from wherever the server can be reached, or it is undone",
+                changed.join(", ")
+            )
         } else {
             format!("set {}", changed.join(", "))
         })

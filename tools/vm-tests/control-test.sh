@@ -730,6 +730,38 @@ expect_refused "starting a running array is refused" "already running" paritas s
 expect_ok "stop from the shell" "^stopped$" paritas stop
 told "The array stopped" && pass "the stop is told" || fail "no stop notification"
 expect_ok "notifications are kept while stopped" "Backup finished" paritas notify list
+# Disk 1 written to while stopped, as if mounted in another computer
+# (through a loop device at its data partition, parity not following):
+# noticed at the next start, which rewrites parity from the data.
+start1=$(sfdisk -J /dev/mapper/ftd1 | python3 -c 'import json, sys
+t = json.load(sys.stdin)["partitiontable"]
+print(t["partitions"][1]["start"] * t.get("sectorsize", 512))')
+blockdev --setrw /dev/mapper/ftd1
+loop=$(losetup -f --show -o "$start1" /dev/mapper/ftd1)
+mkdir -p /mnt/ftelse
+mount "$loop" /mnt/ftelse && head -c 3M /dev/urandom > /mnt/ftelse/elsewhere.bin \
+  && sha256sum < /mnt/ftelse/elsewhere.bin > /tmp/ft-else.sum && umount /mnt/ftelse \
+  && pass "disk 1 written to elsewhere while stopped" || fail "writing disk 1 elsewhere"
+losetup -d "$loop"
+expect_ok "start again" "started array" paritas start
+told "Disk 1 was written to while the array was stopped" \
+  && pass "the start notices it" || fail "a disk written to elsewhere went unnoticed"
+for i in $(seq 1 120); do
+  web 18080 | python3 -c 'import json, sys
+c = json.load(sys.stdin)["status"]["parity_check"]
+h = c.get("history") or [{}]
+sys.exit(0 if c.get("running") is None and h[0].get("policy") == "rewrite" else 1)' && break
+  sleep 1
+done
+web 18080 | python3 -c 'import json, sys
+last = json.load(sys.stdin)["status"]["parity_check"]["history"][0]
+assert last["policy"] == "rewrite", last
+assert last["found"]["mismatched"] > 0, last' \
+  && pass "and rewrites parity where it was written" || fail "no parity rewrite: $(web 18080)"
+[ "$(sha256sum < /mnt/disk1/elsewhere.bin)" = "$(cat /tmp/ft-else.sum)" ] \
+  && pass "what was written there is kept" || fail "the file written elsewhere"
+rm -f /mnt/disk1/elsewhere.bin /tmp/ft-else.sum
+expect_ok "stop again" "^stopped$" paritas stop
 # Disk 3 vanishes while stopped: a start is refused until it is back.
 table3=$(dmsetup table ftd3)
 dmsetup remove ftd3

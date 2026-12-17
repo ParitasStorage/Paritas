@@ -411,6 +411,12 @@ pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
     if !entries.iter().any(|e| !e.dir) {
         return Err("the backup holds no settings".into());
     }
+    crate::settings_format::check_backup(
+        entries
+            .iter()
+            .filter(|e| !e.dir)
+            .map(|e| (e.name.trim_start_matches("config/"), e.data)),
+    )?;
     let at = |name: &str| config.join(name.trim_start_matches("config/"));
     let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     let mut done = Restored::default();

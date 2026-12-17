@@ -127,6 +127,15 @@
     <p id="notice-text"></p>
     <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
+  <!-- A network change waiting to be confirmed: on every page -->
+  <section class="callout warn net-pending" id="net-pending" role="status" hidden>
+    <p><strong>Keep the new network settings?</strong> <span id="net-pending-text"></span></p>
+    <p class="field-note" id="net-pending-where"></p>
+    <div class="actions">
+      <button type="button" class="button small secondary" id="net-revert">Go back now</button>
+      <button type="button" class="button small" id="net-keep">Keep these settings</button>
+    </div>
+  </section>
 
 
   <!-- Dashboard: the server at a glance, each part leading to its page -->

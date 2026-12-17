@@ -110,6 +110,11 @@ pub struct ServeOptions {
     pub releases_url: String,
     /// The file browser's copies, moves and deletions.
     pub files: Arc<crate::files::FileJobs>,
+    /// Data rebuilt from parity in doubt (see [`crate::suspect`]).
+    pub suspects: Arc<crate::suspect::Suspects>,
+    /// The data disks' filesystems at the last clean stop (see
+    /// [`crate::elsewhere`]).
+    pub signatures: Arc<crate::elsewhere::Signatures>,
 }
 
 /// The last health reading of each member, by name.
@@ -139,6 +144,8 @@ impl Default for ServeOptions {
             spin_down: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
             files: Arc::default(),
+            suspects: Arc::default(),
+            signatures: Arc::default(),
         }
     }
 }
@@ -520,6 +527,57 @@ fn mount_again(options: &ServeOptions, disks: &[crate::control::DiskInfo]) {
     }
 }
 
+/// The stick's settings folder, as the system sees it.
+fn settings_folder() -> PathBuf {
+    crate::stick::in_system(Path::new(crate::system::STICK))
+}
+
+/// Settles the settings' format at the start (see
+/// [`crate::settings_format`]): told when they are a newer version's.
+#[cfg(target_os = "linux")]
+fn settle_settings(options: &ServeOptions) {
+    match crate::settings_format::settle(&settings_folder()) {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            eprintln!("{why}");
+            options.notifier.notify(
+                crate::notify::Level::Warning,
+                "Settings from a newer version are not changed",
+                format!("{why}."),
+            );
+        }
+        Err(e) => eprintln!("the settings' format: {e}"),
+    }
+}
+
+/// Undoes a network change not confirmed: one left by a server that
+/// ended, then each whose time is up (see [`crate::system`]).
+#[cfg(target_os = "linux")]
+fn watch_network(options: &ServeOptions) {
+    let notifier = options.notifier.clone();
+    let tell = move |line: String| {
+        eprintln!("{line}");
+        notifier.notify(
+            crate::notify::Level::Warning,
+            "A network change was undone",
+            &line,
+        );
+    };
+    if let Some(line) = crate::system::settle_network() {
+        tell(line);
+    }
+    let _ = thread::Builder::new()
+        .name("paritas-network".into())
+        .spawn(move || {
+            loop {
+                if let Some(line) = crate::system::network_due() {
+                    tell(line);
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+}
+
 /// Keeps the file browser tidy in the background (see
 /// [`crate::files::housekeeping`]), telling of disks unplugged while
 /// mounted.
@@ -569,6 +627,24 @@ fn answer_common(
     members: &dyn Fn() -> Vec<(Member, PathBuf)>,
     req: Request,
 ) -> std::result::Result<Response, Box<Request>> {
+    if req.changes_settings() {
+        if let Err(why) = crate::settings_format::check(&settings_folder()) {
+            return Ok(Response::Error(why));
+        }
+    }
+    if let Request::CheckedSuspect { member } = &req {
+        let name = match parse_member(member) {
+            Ok(m) => member_name(m),
+            Err(e) => return Ok(Response::Error(e)),
+        };
+        return Ok(if options.suspects.forget(&name) {
+            Response::Done(format!(
+                "{name}: its data rebuilt from parity in doubt is taken as checked"
+            ))
+        } else {
+            Response::Error(format!("{name} has no data rebuilt from parity in doubt"))
+        });
+    }
     let req = match crate::notify::answer(&options.notifier, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
@@ -924,6 +1000,8 @@ impl Shared<'_> {
             Request::SetUserShares { share } => self.set_user_shares(share),
             Request::System => return Response::System(crate::system::info()),
             Request::SetSystem { settings } => crate::system::apply(settings),
+            Request::ConfirmNetwork => crate::system::confirm_network(),
+            Request::RevertNetwork => crate::system::revert_network(),
             Request::SetRootPassword { password } => {
                 crate::system::set_root_password(&password).map(|()| "root's password set".into())
             }
@@ -966,6 +1044,7 @@ impl Shared<'_> {
             | Request::DiskDetail { .. }
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
+            | Request::CheckedSuspect { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -1096,6 +1175,7 @@ impl Shared<'_> {
         }
         let health = self.options.health.lock().unwrap().clone();
         for m in &mut status.members {
+            m.suspect = self.options.suspects.of(&m.name);
             // The attribute table is for the disk's page only.
             m.health = health.get(&m.name).map(|h| crate::health::DiskHealth {
                 attributes: Vec::new(),
@@ -1189,6 +1269,47 @@ impl Shared<'_> {
         }
         self.filesystems.lock().unwrap().insert(slot, state);
         result
+    }
+
+    /// Before mounting at the start: a data disk whose filesystem changed
+    /// since the last clean stop was written to elsewhere (see
+    /// [`crate::elsewhere`]), so parity is rewritten from the data.
+    fn written_elsewhere(&self) {
+        let changed = self.options.signatures.changed(
+            &self.array.superblock().array_uuid.to_string(),
+            &self.devices,
+        );
+        if changed.is_empty() {
+            return;
+        }
+        let names: Vec<String> = changed
+            .iter()
+            .map(|s| member_name(Member::Data(*s)))
+            .collect();
+        let names = crate::names::list(&names);
+        let started = match self.parity_check("start", Some("rewrite"), None) {
+            Ok(_) => "A parity check rewriting parity from the data has started; until it \
+                      ends, a disk that fails may be rebuilt wrong where that was written."
+                .to_string(),
+            Err(e) => format!(
+                "A parity check rewriting parity could not start ({e}): start one with \
+                 `paritas check --policy rewrite` or from Storage › Parity check."
+            ),
+        };
+        let body = format!(
+            "The filesystem on {names} changed while the array was stopped: it was written \
+             to elsewhere (mounted in another computer, or by hand), where parity does not \
+             follow. {started}"
+        );
+        eprintln!("paritasd: {body}");
+        self.options.notifier.notify(
+            crate::notify::Level::Warning,
+            format!(
+                "{} was written to while the array was stopped",
+                capitalise_first(&names)
+            ),
+            &body,
+        );
     }
 
     /// Mounts every device holding a filesystem.
@@ -1783,12 +1904,47 @@ impl Shared<'_> {
                 .map_err(|e| e.to_string())?;
         }
         let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
+        // Rebuilt from parity in doubt there: kept and told (see
+        // crate::suspect), as nothing could tell later.
+        let doubted = match member {
+            Member::Data(_) => crate::suspect::within(
+                &self.array.doubted_ranges(),
+                self.array
+                    .superblock()
+                    .members
+                    .iter()
+                    .find(|e| e.member == member)
+                    .map_or(0, |e| e.data_region_bytes),
+            ),
+            Member::Parity(_) => Vec::new(),
+        };
         self.array.replace(member, dev).map_err(|e| e.to_string())?;
-        let message = format!(
+        let mut message = format!(
             "{} replaced by {}; rebuilding in the background",
             member_name(member),
             disk.display()
         );
+        if !doubted.is_empty() {
+            let bytes: u64 = doubted.iter().map(|[a, b]| b - a).sum();
+            self.options
+                .suspects
+                .add(&member_name(member), doubted, crate::notify::now());
+            let why = format!(
+                "{} of {} is rebuilt from parity that a crash left in doubt (a write may have \
+                 been under way while a disk was missing), so it may be wrong there. Once \
+                 rebuilt, `paritas lost` lists the files using it: check them against a \
+                 backup, then `paritas lost --checked {}`",
+                crate::notify::human_bytes(bytes),
+                member_name(member),
+                member_name(member).replace(' ', "")
+            );
+            self.options.notifier.notify(
+                crate::notify::Level::Warning,
+                format!("Part of {} may be rebuilt wrong", member_name(member)),
+                format!("{why}."),
+            );
+            message += &format!(". {why}");
+        }
         eprintln!("paritasd: {message}");
         Ok(message)
     }
@@ -2323,6 +2479,7 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || watch(shared));
             }
+            shared.written_elsewhere();
             shared.mount_all(&mut events);
             shared.sync_shares(&mut events);
             maintain(&shared, &mut events);
@@ -2410,6 +2567,7 @@ impl Find {
                 write_errors: 0,
                 slow_io: Default::default(),
                 lost: Vec::new(),
+                suspect: Vec::new(),
                 set_aside: None,
                 failed: None,
                 health: None,
@@ -2727,6 +2885,8 @@ impl Idle<'_> {
             }
             Request::System => return Response::System(crate::system::info()),
             Request::SetSystem { settings } => crate::system::apply(settings),
+            Request::ConfirmNetwork => crate::system::confirm_network(),
+            Request::RevertNetwork => crate::system::revert_network(),
             Request::SetRootPassword { password } => {
                 crate::system::set_root_password(&password).map(|()| "root's password set".into())
             }
@@ -2741,6 +2901,7 @@ impl Idle<'_> {
             | Request::DiskDetail { .. }
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
+            | Request::CheckedSuspect { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -3105,6 +3266,8 @@ pub fn daemon(
             mount_again(options, &disks);
         }
         file_housekeeping(options);
+        settle_settings(options);
+        watch_network(options);
     }
     let idle = Idle {
         find: Mutex::new(find.clone()),
@@ -3392,6 +3555,19 @@ fn install_update(
                 }
                 if let Some(r) = &i.removed_previous {
                     m += &format!(" ({r}, kept before, was removed to make room)");
+                }
+                if !i.boot_files.is_empty() {
+                    // Both versions start through it: say so, and how back.
+                    m += &format!(
+                        ". Its boot loader came with changes, and was updated too ({}): should \
+                         the stick no longer start at all, write this release onto it again with \
+                         paritas-usb, which keeps its settings",
+                        i.boot_files
+                            .iter()
+                            .map(|f| f.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
                 }
                 m
             });
@@ -3736,6 +3912,12 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                             })
                             .collect();
                         if held.is_empty() {
+                            // Stopping cleanly: what each filesystem is
+                            // now, to notice one written elsewhere.
+                            shared.options.signatures.keep(
+                                &shared.array.superblock().array_uuid.to_string(),
+                                &shared.devices,
+                            );
                             return;
                         }
                         shared.mount_all(events);

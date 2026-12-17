@@ -21,7 +21,7 @@ use paritasd::health::{DiskHealth, HealthRecord, HealthState, SelfTest, SelfTest
 use paritasd::names::{member_name, parse_member};
 use paritasd::notify::{Delivery, Level, Notification, NotificationList, NotifyInfo, Settings};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
-use paritasd::system::{Interface, Network, SystemInfo, SystemSettings};
+use paritasd::system::{Interface, Network, PendingNetwork, SystemInfo, SystemSettings};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -55,6 +55,12 @@ pub const SHORT_TEST: Duration = Duration::from_secs(60);
 pub const LONG_TEST: Duration = Duration::from_secs(300);
 
 const TB: u64 = 1_000_000_000_000;
+
+/// The demo server's made-up clock: 243 days behind until set, as a board
+/// without a clock battery might be.
+fn demo_clock(state: &State) -> u64 {
+    (paritasd::notify::now() as i64 + state.clock_offset.unwrap_or(-243 * 86400)) as u64
+}
 
 #[derive(Clone, Debug, Default)]
 struct State {
@@ -90,6 +96,8 @@ struct State {
     /// The system's settings, once changed, and whether root has a password.
     system: Option<SystemSettings>,
     root_password: bool,
+    /// A network change waiting to be confirmed, as on a real server.
+    pending_network: Option<PendingNetwork>,
     /// How far the made-up clock is from the real one, in seconds; `None`
     /// until set: then it is 243 days behind, as a board without a clock
     /// battery might be.
@@ -830,6 +838,7 @@ impl Backend for Demo {
             write_errors: 0,
             slow_io: Default::default(),
             lost: Vec::new(),
+            suspect: Vec::new(),
             set_aside: None,
             failed: None,
             health: None,
@@ -901,6 +910,7 @@ impl Backend for Demo {
                 write_errors: 0,
                 slow_io: Default::default(),
                 lost: Vec::new(),
+                suspect: Vec::new(),
                 set_aside: None,
                 failed: None,
                 health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
@@ -1074,6 +1084,7 @@ impl Backend for Demo {
                     write_errors: 0,
                     slow_io: Default::default(),
                     lost: Vec::new(),
+                    suspect: Vec::new(),
                     set_aside: None,
                     failed: None,
                     ..m
@@ -1337,7 +1348,14 @@ impl Backend for Demo {
     }
 
     fn system(&self) -> Result<SystemInfo, String> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        // Not confirmed in time: undone.
+        let clock = demo_clock(&state);
+        if let Some(p) = state.pending_network.take_if(|p| p.until <= clock) {
+            let mut back = state.system.clone().unwrap_or_else(initial_system);
+            back.network = p.old;
+            state.system = Some(back);
+        }
         let settings = state.system.clone().unwrap_or_else(initial_system);
         let address = match &settings.network {
             Network::Static {
@@ -1350,9 +1368,9 @@ impl Backend for Demo {
             version: Some("demo".into()),
             settings,
             root_password_set: state.root_password,
-            time: (paritasd::notify::now() as i64 + state.clock_offset.unwrap_or(-243 * 86400))
-                as u64,
+            time: demo_clock(&state),
             clock_synced: false,
+            pending_network: state.pending_network.clone(),
             interfaces: vec![
                 Interface {
                     name: "enp2s0".into(),
@@ -1387,8 +1405,50 @@ impl Backend for Demo {
         if !self.system()?.timezones.contains(&settings.timezone) {
             return Err(format!("{:?} is not a time zone", settings.timezone));
         }
-        self.state.lock().unwrap().system = Some(settings);
-        Ok("settings saved (demo: nothing is changed)".into())
+        let old = self.system()?.settings.network;
+        let mut state = self.state.lock().unwrap();
+        let clock = demo_clock(&state);
+        let mut message = "settings saved (demo: nothing is changed)".to_string();
+        if settings.network != old {
+            let back_to = state.pending_network.take().map_or(old, |p| p.old);
+            if settings.network != back_to {
+                state.pending_network = Some(PendingNetwork {
+                    old: back_to,
+                    new: settings.network.clone(),
+                    until: clock + paritasd::system::CONFIRM_SECS,
+                });
+                message += &format!(
+                    ": confirm the network change within {} seconds, or it is undone",
+                    paritasd::system::CONFIRM_SECS
+                );
+            }
+        }
+        state.system = Some(settings);
+        Ok(message)
+    }
+
+    fn confirm_network(&self) -> Result<String, String> {
+        self.system()?;
+        self.state
+            .lock()
+            .unwrap()
+            .pending_network
+            .take()
+            .map(|_| "the network settings are kept".to_string())
+            .ok_or_else(|| "no network change is waiting to be confirmed".to_string())
+    }
+
+    fn revert_network(&self) -> Result<String, String> {
+        self.system()?;
+        let mut state = self.state.lock().unwrap();
+        let p = state
+            .pending_network
+            .take()
+            .ok_or("no network change is waiting to be confirmed")?;
+        let mut back = state.system.clone().unwrap_or_else(initial_system);
+        back.network = p.old;
+        state.system = Some(back);
+        Ok("the network settings went back".into())
     }
 
     fn set_clock(&self, time: u64) -> Result<String, String> {
@@ -1994,6 +2054,63 @@ mod tests {
         assert_eq!(names(&demo), ["backup", "docs", "isos", "media"]);
         demo.remove_share("docs", false).unwrap();
         assert!(!names(&demo).contains(&"docs".to_owned()));
+    }
+
+    #[test]
+    fn network_change_waits() {
+        let demo = Demo::new();
+        let fixed = Network::Static {
+            interface: "enp2s0".into(),
+            address: "192.168.1.50/24".into(),
+            gateway: None,
+            dns: vec![],
+        };
+        let mut settings = demo.system().unwrap().settings;
+        settings.network = fixed.clone();
+        assert!(
+            demo.set_system(settings.clone())
+                .unwrap()
+                .contains("confirm")
+        );
+        let waiting = demo.system().unwrap().pending_network.unwrap();
+        assert_eq!((&waiting.old, &waiting.new), (&Network::Dhcp, &fixed));
+        assert!(demo.confirm_network().is_ok());
+        assert!(demo.system().unwrap().pending_network.is_none());
+        assert!(demo.confirm_network().is_err(), "nothing waits");
+
+        // A second change goes back to the first's settings, and undoing it
+        // does.
+        settings.network = Network::Dhcp;
+        demo.set_system(settings.clone()).unwrap();
+        settings.timezone = "Europe/London".into();
+        settings.network = Network::Static {
+            interface: "enp2s0".into(),
+            address: "192.168.1.60/24".into(),
+            gateway: None,
+            dns: vec![],
+        };
+        demo.set_system(settings).unwrap();
+        assert_eq!(demo.system().unwrap().pending_network.unwrap().old, fixed);
+        demo.revert_network().unwrap();
+        let info = demo.system().unwrap();
+        assert_eq!(info.settings.network, fixed);
+        assert_eq!(
+            info.settings.timezone, "Europe/London",
+            "only the network goes back"
+        );
+
+        // Not confirmed in time: undone.
+        let mut settings = info.settings;
+        settings.network = Network::Dhcp;
+        demo.set_system(settings).unwrap();
+        demo.state
+            .lock()
+            .unwrap()
+            .pending_network
+            .as_mut()
+            .unwrap()
+            .until = 0;
+        assert_eq!(demo.system().unwrap().settings.network, fixed);
     }
 
     #[test]

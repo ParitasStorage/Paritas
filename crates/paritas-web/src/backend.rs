@@ -217,6 +217,14 @@ pub trait Backend: Send + Sync {
     fn set_system(&self, _settings: SystemSettings) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Keeps the network change waiting to be confirmed.
+    fn confirm_network(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Undoes the network change waiting to be confirmed.
+    fn revert_network(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Sets root's password.
     /// Sets the system clock, in seconds since 1970.
     fn set_clock(&self, _time: u64) -> Result<String, String> {
@@ -761,6 +769,14 @@ mod socket {
 
         fn set_system(&self, settings: SystemSettings) -> Result<String, String> {
             self.done(&Request::SetSystem { settings })
+        }
+
+        fn confirm_network(&self) -> Result<String, String> {
+            self.done(&Request::ConfirmNetwork)
+        }
+
+        fn revert_network(&self) -> Result<String, String> {
+            self.done(&Request::RevertNetwork)
         }
 
         fn set_clock(&self, time: u64) -> Result<String, String> {

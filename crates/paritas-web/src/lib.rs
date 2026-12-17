@@ -52,6 +52,8 @@
 //! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
+//! | `POST /api/system/network/confirm` | `{}`: keeps the network change waiting (`pending_network` in `GET /api/system`), which is undone otherwise once its time is up. Logged in. |
+//! | `POST /api/system/network/revert` | `{}`: undoes the network change waiting, now. Logged in. |
 //! | `POST /api/system/root-password` | `{"password":"…"}`: root's console password. Logged in. |
 //! | `POST /api/system/clock` | `{"time":1765500000}` (seconds since 1970): sets the clock, when NTP does not keep it (Paritas OS only). Logged in. |
 //! | `GET /api/notifications` | `{"notifications":[…],"unread":2}` ([`NotificationList`](paritasd::notify::NotificationList)), newest first. Logged in. |
@@ -758,6 +760,8 @@ impl<'a> App<'a> {
             | "/api/disk/mount"
             | "/api/disk/unmount"
             | "/api/system/root-password"
+            | "/api/system/network/confirm"
+            | "/api/system/network/revert"
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
@@ -1021,6 +1025,8 @@ impl<'a> App<'a> {
                 | "/api/disk/unmount"
                 | "/api/system"
                 | "/api/system/root-password"
+                | "/api/system/network/confirm"
+                | "/api/system/network/revert"
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
@@ -1408,6 +1414,14 @@ impl<'a> App<'a> {
                 };
                 log(req, "set root's password");
                 Reply::done(self.backend.set_root_password(password))
+            }
+            "/api/system/network/confirm" => {
+                log(req, "confirm the network change");
+                Reply::done(self.backend.confirm_network())
+            }
+            "/api/system/network/revert" => {
+                log(req, "undo the network change");
+                Reply::done(self.backend.revert_network())
             }
             "/api/system/clock" => {
                 let Some(time) = body["time"].as_u64() else {

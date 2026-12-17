@@ -17,31 +17,25 @@ which follows the same order.
 **1. Data safety.** Nothing known to lose data: power cuts under load
 passed on the test board (seven, then 80 overnight, every file verified
 after each, and a full check at the end without a mismatch), as did the
-hub failure tests and checks while served. What is left is silent: parity
-that may be wrong without anyone told.
+hub failure tests and checks while served. Parity left wrong in silence
+is now told: a disk rebuilt from parity in doubt, and a disk written to
+elsewhere (2026-12-17). Left:
 
-1. *Parity in doubt is recomputed only at a start*: a disk rebuilt from
-   parity in doubt should name those places (and files), not succeed in
-   silence.
-2. *A member written to elsewhere is not noticed*: a data disk mounted in
-   another computer leaves parity wrong until a check finds it.
-3. *Power cuts were tried on one board only*: a SATA disk with its write
-   cache on, once one is on the board (see 2.3).
+1. *Power cuts were tried on one board only*: a SATA disk with its write
+   cache on, once one is on the board (see 2.1).
+2. What *A member written to elsewhere is noticed by its superblock only*
+   and *Parity in doubt is recomputed only at a start* still leave out.
 
-**2. Before a first release.** First what cannot be fixed afterwards, then
-what a user expects of any NAS on day one.
+**2. Before a first release.** The settings' format and network changes
+that undo themselves are done (2026-12-17).
 
-1. *An older version may not read newer settings.* Settings files need a
-   format version from the first release on: a release without one can
-   never be told apart from the next. Small, and it cannot wait.
-2. *A network change cannot lock you out safely.* A wrong address on a
-   headless box needs a monitor and keyboard to fix.
-3. *Spinning down has not been tried on a real hard disk*, with
+1. *Spinning down has not been tried on a real hard disk*, with
    *Detaching has not been tried on real hardware*. Power, heat and
    noise: the main reason to choose an Unraid-style array over RAID. Needs
    a SATA hard disk on the test board's SATA port.
-4. The OS image's: the release key off the dev VM, a watchdog for an
-   update that hangs, firmware for common NICs and HBAs, then publishing.
+2. The OS image's: the release key off the dev VM, then publishing (the
+   watchdog for an update that hangs, and firmware for common NICs and
+   HBAs, are done).
 
 **3. Soon after:** expected features, and polish.
 
@@ -119,16 +113,18 @@ ParitasOS's list; and last, *No scale-out*.
 
 ## Reliability and data safety
 
-- **A member written to elsewhere is not noticed.** Member partitions
-  are now read-only in the kernel (a udev rule while the disks are
-  present, and Paritas whenever it opens them), so nothing on the server
-  writes under parity by mistake. Not covered: a disk taken to another
-  computer and mounted there, or an administrator who clears the flag
-  (`blockdev --setrw`). Paritas could notice at start: keep each data
-  disk's filesystem identity at a clean stop (XFS's and ext4's superblock
-  fields that a mount changes: mount count and time, log position) and,
-  if one differs, resync that disk's parity in full, as when the dirty
-  bitmap is lost, saying why. Related: design doc §11, open question 3.
+- **A member written to elsewhere is noticed by its superblock only.**
+  Member partitions are read-only in the kernel on the server, and a data
+  disk written to in another computer while the array was stopped is
+  noticed at the next start (its filesystem superblock differs from the
+  fingerprint kept at the clean stop: see `paritas serve`), which rewrites
+  parity from the data. Not covered: writes that do not touch the
+  superblock (`dd` to the partition, or a filesystem other than XFS, ext4
+  and Btrfs), a disk written to after an unclean stop (no fingerprint is
+  kept then), and an administrator who clears the read-only flag on the
+  server itself (`blockdev --setrw`). Until the rewriting check passes a
+  place, a disk failing would be rebuilt wrong there. Related: design doc
+  §11, open question 3.
 - **Partitions are writable for a moment when udev remakes them.**
   Closing a member disk that was open for writing (at a stop) makes udev
   look at it again, and it can re-read the partition table: the new
@@ -224,10 +220,15 @@ ParitasOS's list; and last, *No scale-out*.
 - **Parity in doubt is recomputed only at a start.** After a crash while
   a data disk is missing, the places parity could not be recomputed are
   kept (the parity disks' entries in the out-of-date record) and
-  recomputed at the first start with every data disk back. Not yet:
-  - A replaced disk is rebuilt from that parity without a word about
-    those places; the rebuild should name them (and, where the
-    filesystem allows, the files there) as possibly wrong.
+  recomputed at the first start with every data disk back. A disk
+  replaced meanwhile is rebuilt from that parity: those places are kept
+  and told (`paritas lost` lists the files there, until `--checked`). Not
+  yet:
+  - A disk brought back while served, whose changed parts are rebuilt
+    from that parity, is not marked so (which parts were rebuilt is not
+    kept), nor is a replacement rebuilt by `paritas replace` without the
+    server. The web page shows how much is in doubt, but cannot list the
+    files or mark them checked.
   - A parity check that corrects parity there, or a disk brought back
     while served, does not clear them; they wait for the next start.
   - With two parity disks and one data disk missing, P and Q could be
@@ -799,12 +800,11 @@ ParitasOS's list; and last, *No scale-out*.
   eMMC holds Home Assistant OS; it is refused as an array disk without
   `--force` like any disk with data, but naming what is on it (an OS, by
   its partition labels) would make the warning clearer.
-- **A network change cannot lock you out safely.** A wrong fixed address
-  or gateway set from the web page takes effect at once, and is kept; the
-  only way back is the console, or editing `config/network/` on the stick
-  in another computer. Routers' approach would help: apply, then go back
-  by itself unless the change is confirmed from the new address within a
-  minute.
+- **A network change waits two minutes, whatever it is.** A change is
+  undone unless confirmed in that time; the time cannot be set, and a
+  confirmation from the old address, if it still answers, counts as one
+  from the new (a change that cuts off only another interface passes).
+  Confirming at a new address means logging in there again.
 - **Only one fixed address.** The network settings cover DHCP, or one
   address (IPv4 or IPv6) with a gateway and DNS servers on one interface.
   Bonds, bridges (for VMs), VLANs, several addresses, jumbo frames and
@@ -839,10 +839,12 @@ ParitasOS's list; and last, *No scale-out*.
 - **New releases are not announced.** Nothing checks for a newer release
   by itself: the update page lists them when opened. A daily check, with
   a notification and a mark in the side menu, as Unraid does.
-- **An older version may not read newer settings.** Going back to the
-  previous version (a failed update or a rollback) keeps `config/` as the
-  newer version left it. Settings files have no format version yet, so a
-  version cannot tell it is reading settings from a newer one.
+- **Newer settings block every change, not only theirs.** A version that
+  finds settings in a newer format (`format.json`) changes none, rather
+  than knowing which files changed; and only the server's requests and
+  the web password are held back, not the system's own records (health
+  history, notifications, parity check records), which are kept apart and
+  read leniently.
 - **The stick's wear is not followed over time.** Bytes written since boot
   are shown (`paritas system stick`), but not kept across boots, so a
   stick written heavily cannot be told from one written little.

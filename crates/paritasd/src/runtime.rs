@@ -2325,6 +2325,21 @@ impl Array {
             .sum()
     }
 
+    /// Where parity is in doubt (see [`parity_in_doubt`](Self::parity_in_doubt)),
+    /// as byte ranges of the data regions, ends excluded.
+    pub fn doubted_ranges(&self) -> Vec<[u64; 2]> {
+        let state = self.state();
+        let record = state.record.lock().unwrap();
+        let unit = record.unit();
+        parity_uuids(&state.sb)
+            .into_iter()
+            .flat_map(|u| record.out_of_date(u))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .map(|u| [u * unit, ((u + 1) * unit).min(self.covered)])
+            .collect()
+    }
+
     /// Bytes of parity a check covers: the largest data region.
     pub fn check_bytes(&self) -> u64 {
         self.covered
@@ -3185,6 +3200,13 @@ mod tests {
         assert_eq!(array.dirty_regions(), 0);
         let doubt = array.parity_in_doubt();
         assert!(doubt >= MIB, "{doubt}");
+        // The same places, as byte ranges: around the write under way.
+        let ranges = array.doubted_ranges();
+        assert_eq!(ranges.iter().map(|[a, b]| b - a).sum::<u64>(), doubt);
+        assert!(
+            ranges.iter().any(|[a, b]| (*a..*b).contains(&(5 * MIB))),
+            "{ranges:?}"
+        );
         array.stop().unwrap();
 
         // Still in doubt after a clean stop, with the disk still missing.
