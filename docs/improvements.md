@@ -14,9 +14,12 @@ more disks lost than parity covers, and parity checks while served were
 done. Revisit as the tests on real hardware go on.
 
 **1. Now: data safety.** Nothing open. Power cuts under load passed on
-the test board on 2026-12-16 (seven, including one during the resync at
-start and four during a parity check); what is left of that is *Power
-cuts were tried on one board only*, below.
+the test board: seven on 2026-12-16 (including one during the resync at
+start and four during a parity check), then a series of 80 overnight
+(writes to the user share and an eMMC disk, a parity check running in 29,
+every file verified after each, and a full check at the end without a
+mismatch). What is left of that is *Power cuts were tried on one board
+only*, below.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
