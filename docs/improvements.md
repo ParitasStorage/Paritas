@@ -619,6 +619,13 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   stopped while the server runs (nothing of Paritas's own reads it: the
   health reading, the status, the stick backups), and to spin up for a
   read with no error reaching the filesystem.
+- **A slow flash stick is warned about as if it were failing.** In 80
+  power cuts on the test board, the parity stick (a USB flash stick, its
+  write cache off) took over 10 s for a few requests in 18 of them, while
+  writes and a parity check ran at once, and each time "Parity P is
+  answering slowly" suggested checking its health and cable. The limit
+  could follow what the disk usually takes, or the warning could wait
+  for it to happen again outside heavy writes.
 - **A disk that refuses to spin down is told about at every start.** The
   refusal is remembered only until the server restarts, so a server of USB
   sticks sends one notice per disk after each boot. It could be kept with
