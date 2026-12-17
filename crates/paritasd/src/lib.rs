@@ -21,6 +21,7 @@ pub mod deadline;
 pub mod device;
 pub mod error;
 pub mod exports;
+pub mod files;
 pub mod fs;
 pub mod gpt;
 pub mod health;

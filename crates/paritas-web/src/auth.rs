@@ -15,11 +15,13 @@ pub const DEFAULT_PASSWORD_FILE: &str = "/etc/paritas/web-password";
 /// The shortest password accepted.
 pub const MIN_PASSWORD_LEN: usize = 8;
 
-/// A session ends after this long without a request.
-const IDLE: Duration = Duration::from_secs(30 * 60);
+/// A session ends after this long without a request, at first (see
+/// [`Auth::set_logout_after`]).
+const IDLE: Duration = Duration::from_secs(paritasd::prefs::DEFAULT_LOGOUT_AFTER as u64 * 60);
 
-/// A session ends this long after logging in, however active.
-const LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// A session ends this long after logging in, however active, unless
+/// logging out is off.
+const LIFETIME: Duration = Duration::from_secs(paritasd::prefs::LOGIN_HOURS as u64 * 60 * 60);
 
 /// At most this many sessions; logging in beyond it ends the oldest.
 const MAX_SESSIONS: usize = 64;
@@ -160,6 +162,9 @@ pub struct Auth {
     failures: Mutex<VecDeque<(Instant, Option<[u8; 8]>)>>,
     /// Held while the first password is set, so two cannot race.
     setting_up: Mutex<()>,
+    /// How long a session lasts without a request; `None`: until the
+    /// server restarts (and no [`LIFETIME`] either).
+    idle: Mutex<Option<Duration>>,
 }
 
 impl Auth {
@@ -170,6 +175,22 @@ impl Auth {
             sessions: Mutex::new(HashMap::new()),
             failures: Mutex::new(VecDeque::new()),
             setting_up: Mutex::new(()),
+            idle: Mutex::new(Some(IDLE)),
+        }
+    }
+
+    /// Ends sessions after `minutes` without a request, or never (0).
+    pub fn set_logout_after(&self, minutes: u32) {
+        *self.idle.lock().unwrap() =
+            (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+    }
+
+    fn live(&self, s: &Session, now: Instant) -> bool {
+        match *self.idle.lock().unwrap() {
+            Some(idle) => {
+                now.duration_since(s.last_seen) < idle && now.duration_since(s.created) < LIFETIME
+            }
+            None => true,
         }
     }
 
@@ -240,7 +261,7 @@ impl Auth {
         }
         let (session, csrf) = (token(), token());
         let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, s| live(s, now));
+        sessions.retain(|_, s| self.live(s, now));
         if sessions.len() >= MAX_SESSIONS {
             let oldest = sessions
                 .iter()
@@ -266,7 +287,7 @@ impl Auth {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get_mut(session) {
-            Some(s) if live(s, now) => {
+            Some(s) if self.live(s, now) => {
                 s.last_seen = now;
                 Some(s.csrf.clone())
             }
@@ -291,10 +312,6 @@ impl Auth {
         s.last_seen -= idle;
         s.created -= since_login;
     }
-}
-
-fn live(s: &Session, now: Instant) -> bool {
-    now.duration_since(s.last_seen) < IDLE && now.duration_since(s.created) < LIFETIME
 }
 
 #[cfg(test)]
@@ -341,6 +358,21 @@ mod tests {
         };
         a.age(&session, Duration::ZERO, LIFETIME);
         assert_eq!(a.session(&session), None, "old sessions end");
+
+        a.set_logout_after(5);
+        let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
+            panic!()
+        };
+        a.age(&session, Duration::from_secs(4 * 60), Duration::ZERO);
+        assert!(a.session(&session).is_some(), "within the time set");
+        a.age(&session, Duration::from_secs(6 * 60), Duration::ZERO);
+        assert_eq!(a.session(&session), None, "after the time set");
+        a.set_logout_after(0);
+        let Login::Ok { session, .. } = a.login("hunter22").unwrap() else {
+            panic!()
+        };
+        a.age(&session, LIFETIME * 2, LIFETIME * 2);
+        assert!(a.session(&session).is_some(), "never logged out");
     }
 
     #[test]

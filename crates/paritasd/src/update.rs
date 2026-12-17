@@ -263,6 +263,38 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
+/// In a system folder: present when it was installed without a valid
+/// signature, at the administrator's choice (a modified system).
+pub const UNSIGNED: &str = "UNSIGNED";
+
+/// Checks a system folder that need not be signed: its files are there,
+/// and match `SHA256SUMS` if it has one (damage still shows). Returns its
+/// version.
+pub fn verify_unsigned(dir: &Path) -> Result<String, String> {
+    for need in NEEDED {
+        if !dir.join(need).is_file() {
+            return Err(format!("no {SYSTEM}/{need}: not a Paritas system"));
+        }
+    }
+    if let Ok(sums) = std::fs::read(dir.join(SUMS)) {
+        let sums = String::from_utf8(sums).map_err(|_| format!("{SUMS}: not text"))?;
+        for (stick, hash) in parse_sums(&sums)? {
+            let file = in_folder(&stick);
+            let got =
+                sha256_file(&dir.join(&file)).map_err(|e| format!("{}: {e}", stick.display()))?;
+            if got != hash {
+                return Err(format!(
+                    "{}: does not match its checksum (damaged in the download, or on the stick)",
+                    stick.display()
+                ));
+            }
+        }
+    }
+    let version =
+        std::fs::read_to_string(dir.join("version")).map_err(|e| format!("version: {e}"))?;
+    Ok(version.trim().to_string())
+}
+
 /// Checks a system folder against its signed list, with the keys in
 /// `keys`: every file listed is there and matches, nothing else is. Returns
 /// its version.
@@ -434,6 +466,13 @@ pub struct UpdateStatus {
     pub previous: Option<String>,
     /// Whether a new system was put in place since this one started.
     pub restart_needed: bool,
+    /// Whether the system in `paritas/` was installed without a valid
+    /// signature (a modified system, see [`UNSIGNED`]).
+    #[serde(default)]
+    pub installed_unsigned: bool,
+    /// Whether the system running was.
+    #[serde(default)]
+    pub running_unsigned: bool,
     /// The stick's free space, in bytes.
     pub free: u64,
     /// The stick's size, in bytes.
@@ -584,6 +623,9 @@ mod stick_ops {
             installed: version_in(&root.join(SYSTEM)),
             previous: version_in(&root.join(PREVIOUS)),
             restart_needed: Path::new(INSTALLED_MARK).exists(),
+            installed_unsigned: root.join(SYSTEM).join(UNSIGNED).exists(),
+            running_unsigned: booted_from(&cmdline)
+                .is_some_and(|f| root.join(f).join(UNSIGNED).exists()),
             free,
             bytes,
             job: updater.job(),
@@ -736,14 +778,19 @@ mod stick_ops {
         pub removed_previous: Option<String>,
         /// The boot loader files replaced.
         pub boot_files: Vec<PathBuf>,
+        /// Installed without a valid signature, as allowed.
+        pub unsigned: bool,
     }
 
     /// Installs the release `zip` on the stick at `root`, checked with
     /// `keys`; `progress` is told the phase, the bytes done and the total.
+    /// With `allow_unsigned`, a system whose signature is missing or not
+    /// made with `keys` is installed too, marked [`UNSIGNED`].
     pub fn install(
         zip: &Path,
         root: &Path,
         keys: &str,
+        allow_unsigned: bool,
         progress: &dyn Fn(&str, u64, u64),
     ) -> Result<Installed, String> {
         if let Some(why) = unsupported(root, &cmdline()) {
@@ -820,7 +867,20 @@ mod stick_ops {
         sync_dir(root);
 
         progress("checking", 0, need);
-        let version = match verify_system(&new, keys) {
+        let checked = match verify_system(&new, keys) {
+            Ok(v) => Ok((v, false)),
+            Err(e) if allow_unsigned => match verify_unsigned(&new) {
+                Ok(v) => {
+                    eprintln!("paritasd: installing an unsigned system, as chosen: {e}");
+                    fs::write(new.join(UNSIGNED), format!("{e}\n"))
+                        .map_err(err(&new.join(UNSIGNED)))
+                        .map(|()| (v, true))
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let (version, unsigned) = match checked {
             Ok(v) => v,
             Err(e) => {
                 let _ = fs::remove_dir_all(&new);
@@ -850,6 +910,7 @@ mod stick_ops {
             previous: running,
             removed_previous,
             boot_files,
+            unsigned,
         })
     }
 
@@ -1156,6 +1217,13 @@ mod tests {
         let (key, sig) = sign(sums.as_bytes(), [3; 8], "paritas 0.2.0");
         std::fs::write(dir.join(SIGNATURE), &sig).unwrap();
         assert_eq!(verify_system(&dir, &key).unwrap(), "0.2.0");
+        // Unsigned: the files still have to match their sums, if listed.
+        let (stranger, _) = sign(b"", [4; 8], "");
+        assert!(verify_system(&dir, &stranger).is_err());
+        assert_eq!(verify_unsigned(&dir).unwrap(), "0.2.0");
+        std::fs::write(dir.join("initrd.img"), "changed").unwrap();
+        assert!(verify_unsigned(&dir).unwrap_err().contains("initrd.img"));
+        std::fs::write(dir.join("initrd.img"), "initrd").unwrap();
         // A changed file, an extra one, a missing one, another key.
         std::fs::write(dir.join("vmlinuz"), "kernel!").unwrap();
         assert!(verify_system(&dir, &key).unwrap_err().contains("vmlinuz"));

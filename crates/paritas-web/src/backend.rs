@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 /// its CacheDirectory= (paritas-web.service), in memory on Paritas OS.
 pub const UPLOAD_DIR: &str = paritasd::update::UPLOADS;
 
+/// Why files cannot be browsed with this backend.
+const FILES_HERE: &str = "files are browsed on Linux, with paritas serve running";
+
 /// The array's state: `None` if it is not being served.
 pub type StatusResult = Result<Option<ArrayStatus>, String>;
 
@@ -88,6 +91,83 @@ pub trait Backend: Send + Sync {
     fn set_password(&self, name: &str, password: &str) -> Result<String, String>;
     /// Removes a user.
     fn remove_user(&self, name: &str) -> Result<String, String>;
+    /// The share holding each user's own folder, if users have one.
+    fn user_shares(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// The places files can be browsed.
+    fn file_roots(&self) -> Result<Vec<paritasd::files::FileRoot>, String> {
+        Err(FILES_HERE.into())
+    }
+    /// The entries of folder `path` in `place`.
+    fn list_files(
+        &self,
+        _place: &str,
+        _path: &str,
+    ) -> Result<Vec<paritasd::files::FileEntry>, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Makes folder `name` in folder `path`.
+    fn make_folder(&self, _place: &str, _path: &str, _name: &str) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Renames `path` to `name`.
+    fn rename_file(&self, _place: &str, _path: &str, _name: &str) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Starts a copy, move or deletion.
+    fn file_op(&self, _op: paritasd::files::FileOp) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// The copies, moves and deletions.
+    fn file_jobs(&self) -> Result<Vec<paritasd::files::FileJob>, String> {
+        Ok(Vec::new())
+    }
+    /// Cancels one.
+    fn cancel_file_job(&self, _id: u64) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Opens file `path` to read: the file, its name and size.
+    fn open_file(&self, _place: &str, _path: &str) -> Result<(crate::Reader, String, u64), String> {
+        Err(FILES_HERE.into())
+    }
+    /// Starts an upload of `name` into `path`: a file to fill, and its
+    /// temporary path, for [`Backend::finish_upload`].
+    fn start_upload(
+        &self,
+        _place: &str,
+        _path: &str,
+        _name: &str,
+        _bytes: u64,
+    ) -> Result<(std::fs::File, String), String> {
+        Err(FILES_HERE.into())
+    }
+    /// Names an upload once filled: the name it got.
+    fn finish_upload(
+        &self,
+        _place: &str,
+        _temp: &str,
+        _name: &str,
+        _conflict: paritasd::files::Conflict,
+    ) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Removes an upload that did not finish.
+    fn abort_upload(&self, _place: &str, _temp: &str) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Mounts an unassigned disk's filesystems to browse them.
+    fn mount_disk(&self, _disk: &Path) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Unmounts them.
+    fn unmount_disk(&self, _disk: &Path) -> Result<String, String> {
+        Err(FILES_HERE.into())
+    }
+    /// Gives each user a share of their own, in `share`, or none.
+    fn set_user_shares(&self, _share: Option<String>) -> Result<String, String> {
+        Err("not supported here".into())
+    }
     /// The system's settings.
     fn system(&self) -> Result<SystemInfo, String> {
         Err("needs Linux".into())
@@ -169,11 +249,12 @@ pub trait Backend: Send + Sync {
         Err("needs Linux".into())
     }
     /// Starts installing a published version, or a release zip on this
-    /// system.
+    /// system (even unsigned, with `allow_unsigned`).
     fn install_update(
         &self,
         _version: Option<String>,
         _file: Option<PathBuf>,
+        _allow_unsigned: bool,
     ) -> Result<String, String> {
         Err("needs Linux".into())
     }
@@ -233,11 +314,22 @@ impl SocketBackend {
 #[cfg(unix)]
 mod socket {
     use super::*;
-    use paritasd::control::{ClientError, Request, Response, request};
+    use paritasd::control::{ClientError, Request, Response, request, request_with_file};
 
     const NOT_RUNNING: &str = "the array is not running";
 
     impl SocketBackend {
+        /// Asks for a file: the answer, with the file.
+        fn opened(&self, req: &Request) -> Result<paritasd::control::Opened, String> {
+            match request_with_file(&self.path, req) {
+                Ok(Response::Opened(o)) => Ok(o),
+                Ok(Response::Error(why)) => Err(why),
+                Ok(other) => Err(unexpected(&other)),
+                Err(ClientError::NotRunning) => Err("paritas serve is not running".into()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+
         fn ask(&self, req: &Request) -> Result<Option<Response>, String> {
             match request(&self.path, req) {
                 Ok(r) => Ok(Some(r)),
@@ -413,6 +505,137 @@ mod socket {
             self.done(&Request::RemoveUser { name: name.into() })
         }
 
+        fn user_shares(&self) -> Result<Option<String>, String> {
+            match self.ask(&Request::UserShares)? {
+                Some(Response::UserShares(s)) => Ok(s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_user_shares(&self, share: Option<String>) -> Result<String, String> {
+            self.done(&Request::SetUserShares { share })
+        }
+
+        fn file_roots(&self) -> Result<Vec<paritasd::files::FileRoot>, String> {
+            match self.ask(&Request::FileRoots)? {
+                Some(Response::FileRoots(r)) => Ok(r),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn list_files(
+            &self,
+            place: &str,
+            path: &str,
+        ) -> Result<Vec<paritasd::files::FileEntry>, String> {
+            match self.ask(&Request::ListFiles {
+                place: place.into(),
+                path: path.into(),
+            })? {
+                Some(Response::Files(f)) => Ok(f),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn make_folder(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+            self.done(&Request::MakeFolder {
+                place: place.into(),
+                path: path.into(),
+                name: name.into(),
+            })
+        }
+
+        fn rename_file(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+            self.done(&Request::RenameFile {
+                place: place.into(),
+                path: path.into(),
+                name: name.into(),
+            })
+        }
+
+        fn file_op(&self, op: paritasd::files::FileOp) -> Result<String, String> {
+            self.done(&Request::FileOp { op })
+        }
+
+        fn file_jobs(&self) -> Result<Vec<paritasd::files::FileJob>, String> {
+            match self.ask(&Request::FileJobs)? {
+                Some(Response::FileJobs(j)) => Ok(j),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn cancel_file_job(&self, id: u64) -> Result<String, String> {
+            self.done(&Request::CancelFileJob { id })
+        }
+
+        fn open_file(
+            &self,
+            place: &str,
+            path: &str,
+        ) -> Result<(crate::Reader, String, u64), String> {
+            let o = self.opened(&Request::OpenFile {
+                place: place.into(),
+                path: path.into(),
+            })?;
+            let file = o.file.take().ok_or("the server passed no file")?;
+            Ok((Box::new(std::fs::File::from(file)), o.name, o.bytes))
+        }
+
+        fn start_upload(
+            &self,
+            place: &str,
+            path: &str,
+            name: &str,
+            bytes: u64,
+        ) -> Result<(std::fs::File, String), String> {
+            let o = self.opened(&Request::StartUpload {
+                place: place.into(),
+                path: path.into(),
+                name: name.into(),
+                bytes,
+            })?;
+            let file = o.file.take().ok_or("the server passed no file")?;
+            Ok((std::fs::File::from(file), o.name))
+        }
+
+        fn finish_upload(
+            &self,
+            place: &str,
+            temp: &str,
+            name: &str,
+            conflict: paritasd::files::Conflict,
+        ) -> Result<String, String> {
+            self.done(&Request::FinishUpload {
+                place: place.into(),
+                temp: temp.into(),
+                name: name.into(),
+                conflict,
+            })
+        }
+
+        fn abort_upload(&self, place: &str, temp: &str) -> Result<String, String> {
+            self.done(&Request::AbortUpload {
+                place: place.into(),
+                temp: temp.into(),
+            })
+        }
+
+        fn mount_disk(&self, disk: &Path) -> Result<String, String> {
+            self.done(&Request::MountDisk { disk: disk.into() })
+        }
+
+        fn unmount_disk(&self, disk: &Path) -> Result<String, String> {
+            self.done(&Request::UnmountDisk { disk: disk.into() })
+        }
+
         fn system(&self) -> Result<SystemInfo, String> {
             match self.ask(&Request::System)? {
                 Some(Response::System(info)) => Ok(info),
@@ -533,8 +756,13 @@ mod socket {
             &self,
             version: Option<String>,
             file: Option<PathBuf>,
+            allow_unsigned: bool,
         ) -> Result<String, String> {
-            self.done(&Request::InstallUpdate { version, file })
+            self.done(&Request::InstallUpdate {
+                version,
+                file,
+                allow_unsigned,
+            })
         }
 
         fn roll_back_update(&self) -> Result<String, String> {

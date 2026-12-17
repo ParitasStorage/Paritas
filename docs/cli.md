@@ -381,7 +381,7 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Users**;
+**Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
 **Notifications**; and **Settings** (**System**, **Notification
 delivery**, **Update**, **Logs**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
@@ -396,12 +396,14 @@ keeps the array's health and the notification bell on every page; the bell
 shows how many notifications are unread and opens the latest few, with
 *Mark all read* and a link to the **Notifications** page. Each page has
 its own address (`#/storage`, `#/storage/check`, `#/storage/unassigned`,
-`#/settings/system`, `#/disk/disk2`, `#/notifications`, …; `#/main`, of
+`#/settings/system`, `#/disk/disk2`, `#/files/share%2Fmedia/photos`,
+`#/notifications`, …; `#/main`, of
 earlier versions, leads to the Array page), so it can be bookmarked and
 reloaded.
 
 The **Dashboard**, the first page, shows the server at a glance, each part
-leading to its page: the array's health, the space used, how many disks
+leading to its page (the array's health is in the header, on every page):
+the space used, how many disks
 can fail, the disks needing attention, the shares, each disk with its
 health, temperature and space, and the latest notifications. On a new
 system it lists the first steps (create the array, format a disk, make a
@@ -420,11 +422,53 @@ and a light for its state. *Chassis…* sets whether drives go in from the
 front (most towers and rack servers: drawn from the front) or from the top
 (such as 45Drives' servers: drawn from above), how many bays there are and
 how many are in a row; the disks fill the bays in order, data disks then
-parity. Every block and bay leads to the disk's page. The view last chosen
-is kept on the server, so the Dashboard opens with it on every computer.
+parity, until *Arrange* puts them where they are: click a disk then a bay
+(or the arrow keys and Enter), or drag a disk to a bay, to swap them;
+*Reset order* goes back to the default. Each bay shows the disk's number
+(*P* and *Q* for parity) beside it and its size; hovering over it shows
+its serial number. Every block and bay leads to the disk's page. The
+view last chosen, and the chassis and its order, are kept on the server,
+so the Dashboard opens with them on every computer.
 
-When a session ends (30 minutes without use, or the server restarted), the
-page goes to the login page, saying the session has ended, as soon as it
+**Files** browses the shares, the array's disks one by one, and the
+unassigned disks mounted to browse them, picked on its left (with each
+one's free space); the path above the list leads back up. The list shows
+names, sizes, types and when each was last changed, folders first,
+sorted by any of those (click a column's name), or as icons (with
+thumbnails of pictures); *View* also shows or hides file extensions and
+hidden files, which the browser remembers. Click, Ctrl-click and
+Shift-click choose files (a long press on a phone), as do the boxes and
+the arrow keys (Space, Enter to open, Backspace to go up, Delete, F2 to
+rename, Ctrl-A); the bar above the list, the right-click menu (or
+Shift-F10) and each row's ⋮ button then download, rename, copy or move
+to a folder chosen in a dialog, delete (asked first), or show the
+details on the right. Renaming chooses the name without its extension,
+and asks before changing the extension. Dragging files onto a folder, a
+part of the path or a place offers to move or copy them there. *Upload*
+(or the right-click menu) uploads files or a whole folder, as does
+dropping them from the computer onto the list or onto a folder; uploads
+go on while other pages are open, with their progress under
+**Transfers**, and can be cancelled. Downloads are files only.
+
+Nothing is ever overwritten: when a name is taken where something goes,
+the page asks whether to keep both (the new one gets a number, as in
+`movie (1).mp4`) or skip those. Copies, moves and deletions are done by
+the server, in the background, shown under **Transfers** with their
+progress and a *Cancel*. A move between two disks copies, makes sure the
+copy is on the disk and whole, and only then deletes the original. Every
+path stays inside its place: a link pointing out of a share is shown but
+never followed. A share itself, and a share's folder at the top of a
+disk, are changed on the Shares page only. New folders and files get the
+owner and permissions of the folder they are in.
+
+An unassigned disk with data on it has *Mount to browse* on **Storage ›
+Unassigned disks**: its filesystems (XFS, ext4, Btrfs, FAT, exFAT, NTFS)
+are mounted at `/mnt/disks/<label>` and appear in Files; *Unmount* there
+takes them away again (they are not mounted again at the next start).
+
+When a session ends (by default 30 minutes after the page was closed, or
+the server restarted), the page goes to the login page, saying the session
+has ended, as soon as it
 next asks the server anything. The header's sun/moon button switches
 between the light and dark look, or follows the computer's setting.
 
@@ -565,8 +609,12 @@ Five wrong passwords from one address within a minute block logging in
 from it for that minute (an IPv6 address counts with its /64 network);
 other addresses can still log in. Once 30 have failed from anywhere
 within a minute, every address that failed waits too. A session ends after 30 minutes
-without a request, 12 hours after logging in, or when `paritas web`
-restarts. Logins, failed logins and actions are logged on stderr (the
+without a request (an open page asks every few seconds, so this counts
+from when it was closed), 12 hours after logging in, or when `paritas web`
+restarts. **Settings › System** changes the 30 minutes (15 minutes to a
+day) or turns it off (*Never*: a session then lasts its 12 hours, which
+it warns about); it is kept in `web-ui.json` in the state folder, and
+applies to sessions already logged in. Logins, failed logins and actions are logged on stderr (the
 journal, under systemd).
 
 | Option | Meaning |
@@ -893,7 +941,7 @@ and the `users` group, and are writable by the group (`0664`, folders
 there; share folders made by Paritas are owned by root and the `users`
 group, writable by it.
 
-### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME>`
+### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off]`
 
 The users who may use the shares over SMB. Each is a system account
 without a home folder or login shell (they cannot log in to the server),
@@ -911,8 +959,15 @@ running, and otherwise changes the system directly.
 - **`remove <NAME>`** removes the account and its Samba password, and takes
   them off every share's lists (their files stay, owned by their old user
   number).
+- **`shares`** shows whether each user gets an SMB share of their own;
+  **`--in <SHARE>`** turns that on: each user gets a folder of their own in
+  that share (`<share>/<user>`, made as needed, only theirs: mode 700),
+  shared over SMB under their name, seen and opened by them only;
+  **`--off`** turns it off (the folders and their files stay). Off at
+  first: users see only the shares they are given. Also on the web page's
+  **Users**.
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP>] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -1049,12 +1104,22 @@ system is set up with its own tools.
     back to the previous version by itself (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md),
     "Updates"), and an alert says so. The server notifies when an update
     is ready, or failed.
+
+    `--allow-unsigned` (with `--file` only) installs a zip whose signature
+    is missing or does not match the release key, such as a system built
+    by hand: its files are still checked against its `SHA256SUMS`, so a
+    damaged zip is still refused. It warns first: such a system comes
+    from no one Paritas can vouch for, and could do anything with the
+    server and its files; a modified Paritas OS is not supported. The
+    stick marks it (`paritas/UNSIGNED`), and `update` shows that the
+    version running, or the one to start next, is unsigned.
   - **`update rollback`** makes the previous version the one that starts
     (and the one running the previous one), from the next restart.
 
   The web page's **Settings › Update** shows the same, installs a release
   from the list, or one uploaded (the upload is kept in memory until it
-  is installed), and offers the restart.
+  is installed), and offers the restart. Its *Allow unsigned update files*
+  box does what `--allow-unsigned` does, for the upload, after a warning.
 
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
 

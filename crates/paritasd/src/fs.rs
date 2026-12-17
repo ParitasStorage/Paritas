@@ -261,6 +261,16 @@ mod sys {
         run(&mut cmd, "mount").map(drop)
     }
 
+    /// Mounts `dev` on `point` in the system's mount namespace with mount
+    /// `options`, making `point` if needed.
+    pub fn mount_with(dev: &Path, point: &Path, fs: &str, options: &str) -> Result<(), String> {
+        let mut cmd = host_command("mount")?;
+        cmd.args(["--mkdir=0755", "-t", fs, "-o", options])
+            .arg(dev)
+            .arg(point);
+        run(&mut cmd, "mount").map(drop)
+    }
+
     /// Unmounts `point` in the system's mount namespace.
     pub fn unmount(point: &Path) -> Result<(), String> {
         let mut cmd = host_command("umount")?;

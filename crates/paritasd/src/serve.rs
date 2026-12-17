@@ -108,6 +108,8 @@ pub struct ServeOptions {
     pub spin_down: Arc<crate::spindown::SpinDown>,
     /// Where the release list is fetched from.
     pub releases_url: String,
+    /// The file browser's copies, moves and deletions.
+    pub files: Arc<crate::files::FileJobs>,
 }
 
 /// The last health reading of each member, by name.
@@ -136,6 +138,7 @@ impl Default for ServeOptions {
             updater: Arc::default(),
             spin_down: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
+            files: Arc::default(),
         }
     }
 }
@@ -199,6 +202,207 @@ fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     }
 }
 
+/// Answers the file browser's requests (see [`crate::files`]); gives back
+/// any other.
+#[cfg(target_os = "linux")]
+fn answer_files(
+    options: &ServeOptions,
+    req: Request,
+) -> std::result::Result<Response, Box<Request>> {
+    use crate::files;
+    let is_file_request = matches!(
+        req,
+        Request::FileRoots
+            | Request::ListFiles { .. }
+            | Request::MakeFolder { .. }
+            | Request::RenameFile { .. }
+            | Request::FileOp { .. }
+            | Request::FileJobs
+            | Request::CancelFileJob { .. }
+            | Request::OpenFile { .. }
+            | Request::StartUpload { .. }
+            | Request::FinishUpload { .. }
+            | Request::AbortUpload { .. }
+    );
+    if !is_file_request {
+        return Err(Box::new(req));
+    }
+    let Some(root) = options.mount_root.as_deref() else {
+        return Ok(Response::Error(
+            "this server mounts no disks (started with --no-mount)".into(),
+        ));
+    };
+    let done = |r: std::result::Result<String, String>| match r {
+        Ok(m) => Response::Done(m),
+        Err(e) => Response::Error(e),
+    };
+    let opened = |r: std::result::Result<(std::os::fd::OwnedFd, String, u64), String>| match r {
+        Ok((fd, name, bytes)) => Response::Opened(crate::control::Opened {
+            name,
+            bytes,
+            file: crate::control::PassedFile(Some(Arc::new(fd))),
+        }),
+        Err(e) => Response::Error(e),
+    };
+    Ok(match req {
+        Request::FileRoots => Response::FileRoots(files::roots(root)),
+        Request::ListFiles { place, path } => match files::list(root, &place, &path) {
+            Ok(l) => Response::Files(l),
+            Err(e) => Response::Error(e),
+        },
+        Request::MakeFolder { place, path, name } => {
+            done(files::make_folder(root, &place, &path, &name))
+        }
+        Request::RenameFile { place, path, name } => {
+            done(files::rename(root, &place, &path, &name))
+        }
+        Request::FileOp { op } => done(files::start_job(root, &options.files, op)),
+        Request::FileJobs => Response::FileJobs(options.files.list()),
+        Request::CancelFileJob { id } => done(options.files.cancel(id)),
+        Request::OpenFile { place, path } => opened(files::open_file(root, &place, &path)),
+        Request::StartUpload {
+            place,
+            path,
+            name,
+            bytes,
+        } => opened(
+            files::start_upload(root, &place, &path, &name, bytes).map(|(fd, temp)| (fd, temp, 0)),
+        ),
+        Request::FinishUpload {
+            place,
+            temp,
+            name,
+            conflict,
+        } => done(files::finish_upload(root, &place, &temp, &name, conflict)),
+        Request::AbortUpload { place, temp } => done(files::abort_upload(root, &place, &temp)),
+        _ => unreachable!("file requests only"),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn answer_files(_: &ServeOptions, req: Request) -> std::result::Result<Response, Box<Request>> {
+    Err(Box::new(req))
+}
+
+/// Mounts the filesystems on unassigned disk `disk`, one of `disks` (the
+/// list the server reads) holding data, at `<mount root>/disks/<label>`, to
+/// browse them.
+#[cfg(target_os = "linux")]
+fn mount_unassigned(
+    options: &ServeOptions,
+    disks: std::result::Result<Vec<crate::control::DiskInfo>, String>,
+    disk: &Path,
+) -> std::result::Result<String, String> {
+    use crate::control::DiskContents;
+    let root = options
+        .mount_root
+        .as_deref()
+        .ok_or("this server mounts no disks (started with --no-mount)")?;
+    let info = disks?
+        .into_iter()
+        .find(|d| d.path == disk)
+        .ok_or_else(|| format!("{} is not an unassigned disk", disk.display()))?;
+    match &info.contents {
+        DiskContents::Data => {}
+        DiskContents::InUse { why } => return Err(format!("{}: in use ({why})", disk.display())),
+        DiskContents::Blank => return Err(format!("{}: blank: nothing to browse", disk.display())),
+        _ => {
+            return Err(format!(
+                "{}: an array's disk: it is never mounted to browse",
+                disk.display()
+            ));
+        }
+    }
+    let found = crate::files::mountable(disk);
+    if found.is_empty() {
+        return Err(format!(
+            "{}: no filesystem found that can be browsed ({})",
+            disk.display(),
+            crate::files::MOUNTABLE
+                .iter()
+                .map(|(b, _)| *b)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let taken: Vec<String> = crate::files::roots(root)
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    let mut mounted = Vec::new();
+    for (dev, fs, label) in found {
+        let base = crate::files::mount_name(label.as_deref(), &dev);
+        let mut name = base.clone();
+        let mut n = 1;
+        while taken.contains(&name) || mounted.iter().any(|(m, _): &(String, String)| m == &name) {
+            n += 1;
+            name = format!("{base}-{n}");
+        }
+        let point = root.join(crate::files::UNASSIGNED_DIR).join(&name);
+        // FAT, exFAT and NTFS have no owners: their files are root's and the
+        // users group's, which may write to them.
+        let options = match fs.as_str() {
+            "vfat" | "exfat" | "ntfs3" => {
+                let gid = crate::exports::lookup_id("/etc/group", "users").unwrap_or(100);
+                format!("noatime,uid=0,gid={gid},umask=0002")
+            }
+            _ => "noatime".to_string(),
+        };
+        crate::fs::mount_with(&dev, &point, &fs, &options)
+            .map_err(|e| format!("{}: {e}", dev.display()))?;
+        mounted.push((name, point.display().to_string()));
+    }
+    Ok(format!(
+        "mounted at {}",
+        mounted
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Unmounts what [`mount_unassigned`] mounted from `disk`.
+#[cfg(target_os = "linux")]
+fn unmount_unassigned(options: &ServeOptions, disk: &Path) -> std::result::Result<String, String> {
+    let root = options
+        .mount_root
+        .as_deref()
+        .ok_or("this server mounts no disks (started with --no-mount)")?;
+    let points: Vec<PathBuf> = crate::files::roots(root)
+        .into_iter()
+        .filter(|r| r.place.starts_with("unassigned/") && r.disk.as_deref() == Some(disk))
+        .map(|r| r.path)
+        .collect();
+    if points.is_empty() {
+        return Err(format!("{} is not mounted to browse", disk.display()));
+    }
+    for p in &points {
+        crate::fs::unmount(p).map_err(|e| {
+            format!(
+                "{}: {e} (close what uses its files, then try again)",
+                p.display()
+            )
+        })?;
+        let _ = std::fs::remove_dir(crate::shares::host_path(p));
+    }
+    Ok(format!("{} unmounted", disk.display()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_unassigned(
+    _: &ServeOptions,
+    _: std::result::Result<Vec<crate::control::DiskInfo>, String>,
+    _: &Path,
+) -> std::result::Result<String, String> {
+    Err("disks are mounted on Linux only".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unmount_unassigned(_: &ServeOptions, _: &Path) -> std::result::Result<String, String> {
+    Err("disks are mounted on Linux only".into())
+}
+
 /// Answers the requests that need no array: notifications, and a member
 /// disk's details and self-tests (`members` finds the members' disks).
 /// Gives back any other request.
@@ -208,6 +412,10 @@ fn answer_common(
     req: Request,
 ) -> std::result::Result<Response, Box<Request>> {
     let req = match crate::notify::answer(&options.notifier, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match answer_files(options, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -247,11 +455,17 @@ fn answer_common(
         }
         Request::Update => return Ok(update_status(options)),
         Request::UpdateReleases => return Ok(releases(options)),
-        Request::InstallUpdate { version, file } => {
-            return Ok(match install_update(options, version, file) {
-                Ok(m) => Response::Done(m),
-                Err(e) => Response::Error(e),
-            });
+        Request::InstallUpdate {
+            version,
+            file,
+            allow_unsigned,
+        } => {
+            return Ok(
+                match install_update(options, version, file, allow_unsigned) {
+                    Ok(m) => Response::Done(m),
+                    Err(e) => Response::Error(e),
+                },
+            );
         }
         Request::RollBackUpdate => return Ok(roll_back_update()),
         Request::SetWebPrefs { prefs } => {
@@ -539,12 +753,17 @@ impl Shared<'_> {
                     Err(e) => Response::Error(e),
                 };
             }
-            Request::AddUser { name, password } => {
-                crate::users::add(&name, &password).map(|()| format!("user {name} added"))
-            }
+            Request::AddUser { name, password } => self.add_user(&name, &password),
             Request::SetPassword { name, password } => crate::users::set_password(&name, &password)
                 .map(|()| format!("password of {name} changed")),
             Request::RemoveUser { name } => self.remove_user(&name),
+            Request::UserShares => {
+                return match SharesFile::load(&self.shares_file) {
+                    Ok(f) => Response::UserShares(f.user_shares),
+                    Err(e) => Response::Error(e),
+                };
+            }
+            Request::SetUserShares { share } => self.set_user_shares(share),
             Request::System => return Response::System(crate::system::info()),
             Request::SetSystem { settings } => crate::system::apply(settings),
             Request::SetRootPassword { password } => {
@@ -598,7 +817,18 @@ impl Shared<'_> {
             | Request::InstallUpdate { .. }
             | Request::RollBackUpdate
             | Request::SetSpinDown { .. }
-            | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
+            | Request::SetWebPrefs { .. }
+            | Request::FileRoots
+            | Request::ListFiles { .. }
+            | Request::MakeFolder { .. }
+            | Request::RenameFile { .. }
+            | Request::FileOp { .. }
+            | Request::FileJobs
+            | Request::CancelFileJob { .. }
+            | Request::OpenFile { .. }
+            | Request::StartUpload { .. }
+            | Request::FinishUpload { .. }
+            | Request::AbortUpload { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
@@ -612,6 +842,20 @@ impl Shared<'_> {
                     Ok(disks) => Response::Disks(disks),
                     Err(e) => Response::Error(e),
                 };
+            }
+            Request::MountDisk { disk } => {
+                let in_use: Vec<PathBuf> =
+                    self.array.devices().into_iter().map(|(_, p)| p).collect();
+                let uuid = self.array.superblock().array_uuid;
+                let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
+                let r = mount_unassigned(self.options, disks, &disk);
+                self.disks.forget();
+                r
+            }
+            Request::UnmountDisk { disk } => {
+                let r = unmount_unassigned(self.options, &disk);
+                self.disks.forget();
+                r
             }
         };
         match result {
@@ -953,10 +1197,16 @@ impl Shared<'_> {
         } else {
             Vec::new()
         };
+        let own = if live {
+            self.user_folders(&shares)?
+        } else {
+            Vec::new()
+        };
         let smb: Vec<String> = shares
             .iter()
             .filter(|(c, _)| c.smb.security != crate::exports::SmbSecurity::Off)
             .map(|(c, _)| c.name.clone())
+            .chain(own.iter().map(|(u, _)| u.clone()))
             .collect();
         let nfs_used = shares.iter().any(|(c, _)| !c.nfs.hosts.trim().is_empty());
         let mut problems = Vec::new();
@@ -965,7 +1215,7 @@ impl Shared<'_> {
         if !smb.is_empty() || !last.is_empty() || self.smb_conf.exists() {
             match crate::exports::write_if_changed(
                 &self.smb_conf,
-                &crate::exports::smb_conf(&shares),
+                &crate::exports::smb_conf(&shares, &own),
             ) {
                 Ok(true) => {
                     let closed: Vec<String> =
@@ -1026,10 +1276,68 @@ impl Shared<'_> {
 
     fn remove_user(&self, name: &str) -> std::result::Result<String, String> {
         crate::users::remove(name)?;
-        if drop_user_from_shares(&self.shares_file, name)? {
+        let own = SharesFile::load(&self.shares_file)?.user_shares.is_some();
+        if drop_user_from_shares(&self.shares_file, name)? || own {
             self.apply_exports(true)?;
         }
         Ok(format!("user {name} removed"))
+    }
+
+    fn add_user(&self, name: &str, password: &str) -> std::result::Result<String, String> {
+        crate::users::add(name, password)?;
+        if SharesFile::load(&self.shares_file)?.user_shares.is_some() {
+            self.apply_exports(true)
+                .map_err(|e| format!("user {name} added, but their own share is not: {e}"))?;
+            return Ok(format!("user {name} added, with a share of their own"));
+        }
+        Ok(format!("user {name} added"))
+    }
+
+    /// Each user's own share, while users have one (see
+    /// [`SharesFile::user_shares`]) and its share is mounted: their name and
+    /// their folder in it, made if missing. A user named as a share gets
+    /// none, as the share has the name.
+    fn user_folders(
+        &self,
+        mounted: &[(ShareConfig, PathBuf)],
+    ) -> std::result::Result<Vec<(String, PathBuf)>, String> {
+        let Some(share) = SharesFile::load(&self.shares_file)?.user_shares else {
+            return Ok(Vec::new());
+        };
+        let Some((_, point)) = mounted.iter().find(|(c, _)| c.name == share) else {
+            return Ok(Vec::new());
+        };
+        let mut own = Vec::new();
+        for user in crate::users::list()? {
+            if mounted
+                .iter()
+                .any(|(c, _)| c.name.eq_ignore_ascii_case(&user))
+            {
+                eprintln!("paritasd: user {user} has no share of their own: a share has that name");
+                continue;
+            }
+            let folder = point.join(&user);
+            crate::shares::make_user_dir(&folder, &user)?;
+            own.push((user, folder));
+        }
+        Ok(own)
+    }
+
+    fn set_user_shares(&self, share: Option<String>) -> std::result::Result<String, String> {
+        let mut file = SharesFile::load(&self.shares_file)?;
+        if let Some(name) = &share {
+            crate::shares::check_name(name)?;
+            if !self.share_configs()?.iter().any(|(c, _)| &c.name == name) {
+                return Err(format!("there is no share {name}"));
+            }
+        }
+        file.user_shares = share.clone();
+        file.save(&self.shares_file)?;
+        self.apply_exports(true)?;
+        Ok(match share {
+            Some(name) => format!("each user has a share of their own, a folder in share {name}"),
+            None => "users have no share of their own (their folders and files stay)".into(),
+        })
     }
 
     fn mount_shares(&self, events: &mut impl FnMut(Event)) {
@@ -2156,6 +2464,20 @@ impl Idle<'_> {
                     Err(e) => Response::Error(e),
                 };
             }
+            Request::MountDisk { disk } => {
+                let find = self.find.lock().unwrap().clone();
+                let (uuid, in_use) = find.array_disks();
+                let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
+                    .map_err(|e| e.to_string());
+                let r = mount_unassigned(self.options, disks, &disk);
+                self.disks.forget();
+                r
+            }
+            Request::UnmountDisk { disk } => {
+                let r = unmount_unassigned(self.options, &disk);
+                self.disks.forget();
+                r
+            }
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -2187,6 +2509,31 @@ impl Idle<'_> {
                 drop_user_from_shares(&self.options.shares_file, &name)?;
                 Ok(format!("user {name} removed"))
             }),
+            Request::UserShares => {
+                return match SharesFile::load(&self.options.shares_file) {
+                    Ok(f) => Response::UserShares(f.user_shares),
+                    Err(e) => Response::Error(e),
+                };
+            }
+            Request::SetUserShares { share } => {
+                // Kept, and applied once the array starts and its shares
+                // are mounted.
+                (|| {
+                    if let Some(name) = &share {
+                        crate::shares::check_name(name)?;
+                    }
+                    let mut file = SharesFile::load(&self.options.shares_file)?;
+                    file.user_shares = share.clone();
+                    file.save(&self.options.shares_file)?;
+                    Ok(match share {
+                        Some(name) => format!(
+                            "each user will have a share of their own, a folder in share {name}, \
+                             once the array is started"
+                        ),
+                        None => "users have no share of their own".into(),
+                    })
+                })()
+            }
             Request::System => return Response::System(crate::system::info()),
             Request::SetSystem { settings } => crate::system::apply(settings),
             Request::SetRootPassword { password } => {
@@ -2212,7 +2559,18 @@ impl Idle<'_> {
             | Request::InstallUpdate { .. }
             | Request::RollBackUpdate
             | Request::SetSpinDown { .. }
-            | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
+            | Request::SetWebPrefs { .. }
+            | Request::FileRoots
+            | Request::ListFiles { .. }
+            | Request::MakeFolder { .. }
+            | Request::RenameFile { .. }
+            | Request::FileOp { .. }
+            | Request::FileJobs
+            | Request::CancelFileJob { .. }
+            | Request::OpenFile { .. }
+            | Request::StartUpload { .. }
+            | Request::FinishUpload { .. }
+            | Request::AbortUpload { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
             } if action == "schedule" => schedule_checks(&self.options.checks, every_days),
@@ -2750,6 +3108,7 @@ fn install_update(
     options: &ServeOptions,
     version: Option<String>,
     file: Option<PathBuf>,
+    allow_unsigned: bool,
 ) -> std::result::Result<String, String> {
     use crate::update;
     let root = stick_root();
@@ -2781,6 +3140,9 @@ fn install_update(
         }
         _ => return Err("give a version or a file".into()),
     };
+    if allow_unsigned && file.is_none() {
+        return Err("only a file can be installed unsigned, never a download".into());
+    }
     options.updater.begin(&what)?;
     let updater = options.updater.clone();
     let notifier = options.notifier.clone();
@@ -2800,9 +3162,13 @@ fn install_update(
                 (None, None) => Err("nothing to install".to_string()),
             };
             let result = zip.and_then(|zip| {
-                update::install(&zip, &root, update::RELEASE_KEYS, &|phase, done, total| {
-                    updater.progress(phase, done, total)
-                })
+                update::install(
+                    &zip,
+                    &root,
+                    update::RELEASE_KEYS,
+                    allow_unsigned,
+                    &|phase, done, total| updater.progress(phase, done, total),
+                )
             });
             let _ = std::fs::remove_file(&download);
             // An upload from the web page is the server's to remove.
@@ -2814,6 +3180,9 @@ fn install_update(
                     "Paritas {} is on the stick: it starts at the next restart",
                     i.version
                 );
+                if i.unsigned {
+                    m += " (unsigned: a modified system, not the project's)";
+                }
                 if let Some(p) = &i.previous {
                     m += &format!("; {p} is kept to start instead if it fails");
                 }
@@ -2873,6 +3242,7 @@ fn install_update(
     _: &ServeOptions,
     _: Option<String>,
     _: Option<PathBuf>,
+    _: bool,
 ) -> std::result::Result<String, String> {
     Err("updates are made on Paritas OS only".into())
 }

@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/theme.js"></script>
 <script src="/app.js" defer></script>
+<script src="/files.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -73,12 +74,13 @@
       </ul>
     </li>
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
+    <li><a href="#/files" data-route="files" title="Files" data-keywords="browse browser folders upload download copy move rename delete explorer"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg><span class="side-text">Files</span><span class="mark" id="mark-files" hidden></span></a></li>
     <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
@@ -133,14 +135,6 @@
       <h1>Dashboard</h1>
       <button type="button" class="button small" id="dash-start-show" hidden>Show Getting started</button>
     </div>
-    <a class="dash-health" id="dash-health" href="#/storage">
-      <span class="banner-mark" aria-hidden="true"></span>
-      <span>
-        <span class="dash-health-title" id="dash-health-title">Connecting…</span>
-        <span class="dash-health-detail" id="dash-health-detail"></span>
-      </span>
-      <span class="dash-go" aria-hidden="true">›</span>
-    </a>
     <p class="callout warn with-action" id="dash-clock" hidden>
       <span id="dash-clock-text"></span>
       <button type="button" class="button small" data-clock-set>Set it to this computer’s time</button>
@@ -186,6 +180,7 @@
       <div class="panel-head">
         <h2 id="dash-view-title">Array</h2>
         <div class="panel-head-end">
+          <button type="button" class="button small ghost" id="chassis-arrange" hidden aria-pressed="false">Arrange</button>
           <button type="button" class="button small ghost" id="chassis-edit" hidden aria-expanded="false" aria-controls="chassis-form">Chassis…</button>
           <div class="segmented" role="group" aria-label="How the disks are shown">
             <button type="button" data-view="array" aria-pressed="true">Array view</button>
@@ -203,8 +198,16 @@
         <label>Bays <input type="number" id="chassis-bays" min="0" max="60" placeholder="as many as disks"></label>
         <label>Per row <input type="number" id="chassis-per-row" min="0" max="60" placeholder="auto"></label>
         <button type="submit" class="button small primary">Save</button>
-        <p class="field-note">The disks fill the bays in order: data disks, then parity.</p>
+        <p class="field-note">The disks fill the bays in order: data disks, then parity, until
+          arranged with <strong>Arrange</strong>.</p>
       </form>
+      <p class="callout info with-action chassis-arranging" id="chassis-arranging" hidden>
+        <span>Drag a disk to the bay it is in, or choose a bay and then another to swap them.</span>
+        <span class="panel-head-end">
+          <button type="button" class="button small secondary" id="chassis-arrange-reset">Back to the default order</button>
+          <button type="button" class="button small primary" id="chassis-arrange-done">Done</button>
+        </span>
+      </p>
       <div id="disk-view"></div>
       <ul class="disk-legend" id="disk-legend" aria-label="Colours"></ul>
     </section>
@@ -477,6 +480,61 @@
     </section>
   </div>
 
+  <!-- Files: the shares, the array's disks and mounted unassigned disks -->
+  <div class="page" data-page="files" hidden>
+    <div class="page-head">
+      <h1>Files</h1>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to browse the files.</p>
+    </section>
+    <div class="fb" id="fb" hidden>
+      <nav class="fb-places" aria-label="Places">
+        <ul id="fb-places"></ul>
+      </nav>
+      <section class="fb-main panel" id="fb-main" aria-label="Folder">
+        <div class="fb-bar">
+          <ol class="fb-path" id="fb-path" aria-label="Location"></ol>
+          <div class="fb-tools">
+            <button type="button" class="button small secondary" id="fb-new-folder">New folder</button>
+            <button type="button" class="button small secondary" id="fb-upload" aria-haspopup="menu">Upload ▾</button>
+            <button type="button" class="button small secondary" id="fb-view" aria-haspopup="menu" title="View options">View ▾</button>
+          </div>
+        </div>
+        <div class="fb-selbar" id="fb-selbar" hidden>
+          <span id="fb-selcount"></span>
+          <button type="button" class="button small secondary" data-fb-act="download">Download</button>
+          <button type="button" class="button small secondary" data-fb-act="rename">Rename</button>
+          <button type="button" class="button small secondary" data-fb-act="copy">Copy to…</button>
+          <button type="button" class="button small secondary" data-fb-act="move">Move to…</button>
+          <button type="button" class="button small danger" data-fb-act="delete">Delete</button>
+          <button type="button" class="button small secondary" data-fb-act="details">Details</button>
+          <button type="button" class="button small secondary" id="fb-clear">Clear</button>
+        </div>
+        <p class="form-error" id="fb-error" role="alert"></p>
+        <div class="fb-list" id="fb-list" tabindex="0" role="grid" aria-label="Files" aria-multiselectable="true"></div>
+        <div class="fb-drop" id="fb-drop" hidden><p>Drop to upload here</p></div>
+        <input type="file" id="fb-file-input" multiple hidden>
+        <input type="file" id="fb-folder-input" webkitdirectory multiple hidden>
+      </section>
+      <aside class="fb-details panel" id="fb-details" aria-label="Details" hidden>
+        <div class="fb-details-head">
+          <h2>Details</h2>
+          <button type="button" class="icon-button" id="fb-details-close" aria-label="Close the details">×</button>
+        </div>
+        <div id="fb-details-body"></div>
+      </aside>
+    </div>
+    <section class="panel fb-transfers" id="fb-transfers" aria-label="Uploads and jobs" hidden>
+      <div class="panel-head">
+        <h2>Transfers</h2>
+        <button type="button" class="button small secondary" id="fb-transfers-clear">Clear finished</button>
+      </div>
+      <ul class="fb-queue" id="fb-queue"></ul>
+    </section>
+  </div>
+  <ul class="fb-menu" id="fb-menu" role="menu" hidden></ul>
+
   <!-- Users -->
   <div class="page" data-page="users" hidden>
     <div class="page-head">
@@ -498,6 +556,26 @@
       </div>
       <p class="note">Users sign in to SMB shares with their name and password. They
         cannot log in to the server itself.</p>
+    </section>
+    <section class="panel" id="user-shares-panel" hidden>
+      <h2>A share for each user</h2>
+      <form class="stack" id="user-shares-form">
+        <label class="switch"><input type="checkbox" id="user-shares-on"> Give each user an SMB share of
+          their own</label>
+        <div class="field-grid" id="user-shares-where" hidden>
+          <label for="user-shares-share">Their folders are in</label>
+          <div>
+            <select id="user-shares-share"></select>
+            <p class="field-note">Each user gets a folder named after them in this share, shared
+              under their name to them only, and listed to no one else. A user named as a share
+              gets none.</p>
+          </div>
+        </div>
+        <p class="note">Off: users reach only the shares they are allowed on. Turning it off keeps
+          their folders and files.</p>
+        <p class="form-error" id="user-shares-error" role="alert"></p>
+        <div><button type="submit" class="button small primary" id="user-shares-save" disabled>Save</button></div>
+      </form>
     </section>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see and manage users.</p>
@@ -725,6 +803,7 @@
           <div class="bar"><progress id="update-job-bar" max="100" value="0" aria-label="Update progress"></progress></div>
         </div>
         <p class="callout crit" id="update-failed" hidden></p>
+        <p class="callout warn" id="update-modified" hidden></p>
         <div class="field-grid" id="update-facts"></div>
         <p class="muted">An update is checked against the project’s signature before anything on the stick
           changes. The version running is kept on the stick: if the new one does not start, the next start
@@ -740,10 +819,22 @@
         <p class="muted">For a server without internet access: download <code>paritas-&lt;version&gt;.zip</code>
           from the project’s releases on another computer, and choose it here. Its signature is checked
           as for a download.</p>
-        <form class="inline-form" id="update-file-form">
-          <label class="visually-hidden" for="update-file">Release zip</label>
-          <input type="file" id="update-file" accept=".zip,application/zip" required>
-          <button type="submit" class="button small" id="update-file-submit">Upload and install</button>
+        <form class="stack" id="update-file-form">
+          <div class="inline-form">
+            <label class="visually-hidden" for="update-file">Release zip</label>
+            <input type="file" id="update-file" accept=".zip,application/zip" required>
+            <button type="submit" class="button small" id="update-file-submit">Upload and install</button>
+          </div>
+          <label class="check-line"><input type="checkbox" id="update-unsigned">
+            Allow an unsigned file (a modified Paritas OS)</label>
+          <div class="callout crit" id="update-unsigned-warning" hidden>
+            <p><strong>Only from a source you trust completely.</strong> A file without the project’s
+              signature is not checked to come from the Paritas project: whoever made it controls
+              this server, its disks and everything on them, and can read or change any file.</p>
+            <p>A system installed this way is marked as modified. It cannot be supported: problems
+              with it are for whoever made it, and reports about it cannot be looked into. Install
+              a signed release again to go back.</p>
+          </div>
         </form>
         <p class="form-error" id="update-file-error" role="alert"></p>
       </section>
@@ -949,6 +1040,29 @@
         <button type="submit" class="button primary" id="system-submit" disabled>Apply</button>
       </div>
     </form>
+    <section class="panel" id="web-login-panel" hidden>
+      <h2>Web page</h2>
+      <div class="field-grid">
+        <label for="web-logout-after">Log out</label>
+        <div>
+          <select id="web-logout-after">
+            <option value="15">After 15 minutes without use</option>
+            <option value="30">After 30 minutes without use</option>
+            <option value="60">After an hour without use</option>
+            <option value="240">After 4 hours without use</option>
+            <option value="720">After 12 hours without use</option>
+            <option value="1440">After a day without use</option>
+            <option value="0">Never</option>
+          </select>
+          <p class="field-note" id="web-logout-note">Counted from when the page was last open: an open
+            page stays logged in. A login also ends 12 hours after logging in, and when the
+            server restarts.</p>
+        </div>
+      </div>
+      <p class="callout warn" id="web-logout-never" hidden>Anyone who can use a browser that
+        logged in here can change the server until that browser logs out: choose <strong>Never</strong>
+        only on computers no one else uses.</p>
+    </section>
     <section class="panel" id="stick-panel" hidden>
       <div class="panel-head">
         <h2>USB stick</h2>
@@ -1275,6 +1389,61 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="root-submit">Set</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-name-dialog" aria-labelledby="fb-name-title">
+  <form id="fb-name-form">
+    <h2 id="fb-name-title">New folder</h2>
+    <label for="fb-name">Name</label>
+    <input type="text" id="fb-name" autocomplete="off" spellcheck="false" maxlength="255" required>
+    <p class="callout warn" id="fb-name-ext" hidden></p>
+    <p class="form-error" id="fb-name-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="fb-name-submit">Make folder</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-delete-dialog" aria-labelledby="fb-delete-title">
+  <form id="fb-delete-form">
+    <h2 id="fb-delete-title">Delete?</h2>
+    <p id="fb-delete-intro"></p>
+    <p class="callout warn">Deleted files cannot be got back: parity protects against a failed
+      disk, not against deleting.</p>
+    <p class="form-error" id="fb-delete-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="submit" class="button secondary" value="cancel" autofocus>Cancel</button>
+      <button type="submit" class="button danger" value="delete" id="fb-delete-submit">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-conflict-dialog" aria-labelledby="fb-conflict-title">
+  <form method="dialog">
+    <h2 id="fb-conflict-title">Some names are taken</h2>
+    <p id="fb-conflict-intro"></p>
+    <p class="note">Nothing is ever overwritten. <em>Keep both</em> gives the new one a number,
+      as in “movie (1).mp4”; <em>Skip</em> leaves those out.</p>
+    <div class="dialog-actions">
+      <button type="submit" class="button secondary" value="cancel" autofocus>Cancel</button>
+      <button type="submit" class="button secondary" value="skip">Skip</button>
+      <button type="submit" class="button primary" value="keep-both">Keep both</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fb-choose-dialog" class="wide" aria-labelledby="fb-choose-title">
+  <form id="fb-choose-form">
+    <h2 id="fb-choose-title">Copy to…</h2>
+    <ol class="fb-path" id="fb-choose-path" aria-label="Folder chosen"></ol>
+    <ul class="fb-choose" id="fb-choose-list" aria-label="Folders"></ul>
+    <p class="form-error" id="fb-choose-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="fb-choose-submit">Copy here</button>
     </div>
   </form>
 </dialog>

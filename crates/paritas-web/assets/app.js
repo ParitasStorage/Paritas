@@ -406,6 +406,8 @@ const PAGES = {
   'storage/spindown': { title: 'Storage › Spin down' },
   'storage/unassigned': { title: 'Storage › Unassigned disks' },
   shares: { title: 'Shares' },
+  // #/files/<place>/<folder>
+  files: { title: 'Files' },
   users: { title: 'Users' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
@@ -754,6 +756,10 @@ function showRoute() {
     page = 'disk';
     arg = decodeURIComponent(wanted.slice(5));
   }
+  if (wanted.startsWith('files/')) {
+    page = 'files';
+    arg = wanted.slice(6);
+  }
   if (OLD_ROUTES[page]) {
     location.replace(`#/${OLD_ROUTES[page]}`);
     return;
@@ -780,6 +786,7 @@ function showRoute() {
   refreshUnassigned(route === 'storage/unassigned');
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
+  if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -807,6 +814,7 @@ function renderLocks() {
     setMark('notes', '', '');
     setMark('unassigned', '', '');
     setMark('users', '', '');
+    window.paritasFiles?.clear();
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
@@ -1402,11 +1410,6 @@ async function refreshDashboard(force) {
 
 function renderDashboard() {
   const body = lastStatus;
-  // The health line, as on the header's pill.
-  $('dash-health').className = `dash-health ${$('banner').className.replace('banner', '').trim()}`;
-  $('dash-health-title').textContent = $('banner-title').textContent;
-  $('dash-health-detail').textContent = $('banner-detail').textContent;
-
   // The clock, when it is far off.
   const sys = dashSystem;
   const skew = sys && sys.time ? sys.time - Math.round(sys.readAt / 1000) : 0;
@@ -1537,14 +1540,19 @@ function diskSummary(m, d) {
   return parts.join(', ');
 }
 
+// The array's status last drawn, which arranging starts from.
+let diskViewStatus = null;
 function renderDiskView(s, devices) {
+  diskViewStatus = s;
   $('dash-view-panel').hidden = !s;
   if (!s) return;
   const view = diskView();
   for (const b of document.querySelectorAll('.segmented [data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === view));
   $('dash-view-title').textContent = view === 'chassis' ? 'Chassis' : 'Array';
   $('chassis-edit').hidden = view !== 'chassis';
+  $('chassis-arrange').hidden = view !== 'chassis';
   if (view !== 'chassis') {
+    arranging = null;
     $('chassis-form').hidden = true;
     $('chassis-edit').setAttribute('aria-expanded', 'false');
   }
@@ -1601,43 +1609,152 @@ function diskBlock(m, d) {
 }
 
 // The disks in their bays, in a drawing of the server: from the front, or
-// from the top for drives dropped in from above.
+// from the top for drives dropped in from above. Each bay shows its disk's
+// number (1, 2, … or P, Q for parity) and size; its serial number shows on
+// hovering.
+// The bays' disks while arranging (member names, '' for an empty bay), and
+// the bay chosen to swap; null when not arranging.
+let arranging = null;
+let arrangeChosen = null;
+
+// Which disk is in each bay: as arranged (kept by member name, so a disk
+// replaced stays in its bay), then the others in order, data before parity.
+function bayOrder(s, c) {
+  const disks = [...s.members].sort((a, b) => (roleOf(a) === roleOf(b) ? 0 : roleOf(a) === 'data' ? -1 : 1)).map((m) => m.name);
+  const kept = (c.order || []).map((n) => (disks.includes(n) ? n : ''));
+  const rest = disks.filter((n) => !kept.includes(n));
+  for (let i = 0; i < kept.length && rest.length; i++) if (!kept[i]) kept[i] = rest.shift();
+  const order = kept.concat(rest);
+  const bays = Math.max(c.bays || 0, disks.length);
+  while (order.length < bays) order.push('');
+  // Empty bays past the chassis' size are dropped.
+  while (order.length > bays && order[order.length - 1] === '') order.pop();
+  return order;
+}
+
 function chassisView(s, devices) {
   const c = (dashPrefs && dashPrefs.chassis) || {};
   const layout = c.layout === 'top' ? 'top' : 'front';
-  const disks = [...s.members].sort((a, b) => (roleOf(a) === roleOf(b) ? 0 : roleOf(a) === 'data' ? -1 : 1));
-  const bays = Math.max(c.bays || 0, disks.length);
+  const order = arranging || bayOrder(s, c);
+  const byName = new Map(s.members.map((m) => [m.name, m]));
+  const bays = order.length;
   const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
   const grid = el('div', { className: 'bays' });
   grid.style.gridTemplateColumns = `repeat(${Math.min(perRow, bays)}, minmax(0, 1fr))`;
   for (let i = 0; i < bays; i++) {
-    const m = disks[i];
+    const m = byName.get(order[i]);
+    let bay;
     if (!m) {
-      const empty = el('div', { className: 'bay empty', title: `Bay ${i + 1}: empty` }, el('span', { className: 'bay-no' }, String(i + 1)));
-      if (layout === 'front') empty.append(el('span', { className: 'bay-name' }, 'Empty'));
-      grid.append(empty);
-      continue;
+      bay = el('div', { className: 'bay empty', title: `Bay ${i + 1}: empty` }, el('span', { className: 'bay-no' }, ''));
+      if (layout === 'front') bay.append(el('span', { className: 'bay-name' }, 'Empty'));
+    } else {
+      const d = devices.get(m.name);
+      const [cond, tone] = diskCondition(m);
+      const serial = m.health && m.health.serial;
+      const summary = `Bay ${i + 1}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
+      bay = el('a', {
+        href: diskHref(m.name),
+        className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`,
+        title: serial ? `Serial number ${serial}\n${capitalise(m.name)}` : `${capitalise(m.name)} (serial number unknown)`,
+      });
+      bay.setAttribute('aria-label', summary);
+      const label = el('span', { className: 'bay-label' }, el('span', { className: 'bay-name' }, human(m.bytes)));
+      if (layout === 'front' && tone !== 'ok') label.append(el('span', { className: 'bay-state' }, cond));
+      bay.append(el('span', { className: 'bay-no disk-no' }, shortName(m.name)), label, el('span', { className: `led ${tone}` }));
     }
-    const d = devices.get(m.name);
-    const [cond, tone] = diskCondition(m);
-    const bay = el('a', { href: diskHref(m.name), className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`, title: `Bay ${i + 1}: ${diskSummary(m, d)}` });
-    bay.setAttribute('aria-label', `Bay ${i + 1}: ${diskSummary(m, d)}`);
-    const label = el('span', { className: 'bay-label' }, el('span', { className: 'bay-name' }, layout === 'top' ? shortName(m.name) : capitalise(m.name)));
-    if (layout === 'front' && tone !== 'ok') label.append(el('span', { className: 'bay-state' }, cond));
-    bay.append(el('span', { className: 'bay-no' }, String(i + 1)), label, el('span', { className: `led ${tone}` }));
+    if (arranging) arrangeable(bay, i);
     grid.append(bay);
   }
   const host = ($('side-host').textContent || 'Paritas').trim();
   return el(
     'div',
     { className: `chassis-stage from-${layout}` },
-    el('div', { className: `chassis from-${layout}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
+    el('div', { className: `chassis from-${layout}${arranging ? ' arranging' : ''}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
   );
 }
 
-// "D1", "P", "Q": a name that fits on a drive seen from above.
+// While arranging, a bay is dragged onto another, or chosen and then
+// another chosen, to swap their disks (empty bays included).
+function arrangeable(bay, i) {
+  bay.removeAttribute('href');
+  bay.setAttribute('role', 'button');
+  bay.tabIndex = 0;
+  if (arrangeChosen === i) bay.classList.add('chosen');
+  bay.setAttribute('aria-pressed', String(arrangeChosen === i));
+  const swapWith = (j) => {
+    if (j == null || j === i) return;
+    [arranging[i], arranging[j]] = [arranging[j], arranging[i]];
+    arrangeChosen = null;
+    renderDashboard();
+  };
+  const choose = () => {
+    if (arrangeChosen == null) {
+      arrangeChosen = i;
+      renderDashboard();
+    } else swapWith(arrangeChosen);
+    const again = document.querySelectorAll('#disk-view .bay')[i];
+    if (again) again.focus();
+  };
+  bay.addEventListener('click', (e) => {
+    e.preventDefault();
+    choose();
+  });
+  bay.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      choose();
+    } else if (e.key === 'Escape' && arrangeChosen != null) {
+      arrangeChosen = null;
+      renderDashboard();
+    }
+  });
+  bay.draggable = Boolean(arranging[i]);
+  bay.addEventListener('dragstart', (e) => {
+    e.dataTransfer.setData('text/x-paritas-bay', String(i));
+    e.dataTransfer.effectAllowed = 'move';
+    bay.classList.add('dragging');
+  });
+  bay.addEventListener('dragend', () => bay.classList.remove('dragging'));
+  bay.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes('text/x-paritas-bay')) return;
+    e.preventDefault();
+    bay.classList.add('drop');
+  });
+  bay.addEventListener('dragleave', () => bay.classList.remove('drop'));
+  bay.addEventListener('drop', (e) => {
+    e.preventDefault();
+    bay.classList.remove('drop');
+    swapWith(parseInt(e.dataTransfer.getData('text/x-paritas-bay'), 10));
+  });
+}
+
+function setArranging(on) {
+  arrangeChosen = null;
+  arranging = on && diskViewStatus ? bayOrder(diskViewStatus, (dashPrefs && dashPrefs.chassis) || {}) : null;
+  $('chassis-arrange').setAttribute('aria-pressed', String(Boolean(arranging)));
+  $('chassis-arranging').hidden = !arranging;
+  if (arranging) {
+    $('chassis-form').hidden = true;
+    $('chassis-edit').setAttribute('aria-expanded', 'false');
+  }
+  renderDashboard();
+}
+
+$('chassis-arrange').addEventListener('click', () => setArranging(!arranging));
+$('chassis-arrange-reset').addEventListener('click', async () => {
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order: [] }));
+  setArranging(false);
+});
+$('chassis-arrange-done').addEventListener('click', async () => {
+  const order = arranging;
+  while (order.length && order[order.length - 1] === '') order.pop();
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order }));
+  setArranging(false);
+});
+
+// "1", "P", "Q": a disk's number, or parity's letter, as on its bay.
 function shortName(name) {
-  if (name.startsWith('disk ')) return `D${name.slice(5)}`;
+  if (name.startsWith('disk ')) return name.slice(5);
   if (name.startsWith('parity ')) return name.slice(7);
   return name;
 }
@@ -1663,9 +1780,40 @@ $('chassis-edit').addEventListener('click', () => {
 $('chassis-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const n = (id) => Math.max(0, Math.min(60, parseInt($(id).value, 10) || 0));
-  await savePrefs((p) => (p.chassis = { layout: $('chassis-layout').value, bays: n('chassis-bays'), per_row: n('chassis-per-row') }));
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), layout: $('chassis-layout').value, bays: n('chassis-bays'), per_row: n('chassis-per-row') }));
   $('chassis-form').hidden = true;
   $('chassis-edit').setAttribute('aria-expanded', 'false');
+});
+
+// Settings › System › Web page: when logins end.
+async function refreshWebLogin() {
+  try {
+    const response = await fetch('/api/prefs', { cache: 'no-store' });
+    if (!response.ok) return;
+    dashPrefs = (await response.json()).prefs;
+  } catch {
+    return;
+  }
+  renderWebLogin();
+}
+
+function renderWebLogin() {
+  const minutes = String(dashPrefs ? dashPrefs.logout_after_minutes ?? 30 : 30);
+  const select = $('web-logout-after');
+  if (![...select.options].some((o) => o.value === minutes)) {
+    select.append(el('option', { value: minutes }, `After ${minutes} minutes without use`));
+  }
+  select.value = minutes;
+  const never = minutes === '0';
+  $('web-logout-note').hidden = never;
+  $('web-logout-never').hidden = !never;
+  $('web-login-panel').hidden = false;
+}
+
+$('web-logout-after').addEventListener('change', async () => {
+  await savePrefs((p) => (p.logout_after_minutes = parseInt($('web-logout-after').value, 10)));
+  renderWebLogin();
+  showNotice('ok', $('web-logout-after').value === '0' ? 'Logins no longer end on their own.' : `Logins now end ${$('web-logout-after').selectedOptions[0].textContent.toLowerCase()}.`);
 });
 
 // The first steps on a new system, until all are done.
@@ -2242,6 +2390,7 @@ async function refreshUsers() {
   $('user-new').hidden = !session.logged_in;
   if (!session.logged_in) {
     $('users-panel').hidden = true;
+    $('user-shares-panel').hidden = true;
     lastUsers = [];
     lastUsersKey = '';
     return;
@@ -2252,11 +2401,53 @@ async function refreshUsers() {
       $('users-panel').hidden = true;
       return;
     }
-    renderUsers((await response.json()).users || []);
+    const body = await response.json();
+    renderUsers(body.users || []);
+    renderUserShares(body.user_shares ?? null);
   } catch {
     // The status poll reports a lost connection.
   }
 }
+
+// Settings for each user's own share: whether they have one, and where.
+let userSharesSaved;
+function renderUserShares(share) {
+  const names = lastShares.map((s) => c0(s).name);
+  const select = $('user-shares-share');
+  const changed = userSharesSaved !== share || select.options.length !== names.length;
+  $('user-shares-panel').hidden = false;
+  if (!changed) return;
+  userSharesSaved = share;
+  select.replaceChildren(...names.map((n) => el('option', { value: n }, n)));
+  if (share && !names.includes(share)) select.append(el('option', { value: share }, `${share} (not mounted)`));
+  $('user-shares-on').checked = Boolean(share);
+  $('user-shares-on').disabled = !names.length && !share;
+  if (share) select.value = share;
+  syncUserShares();
+}
+
+function syncUserShares() {
+  const on = $('user-shares-on').checked;
+  $('user-shares-where').hidden = !on;
+  const chosen = on ? $('user-shares-share').value || null : null;
+  $('user-shares-save').disabled = chosen === userSharesSaved;
+}
+
+$('user-shares-on').addEventListener('change', syncUserShares);
+$('user-shares-share').addEventListener('change', syncUserShares);
+$('user-shares-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const share = $('user-shares-on').checked ? $('user-shares-share').value : null;
+  $('user-shares-error').textContent = '';
+  const [ok, body] = await post('/api/user/shares', { share });
+  if (!ok) {
+    $('user-shares-error').textContent = body.error || 'Not changed.';
+    return;
+  }
+  showNotice('ok', `${capitalise(body.done)}.`);
+  userSharesSaved = undefined;
+  refreshUsers();
+});
 
 function renderUsers(users) {
   if (!session.logged_in) return;
@@ -2526,7 +2717,7 @@ function renderUnassigned(disks) {
   const canAdd = canAddDisks();
   const usableCount = disks.filter((d) => d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable').length;
   $('unassigned-add-note').hidden = !(lastStatus?.running && usableCount);
-  const key = JSON.stringify([disks, canAdd]);
+  const key = JSON.stringify([disks, canAdd, unassignedMounts]);
   if (key === lastUnassignedKey) return;
   lastUnassignedKey = key;
   if (!disks.length) {
@@ -2554,11 +2745,43 @@ function renderUnassigned(disks) {
         el('td', { className: 'num' }, d.bytes ? human(d.bytes) : '—'),
         linkCell,
         healthCell({ health: d.health }),
-        el('td', {}, tone ? el('span', { className: `badge ${tone}` }, what) : what),
+        el('td', {}, tone ? el('span', { className: `badge ${tone}` }, what) : what, browseLine(d)),
         el('td', { className: 'actions' }, canAdd && usable(d) ? addButton(d) : null),
       );
     }),
   );
+}
+
+// The places an unassigned disk is mounted at to browse it (Files).
+let unassignedMounts = [];
+
+// Under a disk's contents: where it is mounted to browse, or a button to.
+function browseLine(d) {
+  const mounted = unassignedMounts.filter((r) => r.disk === d.path);
+  if (mounted.length) {
+    const line = el('div', { className: 'browse-line' }, 'Mounted to browse: ');
+    for (const r of mounted) {
+      line.append(el('a', { href: window.paritasFiles.hashFor(r.place, '') }, r.label), ' ');
+    }
+    const off = el('button', { type: 'button', className: 'button small secondary' }, 'Unmount');
+    off.dataset.diskUnmount = d.path;
+    line.append(off);
+    return line;
+  }
+  if (d.contents.kind !== 'data' || !window.paritasFiles) return null;
+  const on = el('button', { type: 'button', className: 'button small secondary', title: 'Mount its filesystems to browse them in Files' }, 'Mount to browse');
+  on.dataset.diskMount = d.path;
+  return el('div', { className: 'browse-line' }, on);
+}
+
+async function mountDisk(button, on) {
+  const disk = on ? button.dataset.diskMount : button.dataset.diskUnmount;
+  button.disabled = true;
+  const [ok, body] = await post(on ? '/api/disk/mount' : '/api/disk/unmount', { disk });
+  button.disabled = false;
+  setStepResult('unassigned-result', ok ? 'ok' : 'crit', ok ? `${capitalise(body.done)}.` : body.error || 'Not done.');
+  lastUnassignedKey = '';
+  refreshUnassigned(true);
 }
 
 function usable(d) {
@@ -2639,6 +2862,10 @@ async function refreshUnassigned(force) {
       return;
     }
     unassignedDisks = body.disks;
+    if (window.paritasFiles) {
+      const roots = await window.paritasFiles.roots().catch(() => []);
+      unassignedMounts = roots.filter((r) => r.place.startsWith('unassigned/'));
+    }
     renderUnassigned(body.disks);
     $('unassigned-panel').hidden = false;
   } catch {
@@ -2673,6 +2900,7 @@ async function refreshSystem(force) {
   if (!session.logged_in) {
     $('system-panel').hidden = true;
     $('stick-panel').hidden = true;
+    $('web-login-panel').hidden = true;
     lastSystem = null;
     lastSystemKey = '';
     systemSaved = null;
@@ -2689,6 +2917,7 @@ async function refreshSystem(force) {
     systemReadAt = Date.now();
     renderSystem((await response.json()).system);
     refreshStick();
+    refreshWebLogin();
   } catch {
     // The status poll reports a lost connection.
   }
@@ -2782,6 +3011,11 @@ function renderUpdate(u) {
     if (job.total) bar.value = pct;
     else bar.removeAttribute('value');
   }
+  const modified = [];
+  if (u.running_unsigned) modified.push(`The system running (${u.running}) was installed from an unsigned file: it is a modified Paritas OS, not the project’s, and cannot be supported.`);
+  if (u.restart_needed && u.installed_unsigned) modified.push(`The system that starts next (${u.installed}) is unsigned: a modified Paritas OS.`);
+  $('update-modified').hidden = !modified.length;
+  $('update-modified').textContent = modified.join(' ');
   $('update-failed').hidden = !(job && job.phase === 'failed');
   if (job && job.phase === 'failed') $('update-failed').textContent = `The update failed: ${job.message}`;
   $('update-restart').hidden = !u.restart_needed;
@@ -2853,6 +3087,13 @@ async function installRelease(r) {
   refreshUpdate(false);
 }
 
+$('update-unsigned').addEventListener('change', () => {
+  const on = $('update-unsigned').checked;
+  $('update-unsigned-warning').hidden = !on;
+  $('update-file-submit').textContent = on ? 'Upload and install, unsigned if need be' : 'Upload and install';
+  $('update-file-submit').classList.toggle('danger', on);
+});
+
 $('update-file-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const file = $('update-file').files[0];
@@ -2863,7 +3104,7 @@ $('update-file-form').addEventListener('submit', async (event) => {
   let ok = false;
   let body = {};
   try {
-    const response = await fetch('/api/update/upload', {
+    const response = await fetch($('update-unsigned').checked ? '/api/update/upload?unsigned=1' : '/api/update/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/zip', 'X-Paritas-CSRF': session.csrf || '' },
       body: file,
@@ -2879,7 +3120,7 @@ $('update-file-form').addEventListener('submit', async (event) => {
     body = { error: 'Lost contact with the web server during the upload.' };
   }
   $('update-file-submit').disabled = false;
-  $('update-file-submit').textContent = 'Upload and install';
+  $('update-file-submit').textContent = $('update-unsigned').checked ? 'Upload and install, unsigned if need be' : 'Upload and install';
   if (!ok) {
     $('update-file-error').textContent = capitalise(body.error || 'The release could not be installed.');
     return;
@@ -4023,6 +4264,8 @@ document.addEventListener('click', (event) => {
   else if (target.id === 'create-open') openCreate();
   else if (target.id === 'trust-open') openTrust();
   else if (target.dataset.addDisk) openAdd(target.dataset.addDisk);
+  else if (target.dataset.diskMount) mountDisk(target, true);
+  else if (target.dataset.diskUnmount) mountDisk(target, false);
   else if (target.id === 'login-open') openLogin();
   else if (target.id === 'bell') {
     if ($('bell-menu').hidden) openBell();

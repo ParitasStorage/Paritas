@@ -85,6 +85,8 @@ struct State {
     shares: Option<Vec<(ShareConfig, bool)>>,
     /// The users; `None` until first changed.
     users: Option<Vec<String>>,
+    /// The share holding each user's own folder, if users have one.
+    user_shares: Option<String>,
     /// The system's settings, once changed, and whether root has a password.
     system: Option<SystemSettings>,
     root_password: bool,
@@ -498,6 +500,8 @@ pub struct Demo {
     /// The demo's spin-down delays, and the disks spun down (when).
     spin: paritasd::spindown::SpinDown,
     spun_down: Mutex<BTreeMap<String, u64>>,
+    /// The demo's files.
+    files: crate::demo_files::DemoFiles,
 }
 
 /// The version the demo runs, and those it pretends are published.
@@ -649,6 +653,62 @@ impl Demo {
 }
 
 impl Backend for Demo {
+    fn file_roots(&self) -> Result<Vec<paritasd::files::FileRoot>, String> {
+        Ok(self.files.roots())
+    }
+
+    fn list_files(
+        &self,
+        place: &str,
+        path: &str,
+    ) -> Result<Vec<paritasd::files::FileEntry>, String> {
+        self.files.list(place, path)
+    }
+
+    fn make_folder(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+        self.files.make_folder(place, path, name)
+    }
+
+    fn rename_file(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+        self.files.rename(place, path, name)
+    }
+
+    fn file_op(&self, op: paritasd::files::FileOp) -> Result<String, String> {
+        self.files.op(op)
+    }
+
+    fn file_jobs(&self) -> Result<Vec<paritasd::files::FileJob>, String> {
+        Ok(self.files.jobs())
+    }
+
+    fn cancel_file_job(&self, id: u64) -> Result<String, String> {
+        self.files.cancel(id)
+    }
+
+    fn open_file(&self, place: &str, path: &str) -> Result<(crate::Reader, String, u64), String> {
+        let (name, data) = self.files.contents(place, path)?;
+        let bytes = data.len() as u64;
+        Ok((Box::new(std::io::Cursor::new(data)), name, bytes))
+    }
+
+    fn start_upload(
+        &self,
+        _place: &str,
+        _path: &str,
+        _name: &str,
+        _bytes: u64,
+    ) -> Result<(std::fs::File, String), String> {
+        Err("the demo keeps no uploads".into())
+    }
+
+    fn mount_disk(&self, disk: &Path) -> Result<String, String> {
+        self.files.mount(disk, true)
+    }
+
+    fn unmount_disk(&self, disk: &Path) -> Result<String, String> {
+        self.files.mount(disk, false)
+    }
+
     fn parity_check(
         &self,
         action: &str,
@@ -962,6 +1022,7 @@ impl Backend for Demo {
             updater: Default::default(),
             spin: Default::default(),
             spun_down: Default::default(),
+            files: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -1204,6 +1265,24 @@ impl Backend for Demo {
             return Err("a password must not be empty or span lines".into());
         }
         Ok(format!("password of {name} changed"))
+    }
+
+    fn user_shares(&self) -> Result<Option<String>, String> {
+        Ok(self.state.lock().unwrap().user_shares.clone())
+    }
+
+    fn set_user_shares(&self, share: Option<String>) -> Result<String, String> {
+        if let Some(name) = &share {
+            let shares = self.shares()?.unwrap_or_default();
+            if !shares.iter().any(|s| &s.config.name == name) {
+                return Err(format!("there is no share {name}"));
+            }
+        }
+        self.state.lock().unwrap().user_shares = share.clone();
+        Ok(match share {
+            Some(name) => format!("each user has a share of their own, a folder in share {name}"),
+            None => "users have no share of their own (their folders and files stay)".into(),
+        })
     }
 
     fn remove_user(&self, name: &str) -> Result<String, String> {
@@ -1472,6 +1551,8 @@ impl Backend for Demo {
             running: DEMO_RUNNING.into(),
             booted_from: paritasd::update::SYSTEM.into(),
             restart_needed: next.is_some(),
+            installed_unsigned: false,
+            running_unsigned: false,
             installed: Some(next.clone().unwrap_or_else(|| DEMO_RUNNING.into())),
             previous: Some(
                 if next.is_some() {
@@ -1527,7 +1608,11 @@ impl Backend for Demo {
         &self,
         version: Option<String>,
         file: Option<std::path::PathBuf>,
+        allow_unsigned: bool,
     ) -> Result<String, String> {
+        if allow_unsigned && file.is_none() {
+            return Err("only a file can be installed unsigned, never a download".into());
+        }
         let what = match (&version, &file) {
             (Some(v), _) => v.clone(),
             (None, Some(f)) => f

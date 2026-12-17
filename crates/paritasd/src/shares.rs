@@ -110,6 +110,11 @@ pub struct SharesFile {
     /// Every share with settings.
     #[serde(default)]
     pub shares: Vec<ShareConfig>,
+    /// The share in which each user gets a folder of their own, shared
+    /// over SMB under their name to them only; `None` (the default): users
+    /// get no share of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_shares: Option<String>,
 }
 
 /// A share's folder on one disk.
@@ -343,6 +348,26 @@ mod sys {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(format!("{}: {e}", dir.display())),
+        }
+    }
+
+    /// Makes a user's own folder (in the system's mount namespace) if
+    /// missing: theirs only.
+    pub fn make_user_dir(dir: &Path, user: &str) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = host_path(dir);
+        let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {
+                let uid = crate::exports::lookup_id("/etc/passwd", user)
+                    .ok_or_else(|| format!("there is no user {user}"))?;
+                let gid = crate::exports::lookup_id("/etc/group", "users").unwrap_or(100);
+                std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(fail)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                    .map_err(fail)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(fail(e)),
         }
     }
 

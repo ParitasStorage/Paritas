@@ -78,6 +78,10 @@ fn nothing_without_a_login() {
         "/api/notify",
         "/api/prefs",
         "/api/disk/disk2",
+        "/api/files/roots",
+        "/api/files/list?place=share/media",
+        "/api/files/jobs",
+        "/api/files/download?place=share/media&path=readme.txt",
     ] {
         assert_eq!(app.respond(&get(url)).status, 401, "{url}");
     }
@@ -274,7 +278,7 @@ fn updates() {
         .unwrap();
     assert!(to.ends_with("upload.zip"));
     std::fs::write(&to, b"PK").unwrap();
-    let r = app.uploaded(&upload(Some(&cookie), Some(&csrf)), &to);
+    let r = app.uploaded(&upload(Some(&cookie), Some(&csrf)), &to, false);
     assert_eq!(r.status, 200, "{:?}", json(&r));
     assert!(!to.exists(), "the upload is removed once installed");
 }
@@ -593,6 +597,8 @@ fn logging_in() {
 fn no_password_set() {
     let demo = Demo::new();
     let path = std::env::temp_dir().join(format!("paritas-nopw-{}", std::process::id()));
+    // Left by an earlier run with the same process id, perhaps.
+    let _ = std::fs::remove_file(&path);
     let app = App::new(
         &demo,
         Auth::new(PasswordSource::File(path)),
@@ -1354,4 +1360,148 @@ fn notifications_and_settings() {
         json(&send(get("/api/notifications")))["notifications"],
         json!([])
     );
+}
+
+/// The file browser, on the demo's made-up files.
+#[test]
+fn files() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let get_ = |url: &str| -> Reply {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get(url)
+        })
+    };
+    let post_ = |url: &str, body: &str| -> Reply {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(url, body)
+        })
+    };
+    let roots = json(&get_("/api/files/roots"));
+    let places: Vec<&str> = roots["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["place"].as_str().unwrap())
+        .collect();
+    assert!(places.contains(&"share/media"), "{places:?}");
+    assert!(places.contains(&"unassigned/OLD_LAPTOP"), "{places:?}");
+
+    // A folder, given in the query, percent-encoded.
+    let r = get_("/api/files/list?place=share%2Fmedia&path=photos%2F2024");
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert_eq!(json(&r)["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(get_("/api/files/list").status, 400);
+    assert_eq!(
+        get_("/api/files/list?place=share/media&path=nothing").status,
+        409
+    );
+    assert_eq!(
+        get_("/api/files/list?place=share/media&path=../etc").status,
+        409
+    );
+
+    // Making a folder needs the CSRF token, as every POST.
+    let body = r#"{"place":"share/media","path":"","name":"new"}"#;
+    let without = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..post("/api/files/folder", body)
+    });
+    assert_eq!(without.status, 403);
+    assert_eq!(post_("/api/files/folder", body).status, 200);
+    assert_eq!(post_("/api/files/folder", body).status, 409);
+    let r = post_(
+        "/api/files/rename",
+        r#"{"place":"share/media","path":"new","name":"newer"}"#,
+    );
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+
+    // A copy whose name is taken is refused, saying which; then kept.
+    let op = |conflict: &str| {
+        format!(
+            r#"{{"op":{{"kind":"copy","place":"share/media","items":["readme.txt"],"to_place":"share/media","to_path":"newer","conflict":"{conflict}"}}}}"#
+        )
+    };
+    assert_eq!(post_("/api/files/op", &op("refuse")).status, 200);
+    let r = post_("/api/files/op", &op("refuse"));
+    assert_eq!(r.status, 409);
+    assert_eq!(json(&r)["error"], "taken where they go: readme.txt");
+    assert_eq!(post_("/api/files/op", &op("keep-both")).status, 200);
+    let names: Vec<String> = json(&get_("/api/files/list?place=share/media&path=newer"))["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["readme (1).txt", "readme.txt"]);
+    let jobs = json(&get_("/api/files/jobs"));
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        post_("/api/files/op", r#"{"op":{"kind":"explode"}}"#).status,
+        400
+    );
+
+    // A download is streamed, saved under its name; an image may be shown.
+    let r = get_("/api/files/download?place=share/media&path=readme.txt");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type, "application/octet-stream");
+    assert_eq!(r.download.as_deref(), Some("readme.txt"));
+    assert!(!r.inline);
+    let mut stream = r.stream.unwrap();
+    assert_eq!(stream.bytes, 1200);
+    let mut data = Vec::new();
+    stream.file.read_to_end(&mut data).unwrap();
+    assert_eq!(data.len(), 1200);
+    let r = get_("/api/files/download?place=share/media&path=photos/2024/garden.jpg&inline=1");
+    assert_eq!((r.content_type, r.inline), ("image/jpeg", true));
+    // Never HTML or SVG shown inline.
+    assert_eq!(inline_type("page.html"), None);
+    assert_eq!(inline_type("icon.svg"), None);
+    assert_eq!(
+        get_("/api/files/download?place=share/media&path=films").status,
+        409
+    );
+
+    // Unassigned disks are mounted to browse, and unmounted.
+    let r = post_("/api/disk/unmount", r#"{"disk":"/dev/sdi"}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert!(
+        !get_("/api/files/roots")
+            .body
+            .windows(10)
+            .any(|w| w == b"OLD_LAPTOP")
+    );
+    assert_eq!(
+        post_("/api/disk/mount", r#"{"disk":"/dev/sdi"}"#).status,
+        200
+    );
+    assert_eq!(
+        post_("/api/disk/mount", r#"{"disk":"/dev/sdi"}"#).status,
+        409
+    );
+}
+
+#[test]
+fn queries_and_file_names() {
+    assert_eq!(
+        query("/x?place=share%2Fmedia&path=a+b%20c&flag&bad=%zz%e2%82%ac#frag"),
+        [
+            ("place".to_owned(), "share/media".to_owned()),
+            ("path".to_owned(), "a b c".to_owned()),
+            ("flag".to_owned(), String::new()),
+            ("bad".to_owned(), "%zz\u{20ac}".to_owned()),
+        ]
+    );
+    assert!(query("/x").is_empty());
+    // A '%' before a character of more than one byte is kept as it is.
+    assert_eq!(query("/x?a=%\u{e9}9")[0].1, "%\u{e9}9");
+    assert_eq!(
+        disposition("naïve \"plan\".txt", false),
+        "attachment; filename=\"na_ve _plan_.txt\"; filename*=UTF-8''na%C3%AFve%20%22plan%22.txt"
+    );
+    assert!(disposition("a.png", true).starts_with("inline; "));
 }

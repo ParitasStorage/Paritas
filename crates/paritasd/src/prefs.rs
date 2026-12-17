@@ -13,8 +13,13 @@ use std::sync::Mutex;
 pub const OPTIONAL_STEPS: [&str; 2] = ["share", "notifications"];
 
 /// The preferences.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebPrefs {
+    /// Minutes without a request after which a login ends (an open page
+    /// asks every few seconds, so this counts from when it was closed); 0
+    /// for never, which also lifts the limit of [`LOGIN_HOURS`] hours.
+    #[serde(default = "default_logout_after")]
+    pub logout_after_minutes: u32,
     /// *Getting started* is hidden from the Dashboard.
     #[serde(default)]
     pub getting_started_hidden: bool,
@@ -27,6 +32,31 @@ pub struct WebPrefs {
     /// The server's chassis, for the chassis view.
     #[serde(default)]
     pub chassis: Chassis,
+}
+
+/// The minutes of [`WebPrefs::logout_after_minutes`] at first.
+pub const DEFAULT_LOGOUT_AFTER: u32 = 30;
+
+/// The longest a login lasts, however active, unless logging out is off.
+pub const LOGIN_HOURS: u32 = 12;
+
+/// The longest [`WebPrefs::logout_after_minutes`] (a week).
+pub const MAX_LOGOUT_AFTER: u32 = 7 * 24 * 60;
+
+fn default_logout_after() -> u32 {
+    DEFAULT_LOGOUT_AFTER
+}
+
+impl Default for WebPrefs {
+    fn default() -> WebPrefs {
+        WebPrefs {
+            logout_after_minutes: DEFAULT_LOGOUT_AFTER,
+            getting_started_hidden: false,
+            skipped_steps: BTreeSet::new(),
+            dashboard_view: DashboardView::default(),
+            chassis: Chassis::default(),
+        }
+    }
 }
 
 /// A view of the array's disks on the Dashboard.
@@ -57,7 +87,7 @@ pub enum ChassisLayout {
 pub const MAX_BAYS: u32 = 60;
 
 /// The chassis: its layout, its bays, and how many there are in a row.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chassis {
     /// Front or top.
     #[serde(default)]
@@ -69,16 +99,43 @@ pub struct Chassis {
     /// Bays in a row; 0 for a sensible number.
     #[serde(default)]
     pub per_row: u32,
+    /// The disk in each bay, as arranged: a member's name (such as
+    /// `disk 2` or `parity P`, so a replaced disk keeps its bay), or empty
+    /// for an empty bay. Disks not listed fill the empty bays in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 impl WebPrefs {
     /// Refuses steps that cannot be skipped, and a chassis too large.
     pub fn check(&self) -> Result<(), String> {
+        if self.logout_after_minutes > MAX_LOGOUT_AFTER
+            || (1..5).contains(&self.logout_after_minutes)
+        {
+            return Err(format!(
+                "logging out after between 5 and {MAX_LOGOUT_AFTER} minutes, or never (0)"
+            ));
+        }
         if self.chassis.bays > MAX_BAYS {
             return Err(format!("a chassis has at most {MAX_BAYS} bays here"));
         }
         if self.chassis.per_row > MAX_BAYS {
             return Err(format!("a row has at most {MAX_BAYS} bays"));
+        }
+        if self.chassis.order.len() > MAX_BAYS as usize
+            || self.chassis.order.iter().any(|n| n.len() > 32)
+        {
+            return Err(format!("a chassis has at most {MAX_BAYS} bays here"));
+        }
+        let mut named: Vec<&String> = self
+            .chassis
+            .order
+            .iter()
+            .filter(|n| !n.is_empty())
+            .collect();
+        named.sort();
+        if named.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a disk can be in only one bay".into());
         }
         match self
             .skipped_steps
@@ -156,6 +213,7 @@ mod tests {
             layout: ChassisLayout::Top,
             bays: 15,
             per_row: 5,
+            order: vec!["parity P".into(), String::new(), "disk 1".into()],
         };
         prefs.set(p.clone()).unwrap();
         assert_eq!(
@@ -177,6 +235,22 @@ mod tests {
         // A file from before these settings still reads.
         let old: WebPrefs = serde_json::from_str(r#"{"getting_started_hidden":true}"#).unwrap();
         assert_eq!(old.dashboard_view, DashboardView::Array);
+        assert_eq!(old.logout_after_minutes, DEFAULT_LOGOUT_AFTER);
+        for (minutes, ok) in [
+            (0, true),
+            (3, false),
+            (5, true),
+            (MAX_LOGOUT_AFTER + 1, false),
+        ] {
+            let p = WebPrefs {
+                logout_after_minutes: minutes,
+                ..WebPrefs::default()
+            };
+            assert_eq!(p.check().is_ok(), ok, "{minutes}");
+        }
+        let mut twice = WebPrefs::default();
+        twice.chassis.order = vec!["disk 1".into(), String::new(), "disk 1".into()];
+        assert!(twice.check().unwrap_err().contains("one bay"));
         p.skipped_steps.insert("array".into());
         assert!(prefs.set(p).unwrap_err().contains("cannot be skipped"));
         std::fs::remove_dir_all(&dir).unwrap();

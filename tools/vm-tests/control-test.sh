@@ -239,6 +239,104 @@ expect_ok "a share is removed with its files" "with its files on 2 disks" \
 rm -f /mnt/disk1/outside-scratch
 expect_ok "a share name cannot reach outside the disks" "cannot be a share name" \
   api /api/share/remove '{"name":"../disk2","delete_files":true}'
+
+# The file browser, through the web interface: every path stays inside its
+# place, nothing is overwritten, uploads and downloads stream whole, and a
+# move between disks copies, checks and only then deletes.
+# jobs_done: waits up to 30 s for the file jobs to end.
+jobs_done() {
+  for i in $(seq 1 30); do
+    api /api/files/jobs | grep -q '"state":"running"' || return 0
+    sleep 1
+  done
+  return 1
+}
+expect_ok "the places to browse are listed" '"place":"share/media"' api /api/files/roots
+expect_ok "with the array's disks" '"place":"disk/2"' api /api/files/roots
+expect_ok "a share's folder is listed" '"name":"file 1"' api '/api/files/list?place=share%2Fmedia&path='
+expect_ok "a disk's folder too" '"name":"media"' api '/api/files/list?place=disk/1&path='
+expect_ok "a path out of the place is refused" '"error"' \
+  api '/api/files/list?place=share/media&path=../../etc'
+ln -s /etc /mnt/disk1/backup/escape
+expect_ok "a link out of the place is not followed" '"error"' \
+  api '/api/files/list?place=share/backup&path=escape'
+expect_ok "nor read through" '"error"' \
+  api '/api/files/download?place=share/backup&path=escape/passwd'
+rm /mnt/disk1/backup/escape
+expect_ok "make a folder" "made" api /api/files/folder '{"place":"share/media","path":"","name":"fb"}'
+expect_ok "a folder's name taken is refused" "error" \
+  api /api/files/folder '{"place":"share/media","path":"","name":"fb"}'
+owner=$(stat -c %U:%G /mnt/user/media)
+[ "$(stat -c %U:%G /mnt/user/media/fb)" = "$owner" ] && pass "it gets the share's owner" \
+  || fail "folder owner $(stat -c %U:%G /mnt/user/media/fb), not $owner"
+expect_ok "a disk's share folder is not renamed" "error" \
+  api /api/files/rename '{"place":"disk/1","path":"media","name":"other"}'
+head -c 20M /dev/urandom > /tmp/ft-up.bin
+upsum=$(sha256sum < /tmp/ft-up.bin)
+up() {
+  curl -s -b $jar -H 'Host: localhost' -H 'Origin: http://localhost' -H "X-Paritas-CSRF: $csrf" \
+    -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ft-up.bin \
+    "http://127.0.0.1:18080/api/files/upload?place=share%2Fmedia&path=fb&name=$1&conflict=${2:-refuse}"
+}
+expect_ok "upload a file into a new folder" '"name":"up.bin"' up 'in%2Fup.bin'
+[ "$(sha256sum < /mnt/user/media/fb/in/up.bin)" = "$upsum" ] && pass "it arrives whole" \
+  || fail "uploaded file differs"
+[ "$(stat -c %U:%G /mnt/user/media/fb/in/up.bin)" = "$owner" ] && pass "owned as its folder" \
+  || fail "upload owner"
+expect_ok "an upload never overwrites" "error" up 'in%2Fup.bin'
+expect_ok "but is kept beside when asked" '"name":"up (1).bin"' up 'in%2Fup.bin' keep-both
+ls -a /mnt/user/media/fb/in | grep -q paritas-upload && fail "an upload's temporary file is left" \
+  || pass "no temporary files are left"
+# An upload cut off keeps nothing.
+python3 - "$csrf" << 'EOF'
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", 18080))
+cookie = [l.split("\t") for l in open("/tmp/ft-web.jar") if "paritas_session" in l][0]
+s.sendall(("POST /api/files/upload?place=share%2Fmedia&path=fb&name=cut.bin HTTP/1.1\r\n"
+           "Host: localhost\r\nOrigin: http://localhost\r\nX-Paritas-CSRF: " + sys.argv[1] + "\r\n"
+           "Cookie: paritas_session=" + cookie[6].strip() + "\r\n"
+           "Content-Length: 10000000\r\n\r\n").encode() + b"x" * 100000)
+time.sleep(1)
+s.close()
+EOF
+sleep 2
+[ ! -e /mnt/user/media/fb/cut.bin ] && ! ls -a /mnt/user/media/fb | grep -q paritas-upload \
+  && pass "an upload cut off leaves nothing" || fail "a cut-off upload left: $(ls -a /mnt/user/media/fb)"
+curl -s -b $jar -H 'Host: localhost' -D /tmp/ft-head.txt -o /tmp/ft-down.bin \
+  'http://127.0.0.1:18080/api/files/download?place=share%2Fmedia&path=fb%2Fin%2Fup%20(1).bin'
+[ "$(sha256sum < /tmp/ft-down.bin)" = "$upsum" ] && pass "download it whole" || fail "download differs"
+grep -qi "^content-disposition: attachment; filename=\"up (1).bin\"" /tmp/ft-head.txt \
+  && pass "saved under its name" || fail "download headers: $(cat /tmp/ft-head.txt)"
+expect_ok "a folder is not downloaded" "error" api '/api/files/download?place=share/media&path=fb'
+expect_ok "copy into another share" "job" api /api/files/op \
+  '{"op":{"kind":"copy","place":"share/media","items":["fb/in"],"to_place":"share/backup","to_path":""}}'
+jobs_done && pass "the copy ends" || fail "copy still running"
+[ "$(sha256sum < /mnt/user/backup/in/up.bin)" = "$upsum" ] && [ -f /mnt/user/media/fb/in/up.bin ] \
+  && pass "copied whole, the original kept" || fail "copy"
+expect_ok "a copy onto a name taken is refused, naming it" "taken where they go: in" api /api/files/op \
+  '{"op":{"kind":"copy","place":"share/media","items":["fb/in"],"to_place":"share/backup","to_path":""}}'
+expect_ok "a folder is not copied into itself" "inside itself" api /api/files/op \
+  '{"op":{"kind":"copy","place":"share/media","items":["fb"],"to_path":"fb/in"}}'
+# A move between two disks (two filesystems) copies, then deletes.
+mkdir -p /mnt/disk2/media/fbmove/deep && cp /tmp/ft-up.bin /mnt/disk2/media/fbmove/deep/a.bin
+ln -s a.bin /mnt/disk2/media/fbmove/deep/link
+expect_ok "move a folder to another disk" "job" api /api/files/op \
+  '{"op":{"kind":"move","place":"disk/2","items":["media/fbmove"],"to_place":"disk/1","to_path":"media"}}'
+jobs_done && pass "the move ends" || fail "move still running"
+[ "$(sha256sum < /mnt/disk1/media/fbmove/deep/a.bin)" = "$upsum" ] \
+  && [ "$(readlink /mnt/disk1/media/fbmove/deep/link)" = a.bin ] && [ ! -e /mnt/disk2/media/fbmove ] \
+  && pass "moved whole, links kept, the original gone" || fail "move between disks"
+expect_ok "the job says so" '"state":"done"' api /api/files/jobs
+expect_ok "delete them" "job" api /api/files/op \
+  '{"op":{"kind":"delete","place":"share/media","items":["fb","fbmove"]}}'
+jobs_done && [ ! -e /mnt/user/media/fb ] && [ ! -e /mnt/disk1/media/fbmove ] \
+  && pass "deleted" || fail "delete"
+expect_ok "delete the copy" "job" api /api/files/op \
+  '{"op":{"kind":"delete","place":"share/backup","items":["in"]}}'
+jobs_done && [ ! -e /mnt/user/backup/in ] && pass "and the copy" || fail "delete the copy"
+expect_ok "a share itself is not deleted" "error" api /api/files/op \
+  '{"op":{"kind":"delete","place":"share/backup","items":[""]}}'
+rm -f /tmp/ft-up.bin /tmp/ft-down.bin /tmp/ft-head.txt
 # System settings: shown, but never changed off the Paritas OS (this VM is
 # set up with its own tools).
 expect_ok "the system's settings are shown" "not the Paritas OS" paritas system show

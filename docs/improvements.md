@@ -44,15 +44,16 @@ only*, below.
   their connection or serial*, *No schedule for SMART self-tests*, *Disks
   outside the array are not watched*, *Some missing disks are not
   tracked*.
-- Shares: *A share's used space is not shown*, *A share's files cannot be
-  browsed from the web page*, *No high-water allocation*, *Keeping
+- Shares: *A share's used space is not shown*, *The file browser cannot
+  undo*, *Folders cannot be downloaded*, *No high-water allocation*, *Keeping
   folders together is all or nothing*, *Shares cannot be renamed*, *SMB
   permissions are share-wide*.
 - Checks: *A parity check's findings name bytes, not files*,
   *Corrections trust parity*.
 - Web: *One web password, no users*, *The web certificate is
   self-signed*, *The web interface polls*, *The web interface's script
-  has no automated tests*, *The chassis view places disks in order*.
+  has no automated tests*, *An open page never logs out*, *The chassis is
+  only a grid of bays*.
 - Performance, after *Measuring on real disks*: no point tuning before
   measuring on hard disks and SATA, not USB 2 sticks.
 
@@ -502,16 +503,47 @@ ParitasOS's list; and last, *No scale-out*.
   stops, and kept with when it was taken, so web polling never starts one
   and it does not wake spun-down disks unasked. XFS project quotas could
   give it at once later, at the cost of setting them up per share folder.
-- **A share's files cannot be browsed from the web page** (roadmap). Only
-  SMB or NFS clients see what a share holds. Wanted: a read-only browser
-  under Shares › *share* › Browse: folders and files with size, modified
-  time and the disk each is on (as Unraid shows), sortable, paged for
-  large folders, with breadcrumbs for the path. It would list the share's
-  folder on each data disk and merge them, as mergerfs does, so the disk
-  is known. Paths must stay inside the share: no `..`, and symlinks shown
-  but not followed. Downloading a file, and later renaming, moving and
-  deleting (with confirmation), could follow, logged as other changes
-  are.
+- **The file browser cannot undo.** A move, rename or deletion made by
+  mistake in **Files** is final (deleting asks first). HexOS keeps ten
+  minutes of undo; deletions could go to a per-share trash folder first,
+  emptied after a while, and moves and renames be reversed from the jobs
+  list.
+- **Folders cannot be downloaded.** Only files are; several files are
+  downloaded one by one (the browser may ask to allow that). Streaming a
+  folder as a zip (no compression, so it costs no CPU) would do it.
+- **The file browser does not say which disk a file is on.** In a share,
+  the list merges the disks (as mergerfs does) without saying where each
+  file lives, which Unraid shows and which helps before pulling a disk.
+  The details panel could say, read from mergerfs's
+  `user.mergerfs.allpaths` attribute.
+- **Large folders are listed whole.** A folder of 100,000 files is read
+  and drawn at once; the list should be paged or drawn as it scrolls.
+  The columns' widths cannot be changed either (HexOS's can).
+- **Uploads end with the page.** An upload goes on while other pages are
+  shown, but closing or reloading the page cancels it (the page asks
+  first), and a cut-off upload is removed rather than resumed. Large
+  uploads over a flaky link would want resumable uploads (chunks,
+  continued where they stopped).
+- **No downloading from a URL, no writing an ISO to a disk.** HexOS's file
+  browser can fetch a file from the internet into a folder, and burn an
+  ISO to a USB stick; Paritas does neither.
+- **File jobs are kept in memory.** The last 20 finished copies, moves and
+  deletions are listed under Transfers until `paritas serve` restarts,
+  and a job running then is stopped half done (a move between disks
+  leaves the original whole, as it deletes only after copying; a copy
+  leaves the part copied). The journal logs each one as it starts.
+- **Every file is the administrator's.** The file browser works as root:
+  anyone logged in to the web page can read, change and delete every file
+  in every share, whatever the share's SMB permissions say. That is the
+  one-administrator model (*One web password, no users*); with several
+  web users, it should act as the user, within their share permissions.
+- **Disks mounted to browse are not watched.** An unassigned disk mounted
+  from **Storage › Unassigned disks** stays mounted until *Unmount*, or
+  the next start (it is not mounted again then). Pulling a USB disk out
+  while mounted leaves a dead mount until *Unmount*; it should be
+  noticed (the disk's removal event) and unmounted. Only ext4 has been
+  mounted so (on the dev VM); FAT, exFAT and NTFS (ntfs3, the kernel's
+  own driver, whose owners and permissions are made up) are untried.
 - **Shares cannot be renamed** from Paritas; rename the folder on each
   disk with the array served, then restart.
 - **mergerfs runs with `cache.files=off`.** Safe, but reads and writes go
@@ -586,6 +618,12 @@ ParitasOS's list; and last, *No scale-out*.
   sessions already logged in.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
+- **An open page never logs out.** The page asks for the state every few
+  seconds, which counts as use, so the idle time (*Log out after*, in
+  Settings › System) runs only once the page is closed; a page left open
+  on an unattended computer stays logged in for the session's 12 hours.
+  Counting only what a person does (clicks, keys) would make the setting
+  mean what it says.
 - **Spinning down has not been tried on a real hard disk.** The server
   spins idle disks down (`paritas spin-down`), but the test board has only
   USB flash sticks and an eMMC, which refuse the command (the sticks
@@ -749,14 +787,11 @@ ParitasOS's list; and last, *No scale-out*.
   check's progress and unread notifications, but the count of unassigned
   disks only once that page has been opened (listing the disks reads
   them, so it is not polled from other pages).
-- **The chassis view places disks in order.** The Dashboard's chassis view
-  fills its bays with the data disks, then parity, in order; it does not
-  know which bay each disk is really in. Letting the administrator assign
-  each disk (by serial number) to a bay, with empty bays left where they
-  are, would make the drawing true and let replacing a disk say which bay
-  to open. The chassis is also only a grid of bays: shapes such as a
-  4-bay tower with a 2.5" slot, or a rack front with drives in columns,
-  are not drawn.
+- **The chassis is only a grid of bays.** Disks can be arranged in the
+  Dashboard's chassis view (*Arrange*), but the chassis itself is a grid:
+  shapes such as a 4-bay tower with a 2.5" slot, or a rack front with
+  drives in columns, are not drawn. Replacing a disk could also say which
+  bay to open, now that the bays are known.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

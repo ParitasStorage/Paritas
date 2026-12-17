@@ -156,6 +156,109 @@ pub enum Request {
         /// Their name.
         name: String,
     },
+    /// Where each user's own SMB share is (see
+    /// [`crate::shares::SharesFile::user_shares`]).
+    UserShares,
+    /// The places files can be browsed (see [`crate::files`]).
+    FileRoots,
+    /// The entries of a folder.
+    ListFiles {
+        /// The place, as [`crate::files::FileRoot::place`].
+        place: String,
+        /// The folder, as a path in the place ("" for its top).
+        #[serde(default)]
+        path: String,
+    },
+    /// Make a folder.
+    MakeFolder {
+        /// The place.
+        place: String,
+        /// The folder to make it in.
+        #[serde(default)]
+        path: String,
+        /// Its name.
+        name: String,
+    },
+    /// Rename a file or folder, in its folder.
+    RenameFile {
+        /// The place.
+        place: String,
+        /// What to rename.
+        path: String,
+        /// The new name.
+        name: String,
+    },
+    /// Start copying, moving or deleting, in the background.
+    FileOp {
+        /// What to do.
+        op: crate::files::FileOp,
+    },
+    /// The copies, moves and deletions, going and finished.
+    FileJobs,
+    /// Cancel a copy, move or deletion.
+    CancelFileJob {
+        /// Its number.
+        id: u64,
+    },
+    /// Open a file to read: answered with [`Response::Opened`] and the
+    /// file itself, passed over the socket.
+    OpenFile {
+        /// The place.
+        place: String,
+        /// The file.
+        path: String,
+    },
+    /// Start an upload: answered with [`Response::Opened`] and an empty,
+    /// hidden file to fill, which [`Request::FinishUpload`] names.
+    StartUpload {
+        /// The place.
+        place: String,
+        /// The folder it goes in.
+        #[serde(default)]
+        path: String,
+        /// Its name; it may hold folders (`photos/2024/a.jpg`), made if
+        /// missing.
+        name: String,
+        /// Its size, to check there is room.
+        #[serde(default)]
+        bytes: u64,
+    },
+    /// Give an upload its name, once filled.
+    FinishUpload {
+        /// The place.
+        place: String,
+        /// The upload, as [`Response::Opened`] named it.
+        temp: String,
+        /// The name asked for, as given to [`Request::StartUpload`].
+        name: String,
+        /// What to do if the name is taken.
+        #[serde(default)]
+        conflict: crate::files::Conflict,
+    },
+    /// Remove an upload that did not finish.
+    AbortUpload {
+        /// The place.
+        place: String,
+        /// The upload.
+        temp: String,
+    },
+    /// Mount an unassigned disk's filesystems, to browse them, at
+    /// `/mnt/disks/<label>`.
+    MountDisk {
+        /// The disk, as the disk list names it.
+        disk: PathBuf,
+    },
+    /// Unmount an unassigned disk's filesystems mounted to browse them.
+    UnmountDisk {
+        /// The disk.
+        disk: PathBuf,
+    },
+    /// Gives each user an SMB share of their own, a folder named after them
+    /// in share `share`, or none (`None`).
+    SetUserShares {
+        /// The share holding the users' folders.
+        share: Option<String>,
+    },
     /// The system's settings (see [`crate::system`]).
     System,
     /// Change the system's settings (on the Paritas OS only).
@@ -236,6 +339,10 @@ pub enum Request {
         /// A release zip, as the system sees it.
         #[serde(default)]
         file: Option<PathBuf>,
+        /// Install `file` even if it is not signed with the project's key
+        /// (a modified system); never for a download.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_unsigned: bool,
     },
     /// Make the previous version, kept on the stick, the one that starts.
     RollBackUpdate,
@@ -291,6 +398,10 @@ impl Request {
                 | Request::Disks
                 | Request::Shares
                 | Request::Users
+                | Request::UserShares
+                | Request::FileRoots
+                | Request::ListFiles { .. }
+                | Request::FileJobs
                 | Request::System
                 | Request::Notifications
                 | Request::NotifySettings
@@ -300,6 +411,50 @@ impl Request {
                 | Request::UpdateReleases
                 | Request::DiskDetail { .. }
         )
+    }
+}
+
+/// A file opened by the server for the client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    /// Its name: for a file to read, its own; for an upload, its path in
+    /// the place until it is named.
+    pub name: String,
+    /// Its size, in bytes.
+    pub bytes: u64,
+    /// The file itself, passed over the socket rather than in the answer.
+    #[serde(skip)]
+    pub file: PassedFile,
+}
+
+/// An open file, as the system has them.
+#[cfg(unix)]
+pub type FileHandle = std::os::fd::OwnedFd;
+/// An open file (passed only on Unix).
+#[cfg(not(unix))]
+pub type FileHandle = std::fs::File;
+
+/// An open file passed over the control socket (`SCM_RIGHTS`).
+#[derive(Clone, Debug, Default)]
+pub struct PassedFile(pub Option<std::sync::Arc<FileHandle>>);
+
+impl PartialEq for PassedFile {
+    fn eq(&self, other: &PassedFile) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PassedFile {}
+
+impl PassedFile {
+    /// Takes the file: the only holder gets it back as it is.
+    pub fn take(self) -> Option<FileHandle> {
+        let arc = self.0?;
+        std::sync::Arc::try_unwrap(arc).ok()
     }
 }
 
@@ -315,6 +470,19 @@ pub enum Response {
     Shares(Vec<crate::shares::ShareStatus>),
     /// The answer to [`Request::Users`].
     Users(Vec<String>),
+    /// The answer to [`Request::UserShares`]: the share holding each user's
+    /// own folder, shared as theirs; `None` if users have no share of their
+    /// own.
+    UserShares(Option<String>),
+    /// The answer to [`Request::FileRoots`].
+    FileRoots(Vec<crate::files::FileRoot>),
+    /// The answer to [`Request::ListFiles`].
+    Files(Vec<crate::files::FileEntry>),
+    /// The answer to [`Request::FileJobs`], newest first.
+    FileJobs(Vec<crate::files::FileJob>),
+    /// The answer to [`Request::OpenFile`] and [`Request::StartUpload`]:
+    /// a file, passed over the socket beside this answer.
+    Opened(Opened),
     /// The answer to [`Request::System`].
     System(crate::system::SystemInfo),
     /// The answer to [`Request::Notifications`].
@@ -1016,7 +1184,7 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 #[cfg(unix)]
-pub use unix::{Server, request};
+pub use unix::{Server, request, request_with_file};
 
 #[cfg(unix)]
 mod unix {
@@ -1069,6 +1237,146 @@ mod unix {
             .map_err(|e| failed("receive", e))?;
         serde_json::from_str(&answer)
             .map_err(|e| ClientError::Failed(format!("{}: bad answer: {e}", path.display())))
+    }
+
+    /// Sends one request whose answer may come with a file (see
+    /// [`Response::Opened`]), and returns the answer with the file put in.
+    pub fn request_with_file(
+        path: &Path,
+        req: &Request,
+    ) -> std::result::Result<Response, ClientError> {
+        let failed = |what: &str, e: std::io::Error| {
+            ClientError::Failed(format!("{}: {what}: {e}", path.display()))
+        };
+        let mut stream = match UnixStream::connect(path) {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                return Err(ClientError::NotRunning);
+            }
+            Err(e) => return Err(failed("connect", e)),
+        };
+        let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+        let mut line = serde_json::to_string(req).expect("requests serialise");
+        line.push('\n');
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| failed("send", e))?;
+        let (mut bytes, file) = receive_with_file(&stream).map_err(|e| failed("receive", e))?;
+        while !bytes.ends_with(b"\n") {
+            let mut more = [0u8; 4096];
+            let n = (&stream)
+                .read(&mut more)
+                .map_err(|e| failed("receive", e))?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&more[..n]);
+        }
+        let mut answer: Response = serde_json::from_slice(&bytes)
+            .map_err(|e| ClientError::Failed(format!("{}: bad answer: {e}", path.display())))?;
+        if let Response::Opened(o) = &mut answer {
+            match file {
+                Some(f) => o.file = PassedFile(Some(std::sync::Arc::new(f))),
+                None => {
+                    return Err(ClientError::Failed(
+                        "the server passed no file with its answer".into(),
+                    ));
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Reads what arrives first on `stream`, and a file passed with it.
+    #[cfg(target_os = "linux")]
+    fn receive_with_file(
+        stream: &UnixStream,
+    ) -> std::io::Result<(Vec<u8>, Option<std::os::fd::OwnedFd>)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut buf = vec![0u8; 64 << 10];
+        // Room for one descriptor's control message, aligned.
+        let mut control = [0u64; 8];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: zeroed msghdr is valid; its pointers are set to live
+        // buffers below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: msg describes buffers that outlive the call.
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        let mut file = None;
+        // SAFETY: walking the control messages the kernel wrote into msg.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                    file = Some(std::os::fd::OwnedFd::from_raw_fd(fd));
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok((buf, file))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn receive_with_file(
+        stream: &UnixStream,
+    ) -> std::io::Result<(Vec<u8>, Option<std::os::fd::OwnedFd>)> {
+        let mut buf = vec![0u8; 64 << 10];
+        let n = (&*stream).read(&mut buf)?;
+        buf.truncate(n);
+        Ok((buf, None))
+    }
+
+    /// Writes `bytes` to `stream`, passing `file` with them.
+    #[cfg(target_os = "linux")]
+    fn send_with_file(
+        stream: &UnixStream,
+        bytes: &[u8],
+        file: &std::os::fd::OwnedFd,
+    ) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut control = [0u64; 8];
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr() as *mut libc::c_void,
+            iov_len: bytes.len(),
+        };
+        // SAFETY: zeroed msghdr is valid; its pointers are set to live
+        // buffers below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: CMSG_SPACE only computes a size.
+        msg.msg_controllen =
+            unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as _;
+        // SAFETY: the control buffer is big enough for one descriptor.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+            std::ptr::write_unaligned(
+                libc::CMSG_DATA(cmsg).cast::<libc::c_int>(),
+                file.as_raw_fd(),
+            );
+        }
+        // SAFETY: msg describes buffers that outlive the call.
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(n as usize)
     }
 
     /// A listening control socket. Removed when dropped.
@@ -1169,6 +1477,18 @@ mod unix {
         };
         let mut out = serde_json::to_string(&response).expect("responses serialise");
         out.push('\n');
+        #[cfg(target_os = "linux")]
+        if let Response::Opened(Opened {
+            file: PassedFile(Some(file)),
+            ..
+        }) = &response
+        {
+            // The file goes with the first bytes; the rest follow.
+            if let Ok(n) = send_with_file(&stream, out.as_bytes(), file) {
+                let _ = (&stream).write_all(&out.as_bytes()[n..]);
+            }
+            return;
+        }
         let _ = (&stream).write_all(out.as_bytes());
     }
 

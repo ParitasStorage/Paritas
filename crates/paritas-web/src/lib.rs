@@ -46,9 +46,10 @@
 //! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). Logged in. |
 //! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
 //! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share; with `"delete_files":true`, one with files, deleting them. Logged in. |
-//! | `GET /api/users` | `{"users":["alice",…]}`: who may use the shares. Logged in. |
+//! | `GET /api/users` | `{"users":["alice",…],"user_shares":"home"}`: who may use the shares, and the share holding each one's own folder (`null`: none). Logged in. |
 //! | `POST /api/user/add`, `/api/user/password` | `{"name":"alice","password":"…"}`. Logged in. |
 //! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
+//! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
 //! | `POST /api/system/root-password` | `{"password":"…"}`: root's console password. Logged in. |
@@ -80,6 +81,7 @@ use std::path::{Path, PathBuf};
 pub mod auth;
 pub mod backend;
 pub mod demo;
+mod demo_files;
 mod server;
 pub mod tls;
 
@@ -89,6 +91,7 @@ pub use server::Web;
 
 const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
+const FILES_JS: &str = include_str!("../assets/files.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -108,6 +111,10 @@ pub(crate) const UPLOAD_PATH: &str = "/api/update/upload";
 
 /// The largest release uploaded.
 pub(crate) const MAX_UPLOAD: u64 = 2 << 30;
+
+/// Where a file is uploaded into a folder, its body streamed (see
+/// [`App::file_upload_start`]).
+pub(crate) const FILE_UPLOAD_PATH: &str = "/api/files/upload";
 
 /// Headers sent with every answer.
 pub(crate) const SECURITY_HEADERS: [(&str, &str); 4] = [
@@ -156,6 +163,131 @@ pub struct Reply {
     pub set_cookie: Option<String>,
     /// A file name to save the body as (a download), if any.
     pub download: Option<String>,
+    /// Shown in the browser rather than saved (an image's thumbnail).
+    pub inline: bool,
+    /// A file whose contents are the body, sent as they are read.
+    pub stream: Option<Stream>,
+}
+
+/// A file being uploaded into a folder.
+#[derive(Debug)]
+pub(crate) struct Upload {
+    place: String,
+    path: String,
+    name: String,
+    temp: String,
+    conflict: paritasd::files::Conflict,
+}
+
+/// What a download reads from.
+pub type Reader = Box<dyn std::io::Read + Send>;
+
+/// A file sent as the body of a [`Reply`].
+pub struct Stream {
+    /// The file, read from its start.
+    pub file: Reader,
+    /// Its size.
+    pub bytes: u64,
+}
+
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Stream({} bytes)", self.bytes)
+    }
+}
+
+impl PartialEq for Stream {
+    fn eq(&self, other: &Stream) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Stream {}
+
+/// The value of a `Content-Disposition` header saving as `name`: an ASCII
+/// name for old browsers, and the name itself (RFC 6266).
+pub(crate) fn disposition(name: &str, inline: bool) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// The parameters of a URL's query, decoded.
+pub(crate) fn query(url: &str) -> Vec<(String, String)> {
+    let Some((_, q)) = url.split_once('?') else {
+        return Vec::new();
+    };
+    let q = q.split('#').next().unwrap_or("");
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (unpercent(k), unpercent(v))
+        })
+        .collect()
+}
+
+fn unpercent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 3 <= bytes.len() => {
+                let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(a), Some(b)) => {
+                        out.push(a * 16 + b);
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value of `key` in a query.
+fn param<'q>(q: &'q [(String, String)], key: &str) -> Option<&'q str> {
+    q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// The type a file is shown inline as, by its name: images only (never
+/// HTML or SVG, which could run scripts).
+fn inline_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        _ => return None,
+    })
 }
 
 impl Reply {
@@ -166,6 +298,8 @@ impl Reply {
             body: body.into(),
             set_cookie: None,
             download: None,
+            inline: false,
+            stream: None,
         }
     }
 
@@ -268,6 +402,11 @@ impl<'a> App<'a> {
         tls: bool,
         demo: bool,
     ) -> App<'a> {
+        // How long logins last, if the server can say yet (the page reads
+        // the preferences, which applies them, as soon as it opens).
+        if let Ok(p) = backend.web_prefs() {
+            auth.set_logout_after(p.logout_after_minutes);
+        }
         App {
             backend,
             auth,
@@ -310,6 +449,7 @@ impl<'a> App<'a> {
         match path {
             "/" | "/index.html" => Reply::new(200, "text/html; charset=utf-8", INDEX),
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
+            "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -408,6 +548,51 @@ impl<'a> App<'a> {
                     }
                 }
             },
+            "/api/files/roots" | "/api/files/list" | "/api/files/jobs" | "/api/files/download"
+                if self.logged_in(req).is_none() =>
+            {
+                Reply::error(401, "log in first")
+            }
+            "/api/files/roots" => match self.backend.file_roots() {
+                Ok(r) => Reply::json(200, json!({ "roots": r })),
+                Err(why) => Reply::error(502, &why),
+            },
+            "/api/files/list" => {
+                let q = query(req.url);
+                let (Some(place), path) = (param(&q, "place"), param(&q, "path").unwrap_or(""))
+                else {
+                    return Reply::error(400, "give place");
+                };
+                match self.backend.list_files(place, path) {
+                    Ok(e) => Reply::json(200, json!({ "entries": e })),
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
+            "/api/files/jobs" => match self.backend.file_jobs() {
+                Ok(j) => Reply::json(200, json!({ "jobs": j })),
+                Err(why) => Reply::error(502, &why),
+            },
+            "/api/files/download" => {
+                let q = query(req.url);
+                let (Some(place), Some(path)) = (param(&q, "place"), param(&q, "path")) else {
+                    return Reply::error(400, "give place and path");
+                };
+                match self.backend.open_file(place, path) {
+                    Ok((file, name, bytes)) => {
+                        let shown = param(&q, "inline") == Some("1");
+                        let kind = match inline_type(&name) {
+                            Some(t) if shown => t,
+                            _ => "application/octet-stream",
+                        };
+                        let mut r = Reply::new(200, kind, Vec::new());
+                        r.inline = shown && kind != "application/octet-stream";
+                        r.download = Some(name);
+                        r.stream = Some(Stream { file, bytes });
+                        r
+                    }
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
             "/api/system" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.system() {
@@ -418,7 +603,10 @@ impl<'a> App<'a> {
             "/api/users" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.users() {
-                    Ok(users) => Reply::json(200, json!({ "users": users })),
+                    Ok(users) => Reply::json(
+                        200,
+                        json!({ "users": users, "user_shares": self.backend.user_shares().ok().flatten() }),
+                    ),
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -432,7 +620,10 @@ impl<'a> App<'a> {
             "/api/prefs" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.web_prefs() {
-                    Ok(p) => Reply::json(200, json!({ "prefs": p })),
+                    Ok(p) => {
+                        self.auth.set_logout_after(p.logout_after_minutes);
+                        Reply::json(200, json!({ "prefs": p }))
+                    }
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -480,6 +671,13 @@ impl<'a> App<'a> {
             | "/api/user/add"
             | "/api/user/password"
             | "/api/user/remove"
+            | "/api/user/shares"
+            | "/api/files/folder"
+            | "/api/files/rename"
+            | "/api/files/op"
+            | "/api/files/cancel"
+            | "/api/disk/mount"
+            | "/api/disk/unmount"
             | "/api/system/root-password"
             | "/api/notifications/read"
             | "/api/notifications/clear"
@@ -539,9 +737,9 @@ impl<'a> App<'a> {
         serde_json::from_slice(req.body).map_err(|e| Reply::error(400, &format!("bad JSON: {e}")))
     }
 
-    /// Whether `req`, whose body is not read yet, may upload a release to
-    /// install: where to write it if so.
-    pub(crate) fn upload_allowed(&self, req: &HttpRequest) -> Result<PathBuf, Reply> {
+    /// Whether `req`, an upload whose body is not read yet, comes from
+    /// this page, logged in.
+    fn upload_checks(&self, req: &HttpRequest) -> Result<(), Reply> {
         if let Some(origin) = req.origin {
             let scheme = if self.tls { "https" } else { "http" };
             let expected = req.host.map(|h| format!("{scheme}://{h}"));
@@ -558,6 +756,70 @@ impl<'a> App<'a> {
                 "missing or wrong CSRF token; reload the page",
             ));
         }
+        Ok(())
+    }
+
+    /// Starts uploading a file into a folder (`req`'s URL gives `place`,
+    /// `path`, `name` and `conflict`), once checked: the file to fill, and
+    /// what [`App::file_upload_end`] needs.
+    pub(crate) fn file_upload_start(
+        &self,
+        req: &HttpRequest,
+        bytes: u64,
+    ) -> Result<(std::fs::File, Upload), Reply> {
+        self.upload_checks(req)?;
+        let q = query(req.url);
+        let (Some(place), Some(name)) = (param(&q, "place"), param(&q, "name")) else {
+            return Err(Reply::error(400, "give place and name"));
+        };
+        let path = param(&q, "path").unwrap_or("");
+        let conflict = match param(&q, "conflict").unwrap_or("refuse") {
+            "keep-both" => paritasd::files::Conflict::KeepBoth,
+            "skip" => paritasd::files::Conflict::Skip,
+            _ => paritasd::files::Conflict::Refuse,
+        };
+        let (file, temp) = self
+            .backend
+            .start_upload(place, path, name, bytes)
+            .map_err(|e| Reply::error(409, &e))?;
+        Ok((
+            file,
+            Upload {
+                place: place.into(),
+                path: path.into(),
+                name: name.into(),
+                temp,
+                conflict,
+            },
+        ))
+    }
+
+    /// Ends an upload: names the file if `ok` (it was received whole),
+    /// removes it otherwise.
+    pub(crate) fn file_upload_end(&self, req: &HttpRequest, up: &Upload, ok: bool) -> Reply {
+        if !ok {
+            let _ = self.backend.abort_upload(&up.place, &up.temp);
+            return Reply::error(400, "the upload was cut off; nothing was kept");
+        }
+        match self
+            .backend
+            .finish_upload(&up.place, &up.temp, &up.name, up.conflict)
+        {
+            Ok(got) => {
+                log(req, &format!("upload {} to {}/{}", got, up.place, up.path));
+                Reply::json(
+                    200,
+                    json!({ "done": format!("{got} uploaded"), "name": got }),
+                )
+            }
+            Err(why) => Reply::error(409, &why),
+        }
+    }
+
+    /// Whether `req`, whose body is not read yet, may upload a release to
+    /// install: where to write it if so.
+    pub(crate) fn upload_allowed(&self, req: &HttpRequest) -> Result<PathBuf, Reply> {
+        self.upload_checks(req)?;
         let Some(dir) = self.backend.upload_dir() else {
             return Err(Reply::error(
                 400,
@@ -576,10 +838,22 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Installs a release uploaded to `file` (see [`App::upload_allowed`]).
-    pub(crate) fn uploaded(&self, req: &HttpRequest, file: &Path) -> Reply {
-        log(req, "install an uploaded release");
-        Reply::done(self.backend.install_update(None, Some(file.to_path_buf())))
+    /// Installs a release uploaded to `file` (see [`App::upload_allowed`]),
+    /// even unsigned with `allow_unsigned` (`?unsigned=1`, a box ticked on
+    /// the page).
+    pub(crate) fn uploaded(&self, req: &HttpRequest, file: &Path, allow_unsigned: bool) -> Reply {
+        log(
+            req,
+            if allow_unsigned {
+                "install an uploaded release, allowing an unsigned one"
+            } else {
+                "install an uploaded release"
+            },
+        );
+        Reply::done(
+            self.backend
+                .install_update(None, Some(file.to_path_buf()), allow_unsigned),
+        )
     }
 
     fn post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
@@ -607,6 +881,13 @@ impl<'a> App<'a> {
                 | "/api/user/add"
                 | "/api/user/password"
                 | "/api/user/remove"
+                | "/api/user/shares"
+                | "/api/files/folder"
+                | "/api/files/rename"
+                | "/api/files/op"
+                | "/api/files/cancel"
+                | "/api/disk/mount"
+                | "/api/disk/unmount"
                 | "/api/system"
                 | "/api/system/root-password"
                 | "/api/stick/backup"
@@ -802,6 +1083,65 @@ impl<'a> App<'a> {
                 log(req, &format!("remove user {name:?}"));
                 Reply::done(self.backend.remove_user(name))
             }
+            "/api/files/folder" | "/api/files/rename" => {
+                let (Some(place), Some(name)) = (body["place"].as_str(), body["name"].as_str())
+                else {
+                    return Reply::error(400, "give place, path and name");
+                };
+                let at = body["path"].as_str().unwrap_or("");
+                if path == "/api/files/folder" {
+                    log(req, &format!("make folder {name:?} in {place}/{at}"));
+                    Reply::done(self.backend.make_folder(place, at, name))
+                } else {
+                    log(req, &format!("rename {place}/{at} to {name:?}"));
+                    Reply::done(self.backend.rename_file(place, at, name))
+                }
+            }
+            "/api/files/op" => {
+                let op: paritasd::files::FileOp = match serde_json::from_value(body["op"].clone()) {
+                    Ok(op) => op,
+                    Err(e) => return Reply::error(400, &format!("bad request: {e}")),
+                };
+                log(
+                    req,
+                    &format!(
+                        "{:?} {} item(s) in {} to {}/{}",
+                        op.kind,
+                        op.items.len(),
+                        op.place,
+                        op.to_place.as_deref().unwrap_or(&op.place),
+                        op.to_path
+                    ),
+                );
+                Reply::done(self.backend.file_op(op))
+            }
+            "/api/files/cancel" => {
+                let Some(id) = body["id"].as_u64() else {
+                    return Reply::error(400, "give id");
+                };
+                Reply::done(self.backend.cancel_file_job(id))
+            }
+            "/api/disk/mount" | "/api/disk/unmount" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                if path == "/api/disk/mount" {
+                    log(req, &format!("mount {disk} to browse it"));
+                    Reply::done(self.backend.mount_disk(Path::new(disk)))
+                } else {
+                    log(req, &format!("unmount {disk}"));
+                    Reply::done(self.backend.unmount_disk(Path::new(disk)))
+                }
+            }
+            "/api/user/shares" => {
+                let share = match &body["share"] {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => return Reply::error(400, "give share: a share's name, or null"),
+                };
+                log(req, &format!("give users a share of their own: {share:?}"));
+                Reply::done(self.backend.set_user_shares(share))
+            }
             "/api/system" => {
                 let settings: paritasd::system::SystemSettings =
                     match serde_json::from_value(body.clone()) {
@@ -843,7 +1183,10 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give version");
                 };
                 log(req, &format!("install Paritas {version}"));
-                Reply::done(self.backend.install_update(Some(version.into()), None))
+                Reply::done(
+                    self.backend
+                        .install_update(Some(version.into()), None, false),
+                )
             }
             "/api/update/rollback" => {
                 log(req, "make the previous version the one that starts");
@@ -922,8 +1265,25 @@ impl<'a> App<'a> {
                     Ok(p) => p,
                     Err(e) => return Reply::error(400, &format!("bad preferences: {e}")),
                 };
+                let before = self
+                    .backend
+                    .web_prefs()
+                    .ok()
+                    .map(|p| p.logout_after_minutes);
                 match self.backend.set_web_prefs(prefs) {
-                    Ok(p) => Reply::json(200, json!({ "prefs": p })),
+                    Ok(p) => {
+                        self.auth.set_logout_after(p.logout_after_minutes);
+                        if before != Some(p.logout_after_minutes) {
+                            log(
+                                req,
+                                &format!(
+                                    "log out after {} minutes idle (0: never)",
+                                    p.logout_after_minutes
+                                ),
+                            );
+                        }
+                        Reply::json(200, json!({ "prefs": p }))
+                    }
                     Err(why) => Reply::error(400, &why),
                 }
             }

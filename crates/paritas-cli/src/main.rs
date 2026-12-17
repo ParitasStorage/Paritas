@@ -65,6 +65,17 @@ enum UserCommand {
         /// Their name.
         name: String,
     },
+    /// Show or change whether each user has an SMB share of their own: a
+    /// folder named after them in one share, shared under their name to
+    /// them only. Off unless set.
+    Shares {
+        /// The share to hold the users' folders.
+        #[arg(long = "in", value_name = "SHARE", conflicts_with = "off")]
+        share: Option<String>,
+        /// Users have no share of their own (their folders and files stay).
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -155,6 +166,10 @@ enum UpdateCommand {
         /// A release zip (paritas-<version>.zip) downloaded by hand.
         #[arg(long, conflicts_with = "version")]
         file: Option<PathBuf>,
+        /// Install the file even if it is not signed with the project's
+        /// key: a modified system, from a source you trust yourself.
+        #[arg(long, requires = "file")]
+        allow_unsigned: bool,
         /// Restart once it is installed.
         #[arg(long)]
         restart: bool,
@@ -731,6 +746,11 @@ fn done(response: Response) -> CmdResult {
         | Response::Disks(_)
         | Response::Shares(_)
         | Response::Users(_)
+        | Response::UserShares(_)
+        | Response::FileRoots(_)
+        | Response::Files(_)
+        | Response::FileJobs(_)
+        | Response::Opened(_)
         | Response::System(_)
         | Response::Notifications(_)
         | Response::NotifySettings(_)
@@ -2199,14 +2219,36 @@ fn user_cmd(action: UserCommand) -> CmdResult {
             password: read_new_password(*stdin, name)?,
         },
         UserCommand::Remove { name } => Request::RemoveUser { name: name.clone() },
+        UserCommand::Shares {
+            share: None,
+            off: false,
+        } => Request::UserShares,
+        UserCommand::Shares { share, .. } => Request::SetUserShares {
+            share: share.clone(),
+        },
     };
     match ask_server(&request)? {
         Some(Response::Users(users)) => {
             print_users(&users);
             Ok(())
         }
+        Some(Response::UserShares(share)) => {
+            print_user_shares(share.as_deref());
+            Ok(())
+        }
         Some(other) => done(other),
         None => user_local(request),
+    }
+}
+
+fn print_user_shares(share: Option<&str>) {
+    match share {
+        Some(s) => println!(
+            "each user has an SMB share of their own: a folder named after them in share {s}"
+        ),
+        None => println!(
+            "users have no share of their own (`paritas user shares --in <share>` gives them one)"
+        ),
     }
 }
 
@@ -2248,6 +2290,31 @@ fn user_local(request: Request) -> CmdResult {
                 file.save(path)?;
             }
             format!("user {name} removed")
+        }
+        Request::UserShares => {
+            let path = Path::new(paritasd::shares::DEFAULT_CONFIG);
+            print_user_shares(
+                paritasd::shares::SharesFile::load(path)?
+                    .user_shares
+                    .as_deref(),
+            );
+            return Ok(());
+        }
+        Request::SetUserShares { share } => {
+            if let Some(name) = &share {
+                paritasd::shares::check_name(name)?;
+            }
+            let path = Path::new(paritasd::shares::DEFAULT_CONFIG);
+            let mut file = paritasd::shares::SharesFile::load(path)?;
+            file.user_shares = share.clone();
+            file.save(path)?;
+            match share {
+                Some(name) => format!(
+                    "each user will have a share of their own, a folder in share {name}, once \
+                     `paritas serve` runs"
+                ),
+                None => "users have no share of their own".into(),
+            }
         }
         _ => unreachable!("user requests only"),
     };
@@ -2438,6 +2505,7 @@ fn update(action: Option<UpdateCommand>) -> CmdResult {
         Some(UpdateCommand::Install {
             version,
             file,
+            allow_unsigned,
             restart,
         }) => {
             if let Some(why) = &s.unsupported {
@@ -2462,7 +2530,18 @@ fn update(action: Option<UpdateCommand>) -> CmdResult {
             let file = file
                 .map(|f| std::path::absolute(&f).map_err(|e| format!("{}: {e}", f.display())))
                 .transpose()?;
-            match ask_server(&Request::InstallUpdate { version, file })? {
+            if allow_unsigned {
+                eprintln!(
+                    "warning: an unsigned system is not checked to come from the Paritas project: \
+                     install one only from a source you trust. It is marked as modified, and \
+                     problems with it cannot be supported."
+                );
+            }
+            match ask_server(&Request::InstallUpdate {
+                version,
+                file,
+                allow_unsigned,
+            })? {
                 Some(Response::Done(m)) => eprintln!("{m}"),
                 Some(Response::Error(e)) => return Err(e.into()),
                 _ => return Err("unexpected answer from paritas serve".into()),
@@ -2520,10 +2599,24 @@ fn print_update(s: &paritasd::update::UpdateStatus) {
     } else {
         ""
     };
-    println!("running    {}{from}", s.running);
+    let modified = |unsigned: bool| {
+        if unsigned {
+            ", unsigned: a modified system"
+        } else {
+            ""
+        }
+    };
+    println!(
+        "running    {}{from}{}",
+        s.running,
+        modified(s.running_unsigned)
+    );
     if let Some(v) = &s.installed {
         if s.restart_needed {
-            println!("next start {v} (installed: restart to use it)");
+            println!(
+                "next start {v} (installed: restart to use it{})",
+                modified(s.installed_unsigned)
+            );
         }
     }
     println!(

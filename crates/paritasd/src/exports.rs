@@ -145,8 +145,10 @@ pub fn check(config: &ShareConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// The Samba share definitions for `shares` (each with its mount point).
-pub fn smb_conf(shares: &[(ShareConfig, PathBuf)]) -> String {
+/// The Samba share definitions for `shares` (each with its mount point),
+/// and for each user in `own` their own share: their name, and their
+/// folder.
+pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) -> String {
     let mut out = String::from(
         "# Written by paritas serve while the shares are mounted; do not edit.\n\
          # Share settings: paritas share set <name> --smb …\n",
@@ -189,6 +191,16 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)]) -> String {
             "  force group = users\n  create mask = 0664\n  force create mode = 0664\n  \
              directory mask = 2775\n  force directory mode = 2775\n  veto files = /.mergerfs/\n",
         );
+    }
+    // Each user's own share: listed only to them, theirs only.
+    for (user, folder) in own {
+        out.push_str(&format!(
+            "\n[{user}]\n  path = {}\n  comment = {user}'s own folder\n  browseable = yes\n  \
+             access based share enum = yes\n  guest ok = no\n  valid users = {user}\n  \
+             read only = no\n  create mask = 0600\n  directory mask = 0700\n  \
+             veto files = /.mergerfs/\n",
+            folder.display()
+        ));
     }
     out
 }
@@ -386,12 +398,26 @@ mod tests {
                 NfsExport::default(),
             ),
         ];
-        let conf = smb_conf(&shares);
+        let conf = smb_conf(&shares, &[]);
         assert!(!conf.contains("[off]"));
+        assert!(
+            !conf.contains("[homes]"),
+            "no share for each user unless asked"
+        );
         assert!(conf.contains("[media]\n  path = /mnt/user/media\n  browseable = yes\n  guest ok = yes\n  read only = no\n"));
         assert!(conf.contains("[photos]\n  path = /mnt/user/photos\n  browseable = yes\n  guest ok = yes\n  read only = yes\n  write list = alice\n"));
         assert!(conf.contains("[My Docs]\n  path = /mnt/user/My Docs\n  browseable = no\n  guest ok = no\n  read only = yes\n  valid users = alice bob\n  write list = alice\n"));
         assert_eq!(conf.matches("force group = users").count(), 3);
+        let conf = smb_conf(&shares, &[("alice".into(), "/mnt/user/home/alice".into())]);
+        assert!(
+            conf.contains("[alice]\n  path = /mnt/user/home/alice\n"),
+            "{conf}"
+        );
+        assert!(
+            conf.contains("  valid users = alice\n  read only = no\n"),
+            "{conf}"
+        );
+        assert!(conf.contains("access based share enum = yes"), "{conf}");
     }
 
     #[test]

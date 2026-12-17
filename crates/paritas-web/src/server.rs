@@ -2,8 +2,12 @@
 //! answered by [`App::respond`] on tokio's blocking threads, since it talks
 //! to the control socket and hashes passwords.
 
-use crate::{App, HttpRequest, MAX_BODY, MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH};
+use crate::{
+    App, FILE_UPLOAD_PATH, HttpRequest, MAX_BODY, MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH,
+};
 use bytes::Bytes;
+use http_body_util::channel::Channel;
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_LENGTH, HOST};
@@ -26,6 +30,12 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The first byte of a TLS handshake.
 const TLS_HANDSHAKE: u8 = 0x16;
+
+/// An answer's body: whole, or a file sent as it is read.
+type Body = BoxBody<Bytes, io::Error>;
+
+/// How much of a file is read at a time to send it.
+const STREAM_CHUNK: usize = 256 << 10;
 
 /// A listening web server.
 pub struct Web {
@@ -230,7 +240,7 @@ async fn handle(
     req: Request<Incoming>,
     remote: SocketAddr,
     app: Arc<App<'static>>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<Body>, Infallible> {
     let (parts, body) = req.into_parts();
     let header = |name: &str| {
         parts
@@ -244,6 +254,13 @@ async fn handle(
         let hsts = app.hsts;
         return Ok(response(
             upload(&parts, body, declared, remote, app).await,
+            hsts,
+        ));
+    }
+    if parts.method == hyper::Method::POST && parts.uri.path() == FILE_UPLOAD_PATH {
+        let hsts = app.hsts;
+        return Ok(response(
+            file_upload(&parts, body, declared, remote, app).await,
             hsts,
         ));
     }
@@ -290,6 +307,118 @@ async fn handle(
         }
     };
     Ok(response(reply, hsts))
+}
+
+/// Receives a file uploaded into a folder (see [`App::file_upload_start`]):
+/// written as it comes, to a hidden file the server named, which gets its
+/// name once all of it is on the disk.
+async fn file_upload(
+    parts: &hyper::http::request::Parts,
+    mut body: Incoming,
+    declared: Option<u64>,
+    remote: SocketAddr,
+    app: Arc<App<'static>>,
+) -> Reply {
+    use std::io::Write;
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let url = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| FILE_UPLOAD_PATH.to_owned(), |p| p.as_str().to_owned());
+    let (host, origin, cookie, csrf) = (
+        header("Host"),
+        header("Origin"),
+        header("Cookie"),
+        header(crate::CSRF_HEADER),
+    );
+    let Some(declared) = declared else {
+        return Reply::error(411, "give the file's length");
+    };
+    let started = {
+        let (app, url, host, origin, cookie, csrf) = (
+            app.clone(),
+            url.clone(),
+            host.clone(),
+            origin.clone(),
+            cookie.clone(),
+            csrf.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            app.file_upload_start(
+                &HttpRequest {
+                    method: "POST",
+                    url: &url,
+                    host: host.as_deref(),
+                    origin: origin.as_deref(),
+                    cookie: cookie.as_deref(),
+                    csrf: csrf.as_deref(),
+                    remote: Some(remote),
+                    ..HttpRequest::default()
+                },
+                declared,
+            )
+        })
+        .await
+    };
+    let (file, upload) = match started {
+        Ok(Ok(started)) => started,
+        Ok(Err(reply)) => return reply,
+        Err(_) => return Reply::error(500, "internal error"),
+    };
+    // Written on a thread of its own, so a slow disk does not hold up
+    // tokio; to the disk before the file is named.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut file = file;
+        let mut written = 0u64;
+        while let Some(data) = rx.blocking_recv() {
+            file.write_all(&data)?;
+            written += data.len() as u64;
+        }
+        file.sync_all()?;
+        Ok::<u64, io::Error>(written)
+    });
+    let mut whole = true;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if tx.send(data).await.is_err() {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let written = writer.await;
+    let whole = whole && matches!(written, Ok(Ok(n)) if n == declared);
+    tokio::task::spawn_blocking(move || {
+        app.file_upload_end(
+            &HttpRequest {
+                method: "POST",
+                url: &url,
+                cookie: cookie.as_deref(),
+                remote: Some(remote),
+                ..HttpRequest::default()
+            },
+            &upload,
+            whole,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Reply::error(500, "internal error"))
 }
 
 /// Receives a release zip (see [`App::upload_allowed`]): its body written
@@ -394,6 +523,10 @@ async fn upload(
         }
     }
     drop(file);
+    let allow_unsigned = parts
+        .uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "unsigned=1"));
     tokio::task::spawn_blocking(move || {
         app.uploaded(
             &HttpRequest {
@@ -401,13 +534,14 @@ async fn upload(
                 ..request(&[])
             },
             &to,
+            allow_unsigned,
         )
     })
     .await
     .unwrap_or_else(|_| Reply::error(500, "internal error"))
 }
 
-fn response(reply: Reply, hsts: bool) -> Response<Full<Bytes>> {
+fn response(reply: Reply, hsts: bool) -> Response<Body> {
     let mut builder = Response::builder()
         .status(reply.status)
         .header("Content-Type", reply.content_type)
@@ -424,15 +558,54 @@ fn response(reply: Reply, hsts: bool) -> Response<Full<Bytes>> {
     if let Some(name) = &reply.download {
         builder = builder.header(
             "Content-Disposition",
-            format!("attachment; filename=\"{name}\""),
+            crate::disposition(name, reply.inline),
         );
     }
     if reply.status == 405 {
         builder = builder.header("Allow", "GET, HEAD, POST");
     }
+    if let Some(stream) = reply.stream {
+        builder = builder.header(CONTENT_LENGTH, stream.bytes);
+        return builder
+            .body(file_body(stream.file))
+            .expect("valid response");
+    }
     builder
-        .body(Full::new(Bytes::from(reply.body)))
+        .body(
+            Full::new(Bytes::from(reply.body))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .expect("valid response")
+}
+
+/// A body sending `file`, read on a thread of its own as the client takes
+/// it.
+fn file_body(file: crate::Reader) -> Body {
+    use std::io::Read;
+    let (mut tx, body) = Channel::<Bytes, io::Error>::new(4);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut file = file;
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    if runtime.block_on(tx.send_data(chunk)).is_err() {
+                        // The client went away.
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tx.abort(e);
+                    break;
+                }
+            }
+        }
+    });
+    body.boxed()
 }
 
 #[cfg(test)]
