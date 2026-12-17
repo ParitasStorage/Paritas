@@ -29,11 +29,16 @@ After=network.target paritas.service
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/paritas web
-Restart=on-failure
+# Whatever ended it: it has no reason to stop on its own.
+Restart=always
 RestartSec=5
 # Where a made certificate is kept: the one writable place.
 StateDirectory=paritas
 StateDirectoryMode=0700
+# Releases uploaded to install, until the server has put them on the stick
+# (in memory on Paritas OS, where all of / is; /run may be too small).
+CacheDirectory=paritas-web
+CacheDirectoryMode=0700
 # The first password may be chosen on the page (written to
 # /etc/paritas/web-password); the rest of the system stays read-only.
 ReadWritePaths=-/etc/paritas

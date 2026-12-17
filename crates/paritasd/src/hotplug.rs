@@ -24,6 +24,13 @@ pub fn rescan() -> Result<usize> {
     sys::rescan()
 }
 
+/// Sends a SCSI command that moves no data to the device open as `file`
+/// (through `SG_IO`), waiting up to a minute.
+#[cfg(target_os = "linux")]
+pub(crate) fn scsi_command(file: &std::fs::File, cdb: &[u8]) -> std::result::Result<(), String> {
+    sys::scsi(file, cdb)
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
@@ -67,7 +74,7 @@ mod sys {
     }
 
     /// Sends a SCSI command that moves no data.
-    fn scsi(file: &std::fs::File, cdb: &[u8]) -> std::result::Result<(), String> {
+    pub(super) fn scsi(file: &std::fs::File, cdb: &[u8]) -> std::result::Result<(), String> {
         let mut sense = [0u8; 32];
         let mut hdr = SgIoHdr {
             interface_id: b'S' as libc::c_int,

@@ -9,6 +9,10 @@ use paritasd::shares::{ShareConfig, ShareStatus};
 use paritasd::system::{SystemInfo, SystemSettings};
 use std::path::{Path, PathBuf};
 
+/// Where the web server keeps an uploaded release until it is installed:
+/// its CacheDirectory= (paritas-web.service), in memory on Paritas OS.
+pub const UPLOAD_DIR: &str = paritasd::update::UPLOADS;
+
 /// The array's state: `None` if it is not being served.
 pub type StatusResult = Result<Option<ArrayStatus>, String>;
 
@@ -155,6 +159,41 @@ pub trait Backend: Send + Sync {
     /// Restarts the system (the Paritas OS only).
     fn restart(&self) -> Result<String, String> {
         Err("needs Linux".into())
+    }
+    /// Where updating Paritas OS stands.
+    fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {
+        Err("needs Linux".into())
+    }
+    /// The releases published.
+    fn releases(&self) -> Result<Vec<paritasd::update::Release>, String> {
+        Err("needs Linux".into())
+    }
+    /// Starts installing a published version, or a release zip on this
+    /// system.
+    fn install_update(
+        &self,
+        _version: Option<String>,
+        _file: Option<PathBuf>,
+    ) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Makes the previous version the one that starts.
+    fn roll_back_update(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Sets how long disks stay idle before they spin down (see
+    /// [`Request::SetSpinDown`]).
+    fn set_spin_down(&self, _disks: Vec<String>, _minutes: Option<u32>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Spins disks of the running array down now.
+    fn spin_down_now(&self, _disks: Vec<String>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Where an uploaded release is kept until it is installed: a folder
+    /// of the web server's own, in memory.
+    fn upload_dir(&self) -> Option<PathBuf> {
+        None
     }
     /// Starts a self-test on a member's disk, or stops it.
     fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
@@ -458,6 +497,54 @@ mod socket {
                         Err(format!("systemctl reboot: {s}"))
                     }
                 })
+        }
+
+        fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {
+            match self.ask(&Request::Update)? {
+                Some(Response::Update(s)) => Ok(s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn releases(&self) -> Result<Vec<paritasd::update::Release>, String> {
+            match self.ask(&Request::UpdateReleases)? {
+                Some(Response::Releases(r)) => Ok(r),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn install_update(
+            &self,
+            version: Option<String>,
+            file: Option<PathBuf>,
+        ) -> Result<String, String> {
+            self.done(&Request::InstallUpdate { version, file })
+        }
+
+        fn roll_back_update(&self) -> Result<String, String> {
+            self.done(&Request::RollBackUpdate)
+        }
+
+        fn set_spin_down(
+            &self,
+            disks: Vec<String>,
+            minutes: Option<u32>,
+        ) -> Result<String, String> {
+            self.done(&Request::SetSpinDown { disks, minutes })
+        }
+
+        fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {
+            self.done(&Request::SpinDownNow { disks })
+        }
+
+        fn upload_dir(&self) -> Option<PathBuf> {
+            // CacheDirectory= of paritas-web.service: in memory on
+            // Paritas OS.
+            Some(PathBuf::from(UPLOAD_DIR))
         }
 
         fn stick_archive(&self) -> Result<Vec<u8>, String> {

@@ -1,0 +1,142 @@
+//! What to tell about the work an array catches up on (see
+//! [`Array::catch_up`]): disks brought back, and the resync after an
+//! unclean stop. Shared by `paritas serve`, which does it in the
+//! background, and the commands that start the array themselves.
+
+use crate::names::{list, member_name};
+use crate::notify::{Level, human_bytes};
+use crate::runtime::{Array, BroughtBack, Resynced};
+use paritas_core::recovery::Member;
+
+/// A notification to send: level, subject and body.
+pub type Notice = (Level, String, String);
+
+/// The notification for members brought back, and a line for each member
+/// that could not be.
+pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<String>) {
+    let names: Vec<String> = done.members.iter().map(|m| member_name(*m)).collect();
+    let notice = (!names.is_empty()).then(|| {
+        let list = list(&names);
+        let gone = if names.len() == 1 {
+            "it was gone"
+        } else {
+            "they were gone"
+        };
+        let rebuilt = match (done.rebuilt, done.accepted) {
+            (0, 0) => format!("Nothing had changed while {gone}, so nothing needed rebuilding."),
+            (0, _) => String::new(),
+            (n, _) => format!(
+                "Only what changed while {gone} was rebuilt ({}).",
+                human_bytes(n * unit)
+            ),
+        };
+        let (level, accepted) = if done.accepted == 0 {
+            (Level::Info, String::new())
+        } else {
+            (
+                Level::Warning,
+                format!(
+                    "{}In {} too many disks were out of date at once to rebuild them: \
+                     the disks were taken as they were and parity recomputed, so \
+                     anything written there while they were missing is lost. Check \
+                     the files most recently written.",
+                    if rebuilt.is_empty() { "" } else { " " },
+                    human_bytes(done.accepted * unit)
+                ),
+            )
+        };
+        (
+            level,
+            format!(
+                "{} {} back",
+                capitalise_first(&list),
+                if names.len() == 1 { "is" } else { "are" }
+            ),
+            format!("{rebuilt}{accepted}"),
+        )
+    });
+    let left = done
+        .left
+        .iter()
+        .map(|m| {
+            format!(
+                "{} could not be brought back: parts of it cannot be rebuilt or checked \
+                 while other disks are missing",
+                member_name(*m)
+            )
+        })
+        .collect();
+    (notice, left)
+}
+
+/// The notifications for a finished resync: after an unclean stop, and if
+/// parity is still in doubt because a data disk is missing.
+pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    let skipped = if done.found.skipped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", {} range(s) could not be checked",
+            done.found.skipped.len()
+        )
+    };
+    if done.unclean {
+        let what = if done.bitmap_lost {
+            "No record of the writes survived, so all parity was checked".to_string()
+        } else {
+            format!(
+                "The {} region(s) being written were checked",
+                done.dirty_regions
+            )
+        };
+        notices.push((
+            Level::Warning,
+            "The array was not stopped cleanly".to_string(),
+            format!(
+                "Power was lost, the system crashed, or the server ended without stopping \
+                 the array. {what}: {} parity byte(s) corrected{skipped}.",
+                done.found.mismatched
+            ),
+        ));
+    }
+    let left = done.doubted_after;
+    let unavailable = array.health().unavailable_data;
+    if left > 0 && !unavailable.is_empty() {
+        let missing: Vec<String> = unavailable
+            .iter()
+            .map(|&slot| member_name(Member::Data(slot)))
+            .collect();
+        let one = missing.len() == 1;
+        let list = list(&missing);
+        notices.push((
+            Level::Warning,
+            "Parity is in doubt after a crash".to_string(),
+            format!(
+                "The array crashed while {list} {} missing, so parity could not be \
+                 recomputed in {}: a write may have been under way there. Until {} back, \
+                 {list}'s data there, read from parity, may be wrong; when {} back it is put \
+                 right. Replacing {} instead rebuilds {} as parity has it.",
+                if one { "was" } else { "were" },
+                human_bytes(left),
+                if one {
+                    "its disk is"
+                } else {
+                    "their disks are"
+                },
+                if one { "it is" } else { "they are" },
+                if one { "it" } else { "them" },
+                if one { "it" } else { "them" },
+            ),
+        ));
+    }
+    notices
+}
+
+/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
+fn capitalise_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}

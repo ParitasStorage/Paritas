@@ -129,12 +129,18 @@ or accepted with `trust`; health counts the ones coming back. Read-only.
 
 While a disk is missing, the parity disks record where it falls behind:
 where it is written, or would have been, while missing. When its disk is
-found again at a start (`run`, `serve`, or `start` from the web page), it
-is brought back before the array devices are served: only those parts
-are rebuilt from the other disks, often nothing at all for a cable or hub
-that failed and was fixed. Start prints `disk 2 (/dev/sdb) is back: it is
-out of date in 64.0 MiB`, then `disk 2 back in use`, and a notification
-says so. Where several disks fell behind in the same place at once, too
+found again, it is brought back: only those parts are rebuilt from the
+other disks, often nothing at all for a cable or hub that failed and was
+fixed. `paritas serve` takes it back as soon as it appears again while
+the array runs (plugged in again, or found again after a bus reset: a
+disk that failed and stayed attached is left alone until the next start,
+so a failing disk is not tried again and again), and at a start; either way it brings the disk up to date in the background,
+one piece at a time, while the shares stay available, and the disk's
+data is read from parity until it is done (`status` shows how far it
+is). `run` brings disks back before it goes on. A notification says
+when the disk was found and when it is back in use; the server's log
+says `disk 2 (/dev/sdb) is back: brought up to date in the background
+(64.0 MiB out of date)`. Where several disks fell behind in the same place at once, too
 many for parity to rebuild (a controller failing under load), they are
 taken as they are and parity recomputed there: anything written there
 while they were missing is lost, and the notification says so (a
@@ -163,8 +169,7 @@ Ctrl-C (or SIGTERM) stops cleanly after the current step, which covers up to
 
 ### `paritas serve [--no-start] [--health-interval <MINUTES>] [--hdd-temp <WARN,CRIT>] [--ssd-temp <WARN,CRIT>] [--write-mode <MODE>] [--queues <N>] [--wait <SECONDS>] [--if-disks-missing start|hold] [--array <UUID>] [--mount-root <DIR> | --no-mount] [--shares-file <PATH>] [--smb-conf <PATH>] [--exports <PATH>] [--notify-file <PATH>] [--state-dir <DIR>] [DEVICES]...`
 
-Linux only; needs the `ublk_drv` kernel module. Starts the array (bringing
-back disks found again, and resyncing after an unclean stop, as `run` does) and serves each data slot as a block
+Linux only; needs the `ublk_drv` kernel module. Starts the array and serves each data slot as a block
 device, `/dev/ublkb<slot>` (disk 1 is `/dev/ublkb0`). Every write to these
 devices goes through the parity engine, and a missing disk's device is
 emulated from parity. Never write to the member disks themselves.
@@ -178,8 +183,19 @@ Then each share is mounted at `/mnt/user/<share>` (see `paritas share`),
 and shared over SMB and NFS as set. Stopping ends the network sharing
 first, then unmounts the shares and disks.
 
+Disks found again are brought back, and after an unclean stop parity is
+resynchronised where the dirty bitmap marks (as `run` does), but in the
+background, while the array is served: the shares are available at once,
+not after the resync, which can take hours after a crash. A region keeps
+its mark until it is resynced, so a crash meanwhile resyncs what was
+left, and so does a stop (which then counts as unclean). `status` shows
+how far either is (`health` line), and a notification says when it is
+done, with what it corrected. Requests are answered while the array
+starts: `status` says it is starting, and changes wait until it has.
+
 While serving, pending operations (parity builds, rebuilds) run in the
-background, one region at a time, and progress is shown. If a member disk
+background, one region at a time, and progress is shown, once disks
+coming back and the resync are done. If a member disk
 fails, it is marked missing and serving continues without it; the failure
 is reported on stderr.
 
@@ -608,6 +624,45 @@ controllers notice a hot-plugged disk by themselves; this is for those that
 do not, and after `detach`. Goes through `paritas serve` while it runs.
 Linux only.
 
+### `paritas spin-down [set <MINUTES|never|default> [DISKS]... | now <DISKS>...]`
+
+Spins the array's disks down when they are idle, as Unraid does: a disk
+with no reads or writes for its delay is told to go to standby (STANDBY
+IMMEDIATE), and spins up again by itself at its next read or write, which
+waits for it (a few seconds). A read touches only the disk the file is on;
+a write also writes the parity disks. Needs `paritas serve`; the delays
+are kept in its state folder (`spin-down.json`). Disks are never spun down
+until a delay is set.
+
+- Without an action, shows each disk of the running array, its delay
+  (`(all)` when it follows the one for all disks), and whether it is spun
+  down, spinning (idle for how long), or cannot be spun down and why:
+
+  ```
+  DISK       SPINS DOWN             STATE
+  disk 1     after 30 min idle (all) spinning, idle 4 minutes
+  disk 2     after 30 min idle (all) spun down 2 hours ago
+  parity 1   never                  spinning, idle 4 minutes
+  ```
+
+- **`set <MINUTES> [DISKS]...`** sets the delay, in minutes (up to 1440;
+  `never` or 0 for never): for all disks, or for the disks named (such as
+  `disk 2` or `parity1`), which keep their own; `set default DISKS...`
+  puts them back on the delay for all disks.
+- **`now <DISKS>...`** spins the disks named down now.
+
+The server looks every 10 seconds, at the kernel's count of each disk's
+I/O (`/sys/block/<disk>/stat`). SATA disks, also behind a SAS controller
+or a USB enclosure that passes ATA commands, get STANDBY IMMEDIATE through
+ATA PASS-THROUGH; other disks not on USB (SAS) get the SCSI standby power
+condition (START STOP UNIT). A disk that takes neither (a USB flash stick,
+a virtual disk; nothing is sent over USB but the ATA command, as some USB
+bridges take a stop for an eject) is not tried again until the server
+restarts; `spin-down`, the status and a notification say why. The health
+reading leaves a spun-down disk alone. `paritas status` marks a spun-down
+disk `spun down`; the web page's **Storage › Spin down** shows the same and
+sets the delays.
+
 ### `paritas stop [--exit]`
 
 Asks `paritas serve` to stop the array, and waits until it is stopped
@@ -833,7 +888,7 @@ running, and otherwise changes the system directly.
   them off every share's lists (their files stay, owned by their old user
   number).
 
-### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>] | restore [FILE] [--yes]`
+### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP>] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -918,6 +973,50 @@ system is set up with its own tools.
   the stick with `paritas-usb write --config` from a backup unpacked
   (`tar -xf stick-….tar` gives a `config` folder).
 
+- **`update`** shows the version running, the one that starts next if an
+  update was installed, the previous version kept on the stick, the
+  stick's free space, the last update made, and the releases published on
+  the project's GitHub page (the newest 10, marked `newer`, `test release`
+  for a pre-release, or `no zip to install`):
+
+  ```
+  running    0.1.0
+  previous   0.0.9, kept on the stick to start instead
+  stick      1.1 GiB free of 1.9 GiB
+
+  RELEASE          PUBLISHED   NOTE
+  0.2.0            2026-12-15  newer
+  0.1.0            2026-12-01
+  ```
+
+  Needs `paritas serve`, on the Paritas OS started normally (the system
+  loaded into memory: not from the boot menu's verbose entry, which reads
+  the system from the stick).
+
+  - **`update install [VERSION]`** downloads a release (the newest
+    release that is newer than the one running, test releases left out,
+    if no version is given) and puts it on the stick, showing how it
+    goes; with `--file <ZIP>`, installs a release zip
+    (`paritas-<version>.zip`) downloaded by hand, for a server without
+    internet access. The zip is checked before the stick's system
+    changes: every file against the list in it (`paritas/SHA256SUMS`),
+    and that list against its signature (`SHA256SUMS.minisig`) with the
+    project's release key built into Paritas; a release changed or
+    damaged anywhere is refused. The version running is kept on the stick
+    to start instead (`paritas.previous/`): if the stick has no room for
+    three systems, the older previous version is removed first, and said
+    so. The new version starts at the next restart (`--restart` restarts
+    once it is installed). If it does not come up, the next start goes
+    back to the previous version by itself (see [the OS guide](os.md),
+    "Updates"), and an alert says so. The server notifies when an update
+    is ready, or failed.
+  - **`update rollback`** makes the previous version the one that starts
+    (and the one running the previous one), from the next restart.
+
+  The web page's **Settings › Update** shows the same, installs a release
+  from the list, or one uploaded (the upload is kept in memory until it
+  is installed), and offers the restart.
+
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
 
 Compares every data region against its parity.
@@ -929,8 +1028,14 @@ returns at once; `paritas status` shows its progress, speed and the
 mismatches found so far (`check      42.0% of 57.7 GiB, 31.5 MiB/s, 0
 mismatched byte(s), about 2 h 10 min left`; the time left follows the
 speed of the last few minutes, and reads `estimating the time left` for
-the first minute or so), or the last check and when the next is due. One
-check runs at a time, and it waits (`(waiting: disk 2 is not in use)`)
+the first minute or so), or the last check and when the next is due.
+While the shares are busy (any read or write of the array devices in the
+last 2 seconds), the check slows down, to about a fifth of the disks'
+time, and the status says so (`(slowed: the shares are busy)`; on the web
+page, *Checking, slowed while the shares are busy*); it goes back to full
+speed once they are quiet. A check that only reports (the default) reads
+each region in 4 MiB pieces, so a request there waits for a piece, not
+for the whole region. One check runs at a time, and it waits (`(waiting: disk 2 is not in use)`)
 while a rebuild or fold runs or a disk is missing or out of date: it
 goes on once every disk is in use again, so no region is skipped. Its
 position is saved every 10 seconds in the state folder

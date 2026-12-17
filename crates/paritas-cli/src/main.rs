@@ -130,6 +130,31 @@ enum SystemCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Update Paritas OS: show the version running, the one kept to start
+    /// instead, and the releases published; or install one (see `install`).
+    Update {
+        #[command(subcommand)]
+        action: Option<UpdateCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCommand {
+    /// Download a release and put it on the stick, keeping the version
+    /// running to start instead; it starts at the next restart. The newest
+    /// release if no version or file is given.
+    Install {
+        /// The version, as `paritas system update` lists it.
+        version: Option<String>,
+        /// A release zip (paritas-<version>.zip) downloaded by hand.
+        #[arg(long, conflicts_with = "version")]
+        file: Option<PathBuf>,
+        /// Restart once it is installed.
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Make the previous version, kept on the stick, the one that starts.
+    Rollback,
 }
 
 #[derive(Subcommand)]
@@ -459,6 +484,13 @@ enum Command {
     /// Look for disks put in since (rescans every SCSI and SATA
     /// controller). Linux only.
     Rescan,
+    /// Spinning idle disks down: show each disk's delay and whether it is
+    /// spun down (without an action), set the delays, or spin disks down
+    /// now. Needs paritas serve.
+    SpinDown {
+        #[command(subcommand)]
+        action: Option<SpinDownCommand>,
+    },
     /// Serve the web interface until Ctrl-C: the running array's state,
     /// updated every 2 seconds, and, once logged in, replacing a missing
     /// disk and stopping the array.
@@ -516,12 +548,17 @@ fn main() -> ExitCode {
     // Output piped into a command that stops reading early (`| head`,
     // `| grep -q`) ends the program quietly, as for other commands,
     // rather than in a panic.
-    #[cfg(unix)]
-    // SAFETY: done first, before any other thread exists.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    // The servers keep it ignored: a client that hangs up (the control
+    // socket's, a browser's) must give them an error, not end them; and
+    // systemd counts an end by SIGPIPE as a clean exit, not restarted.
     let cli = Cli::parse();
+    #[cfg(unix)]
+    if !matches!(cli.command, Command::Serve { .. } | Command::Web { .. }) {
+        // SAFETY: done before any other thread exists.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     SOCKET.set(cli.socket).expect("set once");
     let result = match cli.command {
         Command::Stop { exit } => stop_cmd(exit),
@@ -540,6 +577,7 @@ fn main() -> ExitCode {
         Command::Lost => lost_cmd(),
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
+        Command::SpinDown { action } => spin_down(action),
         Command::Web {
             listen,
             tls,
@@ -692,6 +730,8 @@ fn done(response: Response) -> CmdResult {
         | Response::NotifySettings(_)
         | Response::WebPrefs(_)
         | Response::Stick(_)
+        | Response::Update(_)
+        | Response::Releases(_)
         | Response::DiskDetail(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -1112,23 +1152,26 @@ fn start_array_with(
             .into());
         }
     }
-    start_found(parse_array(array)?, devices, write_mode, wait, false).map(|(started, _)| started)
+    start_found(parse_array(array)?, devices, write_mode, wait, false, false)
+        .map(|(started, _)| started)
 }
 
-/// Starts the array found on `devices` (every disk if empty), waiting up to
-/// `wait` for its members, and reports what happened.
-/// Starts the array found on `devices`, resyncing it if it was not
-/// stopped cleanly. Returns it, and then what the resync did, as a
-/// notification's body.
 /// A notification to raise about a start: level, subject and body.
-type Notice = (paritasd::notify::Level, String, String);
+type Notice = paritasd::catch_up::Notice;
 
+/// Starts the array found on `devices` (every disk if empty), waiting up to
+/// `wait` for its members, and reports what happened. Disks found again
+/// are brought back and an unclean stop resynced, at once or, with
+/// `background` (for `paritas serve`), planned for
+/// [`Array::catch_up`] while the array is served. Returns the array and
+/// the notifications to send.
 fn start_found(
     array: Option<Uuid>,
     devices: Vec<PathBuf>,
     write_mode: WriteMode,
     wait: Duration,
     allow_lost: bool,
+    background: bool,
 ) -> Result<(Array, Vec<Notice>), Box<dyn std::error::Error>> {
     let options = StartOptions {
         array,
@@ -1164,21 +1207,32 @@ fn start_found(
         );
     }
     let mut notices = Vec::new();
-    if !report.returning.is_empty() {
-        notices.extend(bring_back(&started, &report)?);
-    }
-    let doubted = started.parity_in_doubt();
-    if report.was_clean && doubted > 0 {
-        let mut meter = Meter::new("resync");
-        let fixed = started.resync(|done, total| meter.update(done, total, 0, false))?;
-        let left = started.parity_in_doubt();
-        if left < doubted {
+    if background {
+        // `paritas serve` brings disks back and resyncs while serving.
+        let unit = started.record_unit();
+        for (m, path, units) in &report.returning {
             println!(
-                "parity left in doubt by an earlier crash recomputed in {}: {} byte(s) corrected",
-                human(doubted - left),
-                fixed.mismatched
+                "{} ({}) is back: brought up to date in the background ({} out of date)",
+                member_name(*m),
+                path.display(),
+                human(units * unit)
             );
         }
+        started.plan_resync(!report.was_clean, report.bitmap_lost);
+        if !report.was_clean {
+            println!(
+                "the array was not stopped cleanly: resyncing {} in the background",
+                if report.bitmap_lost {
+                    "all parity".to_string()
+                } else {
+                    format!("{} region(s)", report.dirty_regions)
+                }
+            );
+        }
+        return Ok((started, notices));
+    }
+    if !report.returning.is_empty() {
+        notices.extend(bring_back(&started, &report)?);
     }
     if !report.was_clean {
         if report.bitmap_lost {
@@ -1191,70 +1245,48 @@ fn start_found(
                 report.dirty_regions
             );
         }
-        let mut meter = Meter::new("resync");
-        let fixed = started.resync(|done, total| meter.update(done, total, 0, false))?;
-        let skipped = if fixed.skipped.is_empty() {
-            String::new()
-        } else {
-            format!(", {} range(s) could not be checked", fixed.skipped.len())
-        };
-        println!(
-            "resync done: {} parity byte(s) corrected{skipped}",
-            fixed.mismatched
-        );
-        let what = if report.bitmap_lost {
-            "No record of the writes survived, so all parity was checked".to_string()
-        } else {
-            format!(
-                "The {} region(s) being written were checked",
-                report.dirty_regions
-            )
-        };
-        notices.push((
-            paritasd::notify::Level::Warning,
-            "The array was not stopped cleanly".to_string(),
-            format!(
-                "Power was lost, the system crashed, or the server ended without stopping \
-                 the array. {what}: {} parity byte(s) corrected{skipped}.",
-                fixed.mismatched
-            ),
-        ));
     }
-    let left = started.parity_in_doubt();
-    if left > 0 && !started.health().unavailable_data.is_empty() {
-        let missing: Vec<String> = started
-            .health()
-            .unavailable_data
-            .iter()
-            .map(|&slot| member_name(Member::Data(slot)))
-            .collect();
-        let list = paritasd::names::list(&missing);
-        let text = format!(
-            "The array crashed while {list} {} missing, so parity could not be recomputed in \
-             {}: a write may have been under way there. Until {} back, {list}'s data there, \
-             read from parity, may be wrong; when {} back it is put right. Replacing {} \
-             instead rebuilds {} as parity has it.",
-            if missing.len() == 1 { "was" } else { "were" },
-            human(left),
-            if missing.len() == 1 {
-                "its disk is"
-            } else {
-                "their disks are"
-            },
-            if missing.len() == 1 {
-                "it is"
-            } else {
-                "they are"
-            },
-            if missing.len() == 1 { "it" } else { "them" },
-            if missing.len() == 1 { "it" } else { "them" },
-        );
-        println!("{text}");
-        notices.push((
-            paritasd::notify::Level::Warning,
-            "Parity is in doubt after a crash".to_string(),
-            text,
-        ));
+    started.plan_resync(!report.was_clean, report.bitmap_lost);
+    let mut meter = Meter::new("resync");
+    loop {
+        match started.catch_up()? {
+            Some(paritasd::runtime::CatchUpEvent::Resynced(done)) => {
+                if done.unclean {
+                    println!(
+                        "resync done: {} parity byte(s) corrected{}",
+                        done.found.mismatched,
+                        if done.found.skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", {} range(s) could not be checked",
+                                done.found.skipped.len()
+                            )
+                        }
+                    );
+                } else if done.doubted_after < done.doubted_before {
+                    println!(
+                        "parity left in doubt by an earlier crash recomputed in {}: {} byte(s) corrected",
+                        human(done.doubted_before - done.doubted_after),
+                        done.found.mismatched
+                    );
+                }
+                let told = paritasd::catch_up::resynced(&done, &started);
+                for (_, subject, body) in &told {
+                    if subject.starts_with("Parity is in doubt") {
+                        println!("{body}");
+                    }
+                }
+                notices.extend(told);
+                break;
+            }
+            Some(_) => {
+                if let Some((_, done, total)) = started.catching_up() {
+                    meter.update(done, total, 0, false);
+                }
+            }
+            None => break,
+        }
     }
     Ok((started, notices))
 }
@@ -1264,7 +1296,6 @@ fn bring_back(
     started: &Array,
     report: &paritasd::runtime::StartReport,
 ) -> Result<Vec<Notice>, Box<dyn std::error::Error>> {
-    use paritasd::notify::Level;
     let unit = started.record_unit();
     for (m, path, units) in &report.returning {
         println!(
@@ -1281,55 +1312,14 @@ fn bring_back(
     }
     let mut meter = Meter::new("bring back");
     let done = started.bring_back(|n, total| meter.update(n, total, 0, false))?;
-    let names: Vec<String> = done.members.iter().map(|m| member_name(*m)).collect();
+    let (notice, left) = paritasd::catch_up::brought_back(&done, unit);
     let mut notices = Vec::new();
-    if !names.is_empty() {
-        let list = paritasd::names::list(&names);
-        let gone = if names.len() == 1 {
-            "it was gone"
-        } else {
-            "they were gone"
-        };
-        let rebuilt = match (done.rebuilt, done.accepted) {
-            (0, 0) => format!("Nothing had changed while {gone}, so nothing needed rebuilding."),
-            (0, _) => String::new(),
-            (n, _) => format!(
-                "Only what changed while {gone} was rebuilt ({}).",
-                human(n * unit)
-            ),
-        };
-        let (level, accepted) = if done.accepted == 0 {
-            (Level::Info, String::new())
-        } else {
-            (
-                Level::Warning,
-                format!(
-                    "{}In {} too many disks were out of date at once to rebuild them: \
-                     the disks were taken as they were and parity recomputed, so \
-                     anything written there while they were missing is lost. Check \
-                     the files most recently written.",
-                    if rebuilt.is_empty() { "" } else { " " },
-                    human(done.accepted * unit)
-                ),
-            )
-        };
-        println!("{list} back in use. {rebuilt}{accepted}");
-        notices.push((
-            level,
-            format!(
-                "{} {} back",
-                capitalise_first(&list),
-                if names.len() == 1 { "is" } else { "are" }
-            ),
-            format!("{rebuilt}{accepted}"),
-        ));
+    if let Some(notice) = notice {
+        println!("{}. {}", notice.1, notice.2);
+        notices.push(notice);
     }
-    for m in &done.left {
-        println!(
-            "{} could not be brought back: parts of it cannot be rebuilt or checked \
-             while other disks are missing",
-            member_name(*m)
-        );
+    for line in left {
+        println!("{line}");
     }
     Ok(notices)
 }
@@ -1611,12 +1601,29 @@ fn serve(
         acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
             state_dir.join("health-acks.json"),
         ))),
+        spin_down: Arc::new(paritasd::spindown::SpinDown::new(Some(
+            state_dir.join("spin-down.json"),
+        ))),
         ..ServeOptions::default()
     };
     if let Some(q) = queues {
         options.queues = q;
     }
+    if let Ok(url) = std::env::var("PARITAS_RELEASES_URL") {
+        // For tests: a release list served elsewhere.
+        options.releases_url = url;
+    }
     let notifier = options.notifier.clone();
+    // A new system that came up after an update keeps its place; the
+    // previous one, started because it did not, puts itself back.
+    #[cfg(target_os = "linux")]
+    if let Some((alert, subject, body)) = paritasd::update::after_boot(&paritasd::stick::in_system(
+        Path::new(paritasd::update::STICK_ROOT),
+    )) {
+        use paritasd::notify::Level;
+        let level = if alert { Level::Alert } else { Level::Info };
+        notifier.notify(level, subject, body);
+    }
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
         if first && !wait.is_zero() {
             wait_for_members(array, devices, wait).map_err(|e| e.to_string())?;
@@ -1631,8 +1638,9 @@ fn serve(
                 return Err(paritasd::serve::StartFailure::Held(held_message(&gone)));
             }
         }
-        let (started, notices) = start_found(array, devices.to_vec(), mode, Duration::ZERO, force)
-            .map_err(|e| e.to_string())?;
+        let (started, notices) =
+            start_found(array, devices.to_vec(), mode, Duration::ZERO, force, true)
+                .map_err(|e| e.to_string())?;
         for (level, subject, body) in notices {
             notifier.notify(level, subject, body);
         }
@@ -1701,6 +1709,7 @@ fn serve(
                 eprintln!("{why}; then press Ctrl-C again (or run `paritas stop`)")
             }
             Event::Error(e) => eprintln!("error: {e}"),
+            Event::Note(line) => println!("{line}"),
             Event::Waiting => {
                 println!("the array is stopped: `paritas start` starts it, Ctrl-C ends the server")
             }
@@ -2361,6 +2370,184 @@ fn print_stick(s: &paritasd::stick::StickStatus) {
 }
 
 /// Puts a backup's settings on the stick (see `paritas system restore`).
+/// `paritas system update`.
+fn update(action: Option<UpdateCommand>) -> CmdResult {
+    use paritasd::update::UpdateStatus;
+    let status = || -> Result<UpdateStatus, Box<dyn std::error::Error>> {
+        match ask_server(&Request::Update)? {
+            Some(Response::Update(s)) => Ok(s),
+            Some(Response::Error(e)) => Err(e.into()),
+            Some(_) => Err("unexpected answer from paritas serve".into()),
+            None => Err("paritas serve is not running: updates are made through it".into()),
+        }
+    };
+    let s = status()?;
+    match action {
+        None => {
+            print_update(&s);
+            if s.unsupported.is_some() {
+                return Ok(());
+            }
+            match ask_server(&Request::UpdateReleases)? {
+                Some(Response::Releases(list)) => print_releases(&list),
+                Some(Response::Error(e)) => println!("\nreleases   {e}"),
+                _ => {}
+            }
+            Ok(())
+        }
+        Some(UpdateCommand::Rollback) => match ask_server(&Request::RollBackUpdate)? {
+            Some(r) => done(r),
+            None => Err("paritas serve is not running".into()),
+        },
+        Some(UpdateCommand::Install {
+            version,
+            file,
+            restart,
+        }) => {
+            if let Some(why) = &s.unsupported {
+                return Err(why.clone().into());
+            }
+            let version = match (version, &file) {
+                (Some(v), _) => Some(v),
+                (None, Some(_)) => None,
+                (None, None) => {
+                    let list = match ask_server(&Request::UpdateReleases)? {
+                        Some(Response::Releases(l)) => l,
+                        Some(Response::Error(e)) => return Err(e.into()),
+                        _ => return Err("unexpected answer from paritas serve".into()),
+                    };
+                    let newest = list
+                        .into_iter()
+                        .find(|r| r.newer && !r.prerelease && r.zip_url.is_some())
+                        .ok_or(format!("{} is the newest release", s.running))?;
+                    Some(newest.version)
+                }
+            };
+            let file = file
+                .map(|f| std::path::absolute(&f).map_err(|e| format!("{}: {e}", f.display())))
+                .transpose()?;
+            match ask_server(&Request::InstallUpdate { version, file })? {
+                Some(Response::Done(m)) => eprintln!("{m}"),
+                Some(Response::Error(e)) => return Err(e.into()),
+                _ => return Err("unexpected answer from paritas serve".into()),
+            }
+            // Follow it until it ends; it goes on if this is interrupted.
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let Some(job) = status()?.job else { continue };
+                let line = match job.total {
+                    0 => job.phase.clone(),
+                    t => format!(
+                        "{} {:.0}% of {}",
+                        job.phase,
+                        job.done as f64 * 100.0 / t as f64,
+                        human(t)
+                    ),
+                };
+                if line != last {
+                    eprint!("\r{line:<40}");
+                    last = line;
+                }
+                if !job.running() {
+                    eprintln!();
+                    let message = job.message.unwrap_or_default();
+                    if job.phase == "failed" {
+                        return Err(message.into());
+                    }
+                    println!("{message}");
+                    break;
+                }
+            }
+            if restart {
+                println!("restarting");
+                let out = std::process::Command::new("systemctl")
+                    .arg("reboot")
+                    .status()?;
+                if !out.success() {
+                    return Err("systemctl reboot failed".into());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_update(s: &paritasd::update::UpdateStatus) {
+    if let Some(why) = &s.unsupported {
+        println!("running    {}", s.running.as_str().if_empty_then("unknown"));
+        println!("updates    {why}");
+        return;
+    }
+    let from = if s.booted_from == paritasd::update::PREVIOUS {
+        " (the previous version, chosen at boot)"
+    } else {
+        ""
+    };
+    println!("running    {}{from}", s.running);
+    if let Some(v) = &s.installed {
+        if s.restart_needed {
+            println!("next start {v} (installed: restart to use it)");
+        }
+    }
+    println!(
+        "previous   {}",
+        s.previous
+            .as_deref()
+            .map_or("none kept".to_string(), |v| format!(
+                "{v}, kept on the stick to start instead"
+            ))
+    );
+    println!("stick      {} free of {}", human(s.free), human(s.bytes));
+    if let Some(j) = &s.job {
+        match j.phase.as_str() {
+            "done" | "failed" => println!(
+                "last       {} {}: {}",
+                j.what,
+                j.phase,
+                j.message.as_deref().unwrap_or("")
+            ),
+            phase => println!("updating   {} ({phase})", j.what),
+        }
+    }
+}
+
+fn print_releases(list: &[paritasd::update::Release]) {
+    if list.is_empty() {
+        println!("\nreleases   none published");
+        return;
+    }
+    println!("\nRELEASE          PUBLISHED   NOTE");
+    for r in list.iter().take(10) {
+        let mut note = Vec::new();
+        if r.newer {
+            note.push("newer");
+        }
+        if r.prerelease {
+            note.push("test release");
+        }
+        if r.zip_url.is_none() {
+            note.push("no zip to install");
+        }
+        println!(
+            "{:<16} {:<11} {}",
+            r.version,
+            r.published.get(..10).unwrap_or(""),
+            note.join(", ")
+        );
+    }
+}
+
+trait IfEmptyThen {
+    fn if_empty_then<'a>(&'a self, other: &'a str) -> &'a str;
+}
+
+impl IfEmptyThen for str {
+    fn if_empty_then<'a>(&'a self, other: &'a str) -> &'a str {
+        if self.is_empty() { other } else { self }
+    }
+}
+
 fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
     use paritasd::system;
     let (path, about) = match file {
@@ -2460,6 +2647,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             return Ok(());
         }
         SystemCommand::Restore { file, yes } => return restore_stick(file, yes),
+        SystemCommand::Update { action } => return update(action),
         SystemCommand::Backup { to: None } => {
             return match ask_server(&Request::BackupStick)? {
                 Some(r) => done(r),
@@ -2599,6 +2787,97 @@ fn system_local(request: Request) -> CmdResult {
 #[cfg(not(target_os = "linux"))]
 fn system_local(_: Request) -> CmdResult {
     Err("system settings need Linux".into())
+}
+
+/// What `paritas spin-down` does.
+#[derive(Subcommand)]
+enum SpinDownCommand {
+    /// Set how long a disk stays idle before it spins down: for all disks,
+    /// or for those named (which then keep their own delay).
+    Set {
+        /// Minutes (up to 1440), `never`, or for named disks `default` (as
+        /// all disks).
+        delay: String,
+        /// Disks, such as `disk 2` or `parity1`.
+        disks: Vec<String>,
+    },
+    /// Spin disks of the running array down now.
+    Now {
+        /// Disks, such as `disk 2` or `parity1`.
+        #[arg(required = true)]
+        disks: Vec<String>,
+    },
+}
+
+fn spin_down(action: Option<SpinDownCommand>) -> CmdResult {
+    let request = match action {
+        None => return show_spin_down(),
+        Some(SpinDownCommand::Set { delay, disks }) => {
+            let minutes = match delay.as_str() {
+                "never" => Some(0),
+                "default" if !disks.is_empty() => None,
+                "default" => return Err("`default` is for named disks".into()),
+                m => Some(m.parse::<u32>().map_err(|_| {
+                    format!("{m}: give minutes, `never`, or `default` for named disks")
+                })?),
+            };
+            Request::SetSpinDown {
+                disks: join_member_words(&disks),
+                minutes,
+            }
+        }
+        Some(SpinDownCommand::Now { disks }) => Request::SpinDownNow {
+            disks: join_member_words(&disks),
+        },
+    };
+    done(ask_server(&request)?.ok_or("paritas serve is not running")?)
+}
+
+/// Member names given as words: `disk 2` may come as two words.
+fn join_member_words(words: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        let numeric = w.chars().all(|c| c.is_ascii_digit());
+        match out.last_mut() {
+            Some(last) if numeric && last.chars().all(|c| c.is_alphabetic()) => {
+                last.push(' ');
+                last.push_str(w);
+            }
+            _ => out.push(w.clone()),
+        }
+    }
+    out
+}
+
+fn show_spin_down() -> CmdResult {
+    let ServerState::Running(s) = server_state()? else {
+        return Err("needs the array served by paritas serve".into());
+    };
+    println!("{:<10} {:<22} STATE", "DISK", "SPINS DOWN");
+    for m in &s.members {
+        let Some(spin) = &m.spin else { continue };
+        let delay = match spin.minutes {
+            0 => "never".to_string(),
+            n => format!("after {n} min idle"),
+        };
+        let delay = if spin.own {
+            delay
+        } else {
+            format!("{delay} (all)")
+        };
+        let state = if let Some(why) = &spin.refused {
+            format!("cannot be spun down: {why}")
+        } else if let Some(at) = spin.down_since {
+            format!("spun down {}", ago(at))
+        } else {
+            format!(
+                "spinning, idle {}",
+                paritasd::notify::duration(spin.idle_seconds)
+            )
+        };
+        println!("{:<10} {:<22} {state}", m.name, delay);
+    }
+    Ok(())
 }
 
 fn rescan() -> CmdResult {
@@ -2798,7 +3077,17 @@ fn print_check(c: &paritasd::control::CheckInfo) {
                     c.waiting_for.as_deref().unwrap_or("a rebuild is running")
                 )
             } else if let Some(left) = c.seconds_left {
-                format!(", about {} left", paritasd::notify::duration(left))
+                format!(
+                    ", about {} left{}",
+                    paritasd::notify::duration(left),
+                    if c.slowed {
+                        " (slowed: the shares are busy)"
+                    } else {
+                        ""
+                    }
+                )
+            } else if c.slowed {
+                " (slowed: the shares are busy)".to_string()
             } else {
                 ", estimating the time left".to_string()
             }
@@ -2877,6 +3166,9 @@ fn print_live(s: &ArrayStatus) {
         if let Some(why) = &m.failed {
             notes.push(format!("failed: {why}"));
         }
+        if m.spin.as_ref().is_some_and(|s| s.down_since.is_some()) {
+            notes.push("spun down".into());
+        }
         if m.read_errors > 0 {
             notes.push(format!("{} read error(s) corrected", m.read_errors));
         }
@@ -2945,6 +3237,12 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
         ServerState::Running(live) if array.is_none_or(|a| a.to_string() == live.array_uuid) => {
             print_live(&live);
             return Ok(());
+        }
+        ServerState::Stopped(s) if s.starting => {
+            println!(
+                "server     paritas serve (process {}) is starting the array",
+                s.pid
+            );
         }
         ServerState::Stopped(s) => {
             println!(

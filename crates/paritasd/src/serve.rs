@@ -102,6 +102,12 @@ pub struct ServeOptions {
     pub prefs: Arc<crate::prefs::Prefs>,
     /// Health counts acknowledged per disk.
     pub acks: Arc<crate::health::Acknowledgements>,
+    /// The update being made (see [`crate::update`]).
+    pub updater: Arc<crate::update::Updater>,
+    /// Spins idle disks down (see [`crate::spindown`]).
+    pub spin_down: Arc<crate::spindown::SpinDown>,
+    /// Where the release list is fetched from.
+    pub releases_url: String,
 }
 
 /// The last health reading of each member, by name.
@@ -127,6 +133,9 @@ impl Default for ServeOptions {
             checks: Arc::new(crate::check::Checks::new(None)),
             prefs: Arc::default(),
             acks: Arc::default(),
+            updater: Arc::default(),
+            spin_down: Arc::default(),
+            releases_url: crate::update::RELEASES_URL.into(),
         }
     }
 }
@@ -236,6 +245,15 @@ fn answer_common(
                 Err(e) => Response::Error(e),
             });
         }
+        Request::Update => return Ok(update_status(options)),
+        Request::UpdateReleases => return Ok(releases(options)),
+        Request::InstallUpdate { version, file } => {
+            return Ok(match install_update(options, version, file) {
+                Ok(m) => Response::Done(m),
+                Err(e) => Response::Error(e),
+            });
+        }
+        Request::RollBackUpdate => return Ok(roll_back_update()),
         Request::SetWebPrefs { prefs } => {
             return Ok(match options.prefs.set(prefs) {
                 Ok(p) => Response::WebPrefs(p),
@@ -254,6 +272,16 @@ fn answer_common(
         Ok((member_name(m), path))
     };
     Ok(match req {
+        Request::SetSpinDown { disks, minutes } => {
+            let names: std::result::Result<Vec<String>, String> = disks
+                .iter()
+                .map(|d| crate::names::parse_member(d).map(member_name))
+                .collect();
+            match names.and_then(|names| options.spin_down.set(&names, minutes)) {
+                Ok(m) => Response::Done(m),
+                Err(e) => Response::Error(e),
+            }
+        }
         Request::DiskDetail { member } => {
             let (name, disk) = match disk_of(&member) {
                 Ok(x) => x,
@@ -441,6 +469,9 @@ struct Shared<'a> {
     exports: PathBuf,
     /// The shares exported over SMB, as last written.
     smb_shares: Mutex<Vec<String>>,
+    /// While the shares are busy, the parity check's next step waits until
+    /// then (see [`check_step`]).
+    check_after: Mutex<Option<Instant>>,
 }
 
 /// What is known about the filesystem on a device.
@@ -461,6 +492,28 @@ fn device_name(path: &Path) -> String {
 }
 
 impl Shared<'_> {
+    /// Spins the members named down now.
+    fn spin_down_now(&self, disks: &[String]) -> std::result::Result<String, String> {
+        if disks.is_empty() {
+            return Err("name the disks to spin down".into());
+        }
+        let present = self.array.devices();
+        let mut done = Vec::new();
+        for d in disks {
+            let member = crate::names::parse_member(d)?;
+            let name = member_name(member);
+            let Some((_, path)) = present.iter().find(|(m, _)| *m == member) else {
+                return Err(format!("{name} is not present"));
+            };
+            self.options
+                .spin_down
+                .now(&name, path)
+                .map_err(|e| format!("{name} cannot be spun down: {e}"))?;
+            done.push(name);
+        }
+        Ok(format!("{} spun down", crate::names::list(&done)))
+    }
+
     fn handle(&self, req: Request) -> Response {
         let req = match answer_common(self.options, &|| self.array.devices(), req) {
             Ok(answer) => return answer,
@@ -522,6 +575,7 @@ impl Shared<'_> {
                 return Response::Status(self.status());
             }
             Request::Detach { disk } => self.detach(&disk),
+            Request::SpinDownNow { disks } => self.spin_down_now(&disks),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -539,6 +593,11 @@ impl Shared<'_> {
             | Request::Stick
             | Request::BackupStick
             | Request::RestoreStick { .. }
+            | Request::Update
+            | Request::UpdateReleases
+            | Request::InstallUpdate { .. }
+            | Request::RollBackUpdate
+            | Request::SetSpinDown { .. }
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
                 let in_use: Vec<PathBuf> =
@@ -609,6 +668,7 @@ impl Shared<'_> {
         if status.parity_check.running.is_some() {
             status.parity_check.waiting_for = self.array.check_blocked();
             status.parity_check.waiting = status.parity_check.waiting_for.is_some();
+            status.parity_check.slowed = self.check_after.lock().unwrap().is_some();
             if !status.parity_check.waiting {
                 status.parity_check.seconds_left = self.options.checks.seconds_left();
             }
@@ -620,7 +680,11 @@ impl Shared<'_> {
                 attributes: Vec::new(),
                 ..h.clone()
             });
+            if m.disk.is_some() {
+                m.spin = Some(self.options.spin_down.state(&m.name));
+            }
         }
+        status.spin_down_minutes = self.options.spin_down.settings().minutes;
         status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
@@ -1316,6 +1380,8 @@ pub enum Event {
     Error(String),
     /// The array is stopped; the server waits for a start.
     Waiting,
+    /// Something worth a line in the log.
+    Note(String),
 }
 
 fn errno(e: &Error) -> i32 {
@@ -1750,6 +1816,7 @@ pub fn serve(
             smb_conf: options.smb_conf.clone(),
             exports: options.exports.clone(),
             smb_shares: Mutex::new(Vec::new()),
+            check_after: Mutex::new(None),
         };
         thread::scope(|s| {
             if let Some(server) = server {
@@ -1859,6 +1926,7 @@ impl Find {
                 set_aside: None,
                 failed: None,
                 health: None,
+                spin: None,
             })
             .collect();
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
@@ -2010,6 +2078,9 @@ struct Idle<'a> {
     held: Mutex<Option<String>>,
     /// Set to end the idle phase.
     finished: AtomicBool,
+    /// While the array starts: the state as it was found just before,
+    /// answered for the status (the disks are not read meanwhile).
+    starting: Mutex<Option<StoppedStatus>>,
 }
 
 impl Idle<'_> {
@@ -2019,6 +2090,30 @@ impl Idle<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        let mut starting = self.starting.lock().unwrap().clone();
+        // With no array to start, the start only waits for one to appear:
+        // a change (such as making the array) waits for it to end, as if
+        // nothing answered meanwhile, rather than being refused.
+        if starting.as_ref().is_some_and(|s| !s.starting)
+            && !matches!(req, Request::Status | Request::Stop { exit: true })
+        {
+            while !self.finished.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            starting = None;
+        }
+        if let Some(status) = starting.filter(|_| !req.only_reads() || req == Request::Status) {
+            return match req {
+                Request::Status => Response::Stopped(status),
+                Request::Stop { exit: true } => {
+                    self.exit.store(true, Ordering::SeqCst);
+                    Response::Done("the server ends once the array has started and stopped".into())
+                }
+                _ => Response::Error(
+                    "the array is starting: try again in a moment, once it has started".into(),
+                ),
+            };
+        }
         if !req.only_reads() {
             // Anything else may change the disks or where they are looked
             // for: look again next time.
@@ -2063,6 +2158,9 @@ impl Idle<'_> {
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
+            Request::SpinDownNow { .. } => {
+                Err("the array is stopped: start it to spin its disks down".into())
+            }
             Request::CheckHealth => {
                 let find = self.find.lock().unwrap().clone();
                 read_health(&find.array_members(), self.options);
@@ -2107,6 +2205,11 @@ impl Idle<'_> {
             | Request::Stick
             | Request::BackupStick
             | Request::RestoreStick { .. }
+            | Request::Update
+            | Request::UpdateReleases
+            | Request::InstallUpdate { .. }
+            | Request::RollBackUpdate
+            | Request::SetSpinDown { .. }
             | Request::SetWebPrefs { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
                 action, every_days, ..
@@ -2451,6 +2554,7 @@ pub fn daemon(
         last_error: Mutex::new(None),
         held: Mutex::new(None),
         finished: AtomicBool::new(false),
+        starting: Mutex::new(None),
     };
     let mut first = true;
     loop {
@@ -2477,7 +2581,30 @@ pub fn daemon(
         let mut started = false;
         let force = idle.wanted.lock().unwrap().unwrap_or(false);
         let mut held = None;
-        let outcome = match start(first, force, &devices) {
+        // Requests are answered while it starts: the status says so, and
+        // anything else that needs the disks waits for the start to end.
+        let before = {
+            let find = idle.find.lock().unwrap().clone();
+            let mut status = idle.stopped.get(|| find.stopped_status());
+            // With no array on the disks there is nothing to start: the
+            // start ends at once (or waits for disks that may never come).
+            status.starting = status.array_uuid.is_some();
+            status
+        };
+        *idle.starting.lock().unwrap() = Some(before);
+        idle.finished.store(false, Ordering::SeqCst);
+        let result = thread::scope(|s| {
+            if let Some(server) = &server {
+                s.spawn(|| server.run(&idle.finished, |req| idle.handle(req)));
+            }
+            let result = start(first, force, &devices);
+            idle.finished.store(true, Ordering::SeqCst);
+            result
+        });
+        *idle.starting.lock().unwrap() = None;
+        idle.stopped.forget();
+        idle.disks.forget();
+        let outcome = match result {
             Err(StartFailure::Held(why)) => {
                 held = Some(why);
                 Ok(None)
@@ -2594,6 +2721,165 @@ fn back_up_stick(options: &ServeOptions) -> std::result::Result<Vec<crate::stick
     Ok(made)
 }
 
+/// The stick as the system sees it (see [`crate::stick::SYSTEM_MOUNTS`]).
+#[cfg(target_os = "linux")]
+fn stick_root() -> PathBuf {
+    crate::stick::in_system(Path::new(crate::update::STICK_ROOT))
+}
+
+#[cfg(target_os = "linux")]
+fn update_status(options: &ServeOptions) -> Response {
+    Response::Update(crate::update::status(&stick_root(), &options.updater))
+}
+
+#[cfg(target_os = "linux")]
+fn releases(options: &ServeOptions) -> Response {
+    match crate::update::releases(&options.releases_url) {
+        Ok(r) => Response::Releases(r),
+        Err(e) => Response::Error(e),
+    }
+}
+
+/// Starts installing a release in the background (see
+/// [`crate::update::install`]): `version` downloaded from the release
+/// list, or the zip `file`.
+#[cfg(target_os = "linux")]
+fn install_update(
+    options: &ServeOptions,
+    version: Option<String>,
+    file: Option<PathBuf>,
+) -> std::result::Result<String, String> {
+    use crate::update;
+    let root = stick_root();
+    if let Some(why) = update::unsupported(&root, &update::cmdline()) {
+        return Err(why);
+    }
+    let (what, url) = match (&version, &file) {
+        (Some(v), None) => {
+            let list = update::releases(&options.releases_url)?;
+            let r = list
+                .into_iter()
+                .find(|r| r.version == v.trim_start_matches('v'))
+                .ok_or_else(|| format!("no release {v} is published"))?;
+            let url = r
+                .zip_url
+                .ok_or_else(|| format!("release {} has no paritas-{}.zip", r.version, r.version))?;
+            (r.version, Some(url))
+        }
+        (None, Some(f)) => {
+            if !f.is_absolute() {
+                return Err(format!("{}: give the file's full path", f.display()));
+            }
+            let name = f
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (name, None)
+        }
+        _ => return Err("give a version or a file".into()),
+    };
+    options.updater.begin(&what)?;
+    let updater = options.updater.clone();
+    let notifier = options.notifier.clone();
+    let spawned = thread::Builder::new()
+        .name("paritas-update".into())
+        .spawn(move || {
+            let download =
+                crate::stick::in_system(&Path::new(update::DOWNLOADS).join("update.zip"));
+            let zip = match (&url, &file) {
+                (Some(url), _) => {
+                    let got = update::download(url, &download, &|done, total| {
+                        updater.progress("downloading", done, total);
+                    });
+                    got.map(|()| download.clone())
+                }
+                (None, Some(f)) => Ok(crate::stick::in_system(f)),
+                (None, None) => Err("nothing to install".to_string()),
+            };
+            let result = zip.and_then(|zip| {
+                update::install(&zip, &root, update::RELEASE_KEYS, &|phase, done, total| {
+                    updater.progress(phase, done, total)
+                })
+            });
+            let _ = std::fs::remove_file(&download);
+            // An upload from the web page is the server's to remove.
+            if let Some(f) = file.as_ref().filter(|f| f.starts_with(update::UPLOADS)) {
+                let _ = std::fs::remove_file(crate::stick::in_system(f));
+            }
+            let outcome = result.map(|i| {
+                let mut m = format!(
+                    "Paritas {} is on the stick: it starts at the next restart",
+                    i.version
+                );
+                if let Some(p) = &i.previous {
+                    m += &format!("; {p} is kept to start instead if it fails");
+                }
+                if let Some(r) = &i.removed_previous {
+                    m += &format!(" ({r}, kept before, was removed to make room)");
+                }
+                m
+            });
+            match &outcome {
+                Ok(m) => {
+                    notifier.notify(crate::notify::Level::Info, "An update is ready", m.clone())
+                }
+                Err(e) => notifier.notify(
+                    crate::notify::Level::Warning,
+                    "An update failed",
+                    format!("{e}. The system on the stick was not changed."),
+                ),
+            }
+            updater.end(&outcome);
+        });
+    if let Err(e) = spawned {
+        let e = format!("cannot start the update: {e}");
+        options.updater.end(&Err(e.clone()));
+        return Err(e);
+    }
+    Ok(format!(
+        "installing {what} in the background: `paritas system update` shows how it goes"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn roll_back_update() -> Response {
+    match crate::update::roll_back(&stick_root()) {
+        Ok(v) => Response::Done(format!(
+            "{v} is the version that starts now: restart the system to use it"
+        )),
+        Err(e) => Response::Error(e),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn update_status(options: &ServeOptions) -> Response {
+    Response::Update(crate::update::UpdateStatus {
+        unsupported: Some("updates are made on Paritas OS only".into()),
+        job: options.updater.job(),
+        ..Default::default()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn releases(_: &ServeOptions) -> Response {
+    Response::Error("updates are made on Paritas OS only".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_update(
+    _: &ServeOptions,
+    _: Option<String>,
+    _: Option<PathBuf>,
+) -> std::result::Result<String, String> {
+    Err("updates are made on Paritas OS only".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn roll_back_update() -> Response {
+    Response::Error("updates are made on Paritas OS only".into())
+}
+
 /// The largest backup restored: the stick's settings are small.
 const MAX_BACKUP: u64 = 64 << 20;
 
@@ -2656,6 +2942,33 @@ fn watch(shared: &Shared<'_>) {
             notifier.notify(level, subject, body);
         }
         stick = now;
+        let disks: Vec<(String, PathBuf)> = shared
+            .array
+            .devices()
+            .into_iter()
+            .filter(|(m, _)| {
+                shared.array.data_slots().iter().all(|s| match m {
+                    Member::Data(slot) => s.slot != *slot || s.present,
+                    Member::Parity(_) => true,
+                })
+            })
+            .map(|(m, p)| (member_name(m), p))
+            .collect();
+        for event in shared.options.spin_down.look(&disks) {
+            match event {
+                crate::spindown::Event::SpunDown(name) => {
+                    eprintln!("paritasd: {name} spun down, idle")
+                }
+                crate::spindown::Event::Refused(name, why) => {
+                    eprintln!("paritasd: {name} cannot be spun down: {why}");
+                    notifier.notify(
+                        crate::notify::Level::Info,
+                        format!("{} cannot be spun down", capitalise_first(&name)),
+                        format!("{why}. It stays spinning; the other disks still spin down."),
+                    );
+                }
+            }
+        }
         let due = match backed_up {
             None => started.elapsed() >= STICK_BACKUP_FIRST,
             Some(at) => at.elapsed() >= STICK_BACKUP_EVERY,
@@ -2701,6 +3014,17 @@ fn schedule_checks(
 /// Pauses between check regions, so file I/O gets its turn.
 const CHECK_PAUSE: Duration = Duration::from_millis(20);
 
+/// The shares count as busy while the array devices had a read or write
+/// this recently: the check then slows down.
+const CHECK_BUSY_WINDOW: Duration = Duration::from_secs(2);
+
+/// While the shares are busy, a check step is followed by a pause this many
+/// times as long as it took (at least [`CHECK_BUSY_PAUSE`]), so the check
+/// takes at most about a fifth of the disks' time. As md and Unraid slow a
+/// check while there is other I/O.
+const CHECK_BUSY_FACTOR: u32 = 4;
+const CHECK_BUSY_PAUSE: Duration = Duration::from_secs(1);
+
 /// Runs one region of the parity check in progress, if any (or starts a
 /// scheduled one), and ends it at the end of the array. Returns whether
 /// it did any checking.
@@ -2732,6 +3056,16 @@ fn check_step(shared: &Shared<'_>) -> bool {
     if run.paused || array.check_blocked().is_some() {
         return false;
     }
+    // Slowed while the shares are busy; at full speed again once they
+    // are quiet.
+    {
+        let mut after = shared.check_after.lock().unwrap();
+        if array.quiet_for() >= CHECK_BUSY_WINDOW {
+            *after = None;
+        } else if after.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
+    }
     if run.position < run.total {
         let began = Instant::now();
         match array.check_at(run.position, run.policy.engine()) {
@@ -2755,7 +3089,14 @@ fn check_step(shared: &Shared<'_>) -> bool {
                 return false;
             }
         }
-        thread::sleep(CHECK_PAUSE);
+        let took = began.elapsed();
+        if array.quiet_for() < CHECK_BUSY_WINDOW {
+            let pause = (took * CHECK_BUSY_FACTOR).max(CHECK_BUSY_PAUSE);
+            *shared.check_after.lock().unwrap() = Some(Instant::now() + pause);
+        } else {
+            *shared.check_after.lock().unwrap() = None;
+            thread::sleep(CHECK_PAUSE);
+        }
     }
     let done = checks.book().running.is_some_and(|r| r.position >= r.total);
     if done {
@@ -2771,6 +3112,7 @@ fn check_step(shared: &Shared<'_>) -> bool {
 fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let (array, stop, exit) = (shared.array, shared.stop, shared.exit);
     let mut last_clean = Instant::now();
+    let mut last_seen = (None, None);
     let mut refused = None::<String>;
     loop {
         if stop.load(Ordering::Relaxed) || exit.load(Ordering::Relaxed) {
@@ -2833,7 +3175,15 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             exit.store(false, Ordering::Relaxed);
         }
         let mut worked = false;
-        match array.step() {
+        // Missing disks found again are taken back as soon as they appear.
+        take_back_found(shared, &mut last_seen, events);
+        // What the start, or a disk coming back, left to do comes first:
+        // until it is done, no operation step or check runs.
+        let catching_up = array.catching_up().is_some();
+        if catching_up {
+            catch_up_step(shared, events);
+        }
+        match if catching_up { Ok(None) } else { array.step() } {
             Ok(Some(report)) => {
                 worked = report.reached > report.from;
                 if let Some(why) = &report.set_aside {
@@ -2856,6 +3206,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             }
         }
         // A parity check runs only while no rebuild or fold does.
+        worked |= catching_up;
         if !worked && !array.has_operations() {
             worked = check_step(shared);
         }
@@ -2869,6 +3220,150 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         }
         if !worked {
             thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Does a piece of what the array catches up on, and tells when it is done.
+fn catch_up_step(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
+    let array = shared.array;
+    let notifier = &shared.options.notifier;
+    match array.catch_up() {
+        Ok(Some(crate::runtime::CatchUpEvent::BroughtBack(done))) => {
+            let (notice, left) = crate::catch_up::brought_back(&done, array.record_unit());
+            if let Some((level, subject, body)) = notice {
+                events(Event::Note(format!("{subject}. {body}")));
+                notifier.notify(level, subject, body);
+            }
+            for why in left {
+                events(Event::Error(why.clone()));
+                notifier.notify(
+                    crate::notify::Level::Warning,
+                    "A disk could not be brought back",
+                    why,
+                );
+            }
+        }
+        Ok(Some(crate::runtime::CatchUpEvent::Resynced(done))) => {
+            events(Event::Note(format!(
+                "resync done: {} parity byte(s) corrected",
+                done.found.mismatched
+            )));
+            for (level, subject, body) in crate::catch_up::resynced(&done, array) {
+                notifier.notify(level, subject, body);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            events(Event::Error(format!("catching up failed: {e}")));
+            thread::sleep(Duration::from_secs(5));
+        }
+    }
+}
+
+/// The disks on the system, each with the kernel's sequence number for it
+/// (`diskseq`: new each time a disk appears), and those of them not in
+/// `before` (none if `before` is `None`, the first look); `before` becomes
+/// them.
+fn appeared_disks(before: &mut Option<Vec<(PathBuf, String)>>) -> Vec<PathBuf> {
+    let now: Vec<(PathBuf, String)> = crate::scan::candidates()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let seq = p
+                .file_name()
+                .and_then(|n| {
+                    std::fs::read_to_string(Path::new("/sys/class/block").join(n).join("diskseq"))
+                        .ok()
+                })
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            (p, seq)
+        })
+        .collect();
+    let new = match before {
+        Some(b) => now
+            .iter()
+            .filter(|d| !b.contains(d))
+            .map(|(p, _)| p.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    *before = Some(now);
+    new
+}
+
+/// When the kernel reports a device change, looks among the disks that
+/// appeared since the last look (plugged in again, or found again after a
+/// reset; not one there all along, such as a disk that failed and is
+/// still attached) for a missing member's disk, and takes it back (see
+/// [`Array::take_back`]).
+#[allow(clippy::type_complexity)]
+fn take_back_found(
+    shared: &Shared<'_>,
+    last_seen: &mut (Option<u64>, Option<Vec<(PathBuf, String)>>),
+    events: &mut impl FnMut(Event),
+) {
+    let array = shared.array;
+    let sb = array.superblock();
+    let present = array.devices();
+    let missing: Vec<paritas_core::format::Uuid> = sb
+        .members
+        .iter()
+        .filter(|e| e.state.is_missing() && !present.iter().any(|(m, _)| *m == e.member))
+        .map(|e| e.uuid)
+        .collect();
+    let seq = std::fs::read_to_string("/sys/kernel/uevent_seqnum")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if last_seen.1.is_some() && seq.is_some() && seq == last_seen.0 {
+        return;
+    }
+    last_seen.0 = seq;
+    // Kept up to date even while nothing is missing, so that a disk that
+    // goes and comes back between two looks is not taken for one there
+    // all along.
+    let appeared = appeared_disks(&mut last_seen.1);
+    if missing.is_empty() || appeared.is_empty() {
+        return;
+    }
+    let ours: Vec<PathBuf> = present
+        .iter()
+        .filter_map(|(_, p)| std::fs::canonicalize(p).ok())
+        .collect();
+    let others: Vec<PathBuf> = appeared
+        .into_iter()
+        .filter(|p| !std::fs::canonicalize(p).is_ok_and(|c| ours.contains(&c)))
+        .collect();
+    for (path, probe) in crate::scan::probe_all(&others) {
+        let crate::scan::Probe::Member { superblock, .. } = probe else {
+            continue;
+        };
+        if superblock.array_uuid != sb.array_uuid || !missing.contains(&superblock.member_uuid) {
+            continue;
+        }
+        match array.take_back(&path) {
+            Ok(Some(member)) => {
+                let name = capitalise_first(&member_name(member));
+                events(Event::Note(format!(
+                    "{name} ({}) was found again: bringing it up to date",
+                    path.display()
+                )));
+                shared.options.notifier.notify(
+                    crate::notify::Level::Info,
+                    format!("{name} was found again"),
+                    format!(
+                        "Its disk ({}) is back. What was written to it while it was gone is \
+                         being rebuilt; until then its data is read from parity.",
+                        path.display()
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => events(Event::Error(format!(
+                "{} looks like a missing disk of the array, but cannot be taken back: {e}",
+                path.display()
+            ))),
         }
     }
 }

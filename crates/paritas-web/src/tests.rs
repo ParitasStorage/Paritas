@@ -99,6 +99,150 @@ fn nothing_without_a_login() {
     assert_eq!(get_in(&app, "/api/status").status, 200);
 }
 
+/// Updates: where they stand, the releases, installing one (by version,
+/// or uploaded), and going back to the previous version.
+#[test]
+fn spin_down() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let send = |url: &'static str, body: &'static str, token: Option<&str>| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: token,
+            ..post(url, body)
+        })
+    };
+    assert_eq!(
+        send("/api/spindown", r#"{"disks":[],"minutes":30}"#, None).status,
+        403,
+        "needs the token"
+    );
+    let r = send("/api/spindown", r#"{"disks":[],"minutes":30}"#, Some(&csrf));
+    assert_eq!(r.status, 200);
+    let r = send(
+        "/api/spindown",
+        r#"{"disks":["parity 1"],"minutes":0}"#,
+        Some(&csrf),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        send(
+            "/api/spindown",
+            r#"{"disks":[],"minutes":"x"}"#,
+            Some(&csrf)
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        send("/api/spindown/now", r#"{"disks":["disk 2"]}"#, Some(&csrf)).status,
+        200
+    );
+    let s = json(&app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..get("/api/status")
+    }));
+    let s = &s["status"];
+    assert_eq!(s["spin_down_minutes"], 30);
+    let member = |name: &str| {
+        s["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()["spin"]
+            .clone()
+    };
+    assert_eq!(member("parity P")["minutes"], 0);
+    assert_eq!(member("parity P")["own"], true);
+    assert_eq!(member("disk 1")["minutes"], 30);
+    assert!(member("disk 2")["down_since"].is_u64());
+    assert!(member("disk 1")["down_since"].is_null());
+}
+
+#[test]
+fn updates() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    for url in ["/api/update", "/api/update/releases"] {
+        assert_eq!(app.respond(&get(url)).status, 401, "{url}");
+    }
+    let (cookie, csrf) = login(&app);
+    let read = |url: &'static str| {
+        json(&app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get(url)
+        }))
+    };
+    let send = |url: &'static str, body: &'static str, token: Option<&str>| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: token,
+            ..post(url, body)
+        })
+    };
+    let u = read("/api/update");
+    assert_eq!(u["update"]["running"], "0.1.0");
+    assert_eq!(u["update"]["restart_needed"], false);
+    let r = read("/api/update/releases");
+    let list = r["releases"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|r| r["version"] == "0.2.0" && r["newer"] == true)
+    );
+
+    assert_eq!(
+        send("/api/update/install", r#"{"version":"0.2.0"}"#, None).status,
+        403
+    );
+    assert_eq!(send("/api/update/install", "{}", Some(&csrf)).status, 400);
+    let r = send("/api/update/install", r#"{"version":"9.9.9"}"#, Some(&csrf));
+    assert_eq!(r.status, 409, "not published");
+    let r = send("/api/update/install", r#"{"version":"0.2.0"}"#, Some(&csrf));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let u = read("/api/update");
+    assert_eq!(u["update"]["restart_needed"], true);
+    assert_eq!(u["update"]["installed"], "0.2.0");
+    assert_eq!(u["update"]["job"]["phase"], "done");
+    let r = send("/api/update/rollback", "{}", Some(&csrf));
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert_eq!(read("/api/update")["update"]["restart_needed"], false);
+
+    // An upload: refused without a session or its token, kept where the
+    // backend says, and installed from there.
+    fn upload<'a>(cookie: Option<&'a str>, token: Option<&'a str>) -> HttpRequest<'a> {
+        HttpRequest {
+            cookie,
+            csrf: token,
+            ..post(UPLOAD_PATH, "")
+        }
+    }
+    assert_eq!(
+        app.upload_allowed(&upload(None, None)).unwrap_err().status,
+        401
+    );
+    assert_eq!(
+        app.upload_allowed(&upload(Some(&cookie), None))
+            .unwrap_err()
+            .status,
+        403
+    );
+    let from_elsewhere = HttpRequest {
+        origin: Some("https://evil.example"),
+        ..upload(Some(&cookie), Some(&csrf))
+    };
+    assert_eq!(app.upload_allowed(&from_elsewhere).unwrap_err().status, 403);
+    let to = app
+        .upload_allowed(&upload(Some(&cookie), Some(&csrf)))
+        .unwrap();
+    assert!(to.ends_with("upload.zip"));
+    std::fs::write(&to, b"PK").unwrap();
+    let r = app.uploaded(&upload(Some(&cookie), Some(&csrf)), &to);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert!(!to.exists(), "the upload is removed once installed");
+}
+
 /// The stick's state, a backup to the array, and its settings to download.
 #[test]
 fn stick() {

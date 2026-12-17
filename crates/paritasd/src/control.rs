@@ -209,6 +209,36 @@ pub enum Request {
         /// The backup, a tar archive, as the system sees it.
         path: PathBuf,
     },
+    /// Sets how long disks stay idle before they spin down: for all disks
+    /// if `disks` is empty (`minutes` must be given), else for each of
+    /// `disks` (member names; `None`: as all disks). 0 for never.
+    SetSpinDown {
+        /// Member names ("disk 2", "parity 1").
+        disks: Vec<String>,
+        /// Minutes.
+        minutes: Option<u32>,
+    },
+    /// Spins disks of the running array down now.
+    SpinDownNow {
+        /// Member names.
+        disks: Vec<String>,
+    },
+    /// Where updating Paritas OS stands (see [`crate::update`]).
+    Update,
+    /// The releases published (GitHub's release list).
+    UpdateReleases,
+    /// Install a release in the background: a published version, or a
+    /// release zip. It starts at the next restart.
+    InstallUpdate {
+        /// The version to download, as [`Request::UpdateReleases`] lists it.
+        #[serde(default)]
+        version: Option<String>,
+        /// A release zip, as the system sees it.
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+    /// Make the previous version, kept on the stick, the one that starts.
+    RollBackUpdate,
     /// Replace the web page's preferences.
     SetWebPrefs {
         /// The new preferences.
@@ -266,6 +296,8 @@ impl Request {
                 | Request::NotifySettings
                 | Request::WebPrefs
                 | Request::Stick
+                | Request::Update
+                | Request::UpdateReleases
                 | Request::DiskDetail { .. }
         )
     }
@@ -295,6 +327,10 @@ pub enum Response {
     Stick(crate::stick::StickStatus),
     /// The answer to [`Request::DiskDetail`].
     DiskDetail(DiskDetail),
+    /// The answer to [`Request::Update`].
+    Update(crate::update::UpdateStatus),
+    /// The answer to [`Request::UpdateReleases`].
+    Releases(Vec<crate::update::Release>),
     /// The answer to [`Request::Status`] while the server runs with the
     /// array stopped.
     Stopped(StoppedStatus),
@@ -350,9 +386,33 @@ pub struct ArrayStatus {
     /// [`HealthSummary::of`]).
     #[serde(default)]
     pub summary: HealthSummary,
+    /// What the array catches up on in the background, if anything: disks
+    /// found again being brought up to date, or the resync after an
+    /// unclean stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catching_up: Option<CatchUpStatus>,
+    /// Minutes of idleness before a disk spins down, for disks without
+    /// their own delay; 0 for never.
+    #[serde(default)]
+    pub spin_down_minutes: u32,
     /// Parity checks: the one in progress, the schedule and the history.
     #[serde(default)]
     pub parity_check: CheckInfo,
+}
+
+/// What the array catches up on in the background.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpStatus {
+    /// `bringing back` or `resync`.
+    pub what: String,
+    /// The disks being brought back, by name (none for a resync).
+    pub members: Vec<String>,
+    /// Pieces done, and in total.
+    pub done: u64,
+    /// See `done`.
+    pub total: u64,
+    /// The same in words, as every client shows it.
+    pub text: String,
 }
 
 /// The array's health in words: what the web page's banner and `paritas
@@ -370,7 +430,18 @@ pub struct HealthSummary {
 impl HealthSummary {
     /// The summary of `s`, its members' health readings included.
     pub fn of(s: &ArrayStatus) -> HealthSummary {
-        HealthSummary::from_parts(s.spare_redundancy, &s.members, &s.rebuilding)
+        let mut sum = HealthSummary::from_parts(s.spare_redundancy, &s.members, &s.rebuilding);
+        if let Some(c) = &s.catching_up {
+            if sum.tone == "ok" {
+                sum.tone = "busy".into();
+            }
+            sum.detail = if sum.detail.is_empty() {
+                format!("{}.", c.text)
+            } else {
+                format!("{}. {}", c.text, sum.detail)
+            };
+        }
+        sum
     }
 
     fn from_parts(
@@ -571,6 +642,10 @@ pub struct CheckInfo {
     /// Why it waits ("disk 2 is not in use").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    /// Whether it is slowed down because the shares are busy: it then
+    /// takes at most about a fifth of the disks' time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slowed: bool,
     /// Seconds left at the check's recent speed: none while it waits or is
     /// paused, or before it has gone long enough to tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -590,6 +665,7 @@ impl CheckInfo {
             running: book.running,
             waiting: false,
             waiting_for: None,
+            slowed: false,
             seconds_left: None,
             every_days: book.every_days,
             next_due: book.next_due,
@@ -628,6 +704,9 @@ pub struct StoppedStatus {
     /// stop was not found), until it is started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Whether the array is being started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 /// The error a server with the array stopped answers requests that need it
@@ -672,6 +751,9 @@ pub struct MemberStatus {
     /// Its disk's health, as last read; `None` if not read yet.
     #[serde(default)]
     pub health: Option<crate::health::DiskHealth>,
+    /// Spinning down, for a member whose disk is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin: Option<crate::spindown::DiskSpin>,
 }
 
 /// A member's slow I/Os.
@@ -829,6 +911,7 @@ impl ArrayStatus {
                     .then(|| failures.get(&e.member).cloned())
                     .flatten(),
                 health: None,
+                spin: None,
             })
             .collect();
         let slots = array.data_slots();
@@ -861,8 +944,52 @@ impl ArrayStatus {
             dirty_regions: array.dirty_regions(),
             parity_in_doubt: array.parity_in_doubt(),
             summary: HealthSummary::default(),
+            catching_up: None,
+            spin_down_minutes: 0,
             parity_check: CheckInfo::default(),
         };
+        status.catching_up = array.catching_up().map(|(what, done, total)| {
+            let pct = if total == 0 {
+                0.0
+            } else {
+                100.0 * done as f64 / total as f64
+            };
+            match what {
+                crate::runtime::CatchingUp::BringingBack => {
+                    let members: Vec<String> = array
+                        .returning_members()
+                        .into_iter()
+                        .map(member_name)
+                        .collect();
+                    let list = crate::names::list(&members);
+                    let (is, its) = if members.len() == 1 {
+                        ("is", "its")
+                    } else {
+                        ("are", "their")
+                    };
+                    CatchUpStatus {
+                        what: "bringing back".into(),
+                        text: format!(
+                            "{list} {is} back and being brought up to date ({pct:.1}%): until \
+                             then {its} data is read from parity"
+                        ),
+                        members,
+                        done,
+                        total,
+                    }
+                }
+                crate::runtime::CatchingUp::Resyncing => CatchUpStatus {
+                    what: "resync".into(),
+                    members: Vec::new(),
+                    done,
+                    total,
+                    text: format!(
+                        "Parity is being recomputed where writes were under way when the \
+                         array last stopped ({pct:.1}%)"
+                    ),
+                },
+            }
+        });
         status.summary = HealthSummary::of(&status);
         status
     }
@@ -963,7 +1090,12 @@ mod unix {
                     source: e,
                 }
             };
-            if let Some(dir) = path.parent() {
+            // A folder made for the socket is root's only; one that was
+            // there (such as /tmp, for a test) is left as it is.
+            if let Some(dir) = path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty() && !d.exists())
+            {
                 std::fs::create_dir_all(dir).map_err(io("create the socket directory"))?;
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
                     .map_err(io("restrict the socket directory"))?;
@@ -1113,6 +1245,7 @@ mod tests {
             set_aside: None,
             failed: None,
             health: None,
+            spin: None,
         }
     }
 

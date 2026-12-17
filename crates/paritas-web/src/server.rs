@@ -2,7 +2,7 @@
 //! answered by [`App::respond`] on tokio's blocking threads, since it talks
 //! to the control socket and hashes passwords.
 
-use crate::{App, HttpRequest, MAX_BODY, Reply, SECURITY_HEADERS};
+use crate::{App, HttpRequest, MAX_BODY, MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
@@ -239,9 +239,11 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
-    let declared_too_big = header(CONTENT_LENGTH.as_str())
-        .and_then(|n| n.parse::<u64>().ok())
-        .is_some_and(|n| n > MAX_BODY);
+    let declared = header(CONTENT_LENGTH.as_str()).and_then(|n| n.parse::<u64>().ok());
+    if parts.method == hyper::Method::POST && parts.uri.path() == UPLOAD_PATH {
+        return Ok(response(upload(&parts, body, declared, remote, app).await));
+    }
+    let declared_too_big = declared.is_some_and(|n| n > MAX_BODY);
     let reply = if declared_too_big {
         Reply::error(413, "request too large")
     } else {
@@ -283,6 +285,121 @@ async fn handle(
         }
     };
     Ok(response(reply))
+}
+
+/// Receives a release zip (see [`App::upload_allowed`]): its body written
+/// to a file as it comes, then installed.
+async fn upload(
+    parts: &hyper::http::request::Parts,
+    mut body: Incoming,
+    declared: Option<u64>,
+    remote: SocketAddr,
+    app: Arc<App<'static>>,
+) -> Reply {
+    use std::io::Write;
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (host, origin, cookie, csrf) = (
+        header("Host"),
+        header("Origin"),
+        header("Cookie"),
+        header(crate::CSRF_HEADER),
+    );
+    let request = move |body: &'static [u8]| HttpRequest {
+        method: "POST",
+        url: UPLOAD_PATH,
+        host: None,
+        origin: None,
+        content_type: None,
+        cookie: None,
+        csrf: None,
+        body,
+        remote: Some(remote),
+    };
+    let allowed = {
+        let app = app.clone();
+        let (host, origin, cookie, csrf) =
+            (host.clone(), origin.clone(), cookie.clone(), csrf.clone());
+        tokio::task::spawn_blocking(move || {
+            app.upload_allowed(&HttpRequest {
+                host: host.as_deref(),
+                origin: origin.as_deref(),
+                cookie: cookie.as_deref(),
+                csrf: csrf.as_deref(),
+                ..request(&[])
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err(Reply::error(500, "internal error")))
+    };
+    let to = match allowed {
+        Ok(to) => to,
+        Err(reply) => return reply,
+    };
+    if declared.is_some_and(|n| n > MAX_UPLOAD) {
+        return Reply::error(413, "too large to be a Paritas release");
+    }
+    // Refused before it is sent, rather than once memory runs out.
+    #[cfg(target_os = "linux")]
+    if let (Some(n), Some((free, _))) = (declared, to.parent().and_then(paritasd::update::space)) {
+        if n + (64 << 20) > free {
+            return Reply::error(
+                507,
+                &format!(
+                    "not enough free memory to hold the upload ({} MiB, {} MiB free)",
+                    n >> 20,
+                    free >> 20
+                ),
+            );
+        }
+    }
+    let failed = |e: String| {
+        let _ = std::fs::remove_file(&to);
+        Reply::error(500, &format!("cannot keep the upload: {e}"))
+    };
+    let mut file = match std::fs::File::create(&to) {
+        Ok(f) => f,
+        Err(e) => return failed(e.to_string()),
+    };
+    let mut size = 0u64;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = std::fs::remove_file(&to);
+                return Reply::error(400, &format!("the upload was cut off: {e}"));
+            }
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        size += data.len() as u64;
+        if size > MAX_UPLOAD {
+            let _ = std::fs::remove_file(&to);
+            return Reply::error(413, "too large to be a Paritas release");
+        }
+        // Into memory (a tmpfs): quick enough not to hold up tokio.
+        if let Err(e) = file.write_all(&data) {
+            return failed(e.to_string());
+        }
+    }
+    drop(file);
+    tokio::task::spawn_blocking(move || {
+        app.uploaded(
+            &HttpRequest {
+                cookie: cookie.as_deref(),
+                ..request(&[])
+            },
+            &to,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Reply::error(500, "internal error"))
 }
 
 fn response(reply: Reply) -> Response<Full<Bytes>> {

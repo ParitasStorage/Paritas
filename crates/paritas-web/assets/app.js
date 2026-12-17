@@ -245,6 +245,15 @@ function renderStopped(stopped) {
     $('stopped-table').hidden = true;
     return;
   }
+  if (stopped.starting) {
+    setBanner('busy', 'Starting', 'The array is starting: its disks and shares come online in a moment.');
+    $('stopped-title').textContent = 'The array is starting';
+    $('stopped-problems').replaceChildren();
+    $('stopped-text').textContent = '';
+    $('start-array').hidden = true;
+    $('trust-open').hidden = true;
+    return;
+  }
   setBanner(
     stopped.problem ? 'crit' : 'off',
     'Stopped',
@@ -394,12 +403,14 @@ const PAGES = {
   dashboard: { title: 'Dashboard' },
   storage: { title: 'Storage › Array' },
   'storage/check': { title: 'Storage › Parity check' },
+  'storage/spindown': { title: 'Storage › Spin down' },
   'storage/unassigned': { title: 'Storage › Unassigned disks' },
   shares: { title: 'Shares' },
   users: { title: 'Users' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
   'settings/notifications': { title: 'Settings › Notifications' },
+  'settings/update': { title: 'Settings › Update' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
@@ -762,6 +773,8 @@ function showRoute() {
   }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
+  if (route === 'settings/update') refreshUpdate(true);
+  if (route === 'storage/spindown') renderSpin(true);
   refreshUnassigned(route === 'storage/unassigned');
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
@@ -782,6 +795,7 @@ function renderLocks() {
   for (const lock of document.querySelectorAll('[data-locked]')) lock.hidden = session.logged_in;
   if (!session.logged_in) {
     $('notify-form').hidden = true;
+    $('update-page').hidden = true;
     $('disk-panel').hidden = true;
     $('notes-panel').hidden = true;
     $('notes-actions').hidden = true;
@@ -918,7 +932,9 @@ function renderCheck(c) {
       ? 'Paused'
       : c.waiting
         ? `Waiting: ${c.waiting_for || 'a rebuild is running'}`
-        : 'Checking';
+        : c.slowed
+          ? 'Checking, slowed while the shares are busy'
+          : 'Checking';
     $('check-summary').textContent =
       `${state} · started ${when(run.started)}${run.scheduled ? ' by the schedule' : ''} · ` +
       (run.policy === 'report' ? 'reporting only' : run.policy === 'rewrite' ? 'rewriting parity' : 'repairing');
@@ -1034,6 +1050,7 @@ function render(body) {
   if (key === lastRendered) return;
   lastRendered = key;
   renderAccount();
+  renderSpin(false);
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
@@ -1156,6 +1173,78 @@ function renderAccountItems() {
 }
 
 // POSTs JSON; returns [ok, body]. A lost session reloads to the sign-in screen.
+// ----- Storage › Spin down -----
+
+const SPIN_CHOICES = [0, 15, 30, 45, 60, 120, 180, 240, 360, 480, 720, 1440];
+
+function spinWords(minutes) {
+  if (!minutes) return 'Never';
+  if (minutes % 60 === 0) return `After ${plural(minutes / 60, 'hour', 'hours')} idle`;
+  return `After ${minutes} min idle`;
+}
+
+function spinSelect(current, withDefault, defaultMinutes) {
+  const choices = SPIN_CHOICES.includes(current) || current === null ? SPIN_CHOICES : [...SPIN_CHOICES, current].sort((a, b) => a - b);
+  const select = el('select', { disabled: !session.logged_in });
+  if (withDefault) select.append(el('option', { value: 'default', selected: current === null }, `As all disks (${spinWords(defaultMinutes).toLowerCase()})`));
+  for (const m of choices) select.append(el('option', { value: String(m), selected: current === m }, spinWords(m)));
+  return select;
+}
+
+async function setSpin(disks, value) {
+  $('spin-error').hidden = true;
+  const minutes = value === 'default' ? null : Number(value);
+  const [ok, body] = await post('/api/spindown', { disks, minutes });
+  if (!ok) {
+    $('spin-error').textContent = body.error || 'Not saved.';
+    $('spin-error').hidden = false;
+  } else showNotice('ok', body.message || 'Saved.');
+  lastSpinKey = '';
+  refreshDashboard(true);
+}
+
+let lastSpinKey = '';
+
+function renderSpin(force) {
+  if (route !== 'storage/spindown' && !force) return;
+  const body = lastStatus;
+  const s = body && body.running ? body.status : null;
+  $('spin-stopped').hidden = Boolean(s);
+  $('spin-body').hidden = !s;
+  if (!s) return;
+  const members = s.members.filter((m) => m.spin);
+  // Rebuilt only when something shown changes (idle time to the minute),
+  // so that a list is not replaced while it is open.
+  const key = JSON.stringify([s.spin_down_minutes, session.logged_in, members.map((m) => [m.name, m.spin.minutes, m.spin.own, m.spin.down_since, m.spin.refused, Math.floor(m.spin.idle_seconds / 60)])]);
+  if (key === lastSpinKey && !force) return;
+  lastSpinKey = key;
+  const all = spinSelect(s.spin_down_minutes, false, 0);
+  all.id = 'spin-default';
+  all.addEventListener('change', () => setSpin([], all.value));
+  $('spin-default').replaceWith(all);
+  $('spin-disks').replaceChildren(
+    ...members.map((m) => {
+      const select = spinSelect(m.spin.own ? m.spin.minutes : null, true, s.spin_down_minutes);
+      select.setAttribute('aria-label', `When ${m.name} spins down`);
+      select.addEventListener('change', () => setSpin([m.name], select.value));
+      const now = m.spin.refused
+        ? el('span', { className: 'warn-text' }, `Cannot be spun down: ${m.spin.refused}`)
+        : m.spin.down_since
+          ? el('span', { className: 'badge off' }, 'Spun down')
+          : el('span', {}, `Spinning, idle ${m.spin.idle_seconds < 60 ? 'under a minute' : duration(m.spin.idle_seconds)}`);
+      const button = el('button', { type: 'button', className: 'button small secondary', hidden: !session.logged_in || Boolean(m.spin.down_since) || Boolean(m.spin.refused) }, 'Spin down now');
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        const [ok, res] = await post('/api/spindown/now', { disks: [m.name] });
+        showNotice(ok ? 'ok' : 'crit', ok ? res.message : res.error || 'Not spun down.');
+        lastSpinKey = '';
+        refreshDashboard(true);
+      });
+      return el('tr', {}, el('td', {}, capitalise(m.name)), el('td', {}, select), el('td', {}, now), el('td', {}, button));
+    }),
+  );
+}
+
 async function post(path, payload) {
   let response;
   try {
@@ -1432,6 +1521,7 @@ function diskCondition(m) {
   if (h && h.state === 'failing') return ['Failing', 'crit'];
   if (h && h.state === 'warning') return ['Needs attention', 'warn'];
   if (h && h.state === 'standby') return ['Spun down', 'off'];
+  if (m.spin && m.spin.down_since) return ['Spun down', 'off'];
   return ['OK', 'ok'];
 }
 
@@ -2600,6 +2690,175 @@ async function refreshSystem(force) {
     // The status poll reports a lost connection.
   }
 }
+
+// ----- Updates: the version running, releases, installing one -----
+
+let releasesRead = false;
+
+async function refreshUpdate(entered) {
+  if (!session.logged_in || route !== 'settings/update') {
+    $('update-page').hidden = true;
+    return;
+  }
+  if (entered) releasesRead = false;
+  try {
+    const response = await fetch('/api/update', { cache: 'no-store' });
+    const body = await response.json();
+    if (!response.ok) {
+      $('update-page').hidden = false;
+      $('update-unsupported').hidden = false;
+      $('update-unsupported').textContent = capitalise(body.error || 'Cannot read where updates stand.');
+      return;
+    }
+    renderUpdate(body.update);
+  } catch {
+    // The status poll reports a lost connection.
+  }
+  if (!releasesRead && !$('update-releases-panel').hidden) {
+    releasesRead = true;
+    loadReleases();
+  }
+}
+
+function renderUpdate(u) {
+  $('update-page').hidden = false;
+  const unsupported = u.unsupported || '';
+  $('update-unsupported').hidden = !unsupported;
+  $('update-unsupported').textContent = capitalise(unsupported);
+  $('update-releases-panel').hidden = !!unsupported;
+  $('update-file-panel').hidden = !!unsupported;
+  const job = u.job;
+  const running = job && job.phase !== 'done' && job.phase !== 'failed';
+  $('update-job').hidden = !running;
+  if (running) {
+    const pct = job.total ? (job.done * 100) / job.total : 0;
+    const phase = { downloading: 'Downloading', unpacking: 'Putting it on the stick', checking: 'Checking its signature', installing: 'Installing' }[job.phase] || capitalise(job.phase);
+    $('update-job-text').textContent = `${phase}: ${job.what}${job.total ? ` · ${pct.toFixed(0)}% of ${human(job.total)}` : ''}`;
+    const bar = $('update-job-bar');
+    if (job.total) bar.value = pct;
+    else bar.removeAttribute('value');
+  }
+  $('update-failed').hidden = !(job && job.phase === 'failed');
+  if (job && job.phase === 'failed') $('update-failed').textContent = `The update failed: ${job.message}`;
+  $('update-restart').hidden = !u.restart_needed;
+  if (u.restart_needed) {
+    $('update-restart-text').textContent = `Paritas ${u.installed} is on the stick. Restart the system to start it.`;
+  }
+  $('update-rollback').hidden = !!unsupported || !u.previous || running;
+  if (u.previous) $('update-rollback').title = `Make ${u.previous} the version that starts`;
+  const facts = [['Running', u.running + (u.booted_from === 'paritas.previous' ? ' (the previous version, chosen at boot)' : '')]];
+  if (u.installed && u.restart_needed) facts.push(['Next start', u.installed]);
+  if (!unsupported) {
+    facts.push(['Previous', u.previous ? `${u.previous}, kept to start instead` : 'None kept']);
+    facts.push(['Stick', `${human(u.free)} free of ${human(u.bytes)}`]);
+  }
+  $('update-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
+  $('mark-update').hidden = !u.restart_needed;
+  for (const b of document.querySelectorAll('#update-releases button')) b.disabled = running;
+  $('update-file-submit').disabled = running;
+}
+
+async function loadReleases() {
+  $('update-releases-note').textContent = 'Reading the releases published…';
+  $('update-releases').replaceChildren();
+  let body;
+  let ok = false;
+  try {
+    const response = await fetch('/api/update/releases', { cache: 'no-store' });
+    ok = response.ok;
+    body = await response.json();
+  } catch {
+    body = { error: 'Lost contact with the web server.' };
+  }
+  if (!ok) {
+    $('update-releases-note').textContent = `${capitalise(body.error || 'Cannot read the releases.')} You can still install a release downloaded by hand, below.`;
+    return;
+  }
+  const list = body.releases || [];
+  const newer = list.filter((r) => r.newer && !r.prerelease);
+  $('update-releases-note').textContent = !list.length
+    ? 'No release is published yet.'
+    : newer.length
+      ? `${newer[0].version} is newer than the version running.`
+      : 'The version running is the newest.';
+  $('update-releases').replaceChildren(
+    ...list.slice(0, 10).map((r) => {
+      const head = el(
+        'div',
+        { className: 'release-head' },
+        el('strong', {}, r.name || r.version),
+        r.published ? el('span', { className: 'muted' }, new Date(r.published).toLocaleDateString()) : null,
+        r.prerelease ? el('span', { className: 'badge warn' }, 'Test release') : null,
+        r.newer ? el('span', { className: 'badge ok' }, 'Newer') : null,
+      );
+      if (r.zip_url) {
+        const button = el('button', { type: 'button', className: `button small${r.newer ? '' : ' secondary'}` }, r.newer ? 'Install' : 'Install this version');
+        button.addEventListener('click', () => installRelease(r));
+        head.append(button);
+      }
+      return el('li', {}, head, r.notes ? el('p', { className: 'release-notes' }, r.notes) : null);
+    }),
+  );
+}
+
+async function installRelease(r) {
+  const what = r.newer ? `Install Paritas ${r.version}?` : `Install Paritas ${r.version}, which is not newer than the version running?`;
+  if (!window.confirm(`${what} It is downloaded (${human(r.zip_size)}), checked and put on the stick; it starts at the next restart, and the version running is kept to start instead.`)) return;
+  const [ok, body] = await post('/api/update/install', { version: r.version });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The update could not start.'));
+  refreshUpdate(false);
+}
+
+$('update-file-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const file = $('update-file').files[0];
+  if (!file) return;
+  $('update-file-error').textContent = '';
+  $('update-file-submit').disabled = true;
+  $('update-file-submit').textContent = 'Uploading…';
+  let ok = false;
+  let body = {};
+  try {
+    const response = await fetch('/api/update/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip', 'X-Paritas-CSRF': session.csrf || '' },
+      body: file,
+    });
+    ok = response.ok;
+    try {
+      body = await response.json();
+    } catch {
+      body = { error: `The web server answered ${response.status}.` };
+    }
+    if (response.status === 401) endSession();
+  } catch {
+    body = { error: 'Lost contact with the web server during the upload.' };
+  }
+  $('update-file-submit').disabled = false;
+  $('update-file-submit').textContent = 'Upload and install';
+  if (!ok) {
+    $('update-file-error').textContent = capitalise(body.error || 'The release could not be installed.');
+    return;
+  }
+  $('update-file').value = '';
+  showNotice('ok', capitalise(body.done));
+  refreshUpdate(false);
+});
+
+$('update-rollback').addEventListener('click', async () => {
+  if (!window.confirm('Make the previous version, kept on the stick, the one that starts? The version running becomes the previous one. It takes effect at the next restart.')) return;
+  const [ok, body] = await post('/api/update/rollback', {});
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'Could not change the version that starts.'));
+  refreshUpdate(false);
+});
+
+$('update-restart-now').addEventListener('click', async () => {
+  if (!window.confirm('Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.')) return;
+  $('update-restart-now').disabled = true;
+  const [ok, body] = await post('/api/system/restart', {});
+  $('update-restart-now').disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The system could not be restarted.'));
+});
 
 // ----- The USB stick: its state, and backups of its settings -----
 
@@ -3800,6 +4059,7 @@ async function refresh() {
       await refreshShares();
       await refreshUsers();
       await refreshSystem(false);
+      await refreshUpdate(false);
       await refreshUnassigned(false);
       await refreshNotes(false);
       await refreshDisk(false);

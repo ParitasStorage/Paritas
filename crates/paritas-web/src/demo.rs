@@ -475,7 +475,17 @@ const DEMO_UUID: &str = "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71";
 pub struct Demo {
     state: Mutex<State>,
     prefs: paritasd::prefs::Prefs,
+    /// The demo's updates: what would start next, and the last install.
+    next: Mutex<Option<String>>,
+    updater: paritasd::update::Updater,
+    /// The demo's spin-down delays, and the disks spun down (when).
+    spin: paritasd::spindown::SpinDown,
+    spun_down: Mutex<BTreeMap<String, u64>>,
 }
+
+/// The version the demo runs, and those it pretends are published.
+const DEMO_RUNNING: &str = "0.1.0";
+const DEMO_PREVIOUS: &str = "0.0.9";
 
 impl Demo {
     /// A demo array with disk 3 missing.
@@ -612,6 +622,7 @@ impl Demo {
             running,
             waiting: false,
             waiting_for: None,
+            slowed: false,
             seconds_left,
             every_days: every,
             next_due: (every > 0).then(|| now - 12 * 86400 + u64::from(every) * 86400),
@@ -709,6 +720,7 @@ impl Backend for Demo {
             set_aside: None,
             failed: None,
             health: None,
+            spin: None,
         };
         let healthy = |temp: i64, hours: u64, model: &str| {
             Some(DiskHealth {
@@ -845,9 +857,16 @@ impl Backend for Demo {
             dirty_regions: 2,
             parity_in_doubt: 0,
             parity_check: Demo::check_info(&state),
+            catching_up: None,
+            spin_down_minutes: self.spin.settings().minutes,
             summary: Default::default(),
             members: {
+                let down = self.spun_down.lock().unwrap();
                 for m in &mut members {
+                    let mut spin = self.spin.state(&m.name);
+                    spin.down_since = down.get(&m.name).copied();
+                    spin.idle_seconds = if spin.down_since.is_some() { 3600 } else { 12 };
+                    m.spin = Some(spin);
                     if let Some(h) = m.health.as_mut().filter(|_| state.acked.contains(&m.name)) {
                         if let Some(a) = paritasd::health::Acknowledged::of(h) {
                             a.apply(h);
@@ -922,6 +941,10 @@ impl Backend for Demo {
                 ..state
             }),
             prefs: Default::default(),
+            next: Default::default(),
+            updater: Default::default(),
+            spin: Default::default(),
+            spun_down: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -948,6 +971,7 @@ impl Backend for Demo {
             problem: None,
             last_error: None,
             held: None,
+            starting: false,
         }))
     }
 
@@ -1421,6 +1445,142 @@ impl Backend for Demo {
 
     fn restart(&self) -> Result<String, String> {
         Ok("the system is restarting (demo: it is not)".into())
+    }
+
+    fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {
+        let next = self.next.lock().unwrap().clone();
+        Ok(paritasd::update::UpdateStatus {
+            unsupported: None,
+            running: DEMO_RUNNING.into(),
+            booted_from: paritasd::update::SYSTEM.into(),
+            restart_needed: next.is_some(),
+            installed: Some(next.clone().unwrap_or_else(|| DEMO_RUNNING.into())),
+            previous: Some(
+                if next.is_some() {
+                    DEMO_RUNNING
+                } else {
+                    DEMO_PREVIOUS
+                }
+                .into(),
+            ),
+            free: 14 << 30,
+            bytes: 15 << 30,
+            job: self.updater.job(),
+        })
+    }
+
+    fn releases(&self) -> Result<Vec<paritasd::update::Release>, String> {
+        let release = |version: &str, published: &str, prerelease: bool, notes: &str| {
+            paritasd::update::Release {
+                version: version.into(),
+                name: format!("Paritas {version}"),
+                notes: notes.into(),
+                published: published.into(),
+                prerelease,
+                zip_url: Some(format!("https://example.invalid/paritas-{version}.zip")),
+                zip_size: 420 << 20,
+                newer: paritasd::update::compare_versions(version, DEMO_RUNNING)
+                    == std::cmp::Ordering::Greater,
+            }
+        };
+        Ok(vec![
+            release(
+                "0.3.0-rc.1",
+                "2026-12-20T10:00:00Z",
+                true,
+                "A test release of 0.3.0.",
+            ),
+            release(
+                "0.2.0",
+                "2026-12-15T10:00:00Z",
+                false,
+                "## Changes\n\n- Updates from the web page.\n- Disks that come back are taken back at once.",
+            ),
+            release(
+                DEMO_RUNNING,
+                "2026-12-01T10:00:00Z",
+                false,
+                "The first release.",
+            ),
+        ])
+    }
+
+    fn install_update(
+        &self,
+        version: Option<String>,
+        file: Option<std::path::PathBuf>,
+    ) -> Result<String, String> {
+        let what = match (&version, &file) {
+            (Some(v), _) => v.clone(),
+            (None, Some(f)) => f
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            (None, None) => return Err("give a version or a file".into()),
+        };
+        if version.is_some()
+            && !self
+                .releases()?
+                .iter()
+                .any(|r| Some(&r.version) == version.as_ref())
+        {
+            return Err(format!("no release {what} is published"));
+        }
+        if let Some(f) = &file {
+            let _ = std::fs::remove_file(f);
+        }
+        self.updater.begin(&what)?;
+        let installed = version.unwrap_or_else(|| "0.2.0".into());
+        let message = format!(
+            "Paritas {installed} is on the stick: it starts at the next restart; {DEMO_RUNNING}              is kept to start instead if it fails (demo: nothing was changed)"
+        );
+        self.updater.end(&Ok(message));
+        *self.next.lock().unwrap() = Some(installed);
+        Ok(format!("installing {what} in the background"))
+    }
+
+    fn set_spin_down(&self, disks: Vec<String>, minutes: Option<u32>) -> Result<String, String> {
+        let names = disks
+            .iter()
+            .map(|d| paritasd::names::parse_member(d).map(paritasd::names::member_name))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.spin.set(&names, minutes)
+    }
+
+    fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {
+        if disks.is_empty() {
+            return Err("name the disks to spin down".into());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut names = Vec::new();
+        for d in &disks {
+            let name = paritasd::names::member_name(paritasd::names::parse_member(d)?);
+            self.spun_down.lock().unwrap().insert(name.clone(), now);
+            names.push(name);
+        }
+        Ok(format!("{} spun down", paritasd::names::list(&names)))
+    }
+
+    fn roll_back_update(&self) -> Result<String, String> {
+        let mut next = self.next.lock().unwrap();
+        let to = if next.is_some() {
+            DEMO_RUNNING
+        } else {
+            DEMO_PREVIOUS
+        };
+        *next = (next.is_none()).then(|| DEMO_PREVIOUS.to_string());
+        Ok(format!(
+            "{to} is the version that starts now: restart the system to use it (demo: nothing was changed)"
+        ))
+    }
+
+    fn upload_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("paritas-demo-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
     }
 
     fn stick_archive(&self) -> Result<Vec<u8>, String> {

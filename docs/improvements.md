@@ -20,37 +20,27 @@ cuts were tried on one board only*, below.
 
 **2. Before a first release:** what a user expects of any NAS on day one.
 
-1. *No update from the running system*, *Releases are not checked, or
-   published*, and *The stick's partition holds only two systems.*
-   Security fixes must reach users, and an update must keep the old
-   system to fall back to.
-2. *A disk that comes back is taken back only at a start*, and *Bringing
-   disks back delays the start.* After a loose cable or a hub reset the
-   shares must go away for a restart today, and stay away while the disks
-   are brought up to date; md re-adds them at once, in the background.
-3. *Disks cannot be set to spin down*, with *Detaching has not been tried
-   on real hardware.* Power, heat and noise; the main reason to choose an
-   Unraid-style array over RAID.
-4. *Starting the array blocks the control socket.* After a crash, a
-   resync can take hours with the web page unanswered.
-5. *A parity check is not throttled behind file I/O.* A monthly check
-   now runs by default; on the board, two short runs wrote at 60 and 80%
-   of the speed with the check paused (USB 2, to be measured properly).
-6. *Notifications are sent once*, and *Every start repeats its
+1. *No release is published yet.* The updater, signing and the release
+   script are done; the first release needs publishing, and the
+   repository making public.
+2. *Spinning down has not been tried on a real hard disk*, with
+   *Detaching has not been tried on real hardware.* Power, heat and noise;
+   the main reason to choose an Unraid-style array over RAID.
+3. *Notifications are sent once*, and *Every start repeats its
    notifications.* Alerts must arrive, and must not drown.
-7. *Logs are lost at reboot.* After a crash there is nothing to look at.
-8. *Notifications and health history are written to the USB stick.*
+4. *Logs are lost at reboot.* After a crash there is nothing to look at.
+5. *Notifications and health history are written to the USB stick.*
    Wear on the one device the system boots from (parity check records
    too, every 10 seconds while one runs).
-9. *The console logs in as root without a password until one is set*,
+6. *The console logs in as root without a password until one is set*,
    *No HSTS*, and *The login rate limit is global.* Cheap security
    basics.
-10. *A server that dies takes the shares with it.* It now recovers by
-    itself within a minute; ublk recovery would make it invisible.
-11. *A network change cannot lock you out safely.* A wrong address on a
-    headless box needs a monitor and keyboard to fix.
-12. *Firmware is limited.* Common server NICs and HBAs must work out of
-    the box.
+7. *A server that dies takes the shares with it.* It now recovers by
+   itself within a minute; ublk recovery would make it invisible.
+8. *A network change cannot lock you out safely.* A wrong address on a
+   headless box needs a monitor and keyboard to fix.
+9. *Firmware is limited.* Common server NICs and HBAs must work out of
+   the box.
 
 **3. Soon after:** expected features, and polish.
 
@@ -201,17 +191,24 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   nothing records the size: an array created from mixed disks, or whose
   only 4 KiB-sector disk is missing at start, gets a different size, which
   some filesystems will not mount. Record a fixed size per array at creation.
-- **A disk that comes back is taken back only at a start.** A missing
-  disk whose disk is found again (a replugged cable, hub or controller) is
-  brought up to date when the array next starts, rebuilding only what
-  changed while it was gone. While the array runs, it stays missing until
-  the array is stopped and started; md re-adds such a disk at once. The
-  bring-back could run in the background, as a rebuild does.
-- **Bringing disks back delays the start.** Disks that come back are
-  brought up to date before the array devices are served, since until
-  then they are emulated. That takes seconds for a loose cable, but after
-  a long absence with many writes it is as long as a rebuild of what was
-  written, with the shares away meanwhile.
+- **Catching up comes before everything else.** While disks found again
+  are brought up to date, or a resync runs after an unclean stop (both
+  in the background now), rebuilds, folds and checks wait. A rebuild of
+  another disk that failed meanwhile waits for the resync, which is
+  usually right (it needs parity right) but can be long after a crash
+  with the bitmap lost.
+- **A stop during the resync counts as unclean.** The regions not yet
+  resynced keep their marks and the next start finishes them, but its
+  notification says again that the array was not stopped cleanly.
+- **Only a disk that appears again is taken back.** While the array runs,
+  a missing disk is taken back when it appears (a new `diskseq`: plugged
+  in again, or found again after a bus reset), as md re-adds a disk only
+  when it is added again; a disk that failed and stayed attached is left
+  alone, so that a failing disk is not tried again and again. A disk that
+  was missing for a reason that went away without it disappearing (a
+  device-mapper table resumed, a cable that never dropped the link) is
+  taken back only at the next start. On kernels without `diskseq` a disk
+  re-plugged under the same name between two looks is missed.
 - **Some missing disks are not tracked.** The out-of-date record lives on
   the parity disks and holds 16 members: a disk that drops out while no
   parity disk is present (or with 16 already tracked), and any missing
@@ -391,11 +388,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   small, but reading every disk every 30 minutes during heavy I/O is not
   free on slow USB links; worth measuring on the hardware rig.
 
-- **Starting the array blocks the control socket.** While the array starts
-  (including a resync after an unclean stop, which can take hours), the
-  server answers no requests: `paritas start` and the web page wait, and
-  give up after their timeouts. Starting in the background, with progress,
-  would fix that.
 - **A server that dies takes the shares with it.** When `paritas serve`
   is killed or crashes, its ublk devices go, the filesystems on them shut
   down and the shares drop; writes in flight fail. systemd restarts it
@@ -412,12 +404,11 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   would bury anything else. Repeats of an unresolved condition could be
   folded into the earlier notification (with a count), and a restart
   after a crash could say so in one.
-- **A parity check is not throttled behind file I/O.** The check run by
-  the server takes one region at a time with a short pause between them,
-  but does not slow down while the shares are busy: requests to the
-  region being checked wait for it (seconds on USB disks), and the reads
-  compete with file I/O. md and Unraid lower a check's speed while there
-  is other I/O; a check could also be limited to quiet hours.
+- **A check slows down by a fixed share.** While the shares are busy (a
+  read or write in the last 2 seconds) a check takes at most about a
+  fifth of the disks' time, at full speed otherwise. Neither the share
+  nor the window can be set, and a check cannot be kept to quiet hours.
+  How much file I/O it still costs on the board is to be measured.
 - **A check's estimate is not in its notifications.** `paritas status`,
   Storage › Parity check and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
@@ -618,6 +609,32 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **The login rate limit is global.** Five failures a minute, from anyone,
   block logging in for everyone for that minute. Per-address limits matter
   once logging in over the network is possible.
+- **Spinning down has not been tried on a real hard disk.** The server
+  spins idle disks down (`paritas spin-down`), but the test board has only
+  USB flash sticks and an eMMC, which refuse the command (the sticks
+  answer ATA PASS-THROUGH with ILLEGAL REQUEST, the eMMC takes no SCSI
+  command at all: each is reported once and left spinning), and the dev
+  VM's disks are virtual. A SATA disk, on a SATA port and in a USB enclosure, must be seen
+  to stop (the drive's power mode, `smartctl -n standby`), to stay
+  stopped while the server runs (nothing of Paritas's own reads it: the
+  health reading, the status, the stick backups), and to spin up for a
+  read with no error reaching the filesystem.
+- **A disk that refuses to spin down is told about at every start.** The
+  refusal is remembered only until the server restarts, so a server of USB
+  sticks sends one notice per disk after each boot. It could be kept with
+  the disk's serial, and told again only if the disk changes.
+- **Disks spin down only while the array runs.** With the array stopped,
+  nothing spins its disks down, nor unassigned disks, which Unraid also
+  spins down.
+- **The spin-down state is the server's own.** A disk counts as spun down
+  from the command until its I/O count moves; one woken by something that
+  is not counted (a `smartctl` run by hand) still shows as spun down. The
+  drive's power mode could be asked (CHECK POWER MODE), on disks where that
+  does not itself wake them.
+- **New ext4 disks are busy for a while.** ext4 zeroes its inode tables in
+  the background after formatting (`lazy_itable_init`), which keeps a new
+  disk from spinning down until done; formatting with
+  `lazy_itable_init=0` (slower to format) or XFS avoids it.
 - **Detaching has not been tried on real hardware.** Spinning down and
   detaching uses SCSI commands through `SG_IO` and the kernel's
   `device/delete`. It has been tested on the dev VM's virtual SCSI disk
@@ -723,11 +740,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   not yet, though a slow link matters most there: a parity check or
   rebuild runs at the speed of the slowest disk. A warning on the
   Dashboard when an array disk is on a USB 2 link would help.
-- **Disks cannot be set to spin down.** Nothing sets a spin-down time
-  (`hdparm -S`) or shows whether a disk is spun down; the server no longer
-  reads the disks every 2 seconds while the array is stopped (it reuses
-  what it read until a disk changes), but a setting per disk, as Unraid
-  has, would save power on servers that sit idle.
 - **UGREEN front-panel LEDs, fans and bay numbers.** On the DXP models
   the disk and network LEDs are driven over SMBus (I2C address 0x3a on the
   Intel i801 bus) and the fans by an ITE IT8613E. Paritas leaves both as the
@@ -802,20 +814,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   macOS) build, ideally with a simple window, matters most here. It should
   also offer the releases published on GitHub (downloading and checking
   the chosen one), besides a zip or folder already downloaded.
-- **No update from the running system.** `paritas-usb update` refuses a
-  mounted stick, so updating means shutting down and moving the stick to
-  another computer. Planned: the web interface's update page lists the
-  releases published on the project's GitHub Releases (with their notes),
-  downloads the chosen one, checks it, and replaces `paritas/` on the
-  stick in place, keeping the previous release for a fallback boot entry
-  (as Unraid keeps `previous/`). For a server without internet access (or
-  when GitHub cannot be reached), a release downloaded by hand, with its
-  checksum checked, can be uploaded to the page instead.
-- **Releases are not checked, or published.** Neither the build nor
-  `paritas-usb` produces or checks a checksum or signature, and nothing
-  publishes releases yet. Each GitHub release should carry the zip, the raw
-  image, a `SHA256SUMS` file and a signature over it, and the tool and the
-  updater should refuse a file that fails the check.
 - **The build is not reproducible.** Package versions and file times
   depend on the day it runs. Pinning a Debian snapshot and setting
   `SOURCE_DATE_EPOCH` would make the same commit produce the same image.
@@ -863,6 +861,37 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   running system has a mix (the web password and shares change at once).
   A restore cannot pick parts of a backup (only the users, or only the
   shares).
+- **No release is published yet.** `tools/release/publish.sh` publishes
+  a signed build on GitHub, and the updater reads GitHub's release list;
+  nothing is published, and the repository is private, so the list cannot
+  be read without a token. Until then, updates are installed from a zip.
+- **The release key lives on the dev VM.** It was made there
+  (`~/.paritas-release/paritas.key`, no password, so builds can sign by
+  themselves): it should be kept offline, or in CI's secrets, with a
+  backup, and the build should sign in CI rather than on a desktop.
+- **The boot loader is replaced in place.** An update copies the release's
+  `EFI/` files over those that differ (written beside, then renamed): a
+  power cut at that moment can leave the stick unable to start. They
+  change rarely; Debian's shim and GRUB updates (Secure Boot revocations)
+  will. A second copy of the boot loader, or writing it only when it
+  changed and with the user told, would narrow it.
+- **A new version that hangs is not restarted.** A failed update falls
+  back to the previous version at the next start, which happens by itself
+  only if the kernel panics (`panic=30`); a system that hangs in user
+  space waits for someone to restart it. A hardware watchdog (most boards
+  have one), armed until the new version is up, would restart it.
+- **A release is held in memory while it is installed.** A download or
+  an upload (about 440 MB) is kept in `/var/cache`, in the RAM that holds
+  the whole system, until it is on the stick: a server with 2 GB has room,
+  but little to spare. Unpacking straight from the download onto the stick
+  would need none, at the cost of checking the signature only after.
+- **New releases are not announced.** Nothing checks for a newer release
+  by itself: the update page lists them when opened. A daily check, with
+  a notification and a mark in the side menu, as Unraid does.
+- **An older version may not read newer settings.** Going back to the
+  previous version (a failed update or a rollback) keeps `config/` as the
+  newer version left it. Settings files have no format version yet, so a
+  version cannot tell it is reading settings from a newer one.
 - **The stick's wear is not followed over time.** Bytes written since boot
   are shown (`paritas system stick`), but not kept across boots, so a
   stick written heavily cannot be told from one written little.
@@ -878,16 +907,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   virtualization, so the boot test runs QEMU without KVM (still under a
   minute per boot). Boot problems specific to real firmware (USB hubs,
   slow sticks, Secure Boot with enrolled keys) need the hardware tests.
-- **The stick's partition holds only two systems.** The image's FAT
-  partition is sized for twice the system files plus 256 MiB (896 MiB
-  today), whatever the stick's size: on the 15 GB test stick, the running
-  system, the previous one kept as a fallback and a new one (416 MiB
-  each) do not fit, so an update must delete the fallback first, and
-  stays without one until it is done. The USB tool could make the
-  partition fill the stick (or a few GiB), as Unraid's tool formats the
-  whole stick, or first boot could grow it; the updater should check for
-  room before downloading.
-
 ## Code
 
 - **The independent parity checker** (`tools/verify-parity.py`) and the

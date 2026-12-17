@@ -461,9 +461,7 @@ impl Settings {
             Ok(bytes) => serde_json::from_slice(&bytes).or_else(|e| {
                 crate::record::load(path).ok_or_else(|| format!("{}: {e}", path.display()))
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok(crate::record::load(path).unwrap_or_default())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     }
@@ -1272,7 +1270,7 @@ pub fn check_finished(r: &crate::check::Record) -> (Level, String, String) {
 }
 
 /// "1.5 GiB", "64.0 MiB", "512 B".
-fn human_bytes(bytes: u64) -> String {
+pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = bytes as f64;
     let mut u = 0;

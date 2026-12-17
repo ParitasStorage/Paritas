@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 
 pub mod array;
+pub mod catch_up;
 pub mod check;
 pub mod control;
 pub mod deadline;
@@ -34,8 +35,10 @@ pub mod scan;
 #[cfg(target_os = "linux")]
 pub mod serve;
 pub mod shares;
+pub mod spindown;
 pub mod stick;
 pub mod system;
+pub mod update;
 pub mod users;
 
 mod aligned;

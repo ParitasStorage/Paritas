@@ -1406,15 +1406,18 @@ dependencies = [
 name = "paritasd"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "getrandom 0.3.4",
  "io-uring",
  "lettre",
  "libc",
  "libublk",
  "paritas-core",
+ "ring",
  "serde",
  "serde_json",
  "ureq",
+ "zip",
 ]
 
 [[package]]

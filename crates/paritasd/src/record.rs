@@ -9,7 +9,8 @@
 //! is written whole to `NAME.tmp` and flushed, then written over `NAME` in
 //! place and flushed. A cut can only spoil the one being written, while
 //! the other is whole; [`load`] reads `NAME`, or `NAME.tmp` if `NAME` is
-//! missing or broken.
+//! broken. A record that is gone is gone: removing `NAME` (to start
+//! afresh) does not bring back the copy left beside it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,16 +53,16 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Reads the record at `path`: `None` if there is none that parses. If
-/// `path` is missing or broken (cut short by a power cut), its copy
-/// `NAME.tmp` is read.
+/// Reads the record at `path`: `None` if there is none, or none that
+/// parses. If `path` is there but broken (cut short by a power cut, or
+/// emptied by the repair after one), its copy `NAME.tmp` is read.
 pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let parse = |p: &Path| {
-        std::fs::read(p)
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok().or_else(|| {
+        std::fs::read(tmp_of(path))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-    };
-    parse(path).or_else(|| parse(&tmp_of(path)))
+    })
 }
 
 #[cfg(test)]
@@ -87,10 +88,14 @@ mod tests {
         std::fs::write(tmp_of(&file), b"[3]").unwrap();
         std::fs::write(&file, b"[1,").unwrap();
         assert_eq!(load::<Vec<u32>>(&file), Some(vec![3]));
-        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"").unwrap();
         assert_eq!(load::<Vec<u32>>(&file), Some(vec![3]));
-        // A broken temporary copy is never read over nothing.
+        // Both broken: nothing.
         std::fs::write(tmp_of(&file), b"[3").unwrap();
+        assert_eq!(load::<Vec<u32>>(&file), None);
+        // Removed, to start afresh: the copy left beside it is not read.
+        std::fs::write(tmp_of(&file), b"[3]").unwrap();
+        std::fs::remove_file(&file).unwrap();
         assert_eq!(load::<Vec<u32>>(&file), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

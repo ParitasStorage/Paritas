@@ -102,6 +102,13 @@ pub(crate) const CSRF_HEADER: &str = "X-Paritas-CSRF";
 /// Largest request body accepted.
 pub(crate) const MAX_BODY: u64 = 16 << 10;
 
+/// Where a release zip is uploaded: its body is streamed to a file, not
+/// read whole (see [`App::upload_allowed`]).
+pub(crate) const UPLOAD_PATH: &str = "/api/update/upload";
+
+/// The largest release uploaded.
+pub(crate) const MAX_UPLOAD: u64 = 2 << 30;
+
 /// Headers sent with every answer.
 pub(crate) const SECURITY_HEADERS: [(&str, &str); 4] = [
     (
@@ -312,6 +319,20 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
+            "/api/update" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.update() {
+                    Ok(s) => Reply::json(200, json!({ "update": s })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/update/releases" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.releases() {
+                    Ok(r) => Reply::json(200, json!({ "releases": r })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
             "/api/stick" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.stick() {
@@ -464,6 +485,49 @@ impl<'a> App<'a> {
         serde_json::from_slice(req.body).map_err(|e| Reply::error(400, &format!("bad JSON: {e}")))
     }
 
+    /// Whether `req`, whose body is not read yet, may upload a release to
+    /// install: where to write it if so.
+    pub(crate) fn upload_allowed(&self, req: &HttpRequest) -> Result<PathBuf, Reply> {
+        if let Some(origin) = req.origin {
+            let scheme = if self.tls { "https" } else { "http" };
+            let expected = req.host.map(|h| format!("{scheme}://{h}"));
+            if expected.as_deref() != Some(origin) {
+                return Err(Reply::error(403, "request from another site refused"));
+            }
+        }
+        let Some(csrf) = self.logged_in(req) else {
+            return Err(Reply::error(401, "log in first"));
+        };
+        if !req.csrf.is_some_and(|t| auth::same(t, &csrf)) {
+            return Err(Reply::error(
+                403,
+                "missing or wrong CSRF token; reload the page",
+            ));
+        }
+        let Some(dir) = self.backend.upload_dir() else {
+            return Err(Reply::error(
+                400,
+                "releases are installed on Paritas OS only",
+            ));
+        };
+        match self.backend.update() {
+            Ok(s) if s.job.as_ref().is_some_and(|j| j.running()) => {
+                Err(Reply::error(409, "an update is already being made"))
+            }
+            Ok(s) if s.unsupported.is_some() => {
+                Err(Reply::error(400, s.unsupported.as_deref().unwrap_or("")))
+            }
+            Ok(_) => Ok(dir.join("upload.zip")),
+            Err(e) => Err(Reply::error(502, &e)),
+        }
+    }
+
+    /// Installs a release uploaded to `file` (see [`App::upload_allowed`]).
+    pub(crate) fn uploaded(&self, req: &HttpRequest, file: &Path) -> Reply {
+        log(req, "install an uploaded release");
+        Reply::done(self.backend.install_update(None, Some(file.to_path_buf())))
+    }
+
     fn post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
         if path == "/api/login" {
             return self.login(req, body);
@@ -494,6 +558,10 @@ impl<'a> App<'a> {
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
+                | "/api/update/install"
+                | "/api/update/rollback"
+                | "/api/spindown"
+                | "/api/spindown/now"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -715,6 +783,48 @@ impl<'a> App<'a> {
             "/api/system/restart" => {
                 log(req, "restart the system");
                 Reply::done(self.backend.restart())
+            }
+            "/api/update/install" => {
+                let Some(version) = body["version"].as_str() else {
+                    return Reply::error(400, "give version");
+                };
+                log(req, &format!("install Paritas {version}"));
+                Reply::done(self.backend.install_update(Some(version.into()), None))
+            }
+            "/api/update/rollback" => {
+                log(req, "make the previous version the one that starts");
+                Reply::done(self.backend.roll_back_update())
+            }
+            "/api/spindown" => {
+                let disks: Vec<String> = body["disks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let minutes = match &body["minutes"] {
+                    serde_json::Value::Null => None,
+                    v => match v.as_u64().and_then(|m| u32::try_from(m).ok()) {
+                        Some(m) => Some(m),
+                        None => return Reply::error(400, "minutes: a whole number, or null"),
+                    },
+                };
+                log(req, "set when disks spin down");
+                Reply::done(self.backend.set_spin_down(disks, minutes))
+            }
+            "/api/spindown/now" => {
+                let disks: Vec<String> = body["disks"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log(req, "spin disks down");
+                Reply::done(self.backend.spin_down_now(disks))
             }
             "/api/system/root-password" => {
                 let Some(password) = body["password"].as_str() else {

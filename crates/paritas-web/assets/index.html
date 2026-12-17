@@ -68,6 +68,7 @@
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
         <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity check</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin down</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
     </li>
@@ -79,6 +80,7 @@
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
+        <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
       </ul>
     </li>
   </ul>
@@ -376,6 +378,34 @@
       </section>
   </div>
 
+  <!-- Storage › Spin down -->
+  <div class="page" data-page="storage/spindown" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Spin down</h1>
+      </div>
+    </div>
+    <div class="stack">
+      <section class="panel">
+        <div class="panel-head"><h2>Idle disks</h2></div>
+        <p class="muted">A disk with no reads or writes for this long is spun down: it uses less power and runs cooler and quieter. It spins up again by itself at its next read or write, which then waits a few seconds. A write to any data disk also writes the parity disks.</p>
+        <p class="callout info" id="spin-stopped" hidden>The array is stopped: start it to see its disks.</p>
+        <div id="spin-body">
+          <div class="inline-form">
+            <label for="spin-default">All disks</label>
+            <select id="spin-default"></select>
+          </div>
+          <p class="form-error" id="spin-error" hidden></p>
+          <table class="table">
+            <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+            <tbody id="spin-disks"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <!-- Storage › Unassigned disks -->
   <div class="page" data-page="storage/unassigned" hidden>
     <div class="page-head">
@@ -604,11 +634,69 @@
         <span class="card-title">Notifications</span>
         <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
       </a>
+      <a class="card" href="#/settings/update">
+        <span class="card-title">Update</span>
+        <span class="card-text">The version running, new releases, and the previous version kept to start instead</span>
+      </a>
     </nav>
     <div class="callout info with-action settings-start" id="settings-start" hidden>
       <p>The Dashboard’s <strong>Getting started</strong> list is hidden, or some of its
         steps were skipped.</p>
       <button type="button" class="button small" id="settings-start-show">Show Getting started again</button>
+    </div>
+  </div>
+
+  <!-- Settings › Update -->
+  <div class="page" data-page="settings/update" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Update</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and install updates.</p>
+    </section>
+    <div class="stack" id="update-page" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Version</h2>
+          <div class="panel-head-end">
+            <button type="button" class="button small secondary" id="update-rollback" hidden>Start the previous version instead</button>
+          </div>
+        </div>
+        <p class="callout info" id="update-unsupported" hidden></p>
+        <div class="callout warn with-action" id="update-restart" hidden>
+          <p id="update-restart-text"></p>
+          <button type="button" class="button small" id="update-restart-now">Restart now</button>
+        </div>
+        <div id="update-job" hidden>
+          <p class="note" id="update-job-text"></p>
+          <div class="bar"><progress id="update-job-bar" max="100" value="0" aria-label="Update progress"></progress></div>
+        </div>
+        <p class="callout crit" id="update-failed" hidden></p>
+        <div class="field-grid" id="update-facts"></div>
+        <p class="muted">An update is checked against the project’s signature before anything on the stick
+          changes. The version running is kept on the stick: if the new one does not start, the next start
+          goes back to it by itself, and it can be chosen in the boot menu.</p>
+      </section>
+      <section class="panel" id="update-releases-panel">
+        <h2>Releases</h2>
+        <p class="note" id="update-releases-note">Reading the releases published…</p>
+        <ul class="release-list" id="update-releases"></ul>
+      </section>
+      <section class="panel" id="update-file-panel">
+        <h2>Install from a file</h2>
+        <p class="muted">For a server without internet access: download <code>paritas-&lt;version&gt;.zip</code>
+          from the project’s releases on another computer, and choose it here. Its signature is checked
+          as for a download.</p>
+        <form class="inline-form" id="update-file-form">
+          <label class="visually-hidden" for="update-file">Release zip</label>
+          <input type="file" id="update-file" accept=".zip,application/zip" required>
+          <button type="submit" class="button small" id="update-file-submit">Upload and install</button>
+        </form>
+        <p class="form-error" id="update-file-error" role="alert"></p>
+      </section>
     </div>
   </div>
 

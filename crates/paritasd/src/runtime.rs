@@ -727,7 +727,93 @@ pub struct Array {
     slow: Arc<Mutex<BTreeMap<Member, SlowIo>>>,
     /// Operations that could not go on, with why.
     set_aside: Mutex<SetAside>,
+    /// When the array started, and the last file I/O since, in
+    /// milliseconds after it plus one (0: none yet): a parity check backs
+    /// off while the shares are busy.
+    born: std::time::Instant,
+    last_io: AtomicU64,
+    /// What a start, or a disk coming back, left to do while the array is
+    /// served (see [`Array::catch_up`]).
+    catch_up: Mutex<CatchUp>,
 }
+
+/// Work left to do while the array is served: bringing back members whose
+/// disks were found again, and the resync after an unclean stop.
+#[derive(Debug, Default)]
+struct CatchUp {
+    /// The bring-back under way.
+    back: Option<BackRun>,
+    /// Units that could not be brought up to date in this bring-back.
+    stuck: BTreeSet<u64>,
+    /// Members given up on, with the superblock generation then: their
+    /// disks are not taken back while it is the same.
+    given_up: Vec<(Member, u64)>,
+    /// The resync under way.
+    resync: Option<ResyncRun>,
+}
+
+#[derive(Debug, Default)]
+struct BackRun {
+    done: u64,
+    total: u64,
+    result: BroughtBack,
+}
+
+#[derive(Debug, Default)]
+struct ResyncRun {
+    /// Record units where parity is in doubt, then dirty regions, left.
+    doubted: std::collections::VecDeque<u64>,
+    regions: BTreeSet<u64>,
+    done: u64,
+    total: u64,
+    found: CheckReport,
+    unclean: bool,
+    bitmap_lost: bool,
+    dirty_regions: u64,
+    doubted_before: u64,
+}
+
+/// What [`Array::catch_up`] is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchingUp {
+    /// Bringing back disks that were found again.
+    BringingBack,
+    /// Recomputing parity where writes were under way at an unclean stop.
+    Resyncing,
+}
+
+/// What one call to [`Array::catch_up`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatchUpEvent {
+    /// A piece was done; more is left.
+    Step,
+    /// The members found again are back, or given up on.
+    BroughtBack(BroughtBack),
+    /// The resync finished.
+    Resynced(Resynced),
+}
+
+/// What a resync did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resynced {
+    /// What it found and corrected.
+    pub found: CheckReport,
+    /// Whether it followed an unclean stop (rather than parity left in
+    /// doubt by an earlier crash only).
+    pub unclean: bool,
+    /// Whether no record of the writes survived, so all parity was checked.
+    pub bitmap_lost: bool,
+    /// Regions being written at the unclean stop.
+    pub dirty_regions: u64,
+    /// Bytes of parity in doubt before.
+    pub doubted_before: u64,
+    /// Bytes of parity still in doubt after (a data disk is missing there).
+    pub doubted_after: u64,
+}
+
+/// How much of a region a report-only check reads under one lock, so
+/// that requests there wait for a piece, not for the whole region.
+const CHECK_PIECE: u64 = 4 << 20;
 
 /// Operations set aside because they could not go on, so that the others
 /// can: kept until a member's state changes (a disk fails, comes back, is
@@ -1113,6 +1199,9 @@ impl Array {
             write_errors: Mutex::new(BTreeMap::new()),
             slow,
             set_aside: Mutex::new(SetAside::default()),
+            born: std::time::Instant::now(),
+            last_io: AtomicU64::new(0),
+            catch_up: Mutex::new(CatchUp::default()),
         };
         array.set_step_bytes(DEFAULT_STEP_BYTES);
         {
@@ -1448,6 +1537,16 @@ impl Array {
             .collect()
     }
 
+    /// Missing members whose disks are open, being brought back (see
+    /// [`Array::catch_up`]).
+    pub fn returning_members(&self) -> Vec<Member> {
+        self.state()
+            .returning()
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect()
+    }
+
     /// The data slots, with their sizes.
     pub fn data_slots(&self) -> Vec<SlotInfo> {
         let state = self.state();
@@ -1554,9 +1653,26 @@ impl Array {
 
     // ----- I/O -----
 
+    /// Notes that file I/O came now (see [`Array::quiet_for`]).
+    fn note_io(&self) {
+        let ms = self.born.elapsed().as_millis() as u64 + 1;
+        self.last_io.store(ms, Ordering::Relaxed);
+    }
+
+    /// How long the array devices have had no read or write (since the
+    /// start if none came).
+    pub fn quiet_for(&self) -> std::time::Duration {
+        let now = self.born.elapsed();
+        match self.last_io.load(Ordering::Relaxed) {
+            0 => now,
+            ms => now.saturating_sub(std::time::Duration::from_millis(ms - 1)),
+        }
+    }
+
     /// Reads `buf.len()` bytes of data slot `slot` at `offset`, reconstructing
     /// from parity where its disk is missing.
     pub fn read(&self, slot: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.note_io();
         let range = offset..offset + buf.len() as u64;
         if self.state().lost.lock().unwrap().overlaps(slot, &range) {
             return Err(Error::State(format!(
@@ -1611,6 +1727,7 @@ impl Array {
     /// Writes `data` to data slot `slot` at `offset`, updating parity. With
     /// `fua`, the write is durable when this returns.
     pub fn write(&self, slot: usize, offset: u64, data: &[u8], fua: bool) -> Result<()> {
+        self.note_io();
         let range = offset..offset + data.len() as u64;
         if range.is_empty() {
             return Ok(());
@@ -1934,6 +2051,15 @@ impl Array {
     /// (every few seconds); each call starts a new interval. Returns how
     /// many regions were cleared.
     pub fn clean_idle(&self) -> Result<usize> {
+        // Regions left to resync keep their bits until they are.
+        let resyncing: BTreeSet<u64> = self
+            .catch_up
+            .lock()
+            .unwrap()
+            .resync
+            .as_ref()
+            .map(|r| r.regions.clone())
+            .unwrap_or_default();
         let candidates: Vec<u64> = {
             let mut t = self.tracker();
             t.epoch += 1;
@@ -1941,6 +2067,7 @@ impl Array {
             t.bitmap
                 .dirty_regions()
                 .filter(|r| t.last_write.get(r).is_none_or(|&w| w + 1 < epoch))
+                .filter(|r| !resyncing.contains(r))
                 .collect()
         };
         let held: Vec<(u64, RangeGuard<'_>)> = candidates
@@ -2010,54 +2137,176 @@ impl Array {
     /// parity is in doubt (see the module documentation). Where a data disk
     /// is unreadable, parity cannot be recomputed: those ranges are in the
     /// report's `skipped`, and stay (or become) in doubt. `progress` is
-    /// called with (regions or units done, in total).
+    /// called with (regions or units done, in total). While the array is
+    /// served, [`plan_resync`](Self::plan_resync) and
+    /// [`catch_up`](Self::catch_up) do it in the background instead.
     pub fn resync(&self, mut progress: impl FnMut(u64, u64)) -> Result<CheckReport> {
-        let regions: Vec<u64> = self.tracker().bitmap.dirty_regions().collect();
-        let (unit, doubted) = {
+        self.plan_resync(false, false);
+        loop {
+            match self.resync_step()? {
+                Some(CatchUpEvent::Resynced(done)) => return Ok(done.found),
+                None => return Ok(CheckReport::default()),
+                _ => {
+                    let (done, total) = self.progress_of(CatchingUp::Resyncing);
+                    progress(done, total);
+                }
+            }
+        }
+    }
+
+    /// Plans a resync of every dirty region and where parity is in doubt,
+    /// done by [`catch_up`](Self::catch_up): after an unclean stop
+    /// (`unclean`; `bitmap_lost` if no record of the writes survived), or
+    /// for parity left in doubt by an earlier crash. Does nothing if there
+    /// is nothing to do. Until a region is resynced its bit stays set, so a
+    /// crash meanwhile resyncs it again.
+    pub fn plan_resync(&self, unclean: bool, bitmap_lost: bool) {
+        let regions: BTreeSet<u64> = self.tracker().bitmap.dirty_regions().collect();
+        let doubted: std::collections::VecDeque<u64> = {
             let state = self.state();
             let record = state.record.lock().unwrap();
-            let units: BTreeSet<u64> = parity_uuids(&state.sb)
+            parity_uuids(&state.sb)
                 .into_iter()
                 .flat_map(|u| record.out_of_date(u))
-                .collect();
-            (record.unit(), units)
+                .collect::<BTreeSet<u64>>()
+                .into_iter()
+                .collect()
         };
-        let total = (regions.len() + doubted.len()) as u64;
-        let mut report = CheckReport::default();
-        let mut done = 0;
-        for &u in &doubted {
-            let range = u * unit..((u + 1) * unit).min(self.covered);
-            let _lock = self.locks.lock(range.clone());
-            let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
-            if found.skipped.is_empty() {
-                self.tolerant(|state| {
-                    let mut record = state.record.lock().unwrap();
-                    for uuid in parity_uuids(&state.sb) {
-                        record.clear(uuid, u);
-                    }
-                    state.write_record(&mut record)
-                })?;
+        if regions.is_empty() && doubted.is_empty() && !unclean {
+            return;
+        }
+        let doubted_before = self.parity_in_doubt();
+        let mut cu = self.catch_up.lock().unwrap();
+        cu.resync = Some(ResyncRun {
+            total: (regions.len() + doubted.len()) as u64,
+            dirty_regions: regions.len() as u64,
+            doubted,
+            regions,
+            unclean,
+            bitmap_lost,
+            doubted_before,
+            ..Default::default()
+        });
+    }
+
+    /// Does the next piece of what is left to catch up on, while the array
+    /// is served: first bringing back members whose disks were found again
+    /// (one record unit at a time), then the resync planned by
+    /// [`plan_resync`](Self::plan_resync) (one region at a time). Each
+    /// piece is locked against requests there only while it is done.
+    /// Returns `None` when there is nothing to do.
+    pub fn catch_up(&self) -> Result<Option<CatchUpEvent>> {
+        if let Some(event) = self.back_step()? {
+            return Ok(Some(event));
+        }
+        self.resync_step()
+    }
+
+    /// What [`catch_up`](Self::catch_up) is doing, with (pieces done, in
+    /// total), if anything.
+    pub fn catching_up(&self) -> Option<(CatchingUp, u64, u64)> {
+        if !self.state().returning().is_empty() {
+            let (done, total) = self.progress_of(CatchingUp::BringingBack);
+            return Some((CatchingUp::BringingBack, done, total));
+        }
+        self.catch_up
+            .lock()
+            .unwrap()
+            .resync
+            .as_ref()
+            .map(|r| (CatchingUp::Resyncing, r.done, r.total))
+    }
+
+    fn progress_of(&self, what: CatchingUp) -> (u64, u64) {
+        let cu = self.catch_up.lock().unwrap();
+        match what {
+            CatchingUp::BringingBack => cu.back.as_ref().map_or((0, 0), |b| (b.done, b.total)),
+            CatchingUp::Resyncing => cu.resync.as_ref().map_or((0, 0), |r| (r.done, r.total)),
+        }
+    }
+
+    fn resync_step(&self) -> Result<Option<CatchUpEvent>> {
+        enum Next {
+            Doubted(u64),
+            Region(u64),
+        }
+        let next = {
+            let cu = self.catch_up.lock().unwrap();
+            let Some(run) = cu.resync.as_ref() else {
+                return Ok(None);
+            };
+            match (run.doubted.front(), run.regions.first()) {
+                (Some(&u), _) => Some(Next::Doubted(u)),
+                (None, Some(&r)) => Some(Next::Region(r)),
+                (None, None) => None,
             }
-            report.merge(found);
-            done += 1;
-            progress(done, total);
+        };
+        match next {
+            Some(Next::Doubted(u)) => {
+                let unit = self.record_unit();
+                let range = u * unit..((u + 1) * unit).min(self.covered);
+                let found = {
+                    let _lock = self.locks.lock(range.clone());
+                    let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
+                    if found.skipped.is_empty() {
+                        self.tolerant(|state| {
+                            let mut record = state.record.lock().unwrap();
+                            for uuid in parity_uuids(&state.sb) {
+                                record.clear(uuid, u);
+                            }
+                            state.write_record(&mut record)
+                        })?;
+                    }
+                    found
+                };
+                let mut cu = self.catch_up.lock().unwrap();
+                if let Some(run) = cu.resync.as_mut() {
+                    run.doubted.pop_front();
+                    run.found.merge(found);
+                    run.done += 1;
+                }
+                Ok(Some(CatchUpEvent::Step))
+            }
+            Some(Next::Region(region)) => {
+                let range = self.region_range(region);
+                let found = {
+                    let _lock = self.locks.lock(range.clone());
+                    let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
+                    // Persisted before the region's bit can be cleared.
+                    self.doubt_parity(&found.skipped)?;
+                    self.clear_covered(&range);
+                    found
+                };
+                let mut cu = self.catch_up.lock().unwrap();
+                if let Some(run) = cu.resync.as_mut() {
+                    run.regions.remove(&region);
+                    run.found.merge(found);
+                    run.done += 1;
+                }
+                Ok(Some(CatchUpEvent::Step))
+            }
+            None => {
+                {
+                    let mut t = self.tracker();
+                    self.tolerant(|state| self.persist(&mut t, state))?;
+                }
+                let run = self
+                    .catch_up
+                    .lock()
+                    .unwrap()
+                    .resync
+                    .take()
+                    .unwrap_or_default();
+                Ok(Some(CatchUpEvent::Resynced(Resynced {
+                    found: run.found,
+                    unclean: run.unclean,
+                    bitmap_lost: run.bitmap_lost,
+                    dirty_regions: run.dirty_regions,
+                    doubted_before: run.doubted_before,
+                    doubted_after: self.parity_in_doubt(),
+                })))
+            }
         }
-        for &region in &regions {
-            let range = self.region_range(region);
-            let _lock = self.locks.lock(range.clone());
-            let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
-            // Persisted before the region's bit can be cleared.
-            self.doubt_parity(&found.skipped)?;
-            report.merge(found);
-            self.clear_covered(&range);
-            done += 1;
-            progress(done, total);
-        }
-        if !regions.is_empty() {
-            let mut t = self.tracker();
-            self.tolerant(|state| self.persist(&mut t, state))?;
-        }
-        Ok(report)
     }
 
     /// Bytes where parity is in doubt: a crash came while a data disk there
@@ -2109,14 +2358,25 @@ impl Array {
     /// dirty before it may be written.
     pub fn check_at(&self, offset: u64, policy: CheckPolicy) -> Result<(CheckReport, u64)> {
         let range = self.region_range(offset / self.region_size);
+        if policy == CheckPolicy::Report {
+            // Nothing is written: a piece at a time, so that requests
+            // there wait for a piece, not for the whole region.
+            let mut report = CheckReport::default();
+            let mut at = range.start;
+            while at < range.end {
+                let piece = at..(at + CHECK_PIECE).min(range.end);
+                let _lock = self.locks.lock(piece.clone());
+                report.merge(self.check_region(piece.clone(), policy)?);
+                at = piece.end;
+            }
+            return Ok((report, range.end));
+        }
+        // Writing parity: the region stays locked from its mark to its
+        // clearing, so no write slips in between.
         let _lock = self.locks.lock(range.clone());
-        if policy != CheckPolicy::Report {
-            self.mark(&range)?;
-        }
+        self.mark(&range)?;
         let report = self.check_region(range.clone(), policy)?;
-        if policy != CheckPolicy::Report {
-            self.clear_covered(&range);
-        }
+        self.clear_covered(&range);
         Ok((report, range.end))
     }
 
@@ -2155,45 +2415,90 @@ impl Array {
     }
 
     /// Brings back missing members whose disks were found at start (see
-    /// [`StartReport::returning`]): rebuilds the units where each is out of
-    /// date, then puts it back in use. Run it before the array devices are
-    /// served, since until then those members are emulated. `progress` is
-    /// called with (units done, units in total).
+    /// [`StartReport::returning`]) or taken back by
+    /// [`take_back`](Self::take_back): rebuilds the units where each is out
+    /// of date, then puts it back in use. `progress` is called with (units
+    /// done, units in total). While the array is served,
+    /// [`catch_up`](Self::catch_up) does it in the background instead: until
+    /// they are back, those members are emulated.
     pub fn bring_back(&self, mut progress: impl FnMut(u64, u64)) -> Result<BroughtBack> {
-        let (unit, units) = {
+        loop {
+            match self.back_step()? {
+                Some(CatchUpEvent::BroughtBack(done)) => return Ok(done),
+                None => return Ok(BroughtBack::default()),
+                _ => {
+                    let (done, total) = self.progress_of(CatchingUp::BringingBack);
+                    progress(done, total);
+                }
+            }
+        }
+    }
+
+    /// Brings one out-of-date unit of the returning members up to date, or
+    /// once none is left, puts them back in use.
+    fn back_step(&self) -> Result<Option<CatchUpEvent>> {
+        let (unit, next, left) = {
             let state = self.state();
+            let returning = state.returning();
+            if returning.is_empty() {
+                return Ok(None);
+            }
             let record = state.record.lock().unwrap();
-            let units: BTreeSet<u64> = state
-                .returning()
+            let cu = self.catch_up.lock().unwrap();
+            let units: BTreeSet<u64> = returning
                 .iter()
                 .flat_map(|(_, uuid)| record.out_of_date(*uuid))
+                .filter(|u| !cu.stuck.contains(u))
                 .collect();
-            (record.unit(), units)
+            (record.unit(), units.first().copied(), units.len() as u64)
         };
-        let mut done = BroughtBack::default();
-        let total = units.len() as u64;
-        for (n, &u) in units.iter().enumerate() {
-            let range = u * unit..((u + 1) * unit).min(self.covered);
-            let _lock = self.locks.lock(range.clone());
-            self.mark(&range)?;
-            match self.tolerant(|state| Self::bring_back_unit(state, u, &range))? {
-                Some(true) => done.rebuilt += 1,
-                Some(false) => done.accepted += 1,
-                None => {}
-            }
-            self.clear_covered(&range);
-            progress(n as u64 + 1, total);
+        {
+            let mut cu = self.catch_up.lock().unwrap();
+            let run = cu.back.get_or_insert_with(BackRun::default);
+            run.total = run.done + left;
         }
+        if let Some(u) = next {
+            let range = u * unit..((u + 1) * unit).min(self.covered);
+            let outcome = {
+                let _lock = self.locks.lock(range.clone());
+                self.mark(&range)?;
+                let outcome = self.tolerant(|state| Self::bring_back_unit(state, u, &range))?;
+                self.clear_covered(&range);
+                outcome
+            };
+            let mut cu = self.catch_up.lock().unwrap();
+            match outcome {
+                Some(true) => cu.back.get_or_insert_with(BackRun::default).result.rebuilt += 1,
+                Some(false) => cu.back.get_or_insert_with(BackRun::default).result.accepted += 1,
+                None => {
+                    cu.stuck.insert(u);
+                }
+            }
+            cu.back.get_or_insert_with(BackRun::default).done += 1;
+            return Ok(Some(CatchUpEvent::Step));
+        }
+        // Nothing left but what could not be done. Writes take the state
+        // lock for reading, so none comes between this look and the commit.
         let mut state = self.state.write().unwrap();
-        let back: Vec<Member> = {
+        let mut cu = self.catch_up.lock().unwrap();
+        let (back, pending) = {
             let record = state.record.lock().unwrap();
-            state
-                .returning()
-                .into_iter()
+            let returning = state.returning();
+            let pending = returning
+                .iter()
+                .flat_map(|(_, uuid)| record.out_of_date(*uuid))
+                .any(|u| !cu.stuck.contains(&u));
+            let back: Vec<Member> = returning
+                .iter()
                 .filter(|(_, uuid)| record.out_of_date(*uuid).is_empty())
-                .map(|(m, _)| m)
-                .collect()
+                .map(|(m, _)| *m)
+                .collect();
+            (back, pending)
         };
+        if pending {
+            // Written to meanwhile: go on.
+            return Ok(Some(CatchUpEvent::Step));
+        }
         for e in &mut state.sb.members {
             if back.contains(&e.member) {
                 e.state = MemberState::Active;
@@ -2201,9 +2506,73 @@ impl Array {
             }
         }
         state.commit_dropping_failed()?;
+        let mut done = cu.back.take().map(|b| b.result).unwrap_or_default();
+        cu.stuck.clear();
         done.members = back.into_iter().filter(|m| state.in_use(*m)).collect();
         done.left = state.returning().into_iter().map(|(m, _)| m).collect();
-        Ok(done)
+        // Those left stay missing: their disks are closed, and not taken
+        // back until a member's state changes or the next start.
+        let generation = state.sb.generation;
+        for m in &done.left {
+            state.disks.remove(m);
+            cu.given_up.push((*m, generation));
+        }
+        Ok(Some(CatchUpEvent::BroughtBack(done)))
+    }
+
+    /// Takes back the disk at `path` if it is a missing member's, out of
+    /// date only where it was written while missing (the out-of-date record
+    /// tracks it): it is opened, and [`catch_up`](Self::catch_up) brings it
+    /// back. Returns the member, or `None` if the disk is not such a
+    /// member's.
+    pub fn take_back(&self, path: &std::path::Path) -> Result<Option<Member>> {
+        let (array_uuid, wanted) = {
+            let state = self.state();
+            let record = state.record.lock().unwrap();
+            let generation = state.sb.generation;
+            let cu = self.catch_up.lock().unwrap();
+            let given_up = &cu.given_up;
+            let wanted: Vec<(Member, Uuid)> = state
+                .sb
+                .members
+                .iter()
+                .filter(|e| e.state == MemberState::Missing && !state.disks.contains_key(&e.member))
+                .filter(|e| record.tracks(e.uuid))
+                .filter(|e| {
+                    !given_up
+                        .iter()
+                        .any(|&(m, g)| m == e.member && g == generation)
+                })
+                .map(|e| (e.member, e.uuid))
+                .collect();
+            (state.sb.array_uuid, wanted)
+        };
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let disk = MemberDisk::open(path, true)?;
+        let (own, _) = disk.read_superblock()?;
+        let Some(&(member, _)) = wanted
+            .iter()
+            .find(|(_, uuid)| own.array_uuid == array_uuid && own.member_uuid == *uuid)
+        else {
+            return Ok(None);
+        };
+        disk.check_against(&own)?;
+        let mut state = self.state.write().unwrap();
+        let still = state
+            .sb
+            .members
+            .iter()
+            .any(|e| e.member == member && e.state == MemberState::Missing)
+            && !state.disks.contains_key(&member);
+        if !still {
+            return Ok(None);
+        }
+        state.faults.clear(member);
+        self.read_errors.lock().unwrap().remove(&member);
+        state.disks.insert(member, disk);
+        Ok(Some(member))
     }
 
     /// Brings unit `u` (`range`, locked by the caller) of the returning
@@ -2565,9 +2934,22 @@ impl Array {
     /// Stops the array cleanly: flushes every member, clears the bitmap, and
     /// writes a clean superblock. No I/O may be in progress.
     pub fn stop(self) -> Result<Superblock> {
+        // Regions a resync has not reached yet keep their bits, and the
+        // stop counts as unclean, so the next start resyncs them.
+        let unsynced = self
+            .catch_up
+            .into_inner()
+            .unwrap()
+            .resync
+            .map(|r| r.regions)
+            .unwrap_or_default();
         let mut state = self.state.into_inner().unwrap();
         let mut t = self.tracker.into_inner().unwrap();
         t.bitmap.clear_all();
+        let rs = self.region_size;
+        for &region in &unsynced {
+            t.bitmap.mark(region * rs, 1);
+        }
         loop {
             let r = state.flush_all().and_then(|()| {
                 let (slot, bytes) = t.bitmap.encode_next();
@@ -2579,7 +2961,7 @@ impl Array {
             };
             state.mark_failed(m, &e);
         }
-        state.sb.clean = true;
+        state.sb.clean = unsynced.is_empty();
         state.commit_dropping_failed()?;
         Ok(state.sb)
     }
@@ -3518,6 +3900,118 @@ mod tests {
         let (array, report) = rig.start(&[]);
         assert!(report.returning.is_empty() && report.stale.is_empty());
         array.stop().unwrap();
+    }
+
+    /// A missing disk found again while the array runs is taken back and
+    /// brought up to date in the background, with writes going on
+    /// meanwhile, including to the places already brought up to date.
+    #[test]
+    fn disk_taken_back_while_running() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.write(1, 5 * MIB, &[0x99; 8192], false).unwrap();
+        array.write(1, 9 * MIB, &[0x77; 4096], false).unwrap();
+        // A disk that is no member of it is not taken.
+        assert_eq!(array.take_back(&rig.disks[0].path).ok().flatten(), None);
+        assert_eq!(
+            array.take_back(&rig.disks[3].path).unwrap(),
+            Some(Member::Data(1))
+        );
+        assert_eq!(
+            array.catching_up().map(|(what, _, _)| what),
+            Some(CatchingUp::BringingBack)
+        );
+        assert_eq!(array.returning_members(), vec![Member::Data(1)]);
+        assert!(!array.data_slots()[1].present, "emulated until back");
+        assert_eq!(array.catch_up().unwrap(), Some(CatchUpEvent::Step));
+        // Written again where it was just brought up to date, and elsewhere.
+        array.write(1, 5 * MIB, &[0x55; 4096], false).unwrap();
+        array.write(1, MIB, &[0x33; 4096], false).unwrap();
+        let back = loop {
+            match array.catch_up().unwrap() {
+                Some(CatchUpEvent::BroughtBack(back)) => break back,
+                Some(CatchUpEvent::Step) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(back.members, vec![Member::Data(1)]);
+        assert_eq!(back.accepted, 0);
+        assert!(back.left.is_empty());
+        assert!(array.data_slots()[1].present);
+        assert_eq!(array.catch_up().unwrap(), None);
+        assert_eq!(array.take_back(&rig.disks[3].path).ok().flatten(), None);
+        let model = read_slot(&array, 1, rig.read(3).len());
+        array.stop().unwrap();
+        assert!(rig.read(3) == model);
+        rig.assert_parity();
+    }
+
+    /// After an unclean stop the resync runs in the background: regions
+    /// left to resync keep their bits (a crash meanwhile resyncs them
+    /// again), even through idle cleaning.
+    #[test]
+    fn resync_in_the_background() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        array.mark(&(9 * MIB..9 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 5 * MIB + 8192);
+        rig.corrupt_parity(0, 9 * MIB);
+
+        let (array, report) = rig.start(&[]);
+        assert_eq!(report.dirty_regions, 2);
+        array.plan_resync(true, false);
+        assert_eq!(array.catching_up(), Some((CatchingUp::Resyncing, 0, 2)));
+        for _ in 0..3 {
+            array.clean_idle().unwrap();
+        }
+        assert_eq!(array.dirty_regions(), 2, "kept until resynced");
+        let mut buf = vec![0; 4096];
+        array.read(0, 5 * MIB, &mut buf).unwrap();
+        let done = loop {
+            match array.catch_up().unwrap() {
+                Some(CatchUpEvent::Resynced(done)) => break done,
+                Some(CatchUpEvent::Step) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(done.unclean && !done.bitmap_lost);
+        assert_eq!(done.dirty_regions, 2);
+        assert_eq!(done.found.mismatched, 8192);
+        assert_eq!(array.dirty_regions(), 0);
+        assert_eq!(array.catching_up(), None);
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
+    /// A stop before the resync is done keeps what is left of it for the
+    /// next start.
+    #[test]
+    fn stop_during_the_resync() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        array.mark(&(9 * MIB..9 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 9 * MIB);
+        let (array, _) = rig.start(&[]);
+        array.plan_resync(true, false);
+        assert_eq!(array.catch_up().unwrap(), Some(CatchUpEvent::Step));
+        let sb = array.stop().unwrap();
+        assert!(!sb.clean);
+        let (array, report) = rig.start(&[]);
+        assert!(!report.was_clean);
+        assert_eq!(report.dirty_regions, 1, "the region not reached");
+        let fixed = array.resync(|_, _| {}).unwrap();
+        assert_eq!(fixed.mismatched, 4096);
+        array.stop().unwrap();
+        rig.assert_parity();
     }
 
     /// More data disks than parity covers are not found: the array starts
