@@ -7,7 +7,7 @@ the daemon and web UI as they are built.
 This page is kept in step with the code: every change to a command, option
 or default updates it in the same commit. `paritas help <command>` prints
 the built-in help. `paritas-usb`, which writes the Paritas OS to a USB
-stick, is described in [the OS guide](os.md#writing-a-stick-paritas-usb).
+stick, is described in [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md#writing-a-stick-paritas-usb).
 
 ## General
 
@@ -914,7 +914,7 @@ running, and otherwise changes the system directly.
 
 ### `paritas system show | set [OPTIONS] | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP>] [--restart] | rollback]`
 
-The system's own settings on the Paritas OS (see [the OS guide](os.md)):
+The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
 root's console password. Each change is applied at once and kept on the
 USB stick, in the files of its `config` folder, so it survives reboots and
@@ -1046,7 +1046,7 @@ system is set up with its own tools.
     three systems, the older previous version is removed first, and said
     so. The new version starts at the next restart (`--restart` restarts
     once it is installed). If it does not come up, the next start goes
-    back to the previous version by itself (see [the OS guide](os.md),
+    back to the previous version by itself (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md),
     "Updates"), and an alert says so. The server notifies when an update
     is ready, or failed.
   - **`update rollback`** makes the previous version the one that starts

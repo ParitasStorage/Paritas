@@ -1,6 +1,6 @@
 //! The logs kept on the USB stick across restarts: on Paritas OS the
 //! journal lives in RAM, so `paritas-logs.service`
-//! (`os/overlay/usr/local/lib/paritas/keep-logs`) adds each boot's warnings
+//! (`os/overlay/usr/local/lib/paritas/keep-logs` in ParitasOS) adds each boot's warnings
 //! and errors to the stick as they come, and its whole log at shutdown.
 //! Each boot is named by when it started (UTC): `BOOT-warnings.log` while it
 //! runs (or if it ended without a shutdown: a power cut, a hang, a crash),

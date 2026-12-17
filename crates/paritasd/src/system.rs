@@ -1,5 +1,6 @@
 //! The system's own settings on the Paritas OS: host name, time zone,
-//! network, SSH keys and root's password (see docs/os.md).
+//! network, SSH keys and root's password (see the OS guide,
+//! https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md).
 //!
 //! Each is kept on the USB stick, in the files the boot script
 //! (`paritas-flash`) reads, and applied to the running system at once:

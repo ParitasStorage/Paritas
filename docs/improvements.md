@@ -21,20 +21,17 @@ every file verified after each, and a full check at the end without a
 mismatch). What is left of that is *Power cuts were tried on one board
 only*, below.
 
-**2. Before a first release:** what a user expects of any NAS on day one.
+**2. Before a first release:** what a user expects of any NAS on day one
+(the OS image's own, such as publishing the release and firmware, are in
+[ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md)).
 
-1. *No release is published yet.* The updater, signing and the release
-   script are done; the first release needs publishing, and the
-   repository making public.
-2. *Spinning down has not been tried on a real hard disk*, with
+1. *Spinning down has not been tried on a real hard disk*, with
    *Detaching has not been tried on real hardware.* Power, heat and noise;
    the main reason to choose an Unraid-style array over RAID.
-3. *A server that dies takes the shares with it.* It now recovers by
+2. *A server that dies takes the shares with it.* It now recovers by
    itself within a minute; ublk recovery would make it invisible.
-4. *A network change cannot lock you out safely.* A wrong address on a
+3. *A network change cannot lock you out safely.* A wrong address on a
    headless box needs a monitor and keyboard to fix.
-5. *Firmware is limited.* Common server NICs and HBAs must work out of
-   the box.
 
 **3. Soon after:** expected features, and polish.
 
@@ -62,9 +59,9 @@ only*, below.
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
 *Points of failure are not shown*; *No backup of removable media*; *No
 SNMP monitoring*; *Only one array*; cache pools (the eMMC on the test
-board); containers and VMs; *No replication to another server*; *Wi-Fi
-cannot be used*; *UGREEN front-panel LEDs, fans and bay numbers*; *No
-legacy BIOS boot, no arm64*; and last, *No scale-out*.
+board); containers and VMs; *No replication to another server*; the OS
+image's (Wi-Fi, UGREEN's front panel, legacy BIOS and arm64) in
+ParitasOS's list; and last, *No scale-out*.
 
 ## Performance
 
@@ -727,7 +724,7 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   automatically" and its check for missing disks), and how long the boot
   waits for disks (`--wait 120`).
 
-## OS image and USB stick
+## System settings and the stick
 
 - **The clock is not written to the hardware clock.** Setting it from the
   web page sets the system clock, and at boot it is moved forward to the
@@ -742,49 +739,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   not yet, though a slow link matters most there: a parity check or
   rebuild runs at the speed of the slowest disk. A warning on the
   Dashboard when an array disk is on a USB 2 link would help.
-- **UGREEN front-panel LEDs, fans and bay numbers.** On the DXP models
-  the disk and network LEDs are driven over SMBus (I2C address 0x3a on the
-  Intel i801 bus) and the fans by an ITE IT8613E. Paritas leaves both as the
-  firmware set them. Driving the LEDs from paritasd through `i2c-dev` (no
-  extra kernel module, so the signed kernel is kept) would show each bay's
-  state and light a failed disk's bay; reading the fans (it87) would show
-  them on the Dashboard; and naming disks by bay ("bay 3") would help
-  replace the right one. Needs a unit to test, as does whether the BIOS
-  watchdog must be turned off.
-- **Wi-Fi cannot be used.** The image has Wi-Fi drivers and firmware
-  (Realtek RTL8852BE and others) and the regulatory database, but nothing
-  to join a network: no wpa_supplicant or iwd, no country setting, and no
-  page for it. A Wi-Fi panel on Settings › System would make boards
-  without a wired link usable.
-- **USB-C controllers on NVIDIA cards are not managed.** Debian's kernel
-  builds neither `i2c_nvidia_gpu` nor `ucsi_ccg`, and its signed kernel
-  loads only Debian's modules, so the USB-C port of a GTX 16xx/RTX 20xx
-  card works as USB but reports no roles or power. Only a kernel of
-  Paritas's own (signed with its own key) would fix this.
-- **Hardware support is checked by PCI ID only, at build time.** Devices
-  on USB (network adapters, SATA bridges), and the system's own report
-  of devices without a driver, are not covered. A Settings › Hardware
-  page listing every device with its driver (or "no driver"), and a
-  warning when a device has none, would show gaps on real systems.
-- **All firmware is copied to RAM.** The system runs from RAM, so the
-  graphics firmware for GPUs a server does not have still takes memory
-  (adding the Intel, AMD and NVIDIA graphics firmware grew the system
-  from 236 to 320 MB, and the initrd, which copies GPU firmware too, from
-  57 to 103 MB). Loading the root file system from the stick instead of
-  RAM, keeping GPU firmware out of the initrd, or firmware on demand,
-  would spare small boards.
-- **The IPv4 link-local address changes at every boot.** networkd picks
-  it from the machine ID, which is made new at each boot (the system runs
-  fresh from RAM), so the 169.254.x.x address differs each time (seen on
-  the ZimaBoard). Keeping the machine ID on the stick, or setting
-  `IPv4LLStartAddress=` from the MAC address, would keep it stable.
-- **Edge and Chrome refuse `paritas.local` with only an IPv6 link-local
-  address.** Cabled straight to a computer whose port has a fixed IPv4
-  address (not 169.254.x.x), the server is reachable only by its IPv6
-  link-local address, which browsers will not open by name or literal. A
-  DHCP server on the server for such direct links (as some appliances
-  offer), or announcing the IPv4 link-local address over mDNS only, would
-  help.
 - **Finding a setting knows only labelled ones.** *Find a page* also
   lists the settings on the pages (each field's label and each panel's
   heading) and opens one, scrolled to and highlighted; a setting with no
@@ -810,18 +764,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   eMMC holds Home Assistant OS; it is refused as an array disk without
   `--force` like any disk with data, but naming what is on it (an OS, by
   its partition labels) would make the warning clearer.
-- **`paritas-usb` is Linux only.** Most people write their first stick
-  on Windows or macOS, where only the raw image works, through Rufus,
-  Etcher or `dd`, which cannot keep settings when updating. A Windows (and
-  macOS) build, ideally with a simple window, matters most here. It should
-  also offer the releases published on GitHub (downloading and checking
-  the chosen one), besides a zip or folder already downloaded.
-- **The build is not reproducible.** Package versions and file times
-  depend on the day it runs. Pinning a Debian snapshot and setting
-  `SOURCE_DATE_EPOCH` would make the same commit produce the same image.
-- **No legacy BIOS boot, no arm64.** Only UEFI x86-64 boots. Older servers
-  without UEFI need a BIOS boot loader (GRUB's `i386-pc` or syslinux) on
-  the stick; arm64 boards need their own build.
 - **A network change cannot lock you out safely.** A wrong fixed address
   or gateway set from the web page takes effect at once, and is kept; the
   only way back is the console, or editing `config/network/` on the stick
@@ -854,25 +796,6 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
   running system has a mix (the web password and shares change at once).
   A restore cannot pick parts of a backup (only the users, or only the
   shares).
-- **No release is published yet.** `tools/release/publish.sh` publishes
-  a signed build on GitHub, and the updater reads GitHub's release list;
-  nothing is published, and the repository is private, so the list cannot
-  be read without a token. Until then, updates are installed from a zip.
-- **The release key lives on the dev VM.** It was made there
-  (`~/.paritas-release/paritas.key`, no password, so builds can sign by
-  themselves): it should be kept offline, or in CI's secrets, with a
-  backup, and the build should sign in CI rather than on a desktop.
-- **The boot loader is replaced in place.** An update copies the release's
-  `EFI/` files over those that differ (written beside, then renamed): a
-  power cut at that moment can leave the stick unable to start. They
-  change rarely; Debian's shim and GRUB updates (Secure Boot revocations)
-  will. A second copy of the boot loader, or writing it only when it
-  changed and with the user told, would narrow it.
-- **A new version that hangs is not restarted.** A failed update falls
-  back to the previous version at the next start, which happens by itself
-  only if the kernel panics (`panic=30`); a system that hangs in user
-  space waits for someone to restart it. A hardware watchdog (most boards
-  have one), armed until the new version is up, would restart it.
 - **A release is held in memory while it is installed.** A download or
   an upload (about 440 MB) is kept in `/var/cache`, in the RAM that holds
   the whole system, until it is on the stick: a server with 2 GB has room,
@@ -888,18 +811,10 @@ legacy BIOS boot, no arm64*; and last, *No scale-out*.
 - **The stick's wear is not followed over time.** Bytes written since boot
   are shown (`paritas system stick`), but not kept across boots, so a
   stick written heavily cannot be told from one written little.
-- **Settings on FAT have no permissions.** Every file in `config/` is
-  root-only by mount options, so no service other than root can own a file
-  there. Fine for now; a service running as another user would need its own
-  place.
-- **Firmware is limited** to `firmware-linux-free`, Realtek's and the
-  graphics firmware (Intel, AMD, NVIDIA). Common NICs and HBAs need more
-  (`firmware-misc-nonfree`, `firmware-bnx2x`, `firmware-qlogic`), at some
-  cost in image size.
-- **Software emulation only in tests.** The dev VM has no nested
-  virtualization, so the boot test runs QEMU without KVM (still under a
-  minute per boot). Boot problems specific to real firmware (USB hubs,
-  slow sticks, Secure Boot with enrolled keys) need the hardware tests.
+
+The OS image itself (its build, hardware support, booting, releases and
+the USB stick tool) has its own list, in [ParitasOS](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md).
+
 ## Code
 
 - **The independent parity checker** (`tools/verify-parity.py`) and the

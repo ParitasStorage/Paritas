@@ -1,4 +1,5 @@
-//! Updating Paritas OS from the running system (see docs/os.md, "Updates").
+//! Updating Paritas OS from the running system (see the OS guide,
+//! https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md, "Updates").
 //!
 //! A release is the build's zip (`paritas-<version>.zip`): the stick's
 //! `EFI/` and `paritas/` folders. Its `paritas/SHA256SUMS` lists every
@@ -18,7 +19,7 @@
 //! 4. sets `paritas_trial=1` in GRUB's environment block
 //!    (`EFI/paritas/grubenv`).
 //!
-//! The boot menu ([`os/grub.cfg`]) starts whichever of `paritas`,
+//! The boot menu (`os/grub.cfg` in ParitasOS) starts whichever of `paritas`,
 //! `paritas.new`, `paritas.previous` is complete, in that order, so an
 //! update cut off by a power cut still starts. It moves `paritas_trial`
 //! from 1 to 2 when it starts the new system; finding 2 (the new system
@@ -37,7 +38,7 @@ pub const RELEASES_URL: &str = "https://api.github.com/repos/ParitasStorage/Pari
 
 /// The public keys releases are signed with (minisign's format; one or
 /// more).
-pub const RELEASE_KEYS: &str = include_str!("../../../os/release-key.pub");
+pub const RELEASE_KEYS: &str = include_str!("../release-key.pub");
 
 /// Where the stick is mounted on Paritas OS.
 pub const STICK_ROOT: &str = "/boot";
@@ -933,7 +934,7 @@ mod stick_ops {
 
     /// Makes the previous system the one that starts, and the current one
     /// the previous. Each step leaves a stick that starts (see
-    /// [`os/grub.cfg`]): `paritas.new` is started while `paritas` is
+    /// `os/grub.cfg` in ParitasOS): `paritas.new` is started while `paritas` is
     /// missing.
     pub fn roll_back(root: &Path) -> Result<String, String> {
         if let Some(why) = unsupported(root, &cmdline()) {
