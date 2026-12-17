@@ -1,0 +1,1315 @@
+//! Docker, and Compose projects, on the Paritas OS.
+//!
+//! Docker keeps its images, containers and volumes on one data disk
+//! (`.paritas/docker` at its top: an overlay filesystem cannot sit on a
+//! share's mergerfs), so it runs only while the array is started: the
+//! server starts the engine once the disks are mounted and stops it, and
+//! its containers, before unmounting them. Its unit is not enabled at
+//! boot, where its data would land in memory.
+//!
+//! A Compose project is a `compose.yaml` kept with the settings, on the
+//! stick (`/etc/paritas/compose/<name>/`), so it survives the loss of a
+//! disk and is in the settings' backups; what it keeps goes on the array.
+//! Relative paths in it (`./config`) are taken from the project's folder in
+//! the `appdata` share, on Docker's disk (`/mnt/disk2/appdata/<name>`).
+//! Projects start with Docker unless set not to (`docker compose up -d`);
+//! their containers' own restart policies apply as well.
+
+pub use paritas_core::recovery::Member;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Where Docker's settings are kept by default.
+pub const DEFAULT_CONFIG: &str = "/etc/paritas/docker.json";
+/// Where Compose projects are kept by default.
+pub const DEFAULT_PROJECTS: &str = "/etc/paritas/compose";
+/// Docker's data, at the top of its disk.
+pub const DATA_DIR: &str = ".paritas/docker";
+/// The share holding each project's folder, on Docker's disk.
+pub const APPDATA: &str = "appdata";
+/// A project's Compose file.
+pub const COMPOSE_FILE: &str = "compose.yaml";
+/// The largest Compose file taken.
+pub const MAX_COMPOSE: usize = 256 * 1024;
+/// The engine's settings file, written at each start.
+pub const DAEMON_JSON: &str = "/etc/docker/daemon.json";
+/// The boot stick, as mounted by the Paritas OS.
+pub const STICK_ROOT: &str = "/boot";
+/// Docker's filesystem image on the stick, for [`Location::Stick`]: the
+/// stick is FAT, which Docker cannot keep its data on.
+pub const STICK_IMAGE: &str = "docker.img";
+/// Where that image is mounted.
+pub const STICK_MOUNT: &str = "/run/paritas/docker";
+/// The largest image: FAT keeps no file of 4 GiB or more.
+pub const STICK_IMAGE_MAX: u64 = 4 * 1024 * 1024 * 1024 - 1024 * 1024;
+/// The smallest image made.
+pub const STICK_IMAGE_MIN: u64 = 1024 * 1024 * 1024;
+/// Space left free on the stick beside the image: room for an update's
+/// new system.
+pub const STICK_KEEP_FREE: u64 = 1024 * 1024 * 1024;
+
+/// Where Docker keeps its data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    /// The data disk with the most free space when first started, kept
+    /// while it is there.
+    #[default]
+    Auto,
+    /// A filesystem image on the boot stick.
+    Stick,
+    /// This data disk (by slot).
+    Disk(usize),
+}
+
+impl Location {
+    /// From a user's words: `auto`, `usb` (or `stick`, `boot-usb`), or a
+    /// data disk such as `disk2`.
+    pub fn parse(words: &str) -> Result<Location, String> {
+        let w = words.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        match w.as_str() {
+            "auto" => Ok(Location::Auto),
+            "usb" | "stick" | "boot-usb" | "boot-stick" => Ok(Location::Stick),
+            _ => match crate::names::parse_member(words) {
+                Ok(Member::Data(slot)) => Ok(Location::Disk(slot)),
+                _ => Err(format!(
+                    "{words:?}: Docker's data goes on auto (a data disk chosen), usb (the boot \
+                     stick) or a data disk such as disk2"
+                )),
+            },
+        }
+    }
+
+    /// As [`Location::parse`] takes it: `auto`, `usb`, `disk2`.
+    pub fn value(&self) -> String {
+        match self {
+            Location::Auto => "auto".into(),
+            Location::Stick => "usb".into(),
+            Location::Disk(slot) => format!("disk{}", slot + 1),
+        }
+    }
+}
+
+/// Docker's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerConfig {
+    /// Whether Docker runs while the array is started.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Where its data is.
+    #[serde(default)]
+    pub location: Location,
+    /// For [`Location::Auto`]: the data disk chosen, kept while it is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<usize>,
+    /// Projects not started with Docker.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub manual: BTreeSet<String>,
+}
+
+/// Docker as the server sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerInfo {
+    /// Why Docker cannot be used here, if it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// Whether Docker runs while the array is started.
+    pub enabled: bool,
+    /// Where its data is: `auto`, `usb` or a data disk, `disk2`.
+    pub location: String,
+    /// The data disk holding its data (chosen, for `auto`), by name
+    /// (`disk 2`); `None` on the stick, or before `auto` has chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    /// Where its data is, while started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// Whether the engine runs.
+    pub running: bool,
+    /// The engine's version, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Why the engine did not start, if it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The Compose projects, by name.
+    pub projects: Vec<ProjectInfo>,
+}
+
+/// A Compose project.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// Its name, also Compose's project name.
+    pub name: String,
+    /// Whether it starts with Docker.
+    pub autostart: bool,
+    /// Its folder, for relative paths, while Docker runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Its containers.
+    pub containers: Vec<Container>,
+    /// What is being done to it (`up`, `pull`…), if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<String>,
+    /// Why the last thing done to it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A container of a project, as `docker ps` lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    /// The service it runs.
+    pub service: String,
+    /// The container's name.
+    pub name: String,
+    /// Its image.
+    pub image: String,
+    /// `running`, `exited`, `restarting`, `created`, `paused`…
+    pub state: String,
+    /// Docker's words: `Up 2 hours (healthy)`, `Exited (0) 5 minutes ago`.
+    pub status: String,
+    /// The ports it publishes: `0.0.0.0:8080->80/tcp`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ports: String,
+}
+
+/// What can be done to a project.
+pub const ACTIONS: [&str; 5] = ["up", "down", "restart", "pull", "update"];
+
+/// Checks a project's name: what Compose takes as a project name, up to
+/// 40 characters: lowercase letters, digits, `-` and `_`, starting with a
+/// letter or digit.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let first_ok = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let ok = first_ok
+        && name.len() <= 40
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a project name: up to 40 lowercase letters, digits, - and _, \
+             starting with a letter or digit"
+        ))
+    }
+}
+
+/// The engine's settings: its data on the disk, and logs kept by size.
+pub fn daemon_json(data_root: &Path) -> String {
+    let json = serde_json::json!({
+        "data-root": data_root,
+        "log-driver": "local",
+    });
+    serde_json::to_string_pretty(&json).expect("serialises") + "\n"
+}
+
+/// The size of Docker's image on a stick with `free` bytes free: as large
+/// as FAT allows, leaving [`STICK_KEEP_FREE`]; `None` if under
+/// [`STICK_IMAGE_MIN`].
+pub fn stick_image_size(free: u64) -> Option<u64> {
+    let size = free.saturating_sub(STICK_KEEP_FREE).min(STICK_IMAGE_MAX) & !((1 << 20) - 1);
+    (size >= STICK_IMAGE_MIN).then_some(size)
+}
+
+/// The containers of each Compose project, from `docker ps -a --format
+/// json` (one JSON object a line).
+pub fn parse_ps(text: &str) -> BTreeMap<String, Vec<Container>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Line {
+        #[serde(default)]
+        names: String,
+        #[serde(default)]
+        image: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        ports: String,
+        #[serde(default)]
+        labels: String,
+    }
+    let mut found: BTreeMap<String, Vec<Container>> = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(l) = serde_json::from_str::<Line>(line) else {
+            continue;
+        };
+        let label = |key: &str| {
+            l.labels
+                .split(',')
+                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        let Some(project) = label("com.docker.compose.project") else {
+            continue;
+        };
+        found.entry(project).or_default().push(Container {
+            service: label("com.docker.compose.service").unwrap_or_default(),
+            name: l.names,
+            image: l.image,
+            state: l.state,
+            status: l.status,
+            ports: l.ports,
+        });
+    }
+    for list in found.values_mut() {
+        list.sort_by(|a, b| a.service.cmp(&b.service).then(a.name.cmp(&b.name)));
+    }
+    found
+}
+
+/// Whether a filesystem is mounted at `point`, as the system sees it.
+fn mounted(point: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::shares::is_mount_point(point);
+    #[cfg(not(target_os = "linux"))]
+    return point.is_dir() && false;
+}
+
+/// Runs the engine's programs. The server's runs them in the system's
+/// mount namespace; tests give their own.
+pub trait Programs: Send + Sync {
+    /// Runs `program` with `args`: its output, or why it failed.
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
+    /// Writes `text` to the system's `path`.
+    fn write(&self, path: &Path, text: &str) -> Result<(), String>;
+    /// The system's `path`, as the server reaches it.
+    fn host(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+    /// Whether a filesystem is mounted on the system's `point`.
+    fn mounted(&self, point: &Path) -> bool;
+    /// Bytes free on the filesystem holding the system's `path`.
+    fn free(&self, path: &Path) -> Option<u64>;
+}
+
+/// The system's own programs.
+struct System;
+
+impl Programs for System {
+    #[cfg(target_os = "linux")]
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        crate::fs::host_output(program, &args)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn run(&self, program: &str, _: &[&str]) -> Result<String, String> {
+        Err(format!("{program}: Linux only"))
+    }
+    fn write(&self, path: &Path, text: &str) -> Result<(), String> {
+        let path = crate::shares::host_path(path);
+        crate::record::save(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    fn host(&self, path: &Path) -> PathBuf {
+        crate::shares::host_path(path)
+    }
+    fn mounted(&self, point: &Path) -> bool {
+        mounted(point)
+    }
+    #[cfg(target_os = "linux")]
+    fn free(&self, path: &Path) -> Option<u64> {
+        crate::fs::space(path).map(|s| s.free)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn free(&self, _: &Path) -> Option<u64> {
+        None
+    }
+}
+
+/// Where Docker runs, while it does.
+#[derive(Clone, Debug)]
+struct Running {
+    /// Where its data and the projects' folders are: a data disk's mount
+    /// point (`/mnt/disk2`), or the stick image's.
+    root: PathBuf,
+    /// The data disk, if on one.
+    slot: Option<usize>,
+    /// Whether the stick's image is mounted for it.
+    stick: bool,
+}
+
+impl Running {
+    /// Docker's data root: `.paritas/docker` on a disk, `docker` in the
+    /// stick's image (its own filesystem).
+    fn data_dir(&self) -> PathBuf {
+        if self.stick {
+            self.root.join("docker")
+        } else {
+            self.root.join(DATA_DIR)
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The mount root, while the array is started.
+    mount_root: Option<PathBuf>,
+    /// Set while the engine runs, started by us.
+    running: Option<Running>,
+    /// Why the engine did not start.
+    error: Option<String>,
+    /// What is being done to each project.
+    busy: BTreeMap<String, String>,
+    /// Why the last thing done to each project failed.
+    failed: BTreeMap<String, String>,
+}
+
+/// What is told of a failure: (subject, body).
+type Tell = Box<dyn Fn(&str, &str) + Send>;
+
+/// Docker and its projects, for the server.
+pub struct Docker {
+    /// Where the settings are; `None` where Docker is not managed.
+    config: Option<PathBuf>,
+    projects: PathBuf,
+    programs: Box<dyn Programs>,
+    /// Told when a project fails in the background, or the engine does not
+    /// start: (subject, body).
+    tell: Mutex<Option<Tell>>,
+    state: Mutex<State>,
+}
+
+impl Default for Docker {
+    /// Not managed: every change is refused.
+    fn default() -> Docker {
+        Docker::new(None, PathBuf::from(DEFAULT_PROJECTS))
+    }
+}
+
+impl std::fmt::Debug for Docker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Docker")
+            .field("config", &self.config)
+            .field("projects", &self.projects)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Answers a request about Docker, or gives it back.
+pub fn answer(
+    docker: &Arc<Docker>,
+    req: crate::control::Request,
+) -> Result<crate::control::Response, Box<crate::control::Request>> {
+    use crate::control::{Request, Response};
+    let done = |r: Result<String, String>| match r {
+        Ok(m) => Response::Done(m),
+        Err(e) => Response::Error(e),
+    };
+    Ok(match req {
+        Request::Docker => Response::Docker(docker.info()),
+        Request::SetDocker { enabled, location } => done(docker.set(enabled, location.as_deref())),
+        Request::ComposeFile { name } => match docker.compose_text(&name) {
+            Ok(t) => Response::Text(t),
+            Err(e) => Response::Error(e),
+        },
+        Request::SaveProject {
+            name,
+            compose,
+            autostart,
+        } => done(docker.save_project(&name, &compose, autostart)),
+        Request::RemoveProject { name } => done(docker.remove_project(&name)),
+        Request::ProjectAction { name, action } => done(docker.act(&name, &action)),
+        Request::ProjectLogs { name, lines } => match docker.logs(&name, lines.unwrap_or(200)) {
+            Ok(t) => Response::Text(t),
+            Err(e) => Response::Error(e),
+        },
+        other => return Err(Box::new(other)),
+    })
+}
+
+/// Said when Docker is not managed here.
+pub const NOT_MANAGED: &str = "Docker is set up by Paritas on the Paritas OS only: \
+     on another system, use its own Docker";
+
+impl Docker {
+    /// Docker with its settings in `config` (`None`: not managed here) and
+    /// projects in `projects`, run by the system's programs.
+    pub fn new(config: Option<PathBuf>, projects: PathBuf) -> Docker {
+        Docker::with_programs(config, projects, Box::new(System))
+    }
+
+    /// The same, run by `programs`.
+    pub fn with_programs(
+        config: Option<PathBuf>,
+        projects: PathBuf,
+        programs: Box<dyn Programs>,
+    ) -> Docker {
+        Docker {
+            config,
+            projects,
+            programs,
+            tell: Mutex::new(None),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Sets what is told of failures in the background.
+    pub fn set_tell(&self, tell: impl Fn(&str, &str) + Send + 'static) {
+        *self.tell.lock().unwrap() = Some(Box::new(tell));
+    }
+
+    fn tell(&self, subject: &str, body: &str) {
+        eprintln!("paritasd: {subject}: {body}");
+        if let Some(tell) = &*self.tell.lock().unwrap() {
+            tell(subject, body);
+        }
+    }
+
+    fn config_file(&self) -> Result<&Path, String> {
+        self.config
+            .as_deref()
+            .ok_or_else(|| NOT_MANAGED.to_string())
+    }
+
+    /// Docker's settings.
+    pub fn config(&self) -> DockerConfig {
+        self.config
+            .as_deref()
+            .and_then(crate::record::load)
+            .unwrap_or_default()
+    }
+
+    fn save_config(&self, config: &DockerConfig) -> Result<(), String> {
+        let file = self.config_file()?;
+        let text = serde_json::to_vec_pretty(config).expect("serialises");
+        crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    fn project_file(&self, name: &str) -> PathBuf {
+        self.projects.join(name).join(COMPOSE_FILE)
+    }
+
+    /// The projects' names, in order.
+    pub fn project_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.projects)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| check_name(n).is_ok() && self.project_file(n).is_file())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A project's Compose file.
+    pub fn compose_text(&self, name: &str) -> Result<String, String> {
+        check_name(name)?;
+        std::fs::read_to_string(self.project_file(name))
+            .map_err(|_| format!("there is no project {name}"))
+    }
+
+    fn docker(&self, args: &[&str]) -> Result<String, String> {
+        self.programs.run("docker", args)
+    }
+
+    /// `docker compose` for project `name`, with its folder if Docker runs.
+    fn compose(&self, name: &str, args: &[&str]) -> Result<String, String> {
+        let file = self.project_file(name);
+        let folder = self.folder(name);
+        let mut all: Vec<String> = vec!["compose".into(), "--project-name".into(), name.into()];
+        if let Some(folder) = &folder {
+            all.extend(["--project-directory".into(), folder.display().to_string()]);
+        }
+        all.extend(["-f".into(), file.display().to_string()]);
+        all.extend(args.iter().map(|a| a.to_string()));
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        self.docker(&all)
+    }
+
+    /// A project's folder on Docker's disk, while Docker runs.
+    fn folder(&self, name: &str) -> Option<PathBuf> {
+        let state = self.state.lock().unwrap();
+        let running = state.running.as_ref()?;
+        Some(running.root.join(APPDATA).join(name))
+    }
+
+    fn engine_active(&self) -> bool {
+        self.programs
+            .run("systemctl", &["is-active", "--quiet", "docker.service"])
+            .is_ok()
+    }
+
+    /// Docker and its projects.
+    pub fn info(&self) -> DockerInfo {
+        let config = self.config();
+        let mut info = DockerInfo {
+            unavailable: self.config.is_none().then(|| NOT_MANAGED.to_string()),
+            enabled: config.enabled,
+            location: config.location.value(),
+            disk: match config.location {
+                Location::Disk(slot) => Some(slot),
+                Location::Auto => config.chosen,
+                Location::Stick => None,
+            }
+            .map(|s| crate::names::member_name(Member::Data(s))),
+            ..DockerInfo::default()
+        };
+        let (running, error, busy, failed) = {
+            let s = self.state.lock().unwrap();
+            (
+                s.running.clone(),
+                s.error.clone(),
+                s.busy.clone(),
+                s.failed.clone(),
+            )
+        };
+        info.error = error;
+        let mut containers = BTreeMap::new();
+        if let Some(r) = &running {
+            if let Some(slot) = r.slot {
+                info.disk = Some(crate::names::member_name(Member::Data(slot)));
+            }
+            info.data_dir = Some(r.data_dir().display().to_string());
+            info.running = self.engine_active();
+            if info.running {
+                info.version = self
+                    .docker(&["version", "--format", "{{.Server.Version}}"])
+                    .ok()
+                    .map(|v| v.trim().to_string());
+                containers = self
+                    .docker(&["ps", "-a", "--format", "json"])
+                    .map(|t| parse_ps(&t))
+                    .unwrap_or_default();
+            }
+        }
+        info.projects = self
+            .project_names()
+            .into_iter()
+            .map(|name| ProjectInfo {
+                autostart: !config.manual.contains(&name),
+                folder: running
+                    .as_ref()
+                    .map(|r| r.root.join(APPDATA).join(&name).display().to_string()),
+                containers: containers.remove(&name).unwrap_or_default(),
+                busy: busy.get(&name).cloned(),
+                error: failed.get(&name).cloned(),
+                name,
+            })
+            .collect();
+        info
+    }
+
+    /// Changes the settings: on or off, and where its data is (see
+    /// [`Location::parse`]). Applied at once if the array is started.
+    pub fn set(
+        self: &Arc<Self>,
+        enabled: Option<bool>,
+        location: Option<&str>,
+    ) -> Result<String, String> {
+        self.config_file()?;
+        let before = self.config();
+        let mut config = before.clone();
+        if let Some(location) = location {
+            let new = Location::parse(location)?;
+            if new != config.location {
+                config.chosen = None;
+            }
+            config.location = new;
+        }
+        if let Some(enabled) = enabled {
+            config.enabled = enabled;
+        }
+        self.save_config(&config)?;
+        let started = self.state.lock().unwrap().mount_root.is_some();
+        if !started {
+            return Ok(if config.enabled {
+                "Docker is on: it starts with the array".into()
+            } else {
+                "Docker is off".into()
+            });
+        }
+        self.stop_engine()?;
+        if !config.enabled {
+            return Ok("Docker is off: it and its containers are stopped".into());
+        }
+        if let Err(e) = self.start_engine() {
+            // Moved where it cannot run: back where it was, if it ran there.
+            if before.enabled && before.location != config.location {
+                self.save_config(&before)?;
+                if self.start_engine().is_ok() {
+                    return Err(format!(
+                        "{e}: Docker's data stays where it was ({})",
+                        before.location.value()
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        Ok("Docker is started, with its projects".into())
+    }
+
+    /// The array is started, its disks mounted under `mount_root`: starts
+    /// Docker if it is on.
+    pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+        self.state.lock().unwrap().mount_root = Some(mount_root.to_path_buf());
+        if self.config.is_some() && self.config().enabled {
+            if let Err(e) = self.start_engine() {
+                self.tell("Docker did not start", &e);
+            }
+        }
+    }
+
+    /// The array is stopping: stops Docker and its containers, which hold
+    /// files on the disks.
+    pub fn array_stopping(&self) -> Result<(), String> {
+        self.stop_engine()?;
+        self.state.lock().unwrap().mount_root = None;
+        Ok(())
+    }
+
+    fn start_engine(self: &Arc<Self>) -> Result<(), String> {
+        let config = self.config();
+        let result = (|| {
+            let mount_root = self
+                .state
+                .lock()
+                .unwrap()
+                .mount_root
+                .clone()
+                .ok_or("the array is stopped")?;
+            let running = match config.location {
+                Location::Stick => self.mount_stick()?,
+                Location::Disk(slot) => self.on_disk(&mount_root, slot)?,
+                Location::Auto => {
+                    let slot = self.choose_disk(&mount_root, config.chosen)?;
+                    if config.chosen != Some(slot) {
+                        let mut c = self.config();
+                        c.chosen = Some(slot);
+                        self.save_config(&c)?;
+                    }
+                    self.on_disk(&mount_root, slot)?
+                }
+            };
+            let started = (|| {
+                let data = running.data_dir();
+                for dir in [&data, &running.root.join(APPDATA)] {
+                    let at = self.programs.host(dir);
+                    std::fs::create_dir_all(&at).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                self.programs
+                    .write(Path::new(DAEMON_JSON), &daemon_json(&data))?;
+                self.programs
+                    .run("systemctl", &["start", "docker.service"])
+                    .map_err(|e| format!("the engine did not start: {e}"))
+            })();
+            if let Err(e) = started {
+                if running.stick {
+                    let _ = self.programs.run("umount", &[STICK_MOUNT]);
+                }
+                return Err(e);
+            }
+            Ok(running)
+        })();
+        let mut state = self.state.lock().unwrap();
+        match result {
+            Ok(running) => {
+                state.running = Some(running);
+                state.error = None;
+            }
+            Err(e) => {
+                state.running = None;
+                state.error = Some(e.clone());
+                return Err(e);
+            }
+        }
+        drop(state);
+        for name in self.project_names() {
+            if !config.manual.contains(&name) {
+                let _ = self.act(&name, "up");
+            }
+        }
+        Ok(())
+    }
+
+    /// Docker on data disk `slot`, which must be mounted.
+    fn on_disk(&self, mount_root: &Path, slot: usize) -> Result<Running, String> {
+        let root = crate::fs::mount_point(mount_root, slot);
+        if !self.programs.mounted(&root) {
+            return Err(format!(
+                "{}, which holds Docker's data, is not mounted (no filesystem, or missing)",
+                crate::names::member_name(Member::Data(slot))
+            ));
+        }
+        Ok(Running {
+            root,
+            slot: Some(slot),
+            stick: false,
+        })
+    }
+
+    /// For [`Location::Auto`]: the disk chosen before if it is mounted,
+    /// otherwise the mounted data disk with the most free space.
+    fn choose_disk(&self, mount_root: &Path, chosen: Option<usize>) -> Result<usize, String> {
+        if let Some(slot) = chosen {
+            if self
+                .programs
+                .mounted(&crate::fs::mount_point(mount_root, slot))
+            {
+                return Ok(slot);
+            }
+        }
+        let mut best: Option<(u64, usize)> = None;
+        let entries = std::fs::read_dir(self.programs.host(mount_root))
+            .map_err(|e| format!("{}: {e}", mount_root.display()))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(n) = name
+                .strip_prefix("disk")
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let Some(slot) = n.checked_sub(1) else {
+                continue;
+            };
+            let point = crate::fs::mount_point(mount_root, slot);
+            if !self.programs.mounted(&point) {
+                continue;
+            }
+            let free = self.programs.free(&point).unwrap_or(0);
+            if best.is_none_or(|(f, s)| free > f || (free == f && slot < s)) {
+                best = Some((free, slot));
+            }
+        }
+        best.map(|(_, slot)| slot)
+            .ok_or_else(|| "no data disk with a filesystem is mounted for Docker's data".into())
+    }
+
+    /// Docker on the boot stick: its image, made the first time (as large
+    /// as FAT allows, leaving room on the stick), mounted.
+    fn mount_stick(&self) -> Result<Running, String> {
+        let image = Path::new(STICK_ROOT).join(STICK_IMAGE);
+        let image_text = image.display().to_string();
+        if !self.programs.host(&image).is_file() {
+            let free = self
+                .programs
+                .free(Path::new(STICK_ROOT))
+                .ok_or("the boot stick is not mounted")?;
+            let size = stick_image_size(free).ok_or_else(|| {
+                format!(
+                    "the boot stick has {} MiB free: Docker needs at least {} MiB there, and \
+                     {} MiB are kept free",
+                    free >> 20,
+                    STICK_IMAGE_MIN >> 20,
+                    STICK_KEEP_FREE >> 20
+                )
+            })?;
+            let made = self
+                .programs
+                .run("fallocate", &["-l", &size.to_string(), &image_text])
+                .and_then(|_| {
+                    self.programs.run(
+                        "mkfs.ext4",
+                        &["-q", "-F", "-m", "0", "-L", "paritas-docker", &image_text],
+                    )
+                });
+            if let Err(e) = made {
+                let _ = std::fs::remove_file(self.programs.host(&image));
+                return Err(format!("Docker's image on the stick was not made: {e}"));
+            }
+        }
+        let point = Path::new(STICK_MOUNT);
+        if !self.programs.mounted(point) {
+            self.programs.run("mkdir", &["-p", STICK_MOUNT])?;
+            self.programs
+                .run("mount", &["-o", "loop,noatime", &image_text, STICK_MOUNT])
+                .map_err(|e| format!("Docker's image on the stick did not mount: {e}"))?;
+        }
+        Ok(Running {
+            root: point.to_path_buf(),
+            slot: None,
+            stick: true,
+        })
+    }
+
+    fn stop_engine(&self) -> Result<(), String> {
+        let Some(running) = self.state.lock().unwrap().running.take() else {
+            return Ok(());
+        };
+        // The socket's stop is queued, not waited for: at shutdown it
+        // waits for sockets.target, which waits for every service, this
+        // one's too (`paritas stop --exit` is paritas.service's stop),
+        // so waiting would never end. Stopped first, the socket cannot
+        // start the engine again.
+        let _ = self
+            .programs
+            .run("systemctl", &["stop", "--no-block", "docker.socket"]);
+        match self.programs.run("systemctl", &["stop", "docker.service"]) {
+            Ok(_) => {}
+            // At shutdown, systemd stops Docker itself (first: see the
+            // OS's drop-in), and may refuse the request: stopped is
+            // stopped.
+            Err(_) if !self.engine_active() => {}
+            Err(e) => {
+                self.state.lock().unwrap().running = Some(running);
+                return Err(format!("Docker did not stop: {e}"));
+            }
+        }
+        if running.stick && self.programs.mounted(Path::new(STICK_MOUNT)) {
+            self.programs
+                .run("umount", &[STICK_MOUNT])
+                .map_err(|e| format!("Docker's image on the stick did not unmount: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn need_engine(&self) -> Result<(), String> {
+        if self.state.lock().unwrap().running.is_some() {
+            return Ok(());
+        }
+        Err(if self.config().enabled {
+            "Docker is not running: it runs while the array is started".into()
+        } else {
+            "Docker is off: turn it on first (paritas docker enable)".into()
+        })
+    }
+
+    /// Saves project `name`'s Compose file, once Compose accepts it, and
+    /// whether it starts with Docker; brought up at once if Docker runs
+    /// and it does.
+    pub fn save_project(
+        self: &Arc<Self>,
+        name: &str,
+        compose: &str,
+        autostart: Option<bool>,
+    ) -> Result<String, String> {
+        self.config_file()?;
+        check_name(name)?;
+        if compose.len() > MAX_COMPOSE {
+            return Err(format!(
+                "a Compose file is at most {} KiB",
+                MAX_COMPOSE / 1024
+            ));
+        }
+        if compose.trim().is_empty() {
+            return Err("the Compose file is empty".into());
+        }
+        if self.state.lock().unwrap().busy.contains_key(name) {
+            return Err(format!("{name} is busy: wait for it"));
+        }
+        let file = self.project_file(name);
+        let new = !file.is_file();
+        // Checked as it would be used, beside the one it replaces.
+        let trial = self.projects.join(name).join(".compose.yaml.new");
+        crate::record::save(&trial, compose.as_bytes())
+            .map_err(|e| format!("{}: {e}", trial.display()))?;
+        let checked = self.docker(&[
+            "compose",
+            "--project-name",
+            name,
+            "-f",
+            &trial.display().to_string(),
+            "config",
+            "--quiet",
+        ]);
+        if let Err(e) = checked {
+            let _ = std::fs::remove_file(&trial);
+            if new {
+                let _ = std::fs::remove_dir_all(self.projects.join(name));
+            }
+            return Err(format!("Compose does not take this file: {e}"));
+        }
+        std::fs::rename(&trial, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut config = self.config();
+        let autostart = autostart.unwrap_or(!config.manual.contains(name));
+        let changed = if autostart {
+            config.manual.remove(name)
+        } else {
+            config.manual.insert(name.to_string())
+        };
+        if changed {
+            self.save_config(&config)?;
+        }
+        let saved = if new { "added" } else { "saved" };
+        if autostart && self.need_engine().is_ok() {
+            self.act(name, "up")?;
+            return Ok(format!("{name} {saved}; bringing it up"));
+        }
+        Ok(format!("{name} {saved}"))
+    }
+
+    /// Removes project `name`: its containers and networks first (`down`;
+    /// its volumes and folder are kept), then its Compose file.
+    pub fn remove_project(&self, name: &str) -> Result<String, String> {
+        self.config_file()?;
+        self.compose_text(name)?;
+        if self.state.lock().unwrap().busy.contains_key(name) {
+            return Err(format!("{name} is busy: wait for it"));
+        }
+        if self.need_engine().is_ok() {
+            self.compose(name, &["down", "--remove-orphans"])
+                .map_err(|e| format!("{name} was not taken down: {e}"))?;
+        }
+        std::fs::remove_dir_all(self.projects.join(name))
+            .map_err(|e| format!("{}: {e}", self.projects.join(name).display()))?;
+        let mut config = self.config();
+        if config.manual.remove(name) {
+            self.save_config(&config)?;
+        }
+        self.state.lock().unwrap().failed.remove(name);
+        Ok(format!(
+            "{name} removed (its volumes, and its folder in {APPDATA}, are kept)"
+        ))
+    }
+
+    /// Starts `action` (see [`ACTIONS`]) on project `name`, in the
+    /// background: `status` follows it.
+    pub fn act(self: &Arc<Self>, name: &str, action: &str) -> Result<String, String> {
+        self.config_file()?;
+        self.compose_text(name)?;
+        if !ACTIONS.contains(&action) {
+            return Err(format!("{action}: not one of {}", ACTIONS.join(", ")));
+        }
+        self.need_engine()?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(doing) = state.busy.get(name) {
+                return Err(format!("{name} is busy ({doing}): wait for it"));
+            }
+            state.busy.insert(name.to_string(), action.to_string());
+            state.failed.remove(name);
+        }
+        let me = Arc::clone(self);
+        let (name, action) = (name.to_string(), action.to_string());
+        let started = format!("{name}: {action} started");
+        std::thread::spawn(move || {
+            let result = me.run_action(&name, &action);
+            let mut state = me.state.lock().unwrap();
+            state.busy.remove(&name);
+            if let Err(e) = result {
+                state.failed.insert(name.clone(), format!("{action}: {e}"));
+                drop(state);
+                me.tell(&format!("Docker project {name}: {action} failed"), &e);
+            }
+        });
+        Ok(started)
+    }
+
+    fn run_action(&self, name: &str, action: &str) -> Result<(), String> {
+        if let Some(folder) = self.folder(name) {
+            std::fs::create_dir_all(self.programs.host(&folder))
+                .map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        let up = ["up", "--detach", "--remove-orphans"];
+        match action {
+            "up" => self.compose(name, &up),
+            "down" => self.compose(name, &["down", "--remove-orphans"]),
+            "restart" => self.compose(name, &["restart"]),
+            "pull" => self.compose(name, &["pull"]),
+            _ => self
+                .compose(name, &["pull"])
+                .and_then(|_| self.compose(name, &up)),
+        }
+        .map(drop)
+    }
+
+    /// The last `lines` lines of project `name`'s logs.
+    pub fn logs(&self, name: &str, lines: u32) -> Result<String, String> {
+        self.compose_text(name)?;
+        self.need_engine()?;
+        let lines = lines.clamp(1, 10_000).to_string();
+        self.compose(
+            name,
+            &["logs", "--no-color", "--timestamps", "--tail", &lines],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Programs that do what they are told and remember it, on a pretend
+    /// system under `root`: its mounts, with their free space.
+    #[derive(Default)]
+    struct Fake {
+        root: PathBuf,
+        ran: Arc<Mutex<Vec<String>>>,
+        written: Arc<Mutex<Vec<(PathBuf, String)>>>,
+        mounts: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
+    }
+
+    impl Programs for Fake {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let line = format!("{program} {}", args.join(" "));
+            self.ran.lock().unwrap().push(line.clone());
+            if line.contains("config --quiet") {
+                let file = args[args.iter().position(|a| *a == "-f").unwrap() + 1];
+                let text = std::fs::read_to_string(file).unwrap();
+                return if text.contains("services:") {
+                    Ok(String::new())
+                } else {
+                    Err("services must be a mapping".into())
+                };
+            }
+            if program == "fallocate" {
+                std::fs::create_dir_all(self.host(Path::new(STICK_ROOT))).unwrap();
+                std::fs::write(self.host(Path::new(args[2])), b"").unwrap();
+            }
+            if program == "mount" {
+                self.mounts
+                    .lock()
+                    .unwrap()
+                    .insert(PathBuf::from(args[3]), 1 << 30);
+            }
+            if program == "umount" {
+                self.mounts.lock().unwrap().remove(Path::new(args[0]));
+            }
+            if line.starts_with("docker ps") {
+                return Ok(r#"{"Names":"web-app-1","Image":"nginx","State":"running","Status":"Up 1 minute","Ports":"0.0.0.0:8080->80/tcp","Labels":"com.docker.compose.project=web,com.docker.compose.service=app"}"#.into());
+            }
+            Ok(String::new())
+        }
+        fn write(&self, path: &Path, text: &str) -> Result<(), String> {
+            self.written
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), text.to_string()));
+            Ok(())
+        }
+        fn host(&self, path: &Path) -> PathBuf {
+            if path.starts_with(STICK_ROOT) || path.starts_with("/run") {
+                self.root.join(path.strip_prefix("/").unwrap())
+            } else {
+                path.to_path_buf()
+            }
+        }
+        fn mounted(&self, point: &Path) -> bool {
+            self.mounts.lock().unwrap().contains_key(point)
+        }
+        fn free(&self, path: &Path) -> Option<u64> {
+            self.mounts.lock().unwrap().get(path).copied()
+        }
+    }
+
+    #[test]
+    fn locations_in_words() {
+        assert_eq!(Location::parse("auto"), Ok(Location::Auto));
+        for usb in ["usb", "USB", "stick", "boot usb", "boot-usb"] {
+            assert_eq!(Location::parse(usb), Ok(Location::Stick), "{usb}");
+        }
+        assert_eq!(Location::parse("disk2"), Ok(Location::Disk(1)));
+        assert!(Location::parse("parity").is_err() && Location::parse("P").is_err());
+        for l in [Location::Auto, Location::Stick, Location::Disk(3)] {
+            assert_eq!(Location::parse(&l.value()), Ok(l));
+        }
+        // As large as FAT allows, leaving room; nothing on a full stick.
+        assert_eq!(stick_image_size(64 << 30), Some(STICK_IMAGE_MAX));
+        assert_eq!(stick_image_size(3 << 30), Some((3 << 30) - STICK_KEEP_FREE));
+        assert_eq!(stick_image_size(2 << 30), Some(1 << 30));
+        assert_eq!(stick_image_size((2 << 30) - 1), None);
+    }
+
+    #[test]
+    fn names_are_checked() {
+        for good in ["web", "a", "my-app_2", "0day"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Web", "-x", "_x", "a/b", "a.b", "..", &"x".repeat(41)] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn containers_by_project() {
+        let text = r#"{"Names":"web-db-1","Image":"postgres:16","State":"exited","Status":"Exited (0) 2 minutes ago","Ports":"","Labels":"com.docker.compose.service=db,com.docker.compose.project=web,x=y"}
+{"Names":"web-app-1","Image":"nginx","State":"running","Status":"Up 1 minute","Ports":"0.0.0.0:8080->80/tcp","Labels":"com.docker.compose.project=web,com.docker.compose.service=app"}
+{"Names":"loose","Image":"busybox","State":"running","Status":"Up","Labels":""}
+not json"#;
+        let found = parse_ps(text);
+        assert_eq!(found.len(), 1);
+        let web = &found["web"];
+        assert_eq!(
+            web.iter().map(|c| c.service.as_str()).collect::<Vec<_>>(),
+            ["app", "db"]
+        );
+        assert_eq!(web[0].ports, "0.0.0.0:8080->80/tcp");
+        assert_eq!(web[1].state, "exited");
+    }
+
+    #[test]
+    fn engine_follows_the_array() {
+        let dir = std::env::temp_dir().join(format!("paritas-docker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let (ran, written, mounts) = (fake.ran.clone(), fake.written.clone(), fake.mounts.clone());
+        let docker = Arc::new(Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        ));
+        assert!(
+            Arc::new(Docker::default())
+                .set(Some(true), None)
+                .unwrap_err()
+                .contains("Paritas OS")
+        );
+
+        // Projects are kept and checked without the engine.
+        let err = docker.save_project("web", "nonsense", None).unwrap_err();
+        assert!(err.contains("services must be a mapping"), "{err}");
+        assert!(docker.project_names().is_empty());
+        assert!(
+            !dir.join("compose/web").exists(),
+            "nothing left of a refused one"
+        );
+        let yaml = "services:\n  app:\n    image: nginx\n";
+        assert_eq!(docker.save_project("web", yaml, None).unwrap(), "web added");
+        docker.save_project("tools", yaml, Some(false)).unwrap();
+        assert_eq!(docker.project_names(), ["tools", "web"]);
+        assert_eq!(docker.compose_text("web").unwrap(), yaml);
+        assert!(
+            docker
+                .act("web", "up")
+                .unwrap_err()
+                .contains("Docker is off")
+        );
+
+        // On, while the array is stopped: kept for its start, on a disk
+        // chosen then (auto, the default).
+        assert!(docker.set(Some(true), Some("parity")).is_err());
+        assert!(
+            docker
+                .set(Some(true), None)
+                .unwrap()
+                .contains("starts with the array")
+        );
+        assert_eq!(docker.info().location, "auto");
+        let systemctl = || {
+            ran.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("systemctl"))
+                .count()
+        };
+        assert_eq!(systemctl(), 0);
+
+        // The array starts with no disk mounted: told, not started.
+        let mount_root = dir.join("mnt");
+        for d in ["disk1", "disk2"] {
+            std::fs::create_dir_all(mount_root.join(d)).unwrap();
+        }
+        docker.array_started(&mount_root);
+        let info = docker.info();
+        assert!(
+            !info.running && info.error.as_deref().unwrap().contains("no data disk"),
+            "{info:?}"
+        );
+        docker.array_stopping().unwrap();
+
+        // Auto takes the disk with the most free space, and keeps it.
+        let point = |slot| crate::fs::mount_point(&mount_root, slot);
+        mounts
+            .lock()
+            .unwrap()
+            .extend([(point(0), 10), (point(1), 50)]);
+        let wait = || {
+            while docker.info().projects.iter().any(|p| p.busy.is_some()) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        docker.array_started(&mount_root);
+        wait();
+        let info = docker.info();
+        assert_eq!((info.error, info.disk.as_deref()), (None, Some("disk 2")));
+        assert_eq!(docker.config().chosen, Some(1));
+        assert!(written.lock().unwrap().last().unwrap().1.contains("disk2"));
+        assert!(
+            mount_root.join("disk2/appdata/web").is_dir(),
+            "the project's folder"
+        );
+        docker.array_stopping().unwrap();
+        mounts.lock().unwrap().insert(point(0), 100);
+        docker.array_started(&mount_root);
+        wait();
+        assert_eq!(docker.info().disk.as_deref(), Some("disk 2"), "kept");
+        docker.array_stopping().unwrap();
+        mounts.lock().unwrap().remove(&point(1));
+        docker.array_started(&mount_root);
+        wait();
+        assert_eq!(
+            docker.info().disk.as_deref(),
+            Some("disk 1"),
+            "the one there"
+        );
+
+        // To a boot stick too full: refused, Docker stays where it was.
+        mounts
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(STICK_ROOT), 1 << 30);
+        let e = docker.set(None, Some("usb")).unwrap_err();
+        assert!(e.contains("stays where it was (auto)"), "{e}");
+        wait();
+        let info = docker.info();
+        assert_eq!(
+            (info.location.as_str(), info.disk.as_deref()),
+            ("auto", Some("disk 1"))
+        );
+        assert!(info.error.is_none(), "{info:?}");
+
+        // To the boot stick while running: an image made, mounted, used.
+        mounts
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(STICK_ROOT), 3 << 30);
+        assert!(docker.set(None, Some("usb")).unwrap().contains("started"));
+        wait();
+        let info = docker.info();
+        assert_eq!(
+            (info.location.as_str(), info.disk.as_deref()),
+            ("usb", None)
+        );
+        assert!(info.data_dir.unwrap().starts_with(STICK_MOUNT));
+        let made = format!("fallocate -l {}", (3u64 << 30) - STICK_KEEP_FREE);
+        assert!(
+            ran.lock().unwrap().iter().any(|r| r.starts_with(&made)),
+            "{:?}",
+            ran.lock().unwrap()
+        );
+        assert!(docker.programs.mounted(Path::new(STICK_MOUNT)));
+        docker.array_stopping().unwrap();
+        assert!(
+            !docker.programs.mounted(Path::new(STICK_MOUNT)),
+            "unmounted at the stop"
+        );
+        // Made once only.
+        docker.array_started(&mount_root);
+        wait();
+        docker.array_stopping().unwrap();
+        assert_eq!(
+            ran.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("fallocate"))
+                .count(),
+            1
+        );
+
+        // Off: nothing runs; the settings are kept.
+        assert_eq!(docker.set(Some(false), None).unwrap(), "Docker is off");
+        let config = docker.config();
+        assert_eq!((config.enabled, config.location), (false, Location::Stick));
+        assert!(config.manual.contains("tools"));
+        assert_eq!(docker.info().projects.len(), 2);
+        assert!(systemctl() > 0);
+
+        assert!(docker.remove_project("web").unwrap().contains("removed"));
+        assert_eq!(docker.project_names(), ["tools"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

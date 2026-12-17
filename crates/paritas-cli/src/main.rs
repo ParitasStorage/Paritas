@@ -5,6 +5,7 @@
 //! control socket instead (see `paritasd::control`).
 
 mod alerts;
+mod containers;
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
@@ -495,6 +496,18 @@ enum Command {
         #[command(subcommand)]
         action: alerts::SmartCommand,
     },
+    /// Docker: run while the array is started, with its data on a data
+    /// disk. The Paritas OS only; needs paritas serve.
+    Docker {
+        #[command(subcommand)]
+        action: containers::DockerCommand,
+    },
+    /// Docker Compose projects: their Compose files, kept with the
+    /// settings, and their containers. Needs paritas serve.
+    Compose {
+        #[command(subcommand)]
+        action: containers::ComposeCommand,
+    },
     /// List the bytes of data disks that could not be rebuilt (another disk
     /// could not be read there, beyond what parity covers), and those
     /// rebuilt from parity a crash left in doubt (so possibly wrong), with
@@ -585,7 +598,19 @@ fn main() -> ExitCode {
     // The servers keep it ignored: a client that hangs up (the control
     // socket's, a browser's) must give them an error, not end them; and
     // systemd counts an end by SIGPIPE as a clean exit, not restarted.
-    let cli = Cli::parse();
+    // Parsed on a thread of its own, with a larger stack: clap's derived
+    // parser for this many commands needs more than the 1 MiB a Windows
+    // main thread has in a debug build. It has ended (joined) before
+    // anything else is done.
+    let cli = match std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(Cli::parse)
+        .expect("a thread to parse the command line")
+        .join()
+    {
+        Ok(cli) => cli,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
     #[cfg(unix)]
     if !matches!(cli.command, Command::Serve { .. } | Command::Web { .. }) {
         // SAFETY: done before any other thread exists.
@@ -607,6 +632,8 @@ fn main() -> ExitCode {
         Command::User { action } => user_cmd(action),
         Command::System { action } => system_cmd(action),
         Command::Notify { action } => alerts::notify_cmd(action),
+        Command::Docker { action } => containers::docker_cmd(action),
+        Command::Compose { action } => containers::compose_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -749,6 +776,17 @@ fn ask_server(req: &Request) -> Result<Option<Response>, Box<dyn std::error::Err
     }
 }
 
+/// Docker for the server: managed on the Paritas OS only, its settings
+/// and projects with the others in `/etc/paritas`.
+#[cfg(target_os = "linux")]
+fn serve_docker() -> paritasd::docker::Docker {
+    use paritasd::docker::{DEFAULT_CONFIG, DEFAULT_PROJECTS, Docker};
+    Docker::new(
+        paritasd::system::managed().then(|| PathBuf::from(DEFAULT_CONFIG)),
+        PathBuf::from(DEFAULT_PROJECTS),
+    )
+}
+
 /// Prints a server's message, or turns its error into ours.
 fn done(response: Response) -> CmdResult {
     match response {
@@ -774,7 +812,9 @@ fn done(response: Response) -> CmdResult {
         | Response::Stick(_)
         | Response::Update(_)
         | Response::Releases(_)
-        | Response::DiskDetail(_) => Err("unexpected answer from paritas serve".into()),
+        | Response::DiskDetail(_)
+        | Response::Docker(_)
+        | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
 
@@ -1655,8 +1695,19 @@ fn serve(
         signatures: Arc::new(paritasd::elsewhere::Signatures::new(Some(
             state_dir.join("filesystems.json"),
         ))),
+        docker: Arc::new(serve_docker()),
         ..ServeOptions::default()
     };
+    {
+        let notifier = Arc::clone(&options.notifier);
+        options.docker.set_tell(move |subject, body| {
+            notifier.notify(
+                paritasd::notify::Level::Warning,
+                subject.to_string(),
+                body.to_string(),
+            );
+        });
+    }
     if let Some(q) = queues {
         options.queues = q;
     }

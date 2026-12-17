@@ -510,6 +510,8 @@ pub struct Demo {
     spun_down: Mutex<BTreeMap<String, u64>>,
     /// The demo's files.
     files: crate::demo_files::DemoFiles,
+    /// The demo's Docker.
+    docker: crate::demo_docker::DemoDocker,
 }
 
 /// The version the demo runs, and those it pretends are published.
@@ -1048,6 +1050,7 @@ impl Backend for Demo {
             return Err("the array is not running".into());
         }
         state.stopped = true;
+        self.docker.set_array(false);
         Ok("stopping: the array devices are being removed".into())
     }
 
@@ -1069,6 +1072,7 @@ impl Backend for Demo {
             spin: Default::default(),
             spun_down: Default::default(),
             files: Default::default(),
+            docker: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -1106,6 +1110,7 @@ impl Backend for Demo {
             return Err("the array is already running".into());
         }
         state.stopped = false;
+        self.docker.set_array(true);
         Ok("starting the array".into())
     }
 
@@ -1425,6 +1430,39 @@ impl Backend for Demo {
         }
         state.system = Some(settings);
         Ok(message)
+    }
+
+    fn docker(&self) -> Result<paritasd::docker::DockerInfo, String> {
+        Ok(self.docker.info())
+    }
+
+    fn set_docker(&self, enabled: Option<bool>, disk: Option<String>) -> Result<String, String> {
+        self.docker.set(enabled, disk)
+    }
+
+    fn compose_file(&self, name: &str) -> Result<String, String> {
+        self.docker.compose(name)
+    }
+
+    fn save_project(
+        &self,
+        name: &str,
+        compose: &str,
+        autostart: Option<bool>,
+    ) -> Result<String, String> {
+        self.docker.save(name, compose, autostart)
+    }
+
+    fn remove_project(&self, name: &str) -> Result<String, String> {
+        self.docker.remove(name)
+    }
+
+    fn project_action(&self, name: &str, action: &str) -> Result<String, String> {
+        self.docker.act(name, action)
+    }
+
+    fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
+        self.docker.logs(name, lines)
     }
 
     fn confirm_network(&self) -> Result<String, String> {

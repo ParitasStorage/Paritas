@@ -115,6 +115,8 @@ pub struct ServeOptions {
     /// The data disks' filesystems at the last clean stop (see
     /// [`crate::elsewhere`]).
     pub signatures: Arc<crate::elsewhere::Signatures>,
+    /// Docker and its Compose projects, run while the array is started.
+    pub docker: Arc<crate::docker::Docker>,
 }
 
 /// The last health reading of each member, by name.
@@ -146,6 +148,7 @@ impl Default for ServeOptions {
             files: Arc::default(),
             suspects: Arc::default(),
             signatures: Arc::default(),
+            docker: Arc::default(),
         }
     }
 }
@@ -653,6 +656,10 @@ fn answer_common(
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
+    let req = match crate::docker::answer(&options.docker, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
     let req = match req {
         Request::WebPrefs => return Ok(Response::WebPrefs(options.prefs.get())),
         Request::Stick => {
@@ -1045,6 +1052,13 @@ impl Shared<'_> {
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
             | Request::CheckedSuspect { .. }
+            | Request::Docker
+            | Request::SetDocker { .. }
+            | Request::ComposeFile { .. }
+            | Request::SaveProject { .. }
+            | Request::RemoveProject { .. }
+            | Request::ProjectAction { .. }
+            | Request::ProjectLogs { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -1310,6 +1324,13 @@ impl Shared<'_> {
             ),
             &body,
         );
+    }
+
+    /// Starts Docker, if it is on, once the disks are mounted.
+    fn start_docker(&self) {
+        if let Some(root) = &self.mount_root {
+            self.options.docker.array_started(root);
+        }
     }
 
     /// Mounts every device holding a filesystem.
@@ -2482,6 +2503,7 @@ pub fn serve(
             shared.written_elsewhere();
             shared.mount_all(&mut events);
             shared.sync_shares(&mut events);
+            shared.start_docker();
             maintain(&shared, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
@@ -2902,6 +2924,13 @@ impl Idle<'_> {
             | Request::SelfTest { .. }
             | Request::AcknowledgeHealth { .. }
             | Request::CheckedSuspect { .. }
+            | Request::Docker
+            | Request::SetDocker { .. }
+            | Request::ComposeFile { .. }
+            | Request::SaveProject { .. }
+            | Request::RemoveProject { .. }
+            | Request::ProjectAction { .. }
+            | Request::ProjectLogs { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -3881,6 +3910,15 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 .map(|slot| format!("{} is being formatted", member_name(Member::Data(slot))))
                 .into_iter()
                 .collect();
+            // Docker's containers hold files on the disks: stopped first,
+            // and started again if the stop is refused.
+            let mut docker_stopped = false;
+            if busy.is_empty() {
+                match shared.options.docker.array_stopping() {
+                    Ok(()) => docker_stopped = true,
+                    Err(why) => busy.push(why),
+                }
+            }
             if busy.is_empty() {
                 busy = shared
                     .devices
@@ -3926,6 +3964,9 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                     }
                     Err(why) => busy.push(why),
                 }
+            }
+            if docker_stopped {
+                shared.start_docker();
             }
             let why = busy.join("; ");
             *shared.refused.lock().unwrap() = Some(format!("not stopping: {why}"));

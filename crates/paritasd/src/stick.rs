@@ -282,15 +282,25 @@ pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>
 }
 
 /// Files of the stick that the system rewrites by itself as it runs (the
-/// notification history, health readings, parity check records, the clock
-/// stamp): backed up with the rest, but no reason for a new backup.
+/// notification history and the state last told of, health readings,
+/// parity check records, the clock stamp, the logs kept): backed up with the rest, but no reason for a new
+/// backup.
 fn is_record(name: &str) -> bool {
+    if name.starts_with("config/logs/") {
+        return true;
+    }
     let Some(state) = name.strip_prefix("config/state/") else {
         return false;
     };
     state.starts_with("health/")
         || state.ends_with(".tmp")
-        || ["notifications.json", "parity-checks.json", "clock"].contains(&state)
+        || [
+            "notifications.json",
+            "notified-state.json",
+            "parity-checks.json",
+            "clock",
+        ]
+        .contains(&state)
 }
 
 /// The files in a tar archive made by [`archive`] that are settings (not
@@ -756,7 +766,10 @@ mod tests {
         fs::create_dir_all(config.join("state/health")).unwrap();
         fs::write(config.join("state/notifications.json"), "[1]").unwrap();
         fs::write(config.join("state/health/disk.json"), "{}").unwrap();
+        fs::write(config.join("state/notified-state.json"), "{}").unwrap();
         fs::write(config.join("state/notifications.json.tmp"), "[half").unwrap();
+        fs::create_dir_all(config.join("logs")).unwrap();
+        fs::write(config.join("logs/2026-12-17-warnings.log"), "warn").unwrap();
         assert!(
             !unpack(&archive(&config, "config").unwrap())
                 .iter()

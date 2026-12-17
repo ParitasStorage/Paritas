@@ -10,6 +10,7 @@
 <script src="/theme.js"></script>
 <script src="/app.js" defer></script>
 <script src="/files.js" defer></script>
+<script src="/docker.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -76,6 +77,13 @@
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
     <li><a href="#/files" data-route="files" title="Files" data-keywords="browse browser folders upload download copy move rename delete explorer"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg><span class="side-text">Files</span><span class="mark" id="mark-files" hidden></span></a></li>
     <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
+    <li class="group" data-group="docker">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-docker" title="Docker"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="side-text">Docker</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-docker-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-docker">
+        <li><a href="#/docker" data-route="docker" data-keywords="containers compose apps applications services images stacks"><span class="side-text">Compose projects</span><span class="mark" id="mark-docker" hidden></span></a></li>
+        <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="containers engine enable disable disk images volumes"><span class="side-text">Docker settings</span></a></li>
+      </ul>
+    </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
@@ -712,6 +720,70 @@
     </div>
   </div>
 
+  <!-- Docker › Compose projects -->
+  <div class="page" data-page="docker" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">Docker <span aria-hidden="true">›</span></p>
+        <h1>Compose projects</h1>
+      </div>
+      <button type="button" class="button primary" id="docker-add" hidden>Add project…</button>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack" id="docker-page" hidden>
+      <p class="callout info" id="docker-state" hidden></p>
+      <p class="form-error" id="docker-error" hidden></p>
+      <div class="stack" id="docker-projects"></div>
+      <section class="panel" id="docker-empty" hidden>
+        <h2>No projects yet</h2>
+        <p class="muted">A project is a Docker Compose file: the containers of an app, with their
+          images, ports and folders. Add one with <strong>Add project…</strong>, pasting a
+          <code>compose.yaml</code>.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Docker › Docker settings -->
+  <div class="page" data-page="docker/settings" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Docker settings</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change Docker’s settings.</p>
+    </section>
+    <form id="docker-settings" class="stack settings-form" hidden novalidate>
+      <p class="callout info" id="docker-unavailable" hidden></p>
+      <section class="panel">
+        <h2>Engine</h2>
+        <div class="field-grid">
+          <span class="field-label">Docker</span>
+          <label class="confirm"><input type="checkbox" id="docker-enabled">
+            <span>Run Docker while the array is started</span></label>
+          <label for="docker-disk">Data on</label>
+          <div>
+            <select id="docker-disk"></select>
+            <p class="field-note" id="docker-location-note"></p>
+            <p class="field-note">Docker’s images, containers and volumes are kept there (in
+              <code>.paritas/docker</code> on a disk), with each project’s relative paths, such as
+              <code>./config</code>, in its folder in <code>appdata</code>. Moving them starts
+              afresh: images are downloaded again, and volumes stay where they were.</p>
+          </div>
+          <span class="field-label">Now</span>
+          <span id="docker-now"></span>
+        </div>
+      </section>
+      <p class="form-error" id="docker-settings-error" role="alert" hidden></p>
+      <div class="form-actions">
+        <button type="submit" class="button primary" id="docker-save">Save</button>
+      </div>
+    </form>
+  </div>
+
   <!-- Settings -->
   <div class="page" data-page="settings" hidden>
     <div class="page-head"><h1>Settings</h1></div>
@@ -1175,6 +1247,46 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="create-submit" disabled>Create array</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="docker-edit-dialog" class="wide" aria-labelledby="docker-edit-title">
+  <form id="docker-edit-form" novalidate>
+    <h2 id="docker-edit-title">Add a project</h2>
+    <label for="docker-edit-name">Name</label>
+    <input type="text" id="docker-edit-name" autocomplete="off" spellcheck="false" maxlength="40" required>
+    <p class="dialog-note">Lowercase letters, digits, <code>-</code> and <code>_</code>. Its relative
+      paths are taken from <code id="docker-edit-folder">appdata/&lt;name&gt;</code> on Docker’s disk.</p>
+    <label for="docker-edit-compose">Compose file (<code>compose.yaml</code>)</label>
+    <textarea id="docker-edit-compose" rows="18" spellcheck="false" autocomplete="off" required></textarea>
+    <label class="confirm"><input type="checkbox" id="docker-edit-autostart" checked>
+      <span>Start it with Docker, and now</span></label>
+    <p class="form-error" id="docker-edit-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="docker-edit-submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="docker-logs-dialog" class="wide" aria-labelledby="docker-logs-title">
+  <h2 id="docker-logs-title">Logs</h2>
+  <pre class="docker-logs" id="docker-logs-text" tabindex="0"></pre>
+  <div class="dialog-actions">
+    <button type="button" class="button secondary" id="docker-logs-refresh">Refresh</button>
+    <button type="button" class="button primary" data-close>Close</button>
+  </div>
+</dialog>
+
+<dialog id="docker-remove-dialog" aria-labelledby="docker-remove-title">
+  <form id="docker-remove-form">
+    <h2 id="docker-remove-title">Remove the project?</h2>
+    <p id="docker-remove-text"></p>
+    <p class="form-error" id="docker-remove-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="docker-remove-submit">Remove</button>
     </div>
   </form>
 </dialog>

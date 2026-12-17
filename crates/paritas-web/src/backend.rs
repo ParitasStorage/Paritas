@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub const UPLOAD_DIR: &str = paritasd::update::UPLOADS;
 
 /// Why files cannot be browsed with this backend.
+const DOCKER_HERE: &str = "Docker is run by paritas serve on the Paritas OS";
 const FILES_HERE: &str = "files are browsed on Linux, with paritas serve running";
 
 /// The array's state: `None` if it is not being served.
@@ -225,6 +226,43 @@ pub trait Backend: Send + Sync {
     fn revert_network(&self) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Docker and its Compose projects.
+    fn docker(&self) -> Result<paritasd::docker::DockerInfo, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Turns Docker on or off, or moves its data to another disk.
+    fn set_docker(
+        &self,
+        _enabled: Option<bool>,
+        _location: Option<String>,
+    ) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// A Compose project's file.
+    fn compose_file(&self, _name: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Adds or changes a Compose project.
+    fn save_project(
+        &self,
+        _name: &str,
+        _compose: &str,
+        _autostart: Option<bool>,
+    ) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Takes a Compose project down and removes it.
+    fn remove_project(&self, _name: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// `up`, `down`, `restart`, `pull` or `update` a project.
+    fn project_action(&self, _name: &str, _action: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// A project's logs, the last `lines` of each container's.
+    fn project_logs(&self, _name: &str, _lines: u32) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
     /// Sets root's password.
     /// Sets the system clock, in seconds since 1970.
     fn set_clock(&self, _time: u64) -> Result<String, String> {
@@ -399,6 +437,15 @@ mod socket {
         fn done(&self, req: &Request) -> Result<String, String> {
             match self.ask(req)? {
                 Some(Response::Done(message)) => Ok(message),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn text(&self, req: &Request) -> Result<String, String> {
+            match self.ask(req)? {
+                Some(Response::Text(text)) => Ok(text),
                 Some(Response::Error(why)) => Err(why),
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
@@ -777,6 +824,58 @@ mod socket {
 
         fn revert_network(&self) -> Result<String, String> {
             self.done(&Request::RevertNetwork)
+        }
+
+        fn docker(&self) -> Result<paritasd::docker::DockerInfo, String> {
+            match self.ask(&Request::Docker)? {
+                Some(Response::Docker(info)) => Ok(info),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn set_docker(
+            &self,
+            enabled: Option<bool>,
+            location: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::SetDocker { enabled, location })
+        }
+
+        fn compose_file(&self, name: &str) -> Result<String, String> {
+            self.text(&Request::ComposeFile { name: name.into() })
+        }
+
+        fn save_project(
+            &self,
+            name: &str,
+            compose: &str,
+            autostart: Option<bool>,
+        ) -> Result<String, String> {
+            self.done(&Request::SaveProject {
+                name: name.into(),
+                compose: compose.into(),
+                autostart,
+            })
+        }
+
+        fn remove_project(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveProject { name: name.into() })
+        }
+
+        fn project_action(&self, name: &str, action: &str) -> Result<String, String> {
+            self.done(&Request::ProjectAction {
+                name: name.into(),
+                action: action.into(),
+            })
+        }
+
+        fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
+            self.text(&Request::ProjectLogs {
+                name: name.into(),
+                lines: Some(lines),
+            })
         }
 
         fn set_clock(&self, time: u64) -> Result<String, String> {

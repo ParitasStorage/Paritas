@@ -430,6 +430,8 @@ const PAGES = {
   // #/files/<place>/<folder>
   files: { title: 'Files' },
   users: { title: 'Users' },
+  docker: { title: 'Docker › Compose projects' },
+  'docker/settings': { title: 'Docker › Docker settings' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
   'settings/notifications': { title: 'Settings › Notifications' },
@@ -808,6 +810,7 @@ function showRoute() {
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
   if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
+  if ((route === 'docker' || route === 'docker/settings') && window.paritasDocker) window.paritasDocker.show();
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -836,6 +839,7 @@ function renderLocks() {
     setMark('unassigned', '', '');
     setMark('users', '', '');
     window.paritasFiles?.clear();
+    window.paritasDocker?.clear();
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
@@ -1189,6 +1193,8 @@ async function loadSession() {
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
   if (route === 'disk') refreshDisk(true);
+  if (route === 'docker' || route === 'docker/settings') window.paritasDocker?.show();
+  else window.paritasDocker?.load();
 }
 
 function renderAccount() {

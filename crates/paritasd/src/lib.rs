@@ -19,6 +19,7 @@ pub mod check;
 pub mod control;
 pub mod deadline;
 pub mod device;
+pub mod docker;
 pub mod elsewhere;
 pub mod error;
 pub mod exports;

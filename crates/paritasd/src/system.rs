@@ -529,8 +529,10 @@ mod sys {
     }
 
     fn interfaces() -> Vec<Interface> {
+        // With details (-d), so that virtual links (Docker's bridges and
+        // veths, VLANs) say what they are, in their linkinfo.
         Command::new("ip")
-            .args(["-j", "address", "show"])
+            .args(["-d", "-j", "address", "show"])
             .stdin(Stdio::null())
             .output()
             .map(|o| interfaces_in(&String::from_utf8_lossy(&o.stdout)))

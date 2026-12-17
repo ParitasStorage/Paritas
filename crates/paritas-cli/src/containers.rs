@@ -1,0 +1,259 @@
+//! `paritas docker` and `paritas compose`: Docker, run while the array is
+//! started, and its Compose projects.
+
+use crate::{CmdResult, ask_server, done};
+use clap::Subcommand;
+use paritasd::control::{Request, Response};
+use paritasd::docker::DockerInfo;
+use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub enum DockerCommand {
+    /// Show whether Docker is on, its disk, the engine, and each project's
+    /// containers.
+    Show,
+    /// Run Docker while the array is started, its images, containers and
+    /// volumes on a data disk or the boot stick.
+    Enable {
+        /// Where Docker's data goes: auto (the data disk with the most free
+        /// space, kept while it is there; the default), usb (an image on
+        /// the boot stick) or a data disk such as disk2.
+        #[arg(long, visible_alias = "disk", value_name = "WHERE")]
+        on: Option<String>,
+    },
+    /// Stop Docker and its containers, and no longer start it.
+    Disable,
+}
+
+#[derive(Subcommand)]
+pub enum ComposeCommand {
+    /// List the projects and their containers.
+    List,
+    /// Print a project's Compose file.
+    Show {
+        /// The project.
+        name: String,
+    },
+    /// Add a project, or replace its Compose file (checked by Compose
+    /// first); brought up at once if Docker runs and it starts with Docker.
+    Set {
+        /// The project: lowercase letters, digits, - and _.
+        name: String,
+        /// Its Compose file (- reads standard input).
+        file: PathBuf,
+        /// Do not start it with Docker (nor now).
+        #[arg(long, conflicts_with = "autostart")]
+        manual: bool,
+        /// Start it with Docker (the default for a new project).
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Create and start its containers (docker compose up -d).
+    Up {
+        /// The project.
+        name: String,
+    },
+    /// Stop and remove its containers and networks (its volumes are kept).
+    Down {
+        /// The project.
+        name: String,
+    },
+    /// Restart its containers.
+    Restart {
+        /// The project.
+        name: String,
+    },
+    /// Download its images' newest versions, without using them yet.
+    Pull {
+        /// The project.
+        name: String,
+    },
+    /// Pull, then recreate the containers whose image changed.
+    Update {
+        /// The project.
+        name: String,
+    },
+    /// Print its containers' logs.
+    Logs {
+        /// The project.
+        name: String,
+        /// Lines from the end of each container's log.
+        #[arg(long, default_value_t = 200)]
+        lines: u32,
+    },
+    /// Take a project down and remove it (its volumes and folder are kept).
+    Remove {
+        /// The project.
+        name: String,
+    },
+}
+
+const NOT_RUNNING: &str = "paritas serve is not running: it runs Docker";
+
+fn ask(req: Request) -> Result<Response, Box<dyn std::error::Error>> {
+    ask_server(&req)?.ok_or_else(|| NOT_RUNNING.into())
+}
+
+fn info() -> Result<DockerInfo, Box<dyn std::error::Error>> {
+    match ask(Request::Docker)? {
+        Response::Docker(info) => Ok(info),
+        Response::Error(e) => Err(e.into()),
+        _ => Err("unexpected answer from paritas serve".into()),
+    }
+}
+
+fn text(req: Request) -> CmdResult {
+    match ask(req)? {
+        Response::Text(t) => {
+            print!("{t}");
+            if !t.is_empty() && !t.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+        other => done(other),
+    }
+}
+
+/// `paritas docker`.
+pub fn docker_cmd(action: DockerCommand) -> CmdResult {
+    match action {
+        DockerCommand::Show => {
+            let info = info()?;
+            print_engine(&info);
+            print_projects(&info);
+            Ok(())
+        }
+        DockerCommand::Enable { on } => done(ask(Request::SetDocker {
+            enabled: Some(true),
+            location: on,
+        })?),
+        DockerCommand::Disable => done(ask(Request::SetDocker {
+            enabled: Some(false),
+            location: None,
+        })?),
+    }
+}
+
+/// `paritas compose`.
+pub fn compose_cmd(action: ComposeCommand) -> CmdResult {
+    let act = |name: String, action: &str| {
+        done(ask(Request::ProjectAction {
+            name,
+            action: action.into(),
+        })?)
+    };
+    match action {
+        ComposeCommand::List => {
+            print_projects(&info()?);
+            Ok(())
+        }
+        ComposeCommand::Show { name } => text(Request::ComposeFile { name }),
+        ComposeCommand::Set {
+            name,
+            file,
+            manual,
+            autostart,
+        } => {
+            let compose = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?
+            };
+            let autostart = if manual {
+                Some(false)
+            } else {
+                autostart.then_some(true)
+            };
+            done(ask(Request::SaveProject {
+                name,
+                compose,
+                autostart,
+            })?)
+        }
+        ComposeCommand::Up { name } => act(name, "up"),
+        ComposeCommand::Down { name } => act(name, "down"),
+        ComposeCommand::Restart { name } => act(name, "restart"),
+        ComposeCommand::Pull { name } => act(name, "pull"),
+        ComposeCommand::Update { name } => act(name, "update"),
+        ComposeCommand::Logs { name, lines } => text(Request::ProjectLogs {
+            name,
+            lines: Some(lines),
+        }),
+        ComposeCommand::Remove { name } => done(ask(Request::RemoveProject { name })?),
+    }
+}
+
+fn print_engine(info: &DockerInfo) {
+    if let Some(why) = &info.unavailable {
+        println!("docker     {why}");
+        return;
+    }
+    let state = match (info.enabled, info.running) {
+        (false, _) => "off".to_string(),
+        (true, true) => format!(
+            "running{}",
+            info.version
+                .as_deref()
+                .map(|v| format!(", version {v}"))
+                .unwrap_or_default()
+        ),
+        (true, false) => "on: starts with the array".to_string(),
+    };
+    println!("docker     {state}");
+    println!("data on    {}", location_words(info));
+    if let Some(e) = &info.error {
+        println!("error      {e}");
+    }
+}
+
+/// Where Docker's data is, in words: "auto: disk 2 (/mnt/disk2/.paritas/docker)".
+pub fn location_words(info: &DockerInfo) -> String {
+    let at = info
+        .data_dir
+        .as_deref()
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    match (info.location.as_str(), &info.disk) {
+        ("auto", Some(disk)) => format!("auto: {disk}{at}"),
+        ("auto", None) => {
+            "auto: the data disk with the most free space, chosen at the start".to_string()
+        }
+        ("usb", _) => format!("the boot stick, in an image of its own{at}"),
+        (_, Some(disk)) => format!("{disk}{at}"),
+        (other, None) => other.to_string(),
+    }
+}
+
+fn print_projects(info: &DockerInfo) {
+    if info.projects.is_empty() {
+        println!("no Compose projects (add one with paritas compose set NAME FILE)");
+        return;
+    }
+    for p in &info.projects {
+        let running = p.containers.iter().filter(|c| c.state == "running").count();
+        let mut line = format!(
+            "{}: {running} of {} container(s) running",
+            p.name,
+            p.containers.len()
+        );
+        if !p.autostart {
+            line.push_str(", started by hand");
+        }
+        if let Some(b) = &p.busy {
+            line.push_str(&format!(", {b} under way"));
+        }
+        println!("{line}");
+        if let Some(e) = &p.error {
+            println!("  failed: {e}");
+        }
+        for c in &p.containers {
+            let ports = if c.ports.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", c.ports)
+            };
+            println!("  {:<16} {:<28} {}{ports}", c.service, c.image, c.status);
+        }
+    }
+}

@@ -394,11 +394,12 @@ the rebuild from its checkpoint.
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
 **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
-**Notifications**; and **Settings** (**System**, **Notification
+**Docker** (**Compose projects**, **Docker settings**); **Notifications**; and **Settings** (**System**, **Notification
 delivery**, **Update**, **Logs**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
-a parity check's progress, how many disks are unassigned and how many
+a parity check's progress, how many disks are unassigned, how many
+Docker projects failed (as of logging in, or the Docker pages) and how many
 notifications are unread. The button at its top collapses it to a rail of
 icons (names on hover, a dot on a group that needs attention), which the
 browser remembers; on a phone it is a drawer opened from the header.
@@ -1018,6 +1019,81 @@ running, and otherwise changes the system directly.
   first: users see only the shares they are given. Also on the web page's
   **Users**.
 
+### `paritas docker show | enable [--on auto|usb|<DISK>] | disable`
+
+Docker, on the Paritas OS (elsewhere, use the system's own Docker: these
+commands then say so). Docker runs while the array is started. Its
+images, containers and volumes are kept on one data disk, in
+`.paritas/docker` at its top (Docker's overlay filesystem cannot sit on
+a share, which is mergerfs), protected by parity like the rest; or on the
+boot stick, in an image of its own. `paritas
+serve` starts the engine once the disks are mounted, with the projects
+that start with Docker (`docker compose up -d`), and stops it, with its
+containers, before unmounting them; a stop refused for another reason
+starts it again. Its unit is not started at boot. Its logs are kept by
+size (Docker's `local` log driver). Needs `paritas serve`.
+
+- **`show`** prints whether it is on, its disk, the engine's state and
+  version, and each project's containers.
+- **`enable [--on <WHERE>]`** turns it on (`--disk` is the same),
+  started at once if the array is, its data:
+  - **`auto`** (the default): on the data disk with the most free space
+    when Docker first starts, kept while that disk is mounted; if it is
+    not, another is chosen the same way, and Docker starts afresh there.
+  - **`usb`**: on the boot stick, in a filesystem image of its own
+    (`docker.img` at the stick's top, ext4, mounted on
+    `/run/paritas/docker`; the stick's FAT cannot hold Docker's data):
+    made at the first start as large as FAT allows a file (just under
+    4 GiB), leaving 1 GiB free on the stick for updates, and refused if
+    that leaves under 1 GiB (a stick of 4 GB or more). It is outside the array: not protected by parity, lost
+    with the stick, and not in the stick's backups. Images and containers
+    write often, which wears a USB stick out. Relative paths of projects
+    are in the image too (`/run/paritas/docker/appdata/<name>`).
+  - **a data disk**, such as `disk2`.
+
+  Moving Docker's data starts afresh at the new place: images are
+  downloaded again, and volumes stay where they were. If Docker cannot
+  start at the new place (a stick too small, a disk not mounted), it is
+  started again where it was, and the setting is not changed. Also on the web
+  page, as **Data on**: *Auto*, *Boot USB* or a disk.
+- **`disable`** stops it and its containers, and no longer starts it.
+
+Also on the web page's **Docker › Docker settings**.
+
+### `paritas compose list | show <NAME> | set <NAME> <FILE> [--manual | --autostart] | up | down | restart | pull | update | logs <NAME> [--lines <N>] | remove <NAME>`
+
+Docker Compose projects. A project is a Compose file, kept with the
+settings on the USB stick (`/etc/paritas/compose/<name>/compose.yaml`),
+so it is in the settings' backups and survives the loss of a disk; what
+its containers keep goes on the array. Relative paths in it (`./config`)
+are taken from the project's folder in the `appdata` share, on Docker's
+disk (`/mnt/disk2/appdata/<name>`); absolute ones such as
+`/mnt/user/media` reach the shares. Names are up to 40 lowercase letters,
+digits, `-` and `_`. Needs `paritas serve`.
+
+- **`list`** shows each project, how many of its containers run, and
+  each container's service, image, status and published ports.
+- **`show <NAME>`** prints its Compose file.
+- **`set <NAME> <FILE>`** adds a project or replaces its Compose file
+  (`-` reads standard input), once `docker compose config` accepts it;
+  if Docker runs and the project starts with Docker, it is brought up at
+  once. A new project starts with Docker; **`--manual`** makes it start
+  only by hand, **`--autostart`** again with Docker.
+- **`up`**, **`down`**, **`restart`**, **`pull`**, **`update <NAME>`**:
+  `docker compose up -d` (create and start its containers), `down` (stop
+  and remove its containers and networks; volumes are kept), `restart`,
+  `pull` (download its images' newer versions), or `pull` then `up -d`
+  (recreating the containers whose image changed). Each runs in the
+  background, one at a time for a project: `list` shows it under way, and
+  why it failed, which is also notified.
+- **`logs <NAME> [--lines <N>]`** prints its containers' logs, the last
+  `N` lines of each (200), with times.
+- **`remove <NAME>`** takes it down and deletes its Compose file; its
+  volumes, and its folder in `appdata`, are kept.
+
+Also on the web page's **Docker › Compose projects**, where a project's
+published ports link to the server's address.
+
 ### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
@@ -1108,8 +1184,8 @@ would drop what the newer version put in it.
   disk with a filesystem (readable by root only), so that the disk lost
   with a stick does not take the backups with it; made on a disk only if a
   setting changed since the newest (the system's own records, such as
-  the notification history, health readings and parity check records,
-  are in every backup but change by themselves, so they do not count);
+  the notification history and the state last told of, health readings,
+  parity check records and the logs kept, are in every backup but change by themselves, so they do not count);
   the newest 10 are kept on each disk. `paritas serve` does
   this by itself 10 minutes after starting and then daily, and notifies
   if it fails on any disk. Needs `paritas serve`, with a data disk mounted. With

@@ -179,6 +179,14 @@ mod sys {
         })
     }
 
+    /// Runs `program` with `args` in the system's mount namespace: its
+    /// standard output, or its error output if it fails.
+    pub fn host_output(program: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
+        let mut cmd = host_command(program)?;
+        cmd.args(args);
+        run(&mut cmd, program)
+    }
+
     /// Runs `program` with `args` in the system's mount namespace.
     pub fn host_run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
         let mut cmd = host_command(program)?;

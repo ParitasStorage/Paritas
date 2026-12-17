@@ -451,6 +451,56 @@ pub enum Request {
         /// The member, by name.
         member: String,
     },
+    /// Docker and its Compose projects (see [`crate::docker`]).
+    Docker,
+    /// Change Docker's settings.
+    SetDocker {
+        /// On or off; unchanged if `None`.
+        #[serde(default)]
+        enabled: Option<bool>,
+        /// Where its data goes: `auto`, `usb` (the boot stick) or a data
+        /// disk, `disk2` (see [`crate::docker::Location`]); unchanged if
+        /// `None`.
+        #[serde(default)]
+        location: Option<String>,
+    },
+    /// A Compose project's file.
+    ComposeFile {
+        /// The project.
+        name: String,
+    },
+    /// Add or change a Compose project.
+    SaveProject {
+        /// The project.
+        name: String,
+        /// Its Compose file.
+        compose: String,
+        /// Whether it starts with Docker; unchanged (or yes, for a new
+        /// one) if `None`.
+        #[serde(default)]
+        autostart: Option<bool>,
+    },
+    /// Take a Compose project down and remove it.
+    RemoveProject {
+        /// The project.
+        name: String,
+    },
+    /// `up`, `down`, `restart`, `pull` or `update` a Compose project, in
+    /// the background.
+    ProjectAction {
+        /// The project.
+        name: String,
+        /// What to do.
+        action: String,
+    },
+    /// A Compose project's logs.
+    ProjectLogs {
+        /// The project.
+        name: String,
+        /// How many lines, from the end, of each container's.
+        #[serde(default)]
+        lines: Option<u32>,
+    },
 }
 
 impl Request {
@@ -471,6 +521,9 @@ impl Request {
                 | Request::SetSpinDown { .. }
                 | Request::SetWebPrefs { .. }
                 | Request::SetNotifySettings { .. }
+                | Request::SetDocker { .. }
+                | Request::SaveProject { .. }
+                | Request::RemoveProject { .. }
         )
     }
 
@@ -496,6 +549,9 @@ impl Request {
                 | Request::Update
                 | Request::UpdateReleases
                 | Request::DiskDetail { .. }
+                | Request::Docker
+                | Request::ComposeFile { .. }
+                | Request::ProjectLogs { .. }
         )
     }
 }
@@ -588,6 +644,10 @@ pub enum Response {
     /// The answer to [`Request::Status`] while the server runs with the
     /// array stopped.
     Stopped(StoppedStatus),
+    /// The answer to [`Request::Docker`].
+    Docker(crate::docker::DockerInfo),
+    /// Text: a Compose file, or logs.
+    Text(String),
     /// The request was carried out; a message for the user.
     Done(String),
     /// The request failed; why.

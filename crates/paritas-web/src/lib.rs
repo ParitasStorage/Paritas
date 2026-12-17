@@ -61,6 +61,13 @@
 //! | `POST /api/notifications/clear` | Empties the history. Logged in. |
 //! | `GET /api/notify` | `{"notify":{…}}` ([`NotifyInfo`](paritasd::notify::NotifyInfo)): where notifications go, secrets shown as `********`, and how the last sending to each went. Logged in. |
 //! | `POST /api/notify` | A [`Settings`](paritasd::notify::Settings), all of it; secrets sent as `********` are kept. Logged in. |
+//! | `GET /api/docker` | `{"docker":{…}}` ([`DockerInfo`](paritasd::docker::DockerInfo)): Docker, its disk, and each Compose project's containers. Logged in. |
+//! | `POST /api/docker` | `{"enabled":true,"location":"auto"}` (either; `location` is `auto`, `usb` or a data disk, `disk2`): turns Docker on or off, or moves its data. Logged in. |
+//! | `GET /api/docker/compose?name=<p>` | `{"name":…,"compose":"…"}`: a project's Compose file. Logged in. |
+//! | `GET /api/docker/logs?name=<p>&lines=<n>` | `{"name":…,"logs":"…"}`: its containers' logs, the last `n` lines of each (200). Logged in. |
+//! | `POST /api/docker/project` | `{"name":"web","compose":"services: …","autostart":true}`: adds or changes a project, checked by Compose. Logged in. |
+//! | `POST /api/docker/project/remove` | `{"name":"web"}`: takes it down and removes it (volumes and folder kept). Logged in. |
+//! | `POST /api/docker/project/action` | `{"name":"web","action":"up"}` (`down`, `restart`, `pull`, `update`): in the background. Logged in. |
 //! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
@@ -83,6 +90,7 @@ use std::path::{Path, PathBuf};
 pub mod auth;
 pub mod backend;
 pub mod demo;
+mod demo_docker;
 mod demo_files;
 mod server;
 pub mod tls;
@@ -94,6 +102,7 @@ pub use server::Web;
 const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
+const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -470,6 +479,7 @@ impl<'a> App<'a> {
             "/" | "/index.html" => Reply::new(200, "text/html; charset=utf-8", INDEX),
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
+            "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -670,6 +680,36 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(409, &why),
                 }
             }
+            "/api/docker" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.docker() {
+                    Ok(info) => Reply::json(200, json!({ "docker": info })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/docker/compose" | "/api/docker/logs" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let q = query(req.url);
+                    let Some(name) = param(&q, "name") else {
+                        return Reply::error(400, "give name");
+                    };
+                    if path == "/api/docker/compose" {
+                        match self.backend.compose_file(name) {
+                            Ok(t) => Reply::json(200, json!({ "name": name, "compose": t })),
+                            Err(why) => Reply::error(409, &why),
+                        }
+                    } else {
+                        let lines = param(&q, "lines")
+                            .and_then(|l| l.parse().ok())
+                            .unwrap_or(200);
+                        match self.backend.project_logs(name, lines) {
+                            Ok(t) => Reply::json(200, json!({ "name": name, "logs": t })),
+                            Err(why) => Reply::error(409, &why),
+                        }
+                    }
+                }
+            },
             "/api/system" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.system() {
@@ -762,6 +802,9 @@ impl<'a> App<'a> {
             | "/api/system/root-password"
             | "/api/system/network/confirm"
             | "/api/system/network/revert"
+            | "/api/docker/project"
+            | "/api/docker/project/remove"
+            | "/api/docker/project/action"
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
@@ -1027,6 +1070,10 @@ impl<'a> App<'a> {
                 | "/api/system/root-password"
                 | "/api/system/network/confirm"
                 | "/api/system/network/revert"
+                | "/api/docker"
+                | "/api/docker/project"
+                | "/api/docker/project/remove"
+                | "/api/docker/project/action"
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
@@ -1422,6 +1469,44 @@ impl<'a> App<'a> {
             "/api/system/network/revert" => {
                 log(req, "undo the network change");
                 Reply::done(self.backend.revert_network())
+            }
+            "/api/docker" => {
+                let enabled = body["enabled"].as_bool();
+                let location = body["location"].as_str().map(str::to_string);
+                if enabled.is_none() && location.is_none() {
+                    return Reply::error(400, "give enabled or location");
+                }
+                log(
+                    req,
+                    &format!("change Docker: on {enabled:?}, data on {location:?}"),
+                );
+                Reply::done(self.backend.set_docker(enabled, location))
+            }
+            "/api/docker/project" => {
+                let (Some(name), Some(compose)) = (body["name"].as_str(), body["compose"].as_str())
+                else {
+                    return Reply::error(400, "give name and compose");
+                };
+                log(req, &format!("save the Compose project {name}"));
+                Reply::done(
+                    self.backend
+                        .save_project(name, compose, body["autostart"].as_bool()),
+                )
+            }
+            "/api/docker/project/remove" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                log(req, &format!("remove the Compose project {name}"));
+                Reply::done(self.backend.remove_project(name))
+            }
+            "/api/docker/project/action" => {
+                let (Some(name), Some(action)) = (body["name"].as_str(), body["action"].as_str())
+                else {
+                    return Reply::error(400, "give name and action");
+                };
+                log(req, &format!("{action} the Compose project {name}"));
+                Reply::done(self.backend.project_action(name, action))
             }
             "/api/system/clock" => {
                 let Some(time) = body["time"].as_u64() else {

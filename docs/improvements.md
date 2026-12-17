@@ -69,7 +69,8 @@ that undo themselves are done (2026-12-17).
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
 *Points of failure are not shown*; *No backup of removable media*; *No
 SNMP monitoring*; *Only one array*; cache pools (the eMMC on the test
-board); containers and VMs; *No replication to another server*; the OS
+board); VMs (Docker with Compose was begun 2026-12-17: see *Docker is
+a first version*); *No replication to another server*; the OS
 image's (Wi-Fi, UGREEN's front panel, legacy BIOS and arm64) in
 ParitasOS's list; and last, *No scale-out*.
 
@@ -762,6 +763,37 @@ ParitasOS's list; and last, *No scale-out*.
   systemd unit only; the web page could offer it (Unraid's "start array
   automatically" and its check for missing disks), and how long the boot
   waits for disks (`--wait 120`).
+
+## Docker
+
+- **Docker is a first version.** Docker runs with the array, its data on
+  one data disk, and Compose projects are kept with the settings and run
+  from the web page or `paritas compose`. Not yet:
+  - No `.env` file or secrets beside a project's Compose file: values go
+    in the file itself, which is on the stick and in its backups (root
+    only), shown on the web page to whoever is logged in.
+  - Changing Docker's place (a disk, auto's choice, the boot stick)
+    starts afresh: images, containers and volumes are not moved, and auto
+    moves by itself when its disk is gone.
+  - On the boot stick, Docker's image is outside the array and the
+    stick's backups, wears the stick, is fixed in size (under 4 GiB, FAT's
+    limit) and cannot be grown; and Docker still runs only while the
+    array is started, though its data does not need it.
+  - No view of images, volumes or networks, no pruning of unused images
+    (they fill Docker's disk over time), and no single containers outside
+    Compose.
+  - Logs are read on demand, not followed; a project's `pull` or `update`
+    shows no progress, only when it ends.
+  - The engine's version is Debian's (26.x, Compose 2.26), updated with
+    the OS only.
+  - Containers are not stopped before a disk spins down or is formatted,
+    and their files on Docker's disk keep it from spinning down.
+  - A project's ports are linked on the page, but there is no reverse
+    proxy, nor a check that two projects publish the same port (the
+    second one fails to start, and says so).
+  - Tried in the demo and with unit tests; the OS boot test should run a
+    small project end to end (it needs an image on the test image, as the
+    test has no internet).
 
 ## System settings and the stick
 

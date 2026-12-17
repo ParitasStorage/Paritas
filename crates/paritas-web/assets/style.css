@@ -1449,3 +1449,21 @@ tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
 .net-pending { margin: 0 0 1rem; display: grid; gap: 0.4rem; }
 .net-pending p { margin: 0; }
 .net-pending .actions { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }
+
+/* Docker */
+.docker-project .panel-head { display: flex; align-items: center; gap: 0.75rem; }
+.docker-project .table { margin: 0.5rem 0 0.75rem; }
+.docker-project .form-actions .spacer { flex: 1; }
+pre.docker-logs {
+  max-height: 60vh;
+  overflow: auto;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font: 0.78rem/1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#docker-edit-compose { min-height: 18rem; }
