@@ -1102,15 +1102,21 @@ impl<'a> App<'a> {
                     Ok(op) => op,
                     Err(e) => return Reply::error(400, &format!("bad request: {e}")),
                 };
+                let to = match op.kind {
+                    paritasd::files::OpKind::Delete => String::new(),
+                    _ => format!(
+                        " to {}/{}",
+                        op.to_place.as_deref().unwrap_or(&op.place),
+                        op.to_path
+                    ),
+                };
                 log(
                     req,
                     &format!(
-                        "{:?} {} item(s) in {} to {}/{}",
+                        "{:?} {} item(s) in {}{to}",
                         op.kind,
                         op.items.len(),
-                        op.place,
-                        op.to_place.as_deref().unwrap_or(&op.place),
-                        op.to_path
+                        op.place
                     ),
                 );
                 Reply::done(self.backend.file_op(op))
