@@ -3173,21 +3173,7 @@ impl Idle<'_> {
             }
         }
         if !status.not_found.is_empty() && !force {
-            return Err(format!(
-                "{} not found: starting marks {} missing, emulated from parity until rebuilt. \
-                 Put {} back, or start anyway (paritas start --force)",
-                crate::names::list(&status.not_found),
-                if status.not_found.len() == 1 {
-                    "it"
-                } else {
-                    "them"
-                },
-                if status.not_found.len() == 1 {
-                    "it"
-                } else {
-                    "them"
-                },
-            ));
+            return Err(not_found_refusal(&status.not_found));
         }
         let mut wanted = self.wanted.lock().unwrap();
         if wanted.is_some() {
@@ -3203,19 +3189,55 @@ impl Idle<'_> {
         let real = std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
         let find = self.find.lock().unwrap().clone();
         let (_, members) = find.array_disks();
-        if members
+        // The array is stopped, so pulling one of its disks is safe: it is
+        // missing at the next start, until it is put back or replaced.
+        let member = members
             .iter()
-            .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == real))
-        {
-            return Err(format!(
-                "{} is a disk of the array; it cannot be detached",
-                disk.display()
-            ));
+            .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == real));
+        let mut message = crate::hotplug::spin_down_and_detach(disk).map_err(|e| e.to_string())?;
+        if member {
+            self.stopped.forget();
+            self.disks.forget();
+            message += ". It is a disk of the array, which counts it as missing until it is \
+                        put back or replaced (paritas replace)";
         }
-        let message = crate::hotplug::spin_down_and_detach(disk).map_err(|e| e.to_string())?;
         eprintln!("paritasd: {message}");
         Ok(message)
     }
+}
+
+/// Why a start is refused while members are not found, and what starting
+/// anyway does: a missing data disk is emulated from parity, while a
+/// missing parity disk leaves the array with less protection.
+fn not_found_refusal(not_found: &[String]) -> String {
+    let them = if not_found.len() == 1 { "it" } else { "them" };
+    let (parity, data): (Vec<String>, Vec<String>) = not_found
+        .iter()
+        .cloned()
+        .partition(|n| n.starts_with("parity"));
+    let mut effects = Vec::new();
+    if !data.is_empty() {
+        effects.push(format!(
+            "the files on {} are served from parity until rebuilt",
+            crate::names::list(&data)
+        ));
+    }
+    if !parity.is_empty() {
+        effects.push(if parity.len() == 1 {
+            "the array has one parity disk fewer until it is back or replaced".to_string()
+        } else {
+            format!(
+                "the array has {} parity disks fewer until they are back or replaced",
+                parity.len()
+            )
+        });
+    }
+    format!(
+        "{} not found: starting marks {them} missing, and {}. Put {them} back, or start anyway \
+         (paritas start --force)",
+        crate::names::list(not_found),
+        effects.join("; ")
+    )
 }
 
 /// Fills in the last health reading of each member.
@@ -4186,5 +4208,30 @@ fn plural_disks(n: usize) -> String {
         "1 disk".into()
     } else {
         format!("{n} disks")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_found_refusal;
+
+    #[test]
+    fn a_start_refusal_says_what_starting_anyway_does() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let data = not_found_refusal(&names(&["disk 3"]));
+        assert!(
+            data.contains("files on disk 3 are served from parity"),
+            "{data}"
+        );
+        assert!(!data.contains("parity disk"), "{data}");
+        let parity = not_found_refusal(&names(&["parity P"]));
+        assert!(
+            parity.contains("one parity disk fewer until it is back or replaced"),
+            "{parity}"
+        );
+        assert!(!parity.contains("served from parity"), "{parity}");
+        let both = not_found_refusal(&names(&["disk 1", "parity Q"]));
+        assert!(both.contains("served from parity") && both.contains("parity disk fewer"));
+        assert!(both.contains("Put them back"), "{both}");
     }
 }

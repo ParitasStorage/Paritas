@@ -106,9 +106,11 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         .find(|(m, _, bytes)| matches!(m, Member::Data(_)) && *bytes > smallest_parity)
     {
         return Err(Error::Invalid(format!(
-            "{} ({bytes} bytes of data region) is larger than the smallest parity disk ({smallest_parity} bytes); \
+            "{} ({} of data) is larger than the smallest parity disk ({}): \
              parity disks must be at least as large as every data disk",
-            dev.path().display()
+            dev.path().display(),
+            crate::notify::human_bytes(*bytes),
+            crate::notify::human_bytes(smallest_parity)
         )));
     }
     let largest_parity = planned

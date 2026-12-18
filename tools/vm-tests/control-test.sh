@@ -715,6 +715,10 @@ expect_refused "stopping again says so" "already stopped" paritas stop
 expect_refused "commands that start the array refuse meanwhile" "paritas stop --exit" \
   paritas check $NEW
 expect_ok "shares are refused while stopped" "start it first" api /api/share '{"name":"x"}'
+# A stopped array's disk may be detached (only SCSI and SATA disks can be,
+# so a device-mapper member gets that far and no further).
+expect_refused "a stopped array's disk is not refused as a member" "only SCSI and SATA" \
+  paritas detach /dev/mapper/ftd1
 expect_ok "start from the web" "starting the array" api /api/start '{}'
 for i in $(seq 1 60); do web 18080 | grep -q '"running":true' && break; sleep 1; done
 wait_devices

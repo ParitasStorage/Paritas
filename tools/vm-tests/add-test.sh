@@ -51,6 +51,8 @@ echo "PASS: a disk that is not blank needs --erase"
 
 if paritas add "$big" "$p" "$d1" "$d2" > "$dir/out" 2>&1; then fail "a disk larger than parity was added"; fi
 grep -q 'larger than the smallest parity' "$dir/out" || { cat "$dir/out"; fail "the refusal says why"; }
+grep -q 'the largest data disk this array takes is [0-9.]* MiB' "$dir/out" \
+  || { cat "$dir/out"; fail "the refusal gives the largest disk the array takes"; }
 echo "PASS: a disk larger than parity is refused"
 
 paritas add "$new" --erase "$p" "$d1" "$d2" > "$dir/out" 2>&1 || { cat "$dir/out"; fail "add the disk"; }

@@ -1965,12 +1965,14 @@ impl Array {
             .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
         if layout.data_bytes > smallest_parity {
             return Err(Error::Invalid(format!(
-                "{} is larger than the smallest parity disk ({} bytes of data region, parity has {}): \
-                 a parity disk must be at least as large as every data disk; replace parity with a \
-                 larger disk first",
+                "{} is larger than the smallest parity disk ({} of data, parity holds {}): \
+                 a parity disk must be at least as large as every data disk. Paritas cannot yet \
+                 move parity to a larger disk (a replacement keeps the old size), so the largest \
+                 data disk this array takes is {}",
                 path.display(),
-                layout.data_bytes,
-                smallest_parity
+                crate::notify::human_bytes(layout.data_bytes),
+                crate::notify::human_bytes(smallest_parity),
+                crate::notify::human_bytes(smallest_parity)
             )));
         }
         let disk = MemberDisk::initialise(dev, Role::Data)?;

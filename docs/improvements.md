@@ -243,7 +243,22 @@ ParitasOS's list; and last, *No scale-out*.
   names a rebuild.
 - **A replacement disk's extra space is unused.** A larger disk gets a data
   region of the old size (design doc §7.1). Growing a data disk (§7.4) and
-  swapping in a larger parity disk (§7.5) are not implemented yet.
+  swapping in a larger parity disk (§7.5) are not implemented yet. So an
+  array cannot take a disk larger than its first parity disk, ever: on the
+  test board (2026-12-17) a 1 TB disk was refused beside 58 GB parity, and
+  making it parity would still keep 58 GB. Growing parity is how most
+  Unraid users start an upgrade, so this is felt early; the refusal now
+  says so, and gives the largest disk the array takes.
+- **A refused `add` opens the array first.** With the server running, the
+  array is stopped; `add` starts it to check the disk, then stops it
+  again, even when the disk is too large (the generation goes up by two,
+  and the members' partition tables are read again). The size and slot
+  checks could use the superblock the server already read.
+- **A missing member's row lags its catch-up.** When a missing disk comes
+  back while served, the health line says it "is back and being brought
+  up to date", while its row still says `not present … missing` until the
+  catch-up ends (seconds for a short absence, longer after many writes).
+  The row should say what the health line says.
 - **Disks are added only with the array stopped, and none can be taken
   out.** Adding a data disk stops the shares while the array restarts
   (as in Unraid); serving a new slot while running would avoid that.
@@ -674,9 +689,12 @@ ParitasOS's list; and last, *No scale-out*.
   detaching uses SCSI commands through `SG_IO` and the kernel's
   `device/delete`. It has been tested on the dev VM's virtual SCSI disk
   (detached, refused while held by device-mapper, found again by a
-  rescan), which accepts the commands but has nothing to spin. It needs a
-  test with a real SATA disk in a hot-swap bay, including that the disk
-  actually stops.
+  rescan), which accepts the commands but has nothing to spin. On the test
+  board (2026-12-17) a USB stick, the stopped array's parity disk, was
+  detached, counted missing at the start, found by `paritas rescan` and
+  brought up to date by itself within seconds. It still needs a test with
+  a real SATA disk in a hot-swap bay, including that the disk actually
+  stops.
 - **A kernel panic's own message is not kept.** The logs on the stick
   have each boot's warnings, written within 30 seconds of each, and the
   whole log at shutdown; a panic or a hang leaves only the warnings before

@@ -307,9 +307,12 @@ disks stay protected throughout.
 - The disk must be blank, or `--erase` given: it is partitioned as a
   member, which destroys what is on it. Whatever data lies in its data
   region is folded in, so no slow zeroing pass is needed first.
-- It must not be larger than the smallest parity disk (replace parity
-  with a larger disk first), nor have larger logical blocks than the
-  array.
+- It must not be larger than the smallest parity disk's data region,
+  nor have larger logical blocks than the array. Parity cannot yet be
+  moved to a larger disk: `replace` keeps the member's recorded size, so
+  a larger parity disk does not raise this limit.
+- With the server running, the array is opened (and closed again) to
+  add the disk, even when the disk is then refused.
 - Every member must be active: missing disks are replaced, and a rebuild
   or another fold finishes, first.
 
@@ -720,7 +723,9 @@ damaged to spin down is detached anyway, and the message says so.
 Refused for a partition, for a disk that is not SCSI or SATA (`sd`; NVMe and
 virtual devices cannot be detached this way), and for a disk in use:
 mounted (or a partition on it), part of the running array, or under another
-device such as LVM or device-mapper. While `paritas serve` runs, this goes
+device such as LVM or device-mapper. A disk of a stopped array can be
+detached: the array counts it as missing at the next start, until it is put
+back or replaced (`paritas replace`), as when it is pulled out. While `paritas serve` runs, this goes
 through it. Linux only.
 
 The disk does not come back until it is put in again (or `paritas rescan`
