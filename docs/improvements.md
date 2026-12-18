@@ -425,6 +425,25 @@ ParitasOS's list; and last, *No scale-out*.
   fifth of the disks' time, at full speed otherwise. Neither the share
   nor the window can be set, and a check cannot be kept to quiet hours.
   How much file I/O it still costs on the board is to be measured.
+- **A rebuild shows no speed or time left.** `paritas status` gives a
+  parity check's speed and time left, but a rebuild only its percentage
+  (`rebuilding 37.6%`); the speed is only in the journal. A rebuild is
+  when the array is least protected, so how long that lasts matters most
+  then. The journal also gets a progress line every 3 seconds, about 1,200
+  lines an hour (about 800 for a 58 GB parity disk rebuilt at 25 MB/s on
+  the test board); one a minute, plus the start and end, would do.
+- **A replaced disk still calls itself a member.** Once replaced, the old
+  disk keeps its superblock: `paritas scan` lists it as `parity P active
+  gen 2505` beside the array's real parity P (test board, 2026-12-17).
+  A start does tell them apart (each member's own UUID; tried there with
+  the new parity detached: the old disk was not taken for it), but a
+  person reading `scan`, or the disk list, could. Both should say the
+  disk was replaced (its member UUID is no longer the array's), and offer
+  to wipe it.
+- **A member replaced by its by-id path shows that path.** `paritas
+  replace P /dev/disk/by-id/usb-…` makes the member's row show the long
+  by-id path until the next start, where other rows show `/dev/sdX`; the
+  path should be resolved, as at a start.
 - **A check's estimate is not in its notifications.** `paritas status`,
   Storage › Parity check and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
@@ -650,7 +669,13 @@ ParitasOS's list; and last, *No scale-out*.
   to stop (the drive's power mode, `smartctl -n standby`), to stay
   stopped while the server runs (nothing of Paritas's own reads it: the
   health reading, the status, the stick backups), and to spin up for a
-  read with no error reaching the filesystem.
+  read with no error reaching the filesystem. Some USB enclosures answer
+  for the disk: a Seagate Backup+ portable on the board (2026-12-17) said
+  "standby" to `smartctl -n standby` and `hdparm -C` while a rebuild
+  wrote to it, so `status` showed `health standby` for a disk in full use.
+  A disk that the array read or wrote in the last minute (its
+  `/sys/block/*/stat` counters moved) is not in standby, whatever the
+  bridge says.
 - **A restart loop still adds notices.** A restart no longer repeats what
   was told before it (a disk still missing, protection still lost), but
   each start still adds "The array started", and each unclean one "The

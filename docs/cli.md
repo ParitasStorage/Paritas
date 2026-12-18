@@ -361,7 +361,9 @@ everything on `DISK`.**
 While `paritas serve` runs, the server does it: it makes the same checks,
 partitions `DISK`, starts the rebuild in the background and returns at once
 (`--array` and `DEVICES` are ignored). Follow the rebuild with
-`paritas status`. Filesystems stay mounted throughout. Otherwise, it works
+`paritas status`. Filesystems stay mounted throughout. The new disk's
+health is read at once; the old disk's reading is not shown for it (nor is
+any reading of another disk, told apart by serial number). Otherwise, it works
 as described below, then stops the array cleanly.
 
 `MEMBER` is a name as `status` shows it: `disk1`, `disk2`, …, `P`, `Q`, or

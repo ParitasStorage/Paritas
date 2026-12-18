@@ -180,6 +180,16 @@ fn unassigned_health(
     disks
 }
 
+/// Whether two health readings, by their serial numbers, are of the same
+/// disk. A reading without one (a spun-down disk behind some bridges, or
+/// one that hides it) is taken to be: nothing says otherwise.
+fn same_disk(old: Option<&str>, new: Option<&str>) -> bool {
+    match (old, new) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
 fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     use crate::health::HealthState;
     for (member, path) in disks {
@@ -190,7 +200,11 @@ fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
         }
         options.acks.apply(&mut new);
         let mut cache = options.health.lock().unwrap();
-        let old = cache.get(&name);
+        // A reading of another disk (the member was replaced) is no
+        // reading of this one: not shown for it, nor compared with it.
+        let old = cache
+            .get(&name)
+            .filter(|old| same_disk(old.serial.as_deref(), new.serial.as_deref()));
         let new = match (new.state, old) {
             // Spun down: keep what was last read, saying so.
             (HealthState::Standby, Some(old)) if old.state != HealthState::Unavailable => {
@@ -1940,6 +1954,14 @@ impl Shared<'_> {
             Member::Parity(_) => Vec::new(),
         };
         self.array.replace(member, dev).map_err(|e| e.to_string())?;
+        // The old disk's health is not the new one's: drop it, and read the
+        // new disk now rather than at the next reading.
+        self.options
+            .health
+            .lock()
+            .unwrap()
+            .remove(&member_name(member));
+        read_health(&[(member, disk.to_path_buf())], self.options);
         let mut message = format!(
             "{} replaced by {}; rebuilding in the background",
             member_name(member),
@@ -4213,7 +4235,15 @@ fn plural_disks(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::not_found_refusal;
+    use super::{not_found_refusal, same_disk};
+
+    #[test]
+    fn readings_of_another_disk_are_told_apart() {
+        assert!(same_disk(Some("A1"), Some("A1")));
+        assert!(!same_disk(Some("A1"), Some("B2")));
+        assert!(same_disk(None, Some("A1")));
+        assert!(same_disk(Some("A1"), None));
+    }
 
     #[test]
     fn a_start_refusal_says_what_starting_anyway_does() {
