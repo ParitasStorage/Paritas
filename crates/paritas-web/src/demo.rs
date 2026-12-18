@@ -443,6 +443,7 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
             ShareConfig {
                 name: "media".into(),
                 keep_together: true,
+                cache: paritasd::cache::CacheMode::Yes,
                 min_free: 20 << 30,
                 smb: SmbExport {
                     security: SmbSecurity::Secure,
@@ -512,6 +513,8 @@ pub struct Demo {
     files: crate::demo_files::DemoFiles,
     /// The demo's Docker.
     docker: crate::demo_docker::DemoDocker,
+    /// The demo's cache.
+    cache: crate::demo_cache::DemoCache,
 }
 
 /// The version the demo runs, and those it pretends are published.
@@ -524,7 +527,8 @@ impl Demo {
         Demo::default()
     }
 
-    fn spares(state: &State) -> Vec<DiskInfo> {
+    /// The disks outside the array; `cache`: the one the cache is on.
+    fn spares(state: &State, cache: Option<&Path>) -> Vec<DiskInfo> {
         let disk = |path: &str, tb: u64, model: &str, contents| DiskInfo {
             serial: Some(format!(
                 "DEMO{}{tb}",
@@ -585,6 +589,17 @@ impl Demo {
         if state.inserted {
             disks.push(disk("/dev/sdk", 8, "Demo HDD 8TB", DiskContents::Blank));
         }
+        // The cache's SSD, once it is no longer the cache.
+        let mut ssd = disk(
+            crate::demo_cache::DISK,
+            1,
+            "Demo SSD 500GB",
+            DiskContents::Data,
+        );
+        ssd.bytes = TB / 2;
+        ssd.data_bytes = Some(TB / 2);
+        disks.push(ssd);
+        disks.retain(|d| Some(d.path.as_path()) != cache);
         let used = state.replaced.as_ref().map(|(p, _)| p);
         disks.retain(|d| !state.detached.contains(&d.path) && Some(&d.path) != used);
         // Health, as the server reads it for disks it can read: the used
@@ -985,6 +1000,7 @@ impl Backend for Demo {
             catching_up: None,
             spin_down_minutes: self.spin.settings().minutes,
             summary: Default::default(),
+            cache: self.cache.status().map(Box::new),
             members: {
                 let down = self.spun_down.lock().unwrap();
                 for m in &mut members {
@@ -1012,7 +1028,7 @@ impl Backend for Demo {
         if state.stopped {
             return Err("the array is not running".into());
         }
-        Ok(Demo::spares(&state))
+        Ok(Demo::spares(&state, self.cache.disk().as_deref()))
     }
 
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
@@ -1073,6 +1089,7 @@ impl Backend for Demo {
             spun_down: Default::default(),
             files: Default::default(),
             docker: Default::default(),
+            cache: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -1119,7 +1136,10 @@ impl Backend for Demo {
         if state.stopped {
             return Err("the array is not running".into());
         }
-        let Some(found) = Demo::spares(&state).into_iter().find(|d| d.path == disk) else {
+        let Some(found) = Demo::spares(&state, self.cache.disk().as_deref())
+            .into_iter()
+            .find(|d| d.path == disk)
+        else {
             return Err(format!(
                 "{} is in use (mounted, part of the array, or under another device); \
                  it cannot be detached",
@@ -1168,6 +1188,7 @@ impl Backend for Demo {
             ));
         }
         all.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        let cached = self.cache.disk().is_some();
         Ok(Some(
             all.into_iter()
                 .map(|(config, _, configured)| {
@@ -1181,11 +1202,14 @@ impl Backend for Demo {
                         })
                         .map(|(_, d)| d)
                         .collect();
-                    let on_disks = if configured {
+                    let mut on_disks: Vec<String> = if configured {
                         usable.iter().map(|d| d.name.clone()).collect()
                     } else {
                         vec!["disk 1".into()]
                     };
+                    if cached && config.cache != paritasd::cache::CacheMode::No {
+                        on_disks.insert(0, "cache".into());
+                    }
                     let space = usable
                         .iter()
                         .fold(None, |sum: Option<paritasd::fs::Space>, d| {
@@ -1434,6 +1458,73 @@ impl Backend for Demo {
 
     fn docker(&self) -> Result<paritasd::docker::DockerInfo, String> {
         Ok(self.docker.info())
+    }
+
+    fn set_cache(
+        &self,
+        disk: &Path,
+        filesystem: Option<String>,
+        erase: bool,
+    ) -> Result<String, String> {
+        let spares = self.disks()?;
+        let Some(found) = spares.iter().find(|d| d.path == disk) else {
+            return Err(format!(
+                "{} is not an unassigned disk: see Storage › Unassigned disks",
+                disk.display()
+            ));
+        };
+        match &found.contents {
+            DiskContents::InUse { why } | DiskContents::Unreadable { why } => {
+                return Err(format!("{}: {why}", disk.display()));
+            }
+            DiskContents::OtherArray { .. } if !erase => {
+                return Err(format!(
+                    "{} belongs to another array: pass --erase to destroy it",
+                    disk.display()
+                ));
+            }
+            _ => {}
+        }
+        self.cache.set(
+            disk,
+            found.model.as_deref().unwrap_or("disk"),
+            found.bytes,
+            filesystem,
+            found.contents == DiskContents::Blank,
+            erase,
+        )
+    }
+
+    fn remove_cache(&self, force: bool) -> Result<String, String> {
+        let mut holding = Vec::new();
+        let mut kept = Vec::new();
+        if self.cache.waiting() {
+            holding.push("media".to_string());
+        }
+        for s in self.shares()?.unwrap_or_default() {
+            if matches!(
+                s.config.cache,
+                paritasd::cache::CacheMode::Only | paritasd::cache::CacheMode::Prefer
+            ) {
+                holding.push(s.config.name.clone());
+                kept.push(s.config.name);
+            }
+        }
+        holding.sort();
+        holding.dedup();
+        self.cache.remove(force, &holding, &kept)
+    }
+
+    fn set_cache_settings(
+        &self,
+        min_free: Option<u64>,
+        mover_at: Option<String>,
+    ) -> Result<String, String> {
+        self.cache.settings(min_free, mover_at)
+    }
+
+    fn mover(&self, action: &str) -> Result<String, String> {
+        self.cache.mover(action)
     }
 
     fn set_docker(&self, enabled: Option<bool>, disk: Option<String>) -> Result<String, String> {

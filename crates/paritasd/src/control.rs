@@ -451,6 +451,41 @@ pub enum Request {
         /// The member, by name.
         member: String,
     },
+    /// Use a disk as the cache (see [`crate::cache`]): partition and
+    /// format it, which destroys what is on it, and mount it. Only while
+    /// the array runs, and while there is no cache.
+    SetCache {
+        /// The disk.
+        disk: PathBuf,
+        /// `xfs` (the default), `btrfs` or `ext4`.
+        #[serde(default)]
+        filesystem: Option<String>,
+        /// Erase it if it is not blank.
+        #[serde(default)]
+        erase: bool,
+    },
+    /// Stop using the cache: shares no longer see it, and it is unmounted.
+    /// Its files stay on it. Refused while shares' files are on it, unless
+    /// `force`.
+    RemoveCache {
+        /// Remove it even though shares' files are on it.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Change the cache's settings; each one not given stays.
+    SetCacheSettings {
+        /// Bytes to keep free on it.
+        #[serde(default)]
+        min_free: Option<u64>,
+        /// When the mover runs each day, `HH:MM`, or `off`.
+        #[serde(default)]
+        mover_at: Option<String>,
+    },
+    /// Start or stop the mover (see [`crate::cache::Mover`]).
+    Mover {
+        /// `start` or `stop`.
+        action: String,
+    },
     /// Docker and its Compose projects (see [`crate::docker`]).
     Docker,
     /// Change Docker's settings.
@@ -522,6 +557,9 @@ impl Request {
                 | Request::SetWebPrefs { .. }
                 | Request::SetNotifySettings { .. }
                 | Request::SetDocker { .. }
+                | Request::SetCache { .. }
+                | Request::RemoveCache { .. }
+                | Request::SetCacheSettings { .. }
                 | Request::SaveProject { .. }
                 | Request::RemoveProject { .. }
         )
@@ -712,6 +750,9 @@ pub struct ArrayStatus {
     /// Parity checks: the one in progress, the schedule and the history.
     #[serde(default)]
     pub parity_check: CheckInfo,
+    /// The cache, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<Box<crate::cache::CacheStatus>>,
 }
 
 /// What the array catches up on in the background.
@@ -1267,6 +1308,7 @@ impl ArrayStatus {
             catching_up: None,
             spin_down_minutes: 0,
             parity_check: CheckInfo::default(),
+            cache: None,
         };
         status.catching_up = array.catching_up().map(|(what, done, total)| {
             let pct = if total == 0 {

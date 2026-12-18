@@ -109,7 +109,8 @@ sums it up for every client (the web page's banner says the same): a
 headline such as `Degraded: can survive 1 more disk failure`, then what
 it means and what to do; and each array device, marked if it is emulated from
 parity, with its filesystem: where it is mounted and the space free, or
-why it is not mounted, or that it has none yet (`paritas format`).
+why it is not mounted, or that it has none yet (`paritas format`); and
+the cache, if there is one, as `paritas cache show` shows it.
 With the array stopped because disks were missing at boot (`serve
 --if-disks-missing hold`), a `held` line says which and what to do.
 `--array` and `DEVICES` are then ignored, unless `--array` names another
@@ -398,7 +399,7 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
+**Cache**, **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
 **Docker** (**Compose projects**, **Docker settings**); **Notifications**; and **Settings** (**System**, **Notification
 delivery**, **Update**, **Logs**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
@@ -974,6 +975,7 @@ disk (and is lost at stop).
 | `--keep-together yes\|no` | Put a new file or folder only on a disk that already holds its parent folder, so that a folder's contents stay on one disk (Unraid's split level, at every level). Default no. |
 | `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
 | `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
+| `--cache no\|yes\|only\|prefer` | What it does with the cache (see `paritas cache`). **no** (the default): new files go to the data disks. **yes**: to the cache first, while it has more than its minimum free, then to the data disks as without it; the mover moves them to the array. **only**: to the cache, and kept there (not protected by parity; a write fails once the cache is full). **prefer**: to the cache, kept there, and the mover brings the share's files on the data disks over while the cache has room. Files already on the cache are seen in the share whatever this is. |
 | `--smb off\|public\|secure\|private` | Share it over SMB (Windows, macOS and Linux file sharing). **public**: anyone on the network reads and writes, without signing in. **secure**: anyone reads; the `--smb-write` users write. **private**: only the `--smb-read` users read and the `--smb-write` users read and write. Default off. |
 | `--smb-hidden yes\|no` | Leave it out of the list of shares clients browse (it can still be opened by name). |
 | `--smb-read <USERS>` | The users who may read it, such as `alice,bob` (private shares); `""` for none. Users come from `paritas user`. |
@@ -999,6 +1001,74 @@ and the `users` group, and are writable by the group (`0664`, folders
 `2775`), so users who may write to a share can change each other's files
 there; share folders made by Paritas are owned by root and the `users`
 group, writable by it.
+
+### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
+
+The cache: a fast disk outside the array, such as an SSD, that shares
+write to first (Unraid's cache pool, with one disk). New files of shares
+set to use it (`paritas share set NAME --cache yes`) are written to it at
+the disk's own speed, without spinning up the array or writing parity;
+the **mover** then moves them to the array, by default every night at
+03:40. Until then they are on the cache alone: **not protected by parity**,
+and lost if the cache disk fails. The shares show the cache's files and
+the data disks' as one, so a file is in the same place in the share
+wherever it is. Needs `paritas serve` with the array started; the cache
+is mounted with the disks, on `/mnt/cache` (the share `media`'s files on
+it in `/mnt/cache/media`), and unmounted at stop.
+
+- **`show`** prints the cache's disk and filesystem, its space and the
+  minimum kept free, the bytes waiting for the mover, its health, the
+  mover's schedule and last run (with the files it left where they were,
+  and why), and the shares using it. `paritas status` shows the same,
+  without the shares.
+- **`set <DISK>`** makes the cache on an unassigned disk: a new GPT
+  partition table with one partition (`paritas-cache`) filling it,
+  formatted with `--filesystem` (XFS by default), found again by its
+  filesystem's UUID wherever the disk is attached. A disk that is not
+  blank is refused unless `--erase`; a disk of the array, or one in use,
+  always is. One cache only.
+- **`remove`** stops using it: the shares no longer see its files, and it
+  is unmounted; its files stay on its disk. Refused while the mover runs,
+  and while it holds files of shares (in their folders): set those shares
+  to `--cache yes` and run the mover first, or pass `--force`, and their
+  files on it are no longer seen.
+- **`settings`** changes `--min-free` (such as `20G`: below it, new files
+  of shares using the cache go to the data disks, and the mover brings no
+  more over; by default 2 GiB, or a tenth of a cache under 20 GiB) and
+  `--mover-at` (the local time the mover runs each day, or `off`: only
+  when asked).
+- **`mover start`** runs the mover now, in the background; **`mover stop`**
+  stops it after the file it is moving.
+
+**The mover**, for each share using the cache, by its `--cache`:
+
+- **yes**: moves the share's files from the cache to the data disks,
+  choosing a disk for each as the share's settings say (allocation, keep
+  together, minimum free, the disks it may use; a file that fits nowhere
+  stays). Then the folders it emptied on the cache are removed (the
+  share's own folder stays), and empty folders are made on the array.
+- **prefer**: brings the share's files on the data disks over to the
+  cache, while the cache keeps its minimum free.
+- **no** and **only**: leaves them where they are (files of a share set to
+  `no` that are on the cache are moved to the array too, as for `yes`).
+
+Each file is copied into a hidden folder, `.paritas-mover`, at the top of
+the disk it goes to (outside the shares, and removed at the start and end
+of each run, so a copy cut short by a power cut is not left anywhere seen), synced, given
+its owner, mode, times and extended attributes, renamed into place (never
+over a file already there: that one is left, and listed), and only then
+removed from where it was. A file open for writing anywhere (found with
+a kernel lease, which also stops a copy that someone opens meanwhile) is
+left for the next run, and listed. Hard links stay one file; symbolic
+links are moved as links; other special files are left. Writes to the
+data disks go through the array, so parity follows. A stop waits up to
+30 seconds for the file being moved, then says the mover is busy.
+
+The web page's **Storage › Cache** does the same: it makes the cache from
+the unassigned disks (with a confirmation to erase one that is not blank),
+shows its space, what waits for the mover and the mover's runs, has *Move
+now* and *Stop*, the settings, and *Stop using it…*. A share's settings
+have **Cache** once there is one.
 
 ### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off]`
 

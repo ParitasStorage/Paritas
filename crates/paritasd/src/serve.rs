@@ -117,6 +117,8 @@ pub struct ServeOptions {
     pub signatures: Arc<crate::elsewhere::Signatures>,
     /// Docker and its Compose projects, run while the array is started.
     pub docker: Arc<crate::docker::Docker>,
+    /// The cache's mover (see [`crate::cache`]).
+    pub mover: Arc<crate::cache::Mover>,
 }
 
 /// The last health reading of each member, by name.
@@ -149,6 +151,7 @@ impl Default for ServeOptions {
             suspects: Arc::default(),
             signatures: Arc::default(),
             docker: Arc::default(),
+            mover: Arc::default(),
         }
     }
 }
@@ -191,9 +194,16 @@ fn same_disk(old: Option<&str>, new: Option<&str>) -> bool {
 }
 
 fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
-    use crate::health::HealthState;
     for (member, path) in disks {
-        let name = member_name(*member);
+        read_disk_health(member_name(*member), path, options);
+    }
+}
+
+/// Reads the health of one disk, `name` (a member's, or `cache`), as
+/// [`read_health`] does.
+fn read_disk_health(name: String, path: &Path, options: &ServeOptions) {
+    use crate::health::HealthState;
+    {
         let mut new = crate::health::read(path, &options.limits);
         if let Err(e) = options.health_log.record(&new) {
             eprintln!("paritasd: cannot keep {name}'s health history: {e}");
@@ -941,6 +951,13 @@ struct Shared<'a> {
     /// While the shares are busy, the parity check's next step waits until
     /// then (see [`check_step`]).
     check_after: Mutex<Option<Instant>>,
+    /// The cache's partition, once found, and why it is not mounted.
+    cache_found: Mutex<(Option<PathBuf>, Option<String>)>,
+    /// The bytes on the cache waiting to be moved to the array, and when
+    /// they were counted.
+    cache_unprotected: Mutex<Option<(Instant, u64)>>,
+    /// Set to have the mover run now.
+    mover_wanted: AtomicBool,
 }
 
 /// What is known about the filesystem on a device.
@@ -952,6 +969,675 @@ struct FsState {
     mountable: Option<String>,
     /// Why mounting it failed.
     error: Option<String>,
+}
+
+/// Runs the mover when asked, and every day at its time.
+fn run_mover_when_due(shared: &Shared<'_>) {
+    let mut last_due = None;
+    while !shared.finished.load(Ordering::SeqCst) {
+        let asked = shared.mover_wanted.swap(false, Ordering::SeqCst);
+        let due = !asked
+            && shared
+                .cache_config()
+                .and_then(|c| c.mover_at)
+                .and_then(|at| crate::cache::parse_time(&at).ok())
+                .is_some_and(|at| {
+                    let (day, now) = crate::cache::local_day_and_time();
+                    let due = now == at && last_due != Some(day);
+                    if due {
+                        last_due = Some(day);
+                    }
+                    due
+                });
+        if asked || due {
+            shared.run_mover(if asked { "asked" } else { "schedule" });
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Checks that `path` is a disk that is not in use (and not one of
+/// `in_use`) and blank, or may be erased: one a new member or the cache may
+/// be made of.
+fn usable_disk(
+    path: &Path,
+    erase: bool,
+    in_use: &[PathBuf],
+) -> std::result::Result<PathBuf, String> {
+    use crate::control::DiskContents;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, in_use)
+        .map_err(|e| e.to_string())?;
+    let Some(disk) = disks.iter().find(|d| d.path == path) else {
+        return Err(format!("{} is not an unassigned disk", path.display()));
+    };
+    match &disk.contents {
+        DiskContents::Blank => {}
+        DiskContents::InUse { why } => {
+            return Err(format!("{} is in use: {why}", path.display()));
+        }
+        DiskContents::Unreadable { why } => {
+            return Err(format!("{} cannot be read: {why}", path.display()));
+        }
+        DiskContents::Data | DiskContents::ThisArray { .. } | DiskContents::OtherArray { .. }
+            if !erase =>
+        {
+            return Err(format!(
+                "{} is not blank: choose to erase it, or pick another disk",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
+    Ok(path)
+}
+
+impl Shared<'_> {
+    /// The cache's settings, if there is a cache.
+    fn cache_config(&self) -> Option<crate::cache::CacheConfig> {
+        SharesFile::load(&self.shares_file).ok()?.cache
+    }
+
+    /// Where the cache is mounted, if it is.
+    fn cache_point(&self) -> Option<PathBuf> {
+        let point = crate::cache::mount_point(self.mount_root.as_ref()?);
+        crate::shares::is_mount_point(&point).then_some(point)
+    }
+
+    /// The whole disk the cache is on, once found.
+    fn cache_disk(&self) -> Option<PathBuf> {
+        let found = self.cache_found.lock().unwrap().0.clone()?;
+        crate::cache::whole_disk(&found)
+    }
+
+    /// Mounts the cache, if there is one and it is not mounted yet.
+    fn mount_cache(&self, events: &mut impl FnMut(Event)) {
+        let mut found = self.cache_found.lock().unwrap();
+        let (Some(root), Some(config)) = (&self.mount_root, self.cache_config()) else {
+            *found = (None, None);
+            return;
+        };
+        let point = crate::cache::mount_point(root);
+        let device = crate::cache::find(&config.uuid);
+        found.0 = device.as_ref().ok().cloned();
+        if crate::shares::is_mount_point(&point) {
+            found.1 = None;
+            return;
+        }
+        let mounted = device.and_then(|dev| {
+            crate::fs::mount(&dev, &point, &config.filesystem)?;
+            Ok(dev)
+        });
+        match mounted {
+            Ok(dev) => {
+                eprintln!(
+                    "paritasd: the cache ({}) mounted on {}",
+                    dev.display(),
+                    point.display()
+                );
+                found.1 = None;
+            }
+            Err(e) => {
+                events(Event::Error(format!("the cache: not mounted: {e}")));
+                found.1 = Some(e);
+            }
+        }
+    }
+
+    /// The cache's state, if there is one.
+    fn cache_status(&self) -> Option<crate::cache::CacheStatus> {
+        let config = self.cache_config()?;
+        let (device, error) = self.cache_found.lock().unwrap().clone();
+        let mount_point = self.cache_point();
+        let unprotected_bytes = match &mount_point {
+            Some(point) => self.cache_unprotected(point),
+            None => 0,
+        };
+        Some(crate::cache::CacheStatus {
+            disk: device.as_deref().and_then(crate::cache::whole_disk),
+            device,
+            space: mount_point.as_deref().and_then(crate::fs::space),
+            error: match (&mount_point, error) {
+                (Some(_), _) => None,
+                (None, Some(e)) => Some(format!("not mounted: {e}")),
+                // Not looked for yet: the data disks are mounted first.
+                (None, None) => Some("not mounted yet".into()),
+            },
+            health: self.options.health.lock().unwrap().get("cache").cloned(),
+            mount_point,
+            unprotected_bytes,
+            mover: self.options.mover.status(),
+            config: Some(config),
+        })
+    }
+
+    /// The bytes on the cache in the folders of shares whose files go to
+    /// the array, counted at most every 15 seconds.
+    fn cache_unprotected(&self, point: &Path) -> u64 {
+        let mut counted = self.cache_unprotected.lock().unwrap();
+        if let Some((at, bytes)) = *counted {
+            if at.elapsed() < Duration::from_secs(15) {
+                return bytes;
+            }
+        }
+        let bytes = self
+            .share_configs()
+            .unwrap_or_default()
+            .iter()
+            .filter(|(c, _)| c.cache.moves() == Some(crate::cache::Direction::ToArray))
+            .map(|(c, _)| {
+                let dir = crate::shares::host_path(&point.join(&c.name));
+                crate::cache::tree(&dir)
+                    .0
+                    .iter()
+                    .map(|(_, size, _)| size)
+                    .sum::<u64>()
+            })
+            .sum();
+        *counted = Some((Instant::now(), bytes));
+        bytes
+    }
+
+    /// Makes `disk` the cache: partitions and formats it, and mounts it.
+    fn set_cache(
+        &self,
+        disk: &Path,
+        fs: Option<&str>,
+        erase: bool,
+    ) -> std::result::Result<String, String> {
+        use crate::fs::{DEFAULT_FILESYSTEM, FILESYSTEMS};
+        let fs = fs.unwrap_or(DEFAULT_FILESYSTEM);
+        if !FILESYSTEMS.contains(&fs) {
+            return Err(format!(
+                "cannot make a {fs} filesystem: use xfs, btrfs or ext4"
+            ));
+        }
+        if self.mount_root.is_none() {
+            return Err(
+                "the cache needs the disks mounted (paritas serve without --no-mount)".into(),
+            );
+        }
+        if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            return Err("the array is stopping".into());
+        }
+        let mut file = SharesFile::load(&self.shares_file)?;
+        if file.cache.is_some() {
+            return Err("there is a cache already: remove it first (paritas cache remove)".into());
+        }
+        let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
+        let disk = usable_disk(disk, erase, &members)?;
+        eprintln!("paritasd: making the cache on {} ({fs})", disk.display());
+        let part = crate::cache::prepare(&disk)?;
+        crate::fs::make(&part, fs, "cache")?;
+        let uuid = crate::cache::uuid_of(&part)?;
+        let bytes = BlockDevice::open(&part, false).map_or(0, |d| d.size());
+        file.cache = Some(crate::cache::CacheConfig::new(uuid, fs.into(), bytes));
+        file.save(&self.shares_file)?;
+        let mut problems = Vec::new();
+        self.mount_cache(&mut |e| {
+            if let Event::Error(e) = e {
+                problems.push(e)
+            }
+        });
+        if !problems.is_empty() {
+            return Err(format!(
+                "the cache was made on {}, but {}",
+                disk.display(),
+                problems.join("; ")
+            ));
+        }
+        self.sync_shares(&mut |e| {
+            if let Event::Error(e) = e {
+                eprintln!("paritasd: {e}");
+            }
+        });
+        let point = crate::cache::mount_point(self.mount_root.as_ref().expect("checked"));
+        let message = format!(
+            "{} is the cache ({fs}), mounted on {}: shares set to use it (paritas share set \
+             NAME --cache yes) write to it first",
+            disk.display(),
+            point.display()
+        );
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    /// Stops using the cache.
+    fn remove_cache(&self, force: bool) -> std::result::Result<String, String> {
+        if self.options.mover.is_running() || self.mover_wanted.load(Ordering::SeqCst) {
+            return Err("the mover is running: stop it first (paritas cache mover stop)".into());
+        }
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let Some(config) = file.cache.clone() else {
+            return Err("there is no cache".into());
+        };
+        let point = self.cache_point();
+        if let Some(point) = &point {
+            let holding: Vec<String> = crate::shares::folders_on(point)
+                .into_iter()
+                .filter(|name| {
+                    std::fs::read_dir(crate::shares::host_path(&point.join(name)))
+                        .is_ok_and(|mut d| d.next().is_some())
+                })
+                .collect();
+            if !holding.is_empty() && !force {
+                let configs = self.share_configs().unwrap_or_default();
+                let kept: Vec<String> = holding
+                    .iter()
+                    .filter(|name| {
+                        configs.iter().any(|(c, _)| {
+                            &&c.name == name
+                                && !c
+                                    .cache
+                                    .moves()
+                                    .is_some_and(|d| d == crate::cache::Direction::ToArray)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                return Err(crate::cache::holding_files(&holding, &kept));
+            }
+        }
+        file.cache = None;
+        file.save(&self.shares_file)?;
+        // The shares let go of it first, so that it can be unmounted.
+        self.sync_shares(&mut |_| {});
+        if let Some(point) = &point {
+            if let Err(e) = unmount_busy(point) {
+                file.cache = Some(config);
+                file.save(&self.shares_file)?;
+                self.sync_shares(&mut |_| {});
+                return Err(e);
+            }
+            let _ = std::fs::remove_dir(crate::shares::host_path(point));
+        }
+        let device = self.cache_found.lock().unwrap().0.take();
+        *self.cache_unprotected.lock().unwrap() = None;
+        self.options.health.lock().unwrap().remove("cache");
+        let message = match device.as_deref().and_then(crate::cache::whole_disk) {
+            Some(disk) => format!(
+                "the cache is no longer used; its disk ({}) keeps its files",
+                disk.display()
+            ),
+            None => "the cache is no longer used".into(),
+        };
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    fn set_cache_settings(
+        &self,
+        min_free: Option<u64>,
+        mover_at: Option<String>,
+    ) -> std::result::Result<String, String> {
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let Some(cache) = file.cache.as_mut() else {
+            return Err("there is no cache".into());
+        };
+        let mut said = Vec::new();
+        if let Some(at) = mover_at {
+            cache.mover_at = if at == "off" {
+                said.push("the mover runs only when asked".to_string());
+                None
+            } else {
+                let (h, m) = crate::cache::parse_time(&at)?;
+                said.push(format!("the mover runs every day at {h:02}:{m:02}"));
+                Some(format!("{h:02}:{m:02}"))
+            };
+        }
+        let new_min = min_free.filter(|m| *m != cache.min_free);
+        if let Some(bytes) = new_min {
+            cache.min_free = bytes;
+            said.push(format!(
+                "{} is kept free on the cache",
+                crate::notify::human_bytes(bytes)
+            ));
+        }
+        if said.is_empty() {
+            return Ok("nothing changed".into());
+        }
+        file.save(&self.shares_file)?;
+        if new_min.is_some() {
+            self.sync_shares(&mut |e| {
+                if let Event::Error(e) = e {
+                    eprintln!("paritasd: {e}");
+                }
+            });
+        }
+        Ok(said.join("; "))
+    }
+
+    fn mover_action(&self, action: &str) -> std::result::Result<String, String> {
+        match action {
+            "start" => {
+                if self.cache_point().is_none() {
+                    return Err(if self.cache_config().is_some() {
+                        "the cache is not mounted".into()
+                    } else {
+                        "there is no cache".into()
+                    });
+                }
+                if self.options.mover.is_running() || self.mover_wanted.swap(true, Ordering::SeqCst)
+                {
+                    return Err("the mover is already running".into());
+                }
+                Ok("the mover started, in the background: `paritas cache show` follows it".into())
+            }
+            "stop" => {
+                if self.options.mover.stop() {
+                    Ok("the mover stops after the file it is moving".into())
+                } else {
+                    Err("the mover is not running".into())
+                }
+            }
+            _ => Err(format!(
+                "unknown mover action {action:?}: use start or stop"
+            )),
+        }
+    }
+
+    /// Moves the shares' files between the cache and the data disks, as
+    /// each share's cache mode says, until done or stopped.
+    fn run_mover(&self, why: &str) {
+        let mover = &self.options.mover;
+        let (Some(cache), Some(config)) = (self.cache_point(), self.cache_config()) else {
+            return;
+        };
+        if !mover.begin(why, crate::notify::now()) {
+            return;
+        }
+        eprintln!("paritasd: the mover started ({why})");
+        let stop = || {
+            mover.cancelled()
+                || self.stop.load(Ordering::SeqCst)
+                || self.finished.load(Ordering::SeqCst)
+        };
+        let mut errors = Vec::new();
+        // Its folders for copies: emptied of any left by a run cut short (a
+        // crash, a power cut), and removed again at the end.
+        let clear = |errors: &mut Vec<String>| {
+            let roots = std::iter::once(cache.clone())
+                .chain(self.mounted_disks().into_iter().map(|(_, point)| point));
+            for root in roots {
+                let root = crate::shares::host_path(&root);
+                if let Err(e) = crate::cache::clear_temp(&root) {
+                    errors.push(format!(
+                        "{}: {e}",
+                        root.join(crate::cache::TEMP_DIR).display()
+                    ));
+                }
+            }
+        };
+        clear(&mut errors);
+        for (share, _) in self.share_configs().unwrap_or_default() {
+            if stop() {
+                break;
+            }
+            match share.cache.moves() {
+                Some(crate::cache::Direction::ToArray) => {
+                    self.move_to_array(&cache, &share, &stop, &mut errors)
+                }
+                Some(crate::cache::Direction::ToCache) => {
+                    self.move_to_cache(&cache, &config, &share, &stop, &mut errors)
+                }
+                None => {}
+            }
+        }
+        clear(&mut errors);
+        if stop() {
+            mover.stop();
+        }
+        *self.cache_unprotected.lock().unwrap() = None;
+        if let Some(run) = mover.end(crate::notify::now()) {
+            eprintln!("paritasd: the mover ended: {}", run.summary());
+            if !errors.is_empty() {
+                let more = if errors.len() > 5 {
+                    format!(" (and {} more)", errors.len() - 5)
+                } else {
+                    String::new()
+                };
+                self.options.notifier.notify(
+                    crate::notify::Level::Warning,
+                    "The mover could not move every file".to_string(),
+                    format!(
+                        "{}. Files it could not move stay on the cache, not protected by \
+                         parity: {}{more}.",
+                        capitalise_first(&run.summary()),
+                        errors
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Moves one file, noting what came of it.
+    #[allow(clippy::too_many_arguments)]
+    fn move_noting(
+        &self,
+        share: &str,
+        from: &Path,
+        to: &Path,
+        rel: &Path,
+        link_to: Option<&Path>,
+        stop: &dyn Fn() -> bool,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        let mover = &self.options.mover;
+        match crate::cache::move_one(from, to, rel, link_to, stop) {
+            Ok(crate::cache::Moved::Done(bytes)) => {
+                mover.update(|r| {
+                    r.files += 1;
+                    r.bytes += bytes;
+                });
+                true
+            }
+            Ok(crate::cache::Moved::Skipped(why)) => {
+                mover.update(|r| r.skip(format!("{share}/{why}")));
+                false
+            }
+            Err(e) => {
+                let what = format!("{share}/{}: {e}", rel.display());
+                eprintln!("paritasd: the mover: {what}");
+                mover.update(|r| r.skip(what.clone()));
+                errors.push(what);
+                false
+            }
+        }
+    }
+
+    /// Moves a share's files on the cache to the data disks, placed as the
+    /// share places new files.
+    fn move_to_array(
+        &self,
+        cache: &Path,
+        share: &ShareConfig,
+        stop: &dyn Fn() -> bool,
+        errors: &mut Vec<String>,
+    ) {
+        use crate::shares::host_path;
+        let mover = &self.options.mover;
+        let from = host_path(&cache.join(&share.name));
+        if !from.is_dir() {
+            return;
+        }
+        let disks: Vec<(usize, PathBuf)> = self
+            .mounted_disks()
+            .into_iter()
+            .filter(|(slot, _)| share.disks.as_ref().is_none_or(|d| d.contains(&(slot + 1))))
+            .collect();
+        let choose = |rel: &Path, size: u64| {
+            let candidates: Vec<crate::cache::Candidate> = disks
+                .iter()
+                .filter_map(|(slot, point)| {
+                    let space = crate::fs::space(point)?;
+                    Some(crate::cache::Candidate {
+                        slot: *slot,
+                        bytes: space.bytes,
+                        free: space.free,
+                        depth: crate::cache::folder_depth(
+                            &host_path(&point.join(&share.name)),
+                            rel,
+                        ),
+                    })
+                })
+                .collect();
+            let slot = crate::cache::choose_disk(
+                &candidates,
+                share.allocation,
+                share.keep_together,
+                share.min_free,
+                size,
+            )?;
+            disks
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, p)| p.join(&share.name))
+        };
+        let (files, folders) = crate::cache::tree(&from);
+        // Names of one file go to the disk its first name went to.
+        let mut linked: BTreeMap<(u64, u64), (PathBuf, PathBuf)> = BTreeMap::new();
+        for (rel, size, id) in files {
+            if stop() {
+                return;
+            }
+            mover.update(|r| r.current = Some(format!("{}/{}", share.name, rel.display())));
+            let first = linked.get(&id).filter(|_| id != (0, 0)).cloned();
+            let to = match &first {
+                Some((to, _)) => to.clone(),
+                None => match choose(rel.parent().unwrap_or(Path::new("")), size) {
+                    Some(dir) => dir,
+                    None => {
+                        mover.update(|r| {
+                            r.skip(format!(
+                                "{}/{}: no data disk has room for it",
+                                share.name,
+                                rel.display()
+                            ))
+                        });
+                        continue;
+                    }
+                },
+            };
+            if let Err(e) = crate::shares::make_share_dir(&to) {
+                errors.push(e);
+                continue;
+            }
+            let to = host_path(&to);
+            let link_to = first.as_ref().map(|(_, path)| path.as_path());
+            if self.move_noting(&share.name, &from, &to, &rel, link_to, stop, errors)
+                && id != (0, 0)
+                && first.is_none()
+            {
+                linked.insert(id, (self.unhost(&to), to.join(&rel)));
+            }
+        }
+        // Folders left empty go too; one with nothing in it at all is made
+        // on the array first.
+        for folder in folders {
+            let dir = from.join(&folder);
+            if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+                let on_array = disks
+                    .iter()
+                    .any(|(_, p)| host_path(&p.join(&share.name)).join(&folder).is_dir());
+                if !on_array {
+                    if let Some(to) = choose(&folder, 0) {
+                        let made = crate::shares::make_share_dir(&to).and_then(|()| {
+                            crate::cache::make_folders(&from, &host_path(&to), &folder)
+                                .map_err(|e| e.to_string())
+                        });
+                        if let Err(e) = made {
+                            errors.push(format!("{}/{}: {e}", share.name, folder.display()));
+                            continue;
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    }
+
+    /// Moves a share's files on the data disks to the cache, while it has
+    /// room.
+    fn move_to_cache(
+        &self,
+        cache: &Path,
+        config: &crate::cache::CacheConfig,
+        share: &ShareConfig,
+        stop: &dyn Fn() -> bool,
+        errors: &mut Vec<String>,
+    ) {
+        use crate::shares::host_path;
+        let mover = &self.options.mover;
+        let to = cache.join(&share.name);
+        if let Err(e) = crate::shares::make_share_dir(&to) {
+            errors.push(e);
+            return;
+        }
+        let to = host_path(&to);
+        let mut linked: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+        for (_, point) in self.mounted_disks() {
+            let from = host_path(&point.join(&share.name));
+            if !from.is_dir() {
+                continue;
+            }
+            let (files, folders) = crate::cache::tree(&from);
+            for (rel, size, id) in files {
+                if stop() {
+                    return;
+                }
+                mover.update(|r| r.current = Some(format!("{}/{}", share.name, rel.display())));
+                let first = linked.get(&id).filter(|_| id != (0, 0)).cloned();
+                let free = crate::fs::space(cache).map_or(0, |s| s.free);
+                if first.is_none() && free < size.saturating_add(config.min_free) {
+                    mover.update(|r| {
+                        r.skip(format!(
+                            "{}/{}: the cache has no room for it",
+                            share.name,
+                            rel.display()
+                        ))
+                    });
+                    continue;
+                }
+                if self.move_noting(
+                    &share.name,
+                    &from,
+                    &to,
+                    &rel,
+                    first.as_deref(),
+                    stop,
+                    errors,
+                ) && id != (0, 0)
+                    && first.is_none()
+                {
+                    linked.insert(id, to.join(&rel));
+                }
+            }
+            for folder in folders {
+                let dir = from.join(&folder);
+                if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+                    if let Err(e) = crate::cache::make_folders(&from, &to, &folder) {
+                        errors.push(format!("{}/{}: {e}", share.name, folder.display()));
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir(&dir);
+                }
+            }
+        }
+    }
+
+    /// A path in the system's mount namespace, from its form seen from here
+    /// ([`crate::shares::host_path`]).
+    fn unhost(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix("/proc/1/root") {
+            Ok(rest) => Path::new("/").join(rest),
+            Err(_) => path.to_path_buf(),
+        }
+    }
 }
 
 fn device_name(path: &Path) -> String {
@@ -1002,6 +1688,18 @@ impl Shared<'_> {
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
             Request::RemoveShare { name, delete_files } => self.remove_share(&name, delete_files),
+            Request::SetCache {
+                disk,
+                filesystem,
+                erase,
+            } => self
+                .set_cache(&disk, filesystem.as_deref(), erase)
+                .inspect_err(|e| eprintln!("paritasd: the cache was not made: {e}")),
+            Request::RemoveCache { force } => self.remove_cache(force),
+            Request::SetCacheSettings { min_free, mover_at } => {
+                self.set_cache_settings(min_free, mover_at)
+            }
+            Request::Mover { action } => self.mover_action(&action),
             Request::Users => {
                 return match crate::users::list() {
                     Ok(u) => Response::Users(u),
@@ -1192,6 +1890,7 @@ impl Shared<'_> {
 
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
+        status.cache = self.cache_status().map(Box::new);
         status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
         if status.parity_check.running.is_some() {
             status.parity_check.waiting_for = self.array.check_blocked();
@@ -1347,7 +2046,7 @@ impl Shared<'_> {
         }
     }
 
-    /// Mounts every device holding a filesystem.
+    /// Mounts every device holding a filesystem, then the cache.
     fn mount_all(&self, events: &mut impl FnMut(Event)) {
         for (slot, path) in &self.devices {
             match self.probe_and_mount(*slot, path) {
@@ -1359,6 +2058,7 @@ impl Shared<'_> {
                 ))),
             }
         }
+        self.mount_cache(events);
     }
 
     fn format(&self, member: &str, fs: Option<&str>) -> std::result::Result<String, String> {
@@ -1482,20 +2182,51 @@ impl Shared<'_> {
     /// The share's folder on each mounted disk it may use, made if missing.
     /// Disks the share may not use still show their folder's files, but
     /// get no new ones.
+    ///
+    /// The cache, when mounted, comes first: its folder takes new files
+    /// while it has its minimum free space if the share uses the cache, and
+    /// otherwise only shows the files left there. A share kept on the
+    /// cache only gets no new files on the data disks (unless the cache is
+    /// not there).
     fn branches(&self, config: &ShareConfig) -> std::result::Result<Vec<Branch>, String> {
         let mut branches = Vec::new();
+        let mut to_cache = false;
+        if let (Some(point), Some(cache)) = (self.cache_point(), self.cache_config()) {
+            let dir = point.join(&config.name);
+            if config.cache.writes_to_cache() {
+                crate::shares::make_share_dir(&dir)?;
+                branches.push(Branch {
+                    path: dir,
+                    create: true,
+                    min_free: Some(cache.min_free),
+                });
+                to_cache = true;
+            } else if crate::shares::host_path(&dir).is_dir() {
+                branches.push(Branch {
+                    path: dir,
+                    create: false,
+                    min_free: None,
+                });
+            }
+        }
+        let disks_writable = !to_cache || config.cache.writes_to_disks();
         for (slot, point) in self.mounted_disks() {
             let dir = point.join(&config.name);
-            let create = config
-                .disks
-                .as_ref()
-                .is_none_or(|d| d.contains(&(slot + 1)));
+            let create = disks_writable
+                && config
+                    .disks
+                    .as_ref()
+                    .is_none_or(|d| d.contains(&(slot + 1)));
             if create {
                 crate::shares::make_share_dir(&dir)?;
             } else if !crate::shares::host_path(&dir).is_dir() {
                 continue;
             }
-            branches.push(Branch { path: dir, create });
+            branches.push(Branch {
+                path: dir,
+                create,
+                min_free: None,
+            });
         }
         Ok(branches)
     }
@@ -1726,16 +2457,27 @@ impl Shared<'_> {
         };
         let errors = self.share_errors.lock().unwrap().clone();
         let disks = self.mounted_disks();
+        let cache = self.cache_point();
         shares
             .into_iter()
             .map(|(config, configured)| {
                 let point = self.user_root().map(|r| r.join(&config.name));
                 let mount_point = point.filter(|p| crate::shares::is_mount_point(p));
+                let on_cache = cache
+                    .as_ref()
+                    .is_some_and(|c| crate::shares::host_path(&c.join(&config.name)).is_dir());
                 ShareStatus {
-                    on_disks: disks
-                        .iter()
-                        .filter(|(_, d)| crate::shares::host_path(&d.join(&config.name)).is_dir())
-                        .map(|(slot, _)| member_name(Member::Data(*slot)))
+                    on_disks: on_cache
+                        .then(|| "cache".to_string())
+                        .into_iter()
+                        .chain(
+                            disks
+                                .iter()
+                                .filter(|(_, d)| {
+                                    crate::shares::host_path(&d.join(&config.name)).is_dir()
+                                })
+                                .map(|(slot, _)| member_name(Member::Data(*slot))),
+                        )
                         .collect(),
                     space: mount_point.as_deref().and_then(crate::fs::space),
                     warnings: self.export_warnings(&config),
@@ -1808,9 +2550,11 @@ impl Shared<'_> {
         crate::shares::check_name(name)?;
         let mut file = SharesFile::load(&self.shares_file)?;
         let disks = self.mounted_disks();
-        let folders: Vec<PathBuf> = disks
-            .iter()
-            .map(|(_, d)| d.join(name))
+        let folders: Vec<PathBuf> = self
+            .cache_point()
+            .into_iter()
+            .chain(disks.iter().map(|(_, d)| d.clone()))
+            .map(|d| d.join(name))
             .filter(|d| crate::shares::host_path(d).is_dir())
             .collect();
         if file.get(name).is_none() && folders.is_empty() {
@@ -1909,6 +2653,12 @@ impl Shared<'_> {
             return Ok(());
         };
         self.unmount_shares()?;
+        if let Some(point) = self.cache_point() {
+            if let Err(why) = unmount_busy(&point) {
+                self.sync_shares(&mut |_| {});
+                return Err(why);
+            }
+        }
         let mut done: Vec<(usize, &PathBuf)> = Vec::new();
         for (slot, path) in &self.devices {
             let point = crate::fs::mount_point(root, *slot);
@@ -1919,6 +2669,7 @@ impl Shared<'_> {
                 for (slot, path) in done {
                     let _ = self.probe_and_mount(slot, path);
                 }
+                self.mount_cache(&mut |_| {});
                 self.sync_shares(&mut |_| {});
                 return Err(why);
             }
@@ -2431,6 +3182,7 @@ pub fn serve(
     mut events: impl FnMut(Event),
 ) -> Result<Array> {
     let stop = &AtomicBool::new(false);
+    crate::cache::ignore_lease_signal();
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
     // A slot lost with more disks than parity covers gets no device: it
@@ -2501,6 +3253,9 @@ pub fn serve(
             exports: options.exports.clone(),
             smb_shares: Mutex::new(Vec::new()),
             check_after: Mutex::new(None),
+            cache_found: Mutex::new((None, None)),
+            cache_unprotected: Mutex::new(None),
+            mover_wanted: AtomicBool::new(false),
         };
         thread::scope(|s| {
             if let Some(server) = server {
@@ -2511,6 +3266,9 @@ pub fn serve(
                 s.spawn(move || {
                     while !shared.finished.load(Ordering::SeqCst) {
                         read_health(&shared.array.devices(), options);
+                        if let Some(disk) = shared.cache_disk() {
+                            read_disk_health("cache".into(), &disk, options);
+                        }
                         let read = Instant::now();
                         while read.elapsed() < interval && !shared.finished.load(Ordering::SeqCst) {
                             thread::sleep(Duration::from_millis(500));
@@ -2521,6 +3279,10 @@ pub fn serve(
             {
                 let shared = &shared;
                 s.spawn(move || watch(shared));
+            }
+            {
+                let shared = &shared;
+                s.spawn(move || run_mover_when_due(shared));
             }
             shared.written_elsewhere();
             shared.mount_all(&mut events);
@@ -2990,7 +3752,11 @@ impl Idle<'_> {
             | Request::Format { .. }
             | Request::Shares
             | Request::SaveShare { .. }
-            | Request::RemoveShare { .. } => Err(ARRAY_STOPPED.into()),
+            | Request::RemoveShare { .. }
+            | Request::SetCache { .. }
+            | Request::RemoveCache { .. }
+            | Request::SetCacheSettings { .. }
+            | Request::Mover { .. } => Err(ARRAY_STOPPED.into()),
         };
         match result {
             Ok(message) => Response::Done(message),
@@ -3022,7 +3788,7 @@ impl Idle<'_> {
         // each disk a member wipes the start and end of it, so `erase` is
         // the administrator's consent to that for disks that are not blank.
         let check = |v: Vec<PathBuf>| -> std::result::Result<Vec<PathBuf>, String> {
-            v.iter().map(|p| self.usable_disk(p, erase)).collect()
+            v.iter().map(|p| usable_disk(p, erase, &[])).collect()
         };
         let (parity, data) = (check(parity)?, check(data)?);
         self.stopped.forget();
@@ -3043,39 +3809,6 @@ impl Idle<'_> {
             ),
             Err(e) => format!("array {} created, but it did not start: {e}", sb.array_uuid),
         })
-    }
-
-    /// Checks that `path` (any name of it) is an unassigned disk that may be
-    /// used: blank, or not blank with `erase`. Returns its /dev name.
-    fn usable_disk(&self, path: &Path, erase: bool) -> std::result::Result<PathBuf, String> {
-        use crate::control::DiskContents;
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, &[])
-            .map_err(|e| e.to_string())?;
-        let Some(disk) = disks.iter().find(|d| d.path == path) else {
-            return Err(format!("{} is not an unassigned disk", path.display()));
-        };
-        match &disk.contents {
-            DiskContents::Blank => {}
-            DiskContents::InUse { why } => {
-                return Err(format!("{} is in use: {why}", path.display()));
-            }
-            DiskContents::Unreadable { why } => {
-                return Err(format!("{} cannot be read: {why}", path.display()));
-            }
-            DiskContents::Data
-            | DiskContents::ThisArray { .. }
-            | DiskContents::OtherArray { .. }
-                if !erase =>
-            {
-                return Err(format!(
-                    "{} is not blank: choose to erase it, or pick another disk",
-                    path.display()
-                ));
-            }
-            _ => {}
-        }
-        Ok(path)
     }
 
     /// Accepts stale data disks as they are, then starts the array, which
@@ -3140,7 +3873,7 @@ impl Idle<'_> {
             .iter()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
-        let disk = self.usable_disk(&disk, erase)?;
+        let disk = usable_disk(&disk, erase, &[])?;
         if ours.contains(&disk) {
             return Err(format!("{} is already in the array", disk.display()));
         }
@@ -3954,6 +4687,18 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 .map(|slot| format!("{} is being formatted", member_name(Member::Data(slot))))
                 .into_iter()
                 .collect();
+            // The mover stops after the file it is moving.
+            if busy.is_empty() && shared.options.mover.is_running() {
+                shared.options.mover.stop();
+                let asked = Instant::now();
+                while shared.options.mover.is_running() && asked.elapsed() < Duration::from_secs(30)
+                {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if shared.options.mover.is_running() {
+                    busy.push("the mover is finishing a file".into());
+                }
+            }
             // Docker's containers hold files on the disks: stopped first,
             // and started again if the stop is refused.
             let mut docker_stopped = false;

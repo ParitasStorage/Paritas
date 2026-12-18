@@ -1523,3 +1523,107 @@ fn queries_and_file_names() {
     );
     assert!(disposition("a.png", true).starts_with("inline; "));
 }
+
+/// The cache: shown in the status, its mover started and stopped, its
+/// settings changed, and removed (refused while shares' files are on it)
+/// and made again on an unassigned disk.
+#[test]
+fn cache() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/cache.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/cache")).status, 405);
+    let (cookie, csrf) = login(&app);
+    let send = |url: &'static str, body: &'static str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(url, body)
+        })
+    };
+    let anonymous = app.respond(&post("/api/cache/mover", r#"{"action":"start"}"#));
+    assert_eq!(anonymous.status, 401, "needs a login");
+    let status = |app: &App| json(&get_in(app, "/api/status"))["status"]["cache"].clone();
+    let cache = status(&app);
+    assert_eq!(cache["mount_point"], "/mnt/cache");
+    assert!(cache["unprotected_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(cache["config"]["mover_at"], "03:40");
+
+    let r = send("/api/cache/mover", r#"{"action":"start"}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert!(status(&app)["mover"]["running"].is_object());
+    assert_eq!(
+        send("/api/cache/mover", r#"{"action":"start"}"#).status,
+        409
+    );
+    let r = send("/api/cache/remove", "{}");
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("mover is running")
+    );
+    assert_eq!(send("/api/cache/mover", r#"{"action":"stop"}"#).status, 200);
+    assert_eq!(status(&app)["mover"]["last"]["cancelled"], true);
+    assert_eq!(send("/api/cache/mover", "{}").status, 400, "needs action");
+
+    assert_eq!(send("/api/cache/settings", "{}").status, 400);
+    assert_eq!(
+        send("/api/cache/settings", r#"{"mover_at":"25:00"}"#).status,
+        409
+    );
+    let r = send(
+        "/api/cache/settings",
+        r#"{"mover_at":"off","min_free":1073741824}"#,
+    );
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert!(status(&app)["config"]["mover_at"].is_null());
+    assert_eq!(status(&app)["config"]["min_free"], 1u64 << 30);
+
+    let r = send("/api/cache/remove", "{}");
+    assert_eq!(r.status, 409);
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("holds files of share media")
+    );
+    assert_eq!(send("/api/cache/remove", r#"{"force":true}"#).status, 200);
+    assert!(status(&app).is_null());
+    let shares = json(&get_in(&app, "/api/shares"));
+    assert!(
+        shares["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["on_disks"][0] != "cache"),
+        "no share is on the cache now"
+    );
+
+    assert_eq!(send("/api/cache", "{}").status, 400, "needs disk");
+    let r = send("/api/cache", r#"{"disk":"/dev/nvme0n1"}"#);
+    assert!(
+        json(&r)["error"].as_str().unwrap().contains("in use"),
+        "{:?}",
+        json(&r)
+    );
+    let r = send("/api/cache", r#"{"disk":"/dev/sdi"}"#);
+    assert!(json(&r)["error"].as_str().unwrap().contains("not blank"));
+    let r = send("/api/cache", r#"{"disk":"/dev/sdh","filesystem":"btrfs"}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let cache = status(&app);
+    assert_eq!(cache["device"], "/dev/sdh1");
+    assert_eq!(cache["config"]["filesystem"], "btrfs");
+    let disks = json(&get_in(&app, "/api/disks"));
+    let paths: Vec<&str> = disks["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        !paths.contains(&"/dev/sdh"),
+        "the cache's disk is not unassigned"
+    );
+    assert!(paths.contains(&"/dev/nvme1n1"), "the old cache's disk is");
+}

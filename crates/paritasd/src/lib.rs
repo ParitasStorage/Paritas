@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 
 pub mod array;
+pub mod cache;
 pub mod catch_up;
 pub mod check;
 pub mod control;

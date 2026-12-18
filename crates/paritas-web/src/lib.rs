@@ -61,6 +61,10 @@
 //! | `POST /api/notifications/clear` | Empties the history. Logged in. |
 //! | `GET /api/notify` | `{"notify":{…}}` ([`NotifyInfo`](paritasd::notify::NotifyInfo)): where notifications go, secrets shown as `********`, and how the last sending to each went. Logged in. |
 //! | `POST /api/notify` | A [`Settings`](paritasd::notify::Settings), all of it; secrets sent as `********` are kept. Logged in. |
+//! | `POST /api/cache` | `{"disk":"/dev/nvme0n1","filesystem":"xfs","erase":false}`: makes the cache on an unassigned disk (partitioned and formatted). Its state is in `GET /api/status`'s `cache`. Logged in. |
+//! | `POST /api/cache/remove` | `{"force":false}`: stops using the cache; refused while shares' files are on it unless `force`. Logged in. |
+//! | `POST /api/cache/settings` | `{"min_free":2147483648,"mover_at":"03:40"}` (either; `mover_at` may be `off`): the cache's settings. Logged in. |
+//! | `POST /api/cache/mover` | `{"action":"start"}` (or `stop`): runs the mover now, or stops it after its file. Logged in. |
 //! | `GET /api/docker` | `{"docker":{…}}` ([`DockerInfo`](paritasd::docker::DockerInfo)): Docker, its disk, and each Compose project's containers. Logged in. |
 //! | `POST /api/docker` | `{"enabled":true,"location":"auto"}` (either; `location` is `auto`, `usb` or a data disk, `disk2`): turns Docker on or off, or moves its data. Logged in. |
 //! | `GET /api/docker/compose?name=<p>` | `{"name":…,"compose":"…"}`: a project's Compose file. Logged in. |
@@ -90,6 +94,7 @@ use std::path::{Path, PathBuf};
 pub mod auth;
 pub mod backend;
 pub mod demo;
+mod demo_cache;
 mod demo_docker;
 mod demo_files;
 mod server;
@@ -103,6 +108,7 @@ const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
+const CACHE_JS: &str = include_str!("../assets/cache.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -480,6 +486,7 @@ impl<'a> App<'a> {
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
+            "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -805,6 +812,10 @@ impl<'a> App<'a> {
             | "/api/docker/project"
             | "/api/docker/project/remove"
             | "/api/docker/project/action"
+            | "/api/cache"
+            | "/api/cache/remove"
+            | "/api/cache/settings"
+            | "/api/cache/mover"
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
@@ -1074,6 +1085,10 @@ impl<'a> App<'a> {
                 | "/api/docker/project"
                 | "/api/docker/project/remove"
                 | "/api/docker/project/action"
+                | "/api/cache"
+                | "/api/cache/remove"
+                | "/api/cache/settings"
+                | "/api/cache/mover"
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
@@ -1481,6 +1496,52 @@ impl<'a> App<'a> {
                     &format!("change Docker: on {enabled:?}, data on {location:?}"),
                 );
                 Reply::done(self.backend.set_docker(enabled, location))
+            }
+            "/api/cache" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                let filesystem = body["filesystem"].as_str().map(str::to_string);
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "make the cache on {disk}{}",
+                        if erase { ", erasing it" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.set_cache(Path::new(disk), filesystem, erase))
+            }
+            "/api/cache/remove" => {
+                let force = body["force"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    if force {
+                        "remove the cache, with shares' files on it"
+                    } else {
+                        "remove the cache"
+                    },
+                );
+                Reply::done(self.backend.remove_cache(force))
+            }
+            "/api/cache/settings" => {
+                let min_free = body["min_free"].as_u64();
+                let mover_at = body["mover_at"].as_str().map(str::to_string);
+                if min_free.is_none() && mover_at.is_none() {
+                    return Reply::error(400, "give min_free or mover_at");
+                }
+                log(
+                    req,
+                    &format!("change the cache: keep {min_free:?} free, mover at {mover_at:?}"),
+                );
+                Reply::done(self.backend.set_cache_settings(min_free, mover_at))
+            }
+            "/api/cache/mover" => {
+                let Some(action) = body["action"].as_str() else {
+                    return Reply::error(400, "give action");
+                };
+                log(req, &format!("{action} the mover"));
+                Reply::done(self.backend.mover(action))
             }
             "/api/docker/project" => {
                 let (Some(name), Some(compose)) = (body["name"].as_str(), body["compose"].as_str())

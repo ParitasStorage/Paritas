@@ -96,12 +96,19 @@ pub struct ShareConfig {
     /// The data disks it may use, by number (1 for disk 1); all if `None`.
     #[serde(default)]
     pub disks: Option<Vec<usize>>,
+    /// What it does with the cache, if there is one.
+    #[serde(default, skip_serializing_if = "is_no_cache")]
+    pub cache: crate::cache::CacheMode,
     /// Sharing over SMB.
     #[serde(default)]
     pub smb: crate::exports::SmbExport,
     /// Sharing over NFS.
     #[serde(default)]
     pub nfs: crate::exports::NfsExport,
+}
+
+fn is_no_cache(mode: &crate::cache::CacheMode) -> bool {
+    *mode == crate::cache::CacheMode::No
 }
 
 /// The shares file.
@@ -115,6 +122,9 @@ pub struct SharesFile {
     /// get no share of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_shares: Option<String>,
+    /// The cache, if there is one (see [`crate::cache`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::cache::CacheConfig>,
 }
 
 /// A share's folder on one disk.
@@ -124,6 +134,8 @@ pub struct Branch {
     pub path: PathBuf,
     /// Whether new files may go there; if not, its files are still seen.
     pub create: bool,
+    /// Bytes to leave free there, if not the share's minimum.
+    pub min_free: Option<u64>,
 }
 
 /// The mergerfs branch list for `branches`.
@@ -140,7 +152,11 @@ pub fn branch_list(branches: &[Branch]) -> Result<String, String> {
                     "{path}: ':', ',' and '=' cannot be in a share's path"
                 ));
             }
-            Ok(format!("{path}={}", if b.create { "RW" } else { "NC" }))
+            let mode = if b.create { "RW" } else { "NC" };
+            Ok(match b.min_free {
+                Some(bytes) => format!("{path}={mode},{bytes}"),
+                None => format!("{path}={mode}"),
+            })
         })
         .collect::<Result<_, _>>()?;
     Ok(list.join(":"))
@@ -259,12 +275,25 @@ pub fn host_path(path: &Path) -> PathBuf {
     Path::new("/proc/1/root").join(path.strip_prefix("/").unwrap_or(path))
 }
 
+/// The mergerfs create policy for a share: its allocation method, or,
+/// when its new files go to the cache (the first branch), the first branch
+/// with room: the cache while it has its minimum free space, then the data
+/// disks in order (the mover places files on the array by the allocation
+/// method).
+pub fn create_policy(config: &ShareConfig, cache_first: bool) -> &'static str {
+    if cache_first {
+        "ff"
+    } else {
+        config.allocation.policy(config.keep_together)
+    }
+}
+
 /// The mergerfs mount options for a share.
-pub fn mount_options(config: &ShareConfig) -> String {
+pub fn mount_options(config: &ShareConfig, cache_first: bool) -> String {
     format!(
         "category.create={},minfreespace={},moveonenospc=true,cache.files=off,\
          dropcacheonclose=true,noforget,inodecalc=path-hash,fsname=share:{}",
-        config.allocation.policy(config.keep_together),
+        create_policy(config, cache_first),
         config.min_free,
         config.name.replace([' ', ','], "_"),
     )
@@ -276,6 +305,14 @@ pub use sys::*;
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
+
+    /// Whether the share's new files go to the cache, its first branch.
+    fn cache_first(config: &ShareConfig, branches: &[Branch]) -> bool {
+        config.cache.writes_to_cache()
+            && branches
+                .first()
+                .is_some_and(|b| b.create && b.min_free.is_some())
+    }
 
     fn control_file(point: &Path) -> PathBuf {
         host_path(&point.join(".mergerfs"))
@@ -412,7 +449,7 @@ mod sys {
             return Err("no disk it may use is mounted".into());
         }
         let list = branch_list(branches)?;
-        let options = mount_options(config);
+        let options = mount_options(config, cache_first(config, branches));
         crate::fs::host_run(
             "mergerfs",
             &[
@@ -433,7 +470,7 @@ mod sys {
         set(
             point,
             "category.create",
-            config.allocation.policy(config.keep_together),
+            create_policy(config, cache_first(config, branches)),
         )?;
         set(point, "minfreespace", &config.min_free.to_string())
     }
@@ -472,10 +509,19 @@ mod tests {
         let b = |p: &str, create| Branch {
             path: p.into(),
             create,
+            min_free: None,
         };
         assert_eq!(
             branch_list(&[b("/mnt/disk1/media", true), b("/mnt/disk3/media", false)]).unwrap(),
             "/mnt/disk1/media=RW:/mnt/disk3/media=NC"
+        );
+        let cache = Branch {
+            min_free: Some(1 << 30),
+            ..b("/mnt/cache/media", true)
+        };
+        assert_eq!(
+            branch_list(&[cache, b("/mnt/disk1/media", true)]).unwrap(),
+            "/mnt/cache/media=RW,1073741824:/mnt/disk1/media=RW"
         );
         assert!(branch_list(&[b("/mnt/a:b/media", true)]).is_err());
     }
@@ -488,13 +534,15 @@ mod tests {
             assert_eq!(Allocation::parse(name).unwrap().name(), name);
         }
         assert!(Allocation::parse("high-water").is_err());
-        let options = mount_options(&ShareConfig {
+        let config = ShareConfig {
             name: "My, Films".into(),
             allocation: Allocation::LeastUsed,
             keep_together: true,
             min_free: 1 << 30,
             ..ShareConfig::default()
-        });
+        };
+        assert_eq!(create_policy(&config, true), "ff", "the cache first");
+        let options = mount_options(&config, false);
         assert_eq!(
             options,
             "category.create=eplup,minfreespace=1073741824,moveonenospc=true,cache.files=off,\

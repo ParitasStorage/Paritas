@@ -423,6 +423,7 @@ function setBanner(tone, title, detail) {
 const PAGES = {
   dashboard: { title: 'Dashboard' },
   storage: { title: 'Storage › Array' },
+  'storage/cache': { title: 'Storage › Cache' },
   'storage/check': { title: 'Storage › Parity check' },
   'storage/spindown': { title: 'Storage › Spin down' },
   'storage/unassigned': { title: 'Storage › Unassigned disks' },
@@ -647,7 +648,7 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system'];
+const SEARCHED_PAGES = ['storage', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system'];
 
 function settingsIndex() {
   const found = [];
@@ -811,6 +812,7 @@ function showRoute() {
   if (route === 'notifications') refreshNotes(true);
   if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
   if ((route === 'docker' || route === 'docker/settings') && window.paritasDocker) window.paritasDocker.show();
+  if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -1087,6 +1089,7 @@ function render(body) {
   lastRendered = key;
   renderAccount();
   renderSpin(false);
+  if (window.paritasCache) window.paritasCache.render(false);
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
@@ -2168,6 +2171,13 @@ function c0(s) {
   return c;
 }
 
+// A share's use of the cache, as its row says it.
+const CACHE_MODES = {
+  yes: 'written to the cache first',
+  only: 'kept on the cache',
+  prefer: 'prefers the cache',
+};
+
 let lastShares = [];
 let lastSharesKey = '';
 
@@ -2211,6 +2221,7 @@ function renderShares(body) {
       const rules = [ALLOCATIONS[c.allocation] || c.allocation];
       if (c.keep_together) rules.push('folders kept together');
       if (c.min_free) rules.push(`leave ${human(c.min_free)} free`);
+      if (c.cache && c.cache !== 'no') rules.push(CACHE_MODES[c.cache] || `cache ${c.cache}`);
       const actions = el('td', { className: 'actions' });
       if (session.logged_in) {
         const edit = el('button', { type: 'button', className: 'button small' }, 'Edit…');
@@ -2291,6 +2302,9 @@ function openShare(name) {
   $('share-name').value = c.name;
   $('share-name').disabled = Boolean(share);
   $('share-allocation').value = c.allocation;
+  // Offered once there is a cache, or kept as set without one.
+  $('share-cache').value = c.cache || 'no';
+  $('share-cache-field').hidden = !lastStatus?.status?.cache && (c.cache || 'no') === 'no';
   $('share-together').checked = c.keep_together;
   $('share-minfree').value = String(Math.round((c.min_free / 2 ** 30) * 100) / 100);
   $('share-all').checked = !c.disks;
@@ -2345,6 +2359,7 @@ async function submitShare(event) {
   const config = {
     name,
     allocation: $('share-allocation').value,
+    cache: $('share-cache').value,
     keep_together: $('share-together').checked,
     min_free: Math.round(gib * 2 ** 30),
     disks,
@@ -4454,6 +4469,7 @@ async function refresh() {
     } else {
       render(body);
       await refreshShares();
+      if (window.paritasCache) window.paritasCache.render(false);
       await refreshUsers();
       await refreshSystem(false);
       await refreshUpdate(false);

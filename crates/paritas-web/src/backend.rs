@@ -15,6 +15,7 @@ pub const UPLOAD_DIR: &str = paritasd::update::UPLOADS;
 
 /// Why files cannot be browsed with this backend.
 const DOCKER_HERE: &str = "Docker is run by paritas serve on the Paritas OS";
+const CACHE_HERE: &str = "the cache is run by paritas serve, on Linux";
 const FILES_HERE: &str = "files are browsed on Linux, with paritas serve running";
 
 /// The array's state: `None` if it is not being served.
@@ -229,6 +230,33 @@ pub trait Backend: Send + Sync {
     /// Docker and its Compose projects.
     fn docker(&self) -> Result<paritasd::docker::DockerInfo, String> {
         Err(DOCKER_HERE.into())
+    }
+    /// Makes the cache on an unassigned disk, erasing it if it is not blank
+    /// and `erase`.
+    fn set_cache(
+        &self,
+        _disk: &Path,
+        _filesystem: Option<String>,
+        _erase: bool,
+    ) -> Result<String, String> {
+        Err(CACHE_HERE.into())
+    }
+    /// Stops using the cache (`force`: even with shares' files on it).
+    fn remove_cache(&self, _force: bool) -> Result<String, String> {
+        Err(CACHE_HERE.into())
+    }
+    /// Changes the cache's minimum free space or the mover's time
+    /// (`HH:MM` or `off`).
+    fn set_cache_settings(
+        &self,
+        _min_free: Option<u64>,
+        _mover_at: Option<String>,
+    ) -> Result<String, String> {
+        Err(CACHE_HERE.into())
+    }
+    /// Starts or stops the mover.
+    fn mover(&self, _action: &str) -> Result<String, String> {
+        Err(CACHE_HERE.into())
     }
     /// Turns Docker on or off, or moves its data to another disk.
     fn set_docker(
@@ -841,6 +869,37 @@ mod socket {
             location: Option<String>,
         ) -> Result<String, String> {
             self.done(&Request::SetDocker { enabled, location })
+        }
+
+        fn set_cache(
+            &self,
+            disk: &Path,
+            filesystem: Option<String>,
+            erase: bool,
+        ) -> Result<String, String> {
+            self.done(&Request::SetCache {
+                disk: disk.into(),
+                filesystem,
+                erase,
+            })
+        }
+
+        fn remove_cache(&self, force: bool) -> Result<String, String> {
+            self.done(&Request::RemoveCache { force })
+        }
+
+        fn set_cache_settings(
+            &self,
+            min_free: Option<u64>,
+            mover_at: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::SetCacheSettings { min_free, mover_at })
+        }
+
+        fn mover(&self, action: &str) -> Result<String, String> {
+            self.done(&Request::Mover {
+                action: action.into(),
+            })
         }
 
         fn compose_file(&self, name: &str) -> Result<String, String> {

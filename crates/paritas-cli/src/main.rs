@@ -5,6 +5,7 @@
 //! control socket instead (see `paritasd::control`).
 
 mod alerts;
+mod cache;
 mod containers;
 
 use clap::{Parser, Subcommand};
@@ -208,6 +209,12 @@ enum ShareCommand {
         /// The disks it may use, such as 1,2,4, or "all".
         #[arg(long, value_name = "LIST")]
         disks: Option<String>,
+        /// What it does with the cache: no (new files go to the data
+        /// disks), yes (to the cache first, moved to the array by the
+        /// mover), only (to the cache, and kept there) or prefer (kept on
+        /// the cache, and its files on the data disks brought over).
+        #[arg(long, value_parser = paritasd::cache::CacheMode::NAMES)]
+        cache: Option<String>,
         /// Share it over SMB: off, public (anyone reads and writes), secure
         /// (anyone reads, --smb-write users write) or private (only
         /// --smb-read and --smb-write users).
@@ -496,6 +503,13 @@ enum Command {
         #[command(subcommand)]
         action: alerts::SmartCommand,
     },
+    /// The cache: a fast disk outside the array that shares can write to
+    /// first, and the mover that moves its files to the array. Needs
+    /// paritas serve.
+    Cache {
+        #[command(subcommand)]
+        action: cache::CacheCommand,
+    },
     /// Docker: run while the array is started, with its data on a data
     /// disk. The Paritas OS only; needs paritas serve.
     Docker {
@@ -632,6 +646,7 @@ fn main() -> ExitCode {
         Command::User { action } => user_cmd(action),
         Command::System { action } => system_cmd(action),
         Command::Notify { action } => alerts::notify_cmd(action),
+        Command::Cache { action } => cache::cache_cmd(action),
         Command::Docker { action } => containers::docker_cmd(action),
         Command::Compose { action } => containers::compose_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
@@ -2078,6 +2093,9 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                 if c.min_free > 0 {
                     how.push_str(&format!(", leave {} free", human(c.min_free)));
                 }
+                if c.cache != paritasd::cache::CacheMode::No {
+                    how.push_str(&format!(", cache {}", c.cache.name()));
+                }
                 let may = c.disks.as_ref().map_or_else(
                     || "all disks".to_owned(),
                     |d| {
@@ -2144,6 +2162,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             keep_together,
             min_free,
             disks,
+            cache,
             smb,
             smb_hidden,
             smb_read,
@@ -2170,6 +2189,9 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             }
             if let Some(m) = min_free {
                 config.min_free = parse_size(&m)?;
+            }
+            if let Some(c) = cache {
+                config.cache = paritasd::cache::CacheMode::parse(&c)?;
             }
             if let Some(d) = disks {
                 config.disks = if d.trim() == "all" {
@@ -3535,6 +3557,12 @@ fn print_live(s: &ArrayStatus) {
                 (true, false) => "  (cannot be read: more disks missing than parity covers)",
             }
         );
+    }
+    if let Some(c) = &s.cache {
+        println!();
+        for line in cache::describe(c) {
+            println!("{line}");
+        }
     }
 }
 

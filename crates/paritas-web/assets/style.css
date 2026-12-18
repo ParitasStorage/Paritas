@@ -737,6 +737,16 @@ a.button { text-decoration: none; display: inline-block; }
 }
 .settings-form input:focus-visible, .settings-form select:focus-visible { outline: 2px solid var(--busy); outline-offset: 1px; }
 .settings-form select.compact { width: auto; padding: 0.15rem 0.4rem; font-size: 0.85rem; }
+.settings-form .inline-form select { width: auto; }
+.settings-form input[type="time"] {
+  font: inherit;
+  padding: 0.45rem 0.6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+.settings-form input[type="time"]:disabled { opacity: 0.5; }
 .with-unit { display: flex; align-items: center; gap: 0.5rem; color: var(--muted); }
 .with-unit input { max-width: 6rem; }
 .switch { display: flex; align-items: center; gap: 0.45rem; font-weight: 600; font-size: 0.9rem; cursor: pointer; }

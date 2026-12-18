@@ -11,6 +11,7 @@
 <script src="/app.js" defer></script>
 <script src="/files.js" defer></script>
 <script src="/docker.js" defer></script>
+<script src="/cache.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -69,6 +70,7 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
+        <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity check</span><span class="mark" id="mark-check" hidden></span></a></li>
         <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin down</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
@@ -397,6 +399,82 @@
         </div>
         <p class="note" id="check-schedule"></p>
       </section>
+  </div>
+
+  <!-- Storage › Cache -->
+  <div class="page" data-page="storage/cache" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Cache</h1>
+      </div>
+    </div>
+    <div class="stack">
+      <p class="callout info" id="cache-stopped" hidden>The array is stopped: the cache is used
+        while it runs. Start it on the <a href="#/storage">Array</a> page.</p>
+      <section class="panel" id="cache-none" hidden>
+        <div class="panel-head"><h2>No cache</h2></div>
+        <p class="muted">A cache is a fast disk outside the array, such as an SSD. Shares set to
+          use it write their new files to it first, at the disk’s full speed and without
+          spinning up the array; the mover then moves them to the array, by default each night.
+          Until then those files are on the cache alone, not protected by parity.</p>
+        <p class="note" id="cache-none-login" hidden>Log in to make one.</p>
+        <div class="actions" id="cache-none-actions" hidden>
+          <button type="button" class="button primary" id="cache-make">Make a cache…</button>
+        </div>
+      </section>
+      <section class="panel" id="cache-panel" hidden>
+        <div class="panel-head">
+          <h2>Cache disk</h2>
+          <div class="actions" id="cache-actions"></div>
+        </div>
+        <p class="step-result" id="cache-result" role="status"></p>
+        <div class="field-grid">
+          <span class="field-label">Disk</span>
+          <span id="cache-disk"></span>
+          <span class="field-label">Space</span>
+          <div id="cache-space"></div>
+          <span class="field-label">Not yet protected</span>
+          <span id="cache-waiting"></span>
+          <span class="field-label">Shares using it</span>
+          <span id="cache-shares"></span>
+        </div>
+      </section>
+      <section class="panel" id="cache-mover-panel" hidden>
+        <div class="panel-head">
+          <h2>Mover</h2>
+          <div class="actions" id="cache-mover-actions"></div>
+        </div>
+        <p class="muted">The mover moves the files of shares set to use the cache to the array,
+          following each share’s settings, and brings over those of shares that prefer the
+          cache. A file that is open is left where it is until the next run.</p>
+        <p id="cache-mover-now"></p>
+        <ul class="plain-list" id="cache-mover-left"></ul>
+      </section>
+      <form class="panel settings-form" id="cache-settings" hidden novalidate>
+        <h2>Settings</h2>
+        <div class="field-grid">
+          <label for="cache-mover-at">Mover runs</label>
+          <div class="inline-form">
+            <select id="cache-mover-when">
+              <option value="daily">Every day at</option>
+              <option value="off">Only when asked</option>
+            </select>
+            <input type="time" id="cache-mover-at" aria-label="Time the mover runs">
+          </div>
+          <label for="cache-min-free">Keep free (GiB)</label>
+          <div>
+            <input type="number" id="cache-min-free" min="0" step="any">
+            <p class="field-note">With less free than this, new files of shares using the cache go
+              to the data disks, and the mover brings no more over.</p>
+          </div>
+        </div>
+        <p class="form-error" id="cache-settings-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button type="submit" class="button primary" id="cache-save">Save</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Storage › Spin down -->
@@ -1378,6 +1456,50 @@
   </form>
 </dialog>
 
+<dialog id="cache-dialog" aria-labelledby="cache-dialog-title">
+  <form id="cache-form">
+    <h2 id="cache-dialog-title">Make a cache</h2>
+    <p>The disk is partitioned and formatted, and mounted on <code>/mnt/cache</code>. Then set
+      shares to use it, in each share’s settings.</p>
+    <label for="cache-pick">Disk</label>
+    <select id="cache-pick"></select>
+    <p class="dialog-note" id="cache-pick-none" hidden>No unassigned disk can be used: see
+      <a href="#/storage/unassigned">Unassigned disks</a>.</p>
+    <label for="cache-fs">Filesystem</label>
+    <select id="cache-fs">
+      <option value="xfs" selected>XFS (recommended)</option>
+      <option value="btrfs">Btrfs</option>
+      <option value="ext4">ext4</option>
+    </select>
+    <label class="confirm" id="cache-erase-label" hidden>
+      <input type="checkbox" id="cache-erase">
+      <span id="cache-erase-text"></span>
+    </label>
+    <p class="form-error" id="cache-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="cache-submit">Make cache</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cache-remove-dialog" aria-labelledby="cache-remove-title">
+  <form id="cache-remove-form">
+    <h2 id="cache-remove-title">Stop using the cache</h2>
+    <p>The shares no longer see the cache, and it is unmounted. Its files stay on its disk.</p>
+    <p class="form-error" id="cache-remove-error" role="alert"></p>
+    <label class="confirm" id="cache-force-label" hidden>
+      <input type="checkbox" id="cache-force">
+      <span>Remove it anyway: the shares’ files on it are no longer shown (they stay on its
+        disk).</span>
+    </label>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="cache-remove-submit">Stop using it</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="format-dialog" aria-labelledby="format-title">
   <form id="format-form">
     <h2 id="format-title">Format a disk</h2>
@@ -1445,6 +1567,15 @@
       <span>Keep folders together: put new files only on a disk that already
         holds their folder.</span>
     </label>
+    <div id="share-cache-field" hidden>
+      <label for="share-cache">Cache</label>
+      <select id="share-cache">
+        <option value="no">Not used: new files go to the data disks</option>
+        <option value="yes">New files to the cache first, moved to the array by the mover</option>
+        <option value="only">Kept on the cache only, not protected by parity</option>
+        <option value="prefer">Kept on the cache, its files on the data disks brought over</option>
+      </select>
+    </div>
     <label for="share-minfree">Leave free on each disk (GiB)</label>
     <input type="number" id="share-minfree" min="0" step="any" value="0">
     <fieldset>

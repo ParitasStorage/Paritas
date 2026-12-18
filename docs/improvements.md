@@ -68,8 +68,8 @@ that undo themselves are done (2026-12-17).
 
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
 *Points of failure are not shown*; *No backup of removable media*; *No
-SNMP monitoring*; *Only one array*; cache pools (the eMMC on the test
-board); VMs (Docker with Compose was begun 2026-12-17: see *Docker is
+SNMP monitoring*; *Only one array*; cache pools (one cache disk was
+begun 2026-12-18: see *The cache is a first version*); VMs (Docker with Compose was begun 2026-12-17: see *Docker is
 a first version*); *No replication to another server*; the OS
 image's (Wi-Fi, UGREEN's front panel, legacy BIOS and arm64) in
 ParitasOS's list; and last, *No scale-out*.
@@ -837,6 +837,44 @@ ParitasOS's list; and last, *No scale-out*.
   - Tried in the demo and with unit tests; the OS boot test should run a
     small project end to end (it needs an image on the test image, as the
     test has no internet).
+
+## Cache
+
+- **The cache is a first version** (2026-12-18). One disk, shares set to
+  `no`, `yes`, `only` or `prefer`, and a mover that keeps owners, modes,
+  times, extended attributes and hard links and leaves files in use.
+  Tried with unit tests, the demo, `tools/vm-tests/cache-test.sh` on a
+  loop disk, the OS boot test, and on the board with the 1 TB USB disk
+  as the cache: 3 GB moved to the array of USB sticks (about 5 MB/s,
+  parity's writes on flash), with a power cut in the middle of the copy;
+  after it the file was whole on the cache, the copy cut short was
+  cleared, and the next run moved everything. Not yet:
+  - **One disk, no redundancy**: no mirrored pool (Btrfs RAID 1 or two
+    disks), so files waiting for the mover, and shares kept on the cache,
+    are lost with the disk. The page and the CLI say they are not
+    protected, but nothing backs them up.
+  - **Overflow ignores the share's allocation**: once the cache is short
+    of room, mergerfs's `ff` policy puts new files on the data disks in
+    order (the first with room), not as the share's allocation or keep
+    together would; only its disks are used. The mover's later placement
+    follows them, for files written to the cache.
+  - **The last run is not kept** across restarts of `paritas serve`, nor
+    notified unless it failed; a history like the parity check's would
+    do.
+  - **Folder times are not copied** to the folders the mover makes, and
+    a hard-linked file whose links are moved in different runs is copied
+    twice (each run maps links within itself).
+  - **A file opened between the last lease check and the unlink** (a
+    moment) can be written after its copy was made: the lease is checked
+    once more after the rename, which makes it unlikely, not impossible.
+  - **No TRIM**: the cache is mounted without `discard` and no `fstrim`
+    timer runs.
+  - **Docker's data cannot go on the cache** (it is a data disk, auto or
+    the stick), though that is where it would be fastest.
+  - The mover runs at a fixed time; Unraid also runs it when the cache is
+    past a percentage full, which the mover thread could do.
+  - The format of the settings (`shares.json`) gained the cache without a
+    new version number: nothing was released before it.
 
 ## System settings and the stick
 
