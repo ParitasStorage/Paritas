@@ -181,7 +181,7 @@
       v === 'auto'
         ? 'Docker’s data goes on the data disk with the most free space when it first starts, and stays there while that disk is in the array; if it is gone, another is chosen and Docker starts afresh there.'
         : v === 'usb'
-          ? `Docker’s data goes in an image file on the boot stick (docker.img, at most 4 GiB, as the stick’s FAT allows, leaving 1 GiB free for updates), outside the array: not protected by parity, and lost with the stick. Images and containers write often, which wears a USB stick out: a good stick, or few containers, is best.`
+          ? `Docker’s data goes in an image file on the boot stick (docker.img, 4 GiB, the most the stick’s FAT allows in one file; the stick needs 16 GB or more), outside the array: not protected by parity, and lost with the stick. Images and containers write often, which wears a USB stick out: a good stick, or few containers, is best.`
           : 'Docker’s data goes on this disk, protected by parity like the rest.';
   }
 

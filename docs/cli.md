@@ -1044,8 +1044,11 @@ size (Docker's `local` log driver). Needs `paritas serve`.
     (`docker.img` at the stick's top, ext4, mounted on
     `/run/paritas/docker`; the stick's FAT cannot hold Docker's data):
     made at the first start as large as FAT allows a file (just under
-    4 GiB), leaving 1 GiB free on the stick for updates, and refused if
-    that leaves under 1 GiB (a stick of 4 GB or more). It is outside the array: not protected by parity, lost
+    4 GiB). Sticks are 16 GB or more (`paritas-usb` refuses smaller ones),
+    which leaves room for it; it is refused if it would leave under 1 GiB
+    free for updates, such as on a stick written from the image file,
+    whose partition is only the image's size. It is outside the array:
+    not protected by parity, lost
     with the stick, and not in the stick's backups. Images and containers
     write often, which wears a USB stick out. Relative paths of projects
     are in the image too (`/run/paritas/docker/appdata/<name>`).

@@ -44,8 +44,6 @@ pub const STICK_IMAGE: &str = "docker.img";
 pub const STICK_MOUNT: &str = "/run/paritas/docker";
 /// The largest image: FAT keeps no file of 4 GiB or more.
 pub const STICK_IMAGE_MAX: u64 = 4 * 1024 * 1024 * 1024 - 1024 * 1024;
-/// The smallest image made.
-pub const STICK_IMAGE_MIN: u64 = 1024 * 1024 * 1024;
 /// Space left free on the stick beside the image: room for an update's
 /// new system.
 pub const STICK_KEEP_FREE: u64 = 1024 * 1024 * 1024;
@@ -212,11 +210,10 @@ pub fn daemon_json(data_root: &Path) -> String {
 }
 
 /// The size of Docker's image on a stick with `free` bytes free: as large
-/// as FAT allows, leaving [`STICK_KEEP_FREE`]; `None` if under
-/// [`STICK_IMAGE_MIN`].
+/// as FAT allows (sticks are 16 GB or more), if [`STICK_KEEP_FREE`] is
+/// left beside it; `None` if not.
 pub fn stick_image_size(free: u64) -> Option<u64> {
-    let size = free.saturating_sub(STICK_KEEP_FREE).min(STICK_IMAGE_MAX) & !((1 << 20) - 1);
-    (size >= STICK_IMAGE_MIN).then_some(size)
+    (free >= STICK_IMAGE_MAX + STICK_KEEP_FREE).then_some(STICK_IMAGE_MAX)
 }
 
 /// The containers of each Compose project, from `docker ps -a --format
@@ -786,7 +783,7 @@ impl Docker {
     }
 
     /// Docker on the boot stick: its image, made the first time (as large
-    /// as FAT allows, leaving room on the stick), mounted.
+    /// as FAT allows: sticks are 16 GB or more), mounted.
     fn mount_stick(&self) -> Result<Running, String> {
         let image = Path::new(STICK_ROOT).join(STICK_IMAGE);
         let image_text = image.display().to_string();
@@ -797,10 +794,11 @@ impl Docker {
                 .ok_or("the boot stick is not mounted")?;
             let size = stick_image_size(free).ok_or_else(|| {
                 format!(
-                    "the boot stick has {} MiB free: Docker needs at least {} MiB there, and \
-                     {} MiB are kept free",
+                    "the boot stick has {} MiB free: Docker's image needs {} MiB, and {} MiB \
+                     are kept free for updates (a stick of 16 GB or more, written by \
+                     paritas-usb, has room)",
                     free >> 20,
-                    STICK_IMAGE_MIN >> 20,
+                    STICK_IMAGE_MAX >> 20,
                     STICK_KEEP_FREE >> 20
                 )
             })?;
@@ -1103,11 +1101,11 @@ mod tests {
         for l in [Location::Auto, Location::Stick, Location::Disk(3)] {
             assert_eq!(Location::parse(&l.value()), Ok(l));
         }
-        // As large as FAT allows, leaving room; nothing on a full stick.
-        assert_eq!(stick_image_size(64 << 30), Some(STICK_IMAGE_MAX));
-        assert_eq!(stick_image_size(3 << 30), Some((3 << 30) - STICK_KEEP_FREE));
-        assert_eq!(stick_image_size(2 << 30), Some(1 << 30));
-        assert_eq!(stick_image_size((2 << 30) - 1), None);
+        // As large as FAT allows, if room is left; nothing on a full stick.
+        assert_eq!(stick_image_size(14 << 30), Some(STICK_IMAGE_MAX));
+        let least = STICK_IMAGE_MAX + STICK_KEEP_FREE;
+        assert_eq!(stick_image_size(least), Some(STICK_IMAGE_MAX));
+        assert_eq!(stick_image_size(least - 1), None);
     }
 
     #[test]
@@ -1266,7 +1264,7 @@ not json"#;
         mounts
             .lock()
             .unwrap()
-            .insert(PathBuf::from(STICK_ROOT), 3 << 30);
+            .insert(PathBuf::from(STICK_ROOT), 14 << 30);
         assert!(docker.set(None, Some("usb")).unwrap().contains("started"));
         wait();
         let info = docker.info();
@@ -1275,7 +1273,7 @@ not json"#;
             ("usb", None)
         );
         assert!(info.data_dir.unwrap().starts_with(STICK_MOUNT));
-        let made = format!("fallocate -l {}", (3u64 << 30) - STICK_KEEP_FREE);
+        let made = format!("fallocate -l {STICK_IMAGE_MAX}");
         assert!(
             ran.lock().unwrap().iter().any(|r| r.starts_with(&made)),
             "{:?}",

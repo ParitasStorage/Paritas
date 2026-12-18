@@ -440,6 +440,15 @@ pub fn after_boot_action(booted: &str, trial: Option<&str>, new_there: bool) -> 
     }
 }
 
+/// Whether the boot copied the system to RAM: `toram`, or
+/// `toram=filesystem.squashfs` (that file only, as the boot menu has
+/// it), on the kernel's command line.
+pub fn runs_from_ram(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .any(|w| w == "toram" || w.starts_with("toram="))
+}
+
 /// The folder the system started from, from the kernel's command line.
 pub fn booted_from(cmdline: &str) -> Option<String> {
     cmdline
@@ -582,7 +591,7 @@ mod stick_ops {
         if !Path::new(crate::system::RELEASE).exists() || !root.join(SYSTEM).is_dir() {
             return Some("this system did not start from a Paritas USB stick".into());
         }
-        if !cmdline.split_whitespace().any(|w| w == "toram") {
+        if !super::runs_from_ram(cmdline) {
             return Some(
                 "the system was started reading from the stick (the verbose boot entry): \
                  restart normally to update it"
@@ -846,8 +855,19 @@ mod stick_ops {
                 fs::remove_dir_all(&previous).map_err(err(&previous))?;
                 sync_dir(root);
             } else {
+                let with_previous = if previous.is_dir() {
+                    format!(
+                        " ({} MiB with the previous version removed)",
+                        (free + kept) >> 20
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(format!(
-                    "the stick has {} MiB free; the update needs {} MiB",
+                    "the stick has {} MiB free{with_previous}; the update needs {} MiB. \
+                     Write the release to a stick of 16 GB or more with paritas-usb, \
+                     keeping the settings (its partition fills the stick, unlike one \
+                     written from the image file)",
                     free >> 20,
                     (need + MARGIN) >> 20
                 ));
@@ -1296,5 +1316,10 @@ mod tests {
             Some("paritas.previous".into())
         );
         assert_eq!(booted_from("quiet"), None);
+        assert!(runs_from_ram(
+            "boot=live live-media-path=/paritas toram=filesystem.squashfs quiet"
+        ));
+        assert!(runs_from_ram("boot=live toram"));
+        assert!(!runs_from_ram("boot=live live-media-path=/paritas quiet"));
     }
 }

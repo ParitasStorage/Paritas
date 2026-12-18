@@ -777,7 +777,7 @@ ParitasOS's list; and last, *No scale-out*.
     moves by itself when its disk is gone.
   - On the boot stick, Docker's image is outside the array and the
     stick's backups, wears the stick, is fixed in size (under 4 GiB, FAT's
-    limit) and cannot be grown; and Docker still runs only while the
+    limit, though a 16 GB stick has room for more) and cannot be grown; and Docker still runs only while the
     array is started, though its data does not need it.
   - No view of images, volumes or networks, no pruning of unused images
     (they fill Docker's disk over time), and no single containers outside
