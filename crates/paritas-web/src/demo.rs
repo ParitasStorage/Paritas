@@ -1488,6 +1488,10 @@ impl Backend for Demo {
             } if interface == "enp2s0" => address.clone(),
             _ => "192.168.1.23/24".into(),
         };
+        let gateway = match &settings.network {
+            Network::Static { gateway, .. } => gateway.clone(),
+            Network::Dhcp => Some("192.168.1.1".into()),
+        };
         Ok(SystemInfo {
             managed: true,
             version: Some("demo".into()),
@@ -1502,12 +1506,14 @@ impl Backend for Demo {
                     mac: "52:54:00:12:34:56".into(),
                     up: true,
                     addresses: vec![address],
+                    gateway,
                 },
                 Interface {
                     name: "enp3s0".into(),
                     mac: "52:54:00:12:34:57".into(),
                     up: false,
                     addresses: vec![],
+                    gateway: None,
                 },
             ],
             timezones: [
@@ -1650,6 +1656,15 @@ impl Backend for Demo {
 
     fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
         self.docker.logs(name, lines)
+    }
+
+    fn open_console(
+        &self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        let (cols, rows) = paritasd::console::size(cols, rows);
+        Ok(Box::new(crate::demo_console::DemoTerminal::new(cols, rows)))
     }
 
     fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {

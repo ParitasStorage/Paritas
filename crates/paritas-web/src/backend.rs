@@ -293,6 +293,14 @@ pub trait Backend: Send + Sync {
     fn project_logs(&self, _name: &str, _lines: u32) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
+    /// Opens a terminal running root's shell.
+    fn open_console(
+        &self,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        Err("needs Linux".into())
+    }
     /// Every container, network and volume.
     fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {
         Err(DOCKER_HERE.into())
@@ -990,6 +998,19 @@ mod socket {
                 name: name.into(),
                 lines: Some(lines),
             })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn open_console(
+            &self,
+            cols: u16,
+            rows: u16,
+        ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+            let o = self.opened(&Request::OpenConsole { cols, rows })?;
+            let fd = o.file.take().ok_or("the server passed no terminal")?;
+            paritasd::console::Terminal::new(fd)
+                .map(|t| Box::new(t) as Box<dyn crate::consoles::Terminal>)
+                .map_err(|e| format!("cannot use the terminal: {e}"))
         }
 
         fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {

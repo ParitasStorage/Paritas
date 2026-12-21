@@ -141,7 +141,7 @@ mod sys {
     use std::process::Command;
 
     /// A command run in the system's mount namespace.
-    fn host_command(program: &str) -> Result<Command, String> {
+    pub(crate) fn host_command(program: &str) -> Result<Command, String> {
         use std::os::fd::{AsRawFd, OwnedFd};
         let ns: OwnedFd = std::fs::File::open("/proc/1/ns/mnt")
             .map_err(|e| format!("/proc/1/ns/mnt: {e}"))?

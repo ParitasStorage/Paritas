@@ -97,6 +97,9 @@ pub struct Interface {
     pub up: bool,
     /// Its addresses, with prefix lengths.
     pub addresses: Vec<String>,
+    /// The router its default route goes through, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 /// The system's settings and state, as shown.
@@ -384,10 +387,28 @@ pub fn interfaces_in(ip_json: &str) -> Vec<Interface> {
                     ))
                 })
                 .collect(),
+            gateway: None,
         })
         .filter(|i| !i.name.is_empty())
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Each interface's default gateway, in `ip -j route show default` output
+/// (the first listed, which has the lowest metric).
+pub fn gateways_in(routes_json: &str) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Array(routes)) = serde_json::from_str(routes_json) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for r in &routes {
+        if let (Some(dev), Some(gateway)) = (r["dev"].as_str(), r["gateway"].as_str()) {
+            if !found.iter().any(|(d, _)| d == dev) {
+                found.push((dev.into(), gateway.into()));
+            }
+        }
+    }
     found
 }
 
@@ -531,12 +552,21 @@ mod sys {
     fn interfaces() -> Vec<Interface> {
         // With details (-d), so that virtual links (Docker's bridges and
         // veths, VLANs) say what they are, in their linkinfo.
-        Command::new("ip")
-            .args(["-d", "-j", "address", "show"])
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| interfaces_in(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
+        let ip = |args: &[&str]| {
+            Command::new("ip")
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let mut found = interfaces_in(&ip(&["-d", "-j", "address", "show"]));
+        for (dev, gateway) in gateways_in(&ip(&["-j", "route", "show", "default"])) {
+            if let Some(i) = found.iter_mut().find(|i| i.name == dev) {
+                i.gateway = Some(gateway);
+            }
+        }
+        found
     }
 
     fn clock_synced() -> bool {
@@ -988,6 +1018,14 @@ mod tests {
         assert_eq!(found[0].addresses, ["192.168.1.10/24"]);
         assert!(!found[1].up);
         assert_eq!(interfaces_in("not json"), []);
+        let routes = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"enp2s0","metric":100},
+          {"dst":"default","gateway":"192.168.1.2","dev":"enp2s0","metric":200},
+          {"dst":"default","dev":"ppp0"}]"#;
+        assert_eq!(
+            gateways_in(routes),
+            [("enp2s0".to_string(), "192.168.1.1".to_string())]
+        );
+        assert!(gateways_in("").is_empty());
     }
 
     #[test]

@@ -3,8 +3,9 @@
 
 use paritasd::docker::{ACTIONS, Container, DockerInfo, Location, ProjectInfo, check_name};
 use paritasd::docker_objects::{
-    BUILTIN_NETWORKS, CONTAINER_ACTIONS, ContainerDetail, ContainerInfo, DockerObjects, MountInfo,
-    NETWORK_DRIVERS, NetworkInfo, NetworkLink, NewNetwork, PortLink, VolumeInfo, check_object_name,
+    Attached, BUILTIN_NETWORKS, CONTAINER_ACTIONS, ContainerDetail, ContainerInfo, DockerObjects,
+    MountInfo, NETWORK_DRIVERS, NetworkInfo, NetworkLink, NewNetwork, PortLink, VolumeInfo,
+    check_object_name,
 };
 use std::collections::BTreeSet;
 
@@ -467,10 +468,26 @@ impl DemoDocker {
                 subnets: n.subnet.iter().cloned().collect(),
                 gateways: n.gateway.iter().cloned().collect(),
                 internal: n.internal,
+                parent: n.parent.clone(),
                 containers: on(name),
                 created: "2026-12-21T08:00:00Z".into(),
                 ..NetworkInfo::default()
             });
+        }
+        for n in &mut networks {
+            let base = n.gateways.first().and_then(|g| g.rsplit_once('.'));
+            let base = base.map(|(b, _)| b.to_string());
+            n.attached = containers
+                .iter()
+                .filter(|c| c.state == "running" && c.networks.contains(&n.name))
+                .enumerate()
+                .map(|(i, c)| Attached {
+                    name: c.name.clone(),
+                    address: base
+                        .as_ref()
+                        .map_or(String::new(), |b| format!("{b}.{}", i + 2)),
+                })
+                .collect();
         }
         networks.sort_by(|a, b| a.name.cmp(&b.name));
         let mut volumes: Vec<VolumeInfo> = Vec::new();

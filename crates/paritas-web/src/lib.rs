@@ -83,6 +83,12 @@
 //! | `POST /api/docker/network/remove` | `{"name":"lan"}`: removes a network no container is on. Logged in. |
 //! | `POST /api/docker/volume` | `{"name":"data"}`: makes a volume. Logged in. |
 //! | `POST /api/docker/volume/remove` | `{"name":"data"}`: removes a volume no container uses, with its files. Logged in. |
+//! | `GET /api/console` | `{"consoles":["3f…"]}`: this login's open consoles. Logged in. |
+//! | `POST /api/console/open` | `{"cols":120,"rows":40}`: opens a terminal running root's shell; answers `{"id":"3f…"}`. It ends with the login. Logged in. |
+//! | `GET /api/console/output?id=<c>&from=<n>` | Its output as it comes, from byte `n` on (or the oldest kept; `X-Paritas-At` gives that place, and where the output so far ends), until the shell ends or another request asks. Logged in. |
+//! | `POST /api/console/input` | `{"id":"3f…","data":"ls\r"}`: types into it. Logged in. |
+//! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
+//! | `POST /api/console/close` | `{"id":"3f…"}`: hangs up on its shell. Logged in. |
 //! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
@@ -104,8 +110,10 @@ use std::path::{Path, PathBuf};
 
 pub mod auth;
 pub mod backend;
+pub mod consoles;
 pub mod demo;
 mod demo_cache;
+mod demo_console;
 mod demo_docker;
 mod demo_files;
 mod demo_hardware;
@@ -122,6 +130,8 @@ const APP_JS: &str = include_str!("../assets/app.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const DOCKER_TEMPLATES_JS: &str = include_str!("../assets/docker-templates.js");
+const CONSOLE_JS: &str = include_str!("../assets/console.js");
+const NETWORK_JS: &str = include_str!("../assets/network.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
@@ -152,6 +162,11 @@ pub(crate) const MAX_UPLOAD: u64 = 2 << 30;
 /// Where a file is uploaded into a folder, its body streamed (see
 /// [`App::file_upload_start`]).
 pub(crate) const FILE_UPLOAD_PATH: &str = "/api/files/upload";
+
+/// Where a console's output is streamed from: it stays open while the
+/// shell runs. Where it starts is in [`CONSOLE_AT_HEADER`].
+pub(crate) const CONSOLE_OUTPUT_PATH: &str = "/api/console/output";
+pub(crate) const CONSOLE_AT_HEADER: &str = "X-Paritas-At";
 
 /// Headers sent with every answer.
 pub(crate) const SECURITY_HEADERS: [(&str, &str); 4] = [
@@ -433,6 +448,8 @@ pub struct App<'a> {
     /// Served over HTTPS: allow logging in, and mark the cookie `Secure`.
     tls: bool,
     demo: bool,
+    /// The Console page's terminals.
+    consoles: consoles::Consoles,
     /// Browsers are told to use HTTPS only (HSTS): with a certificate they
     /// trust, never a self-signed one, which they could no longer accept.
     pub(crate) hsts: bool,
@@ -464,6 +481,7 @@ impl<'a> App<'a> {
             local,
             tls,
             demo,
+            consoles: consoles::Consoles::default(),
             hsts: false,
         }
     }
@@ -502,6 +520,8 @@ impl<'a> App<'a> {
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
+            "/console.js" => Reply::new(200, "text/javascript; charset=utf-8", CONSOLE_JS),
+            "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
             }
@@ -763,6 +783,13 @@ impl<'a> App<'a> {
                     }
                 }
             },
+            "/api/console" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let owner = req.cookie.and_then(session_cookie).unwrap_or("");
+                    Reply::json(200, json!({ "consoles": self.consoles.of(owner) }))
+                }
+            },
             "/api/docker/objects" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.docker_objects() {
@@ -893,6 +920,10 @@ impl<'a> App<'a> {
             | "/api/docker/network/remove"
             | "/api/docker/volume"
             | "/api/docker/volume/remove"
+            | "/api/console/open"
+            | "/api/console/input"
+            | "/api/console/resize"
+            | "/api/console/close"
             | "/api/cache"
             | "/api/cache/remove"
             | "/api/cache/settings"
@@ -907,6 +938,76 @@ impl<'a> App<'a> {
     }
 
     /// The CSRF token of the request's session, if it has a live one.
+    /// Opens, types into, resizes or closes one of the login's consoles.
+    fn console_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
+        let owner = req.cookie.and_then(session_cookie).unwrap_or("");
+        let size = |key: &str| body[key].as_u64().and_then(|n| u16::try_from(n).ok());
+        if path == "/api/console/open" {
+            let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
+                return Reply::error(400, "give cols and rows");
+            };
+            let opened = self
+                .consoles
+                .add(owner, || self.backend.open_console(cols, rows));
+            return match opened {
+                Ok(id) => {
+                    log(req, "open a console");
+                    Reply::json(200, json!({ "id": id }))
+                }
+                Err(why) => Reply::error(409, &why),
+            };
+        }
+        let Some(id) = body["id"].as_str() else {
+            return Reply::error(400, "give id");
+        };
+        let done = match path {
+            "/api/console/input" => match body["data"].as_str() {
+                Some(data) => self.consoles.input(owner, id, data),
+                None => return Reply::error(400, "give data"),
+            },
+            "/api/console/resize" => match (size("cols"), size("rows")) {
+                (Some(cols), Some(rows)) => self.consoles.resize(owner, id, cols, rows),
+                _ => return Reply::error(400, "give cols and rows"),
+            },
+            _ => {
+                log(req, "close a console");
+                self.consoles.close(owner, id)
+            }
+        };
+        Reply::done(done.map(|()| "done".into()))
+    }
+
+    /// The console a request asks the output of, and where from, once
+    /// checked (see [`CONSOLE_OUTPUT_PATH`]).
+    pub(crate) fn console_output(
+        &self,
+        req: &HttpRequest,
+    ) -> Result<(std::sync::Arc<consoles::Console>, u64), Reply> {
+        if self.local && !req.host.is_some_and(is_local_host) {
+            return Err(Reply::error(
+                403,
+                "use http://localhost/ to reach this page",
+            ));
+        }
+        if self.logged_in(req).is_none() {
+            return Err(Reply::error(401, "log in first"));
+        }
+        let q = query(req.url);
+        let id = param(&q, "id").ok_or_else(|| Reply::error(400, "give id"))?;
+        let from = param(&q, "from").and_then(|f| f.parse().ok()).unwrap_or(0);
+        let owner = req.cookie.and_then(session_cookie).unwrap_or("");
+        self.consoles
+            .get(owner, id)
+            .map(|c| (c, from))
+            .map_err(|why| Reply::error(404, &why))
+    }
+
+    /// Closes the consoles whose login has ended.
+    pub(crate) fn reap_consoles(&self) {
+        self.consoles
+            .reap(|owner| self.auth.session_seen(owner, false).is_some());
+    }
+
     fn logged_in(&self, req: &HttpRequest) -> Option<String> {
         if !self.logins_allowed() {
             return None;
@@ -1171,6 +1272,10 @@ impl<'a> App<'a> {
                 | "/api/docker/network/remove"
                 | "/api/docker/volume"
                 | "/api/docker/volume/remove"
+                | "/api/console/open"
+                | "/api/console/input"
+                | "/api/console/resize"
+                | "/api/console/close"
                 | "/api/cache"
                 | "/api/cache/remove"
                 | "/api/cache/settings"
@@ -1204,6 +1309,7 @@ impl<'a> App<'a> {
                 if let Some(s) = req.cookie.and_then(session_cookie) {
                     self.auth.logout(s);
                 }
+                self.reap_consoles();
                 Reply::json(200, json!({ "done": "logged out" }))
                     .with_cookie(cookie("", 0, self.tls))
             }
@@ -1657,6 +1763,10 @@ impl<'a> App<'a> {
                 log(req, &format!("{action} the Compose project {name}"));
                 Reply::done(self.backend.project_action(name, action))
             }
+            "/api/console/open"
+            | "/api/console/input"
+            | "/api/console/resize"
+            | "/api/console/close" => self.console_post(path, req, body),
             "/api/docker/container/action" => {
                 let (Some(name), Some(action)) = (body["name"].as_str(), body["action"].as_str())
                 else {

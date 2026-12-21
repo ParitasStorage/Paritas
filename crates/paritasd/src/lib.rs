@@ -17,6 +17,7 @@ pub mod array;
 pub mod cache;
 pub mod catch_up;
 pub mod check;
+pub mod console;
 pub mod control;
 pub mod deadline;
 pub mod device;

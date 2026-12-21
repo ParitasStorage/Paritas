@@ -2,8 +2,10 @@
 //! answered by [`App::respond`] on tokio's blocking threads, since it talks
 //! to the control socket and hashes passwords.
 
+use crate::consoles::Next;
 use crate::{
-    App, FILE_UPLOAD_PATH, HttpRequest, MAX_BODY, MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH,
+    App, CONSOLE_AT_HEADER, CONSOLE_OUTPUT_PATH, FILE_UPLOAD_PATH, HttpRequest, MAX_BODY,
+    MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH,
 };
 use bytes::Bytes;
 use http_body_util::channel::Channel;
@@ -95,6 +97,7 @@ impl Web {
                 None => None,
             };
             let mut tick = tokio::time::interval(Duration::from_millis(200));
+            let mut reap = tokio::time::interval(Duration::from_secs(2));
             while !stop.load(Ordering::SeqCst) {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
@@ -112,6 +115,7 @@ impl Web {
                         }
                     }
                     _ = tick.tick() => {}
+                    _ = reap.tick() => app.reap_consoles(),
                 }
             }
             Ok(())
@@ -264,6 +268,9 @@ async fn handle(
             hsts,
         ));
     }
+    if parts.method == hyper::Method::GET && parts.uri.path() == CONSOLE_OUTPUT_PATH {
+        return Ok(console_output(&parts, remote, &app));
+    }
     let hsts = app.hsts;
     let declared_too_big = declared.is_some_and(|n| n > MAX_BODY);
     let reply = if declared_too_big {
@@ -309,6 +316,56 @@ async fn handle(
         }
     };
     Ok(response(reply, hsts))
+}
+
+/// Streams a console's output (see [`crate::consoles`]).
+fn console_output(
+    parts: &hyper::http::request::Parts,
+    remote: SocketAddr,
+    app: &App<'static>,
+) -> Response<Body> {
+    let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let found = app.console_output(&HttpRequest {
+        method: "GET",
+        url: parts.uri.path_and_query().map_or("", |p| p.as_str()),
+        host: header("Host"),
+        cookie: header("Cookie"),
+        remote: Some(remote),
+        background: true,
+        ..HttpRequest::default()
+    });
+    let (console, from) = match found {
+        Ok(found) => found,
+        Err(reply) => return response(reply, app.hsts),
+    };
+    let (stream, start, end) = console.attach(from);
+    let (mut tx, body) = Channel::<Bytes, io::Error>::new(4);
+    tokio::spawn(async move {
+        let mut at = start;
+        loop {
+            match console.next(stream, at) {
+                Next::Bytes(data, to) => {
+                    if tx.send_data(data.into()).await.is_err() {
+                        // The browser went away.
+                        break;
+                    }
+                    at = to;
+                }
+                Next::Wait => console.wait(stream, at).await,
+                Next::End => break,
+            }
+        }
+        console.detach(stream);
+    });
+    let mut answer = response(
+        Reply::new(200, "application/octet-stream", Vec::new()),
+        app.hsts,
+    );
+    if let Ok(at) = format!("{start} {end}").parse() {
+        answer.headers_mut().insert(CONSOLE_AT_HEADER, at);
+    }
+    *answer.body_mut() = body.boxed();
+    answer
 }
 
 /// Receives a file uploaded into a folder (see [`App::file_upload_start`]):

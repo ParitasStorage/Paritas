@@ -443,8 +443,10 @@ const PAGES = {
   'docker/networks': { title: 'Docker › Networks' },
   'docker/volumes': { title: 'Docker › Volumes' },
   'docker/settings': { title: 'Docker › Docker Settings' },
+  console: { title: 'Console' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
+  'settings/network': { title: 'Settings › Network' },
   'settings/boot': { title: 'Settings › Boot Disk' },
   'settings/notifications': { title: 'Settings › Notification Delivery' },
   'settings/update': { title: 'Settings › Update' },
@@ -664,7 +666,7 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/boot'];
+const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/boot'];
 
 function settingsIndex() {
   const found = [];
@@ -842,6 +844,8 @@ function showRoute() {
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
+  if (window.paritasNetwork) window.paritasNetwork.show();
+  if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -877,6 +881,8 @@ function renderLocks() {
     setMark('users', '', '');
     window.paritasFiles?.clear();
     window.paritasDocker?.clear();
+    window.paritasNetwork?.clear();
+    window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
     $('dash-notes-all').hidden = true;
@@ -1233,6 +1239,8 @@ async function loadSession() {
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
   if (route === 'disk') refreshDisk(true);
+  window.paritasNetwork?.show();
+  window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();
   else window.paritasDocker?.load();
 }
@@ -1700,8 +1708,9 @@ function diskBlock(m, d) {
 // from the top for drives dropped in from above. Each bay shows its disk's
 // number (1, 2, … or P, Q for parity) and size; its serial number shows on
 // hovering.
-// The bays' disks while arranging (member names, '' for an empty bay), and
-// the bay chosen to swap; null when not arranging.
+// While arranging: the bays' disks (member names, '' for an empty bay) and
+// those outside the chassis; null when not arranging. And the place chosen
+// to move a disk from: {area: 'bays' or 'external', i}.
 let arranging = null;
 let arrangeChosen = null;
 
@@ -1731,7 +1740,9 @@ const BAY_RANK = { data: 0, parity: 1, cache: 2 };
 // replaced stays in its bay), then the others in order: data, parity, the
 // cache.
 function bayOrder(s, c) {
-  const disks = [...bayDisks(s)].sort((a, b) => BAY_RANK[roleOf(a)] - BAY_RANK[roleOf(b)]).map((m) => m.name);
+  const outside = externalDisks(s, c);
+  const disks = [...bayDisks(s)]
+    .filter((m) => !outside.includes(m.name)).sort((a, b) => BAY_RANK[roleOf(a)] - BAY_RANK[roleOf(b)]).map((m) => m.name);
   const kept = (c.order || []).map((n) => (disks.includes(n) ? n : ''));
   const rest = disks.filter((n) => !kept.includes(n));
   for (let i = 0; i < kept.length && rest.length; i++) if (!kept[i]) kept[i] = rest.shift();
@@ -1743,26 +1754,34 @@ function bayOrder(s, c) {
   return order;
 }
 
+// The disks set as outside the chassis, of those there are.
+function externalDisks(s, c) {
+  const names = bayDisks(s).map((m) => m.name);
+  return (c.external || []).filter((n) => names.includes(n));
+}
+
 function chassisView(s, devices) {
   const c = (dashPrefs && dashPrefs.chassis) || {};
   const layout = c.layout === 'top' ? 'top' : 'front';
-  const order = arranging || bayOrder(s, c);
+  const order = arranging ? arranging.bays : bayOrder(s, c);
+  const outside = arranging ? arranging.external : externalDisks(s, c);
   const byName = new Map(bayDisks(s).map((m) => [m.name, m]));
   const bays = order.length;
   const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
   const grid = el('div', { className: 'bays' });
   grid.style.gridTemplateColumns = `repeat(${Math.min(perRow, bays)}, minmax(0, 1fr))`;
-  for (let i = 0; i < bays; i++) {
-    const m = byName.get(order[i]);
+  // A bay, or a disk outside (`where` says which, for its description).
+  const drawBay = (name, where) => {
+    const m = byName.get(name);
     let bay;
     if (!m) {
-      bay = el('div', { className: 'bay empty', title: `Bay ${i + 1}: empty` }, el('span', { className: 'bay-no' }, ''));
+      bay = el('div', { className: 'bay empty', title: `${where}: empty` }, el('span', { className: 'bay-no' }, ''));
       if (layout === 'front') bay.append(el('span', { className: 'bay-name' }, 'Empty'));
     } else {
       const d = m.name === 'cache' ? { space: s.cache.space } : devices.get(m.name);
       const [cond, tone] = diskCondition(m);
       const serial = m.health && m.health.serial;
-      const summary = `Bay ${i + 1}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
+      const summary = `${where}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
       bay = el('a', {
         href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
         className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`,
@@ -1773,37 +1792,105 @@ function chassisView(s, devices) {
       if (layout === 'front' && tone !== 'ok') label.append(el('span', { className: 'bay-state' }, cond));
       bay.append(el('span', { className: 'bay-no disk-no' }, shortName(m.name)), label, el('span', { className: `led ${tone}` }));
     }
-    if (arranging) arrangeable(bay, i);
+    return bay;
+  };
+  order.forEach((name, i) => {
+    const bay = drawBay(name, `Bay ${i + 1}`);
+    if (arranging) arrangeable(bay, { area: 'bays', i });
     grid.append(bay);
-  }
+  });
   const host = ($('side-host').textContent || 'Paritas').trim();
-  return el(
+  const stage = el(
     'div',
     { className: `chassis-stage from-${layout}` },
     el('div', { className: `chassis from-${layout}${arranging ? ' arranging' : ''}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
   );
+  if (!outside.length && !arranging) return stage;
+  const drives = outside.map((name, i) => {
+    const drive = drawBay(name, 'Outside the chassis');
+    if (arranging) arrangeable(drive, { area: 'external', i });
+    return drive;
+  });
+  const box = el('div', { className: `external-drives${arranging ? ' arranging' : ''}` }, el('span', { className: 'array-outline-label' }, 'External'), el('div', { className: 'external-list' }, ...drives));
+  if (arranging) externalDrop(box);
+  return el('div', { className: 'chassis-and-external' }, stage, box);
+}
+
+const samePlace = (a, b) => Boolean(a && b && a.area === b.area && a.i === b.i);
+
+// Moves the disk at `from` to `to` (a bay, or a disk outside), the disk
+// there taking its place.
+function swapPlaces(from, to) {
+  if (!from || samePlace(from, to)) return;
+  const [a, b] = [arranging[from.area][from.i], arranging[to.area][to.i]];
+  arranging[from.area][from.i] = b;
+  arranging[to.area][to.i] = a;
+  // An empty bay leaves nothing outside.
+  arranging.external = arranging.external.filter(Boolean);
+  arrangeChosen = null;
+  renderDashboard();
+}
+
+// Takes the disk at `from` out of the chassis, its bay left empty.
+function moveOutside(from) {
+  if (from && from.area === 'bays' && arranging.bays[from.i]) {
+    arranging.external.push(arranging.bays[from.i]);
+    arranging.bays[from.i] = '';
+  }
+  arrangeChosen = null;
+  renderDashboard();
+}
+
+const BAY_DRAG = 'text/x-paritas-bay';
+function draggedPlace(e) {
+  const [area, i] = e.dataTransfer.getData(BAY_DRAG).split(' ');
+  return area === 'bays' || area === 'external' ? { area, i: Number(i) } : null;
+}
+
+// Takes drops: `take` gets the place dragged from.
+function dropTarget(node, take) {
+  node.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes(BAY_DRAG)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    node.classList.add('drop');
+  });
+  node.addEventListener('dragleave', (e) => {
+    if (!node.contains(e.relatedTarget)) node.classList.remove('drop');
+  });
+  node.addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    node.classList.remove('drop');
+    take(draggedPlace(e));
+  });
+}
+
+// The External area while arranging: a disk dropped on it, or chosen and
+// then its button pressed, is outside the chassis.
+function externalDrop(box) {
+  dropTarget(box, moveOutside);
+  const chosen = arrangeChosen && arrangeChosen.area === 'bays' && arranging.bays[arrangeChosen.i];
+  const here = el('button', { type: 'button', className: 'external-here', disabled: !chosen }, chosen ? `Put ${chosen === 'cache' ? 'the cache' : chosen} here` : 'Drag a disk here if it is not in the chassis');
+  here.addEventListener('click', () => moveOutside(arrangeChosen));
+  box.querySelector('.external-list').append(here);
 }
 
 // While arranging, a bay is dragged onto another, or chosen and then
 // another chosen, to swap their disks (empty bays included).
-function arrangeable(bay, i) {
+function arrangeable(bay, place) {
   bay.removeAttribute('href');
   bay.setAttribute('role', 'button');
   bay.tabIndex = 0;
-  if (arrangeChosen === i) bay.classList.add('chosen');
-  bay.setAttribute('aria-pressed', String(arrangeChosen === i));
-  const swapWith = (j) => {
-    if (j == null || j === i) return;
-    [arranging[i], arranging[j]] = [arranging[j], arranging[i]];
-    arrangeChosen = null;
-    renderDashboard();
-  };
+  const chosen = samePlace(arrangeChosen, place);
+  if (chosen) bay.classList.add('chosen');
+  bay.setAttribute('aria-pressed', String(chosen));
   const choose = () => {
-    if (arrangeChosen == null) {
-      arrangeChosen = i;
+    if (chosen || !arrangeChosen) {
+      arrangeChosen = chosen ? null : place;
       renderDashboard();
-    } else swapWith(arrangeChosen);
-    const again = document.querySelectorAll('#disk-view .bay')[i];
+    } else swapPlaces(arrangeChosen, place);
+    const again = document.querySelectorAll(place.area === 'bays' ? '#disk-view .bays .bay' : '#disk-view .external-list .bay')[place.i];
     if (again) again.focus();
   };
   bay.addEventListener('click', (e) => {
@@ -1819,29 +1906,20 @@ function arrangeable(bay, i) {
       renderDashboard();
     }
   });
-  bay.draggable = Boolean(arranging[i]);
+  bay.draggable = Boolean(arranging[place.area][place.i]);
   bay.addEventListener('dragstart', (e) => {
-    e.dataTransfer.setData('text/x-paritas-bay', String(i));
+    e.dataTransfer.setData(BAY_DRAG, `${place.area} ${place.i}`);
     e.dataTransfer.effectAllowed = 'move';
     bay.classList.add('dragging');
   });
   bay.addEventListener('dragend', () => bay.classList.remove('dragging'));
-  bay.addEventListener('dragover', (e) => {
-    if (!e.dataTransfer.types.includes('text/x-paritas-bay')) return;
-    e.preventDefault();
-    bay.classList.add('drop');
-  });
-  bay.addEventListener('dragleave', () => bay.classList.remove('drop'));
-  bay.addEventListener('drop', (e) => {
-    e.preventDefault();
-    bay.classList.remove('drop');
-    swapWith(parseInt(e.dataTransfer.getData('text/x-paritas-bay'), 10));
-  });
+  dropTarget(bay, (from) => swapPlaces(from, place));
 }
 
 function setArranging(on) {
   arrangeChosen = null;
-  arranging = on && diskViewStatus ? bayOrder(diskViewStatus, (dashPrefs && dashPrefs.chassis) || {}) : null;
+  const c = (dashPrefs && dashPrefs.chassis) || {};
+  arranging = on && diskViewStatus ? { bays: bayOrder(diskViewStatus, c), external: externalDisks(diskViewStatus, c) } : null;
   $('chassis-arrange').setAttribute('aria-pressed', String(Boolean(arranging)));
   $('chassis-arranging').hidden = !arranging;
   if (arranging) {
@@ -1853,13 +1931,13 @@ function setArranging(on) {
 
 $('chassis-arrange').addEventListener('click', () => setArranging(!arranging));
 $('chassis-arrange-reset').addEventListener('click', async () => {
-  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order: [] }));
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order: [], external: [] }));
   setArranging(false);
 });
 $('chassis-arrange-done').addEventListener('click', async () => {
-  const order = arranging;
+  const { bays: order, external } = arranging;
   while (order.length && order[order.length - 1] === '') order.pop();
-  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order }));
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), order, external }));
   setArranging(false);
 });
 
@@ -3310,20 +3388,6 @@ function renderSystem(info) {
     info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
     el('span', { className: 'muted' }, ' · for the console only'),
   );
-  $('system-interfaces').replaceChildren(
-    ...(info.interfaces.length
-      ? info.interfaces.map((i) =>
-          el(
-            'tr',
-            {},
-            el('th', { scope: 'row' }, i.name),
-            el('td', {}, el('code', {}, i.mac)),
-            el('td', {}, el('span', { className: i.up ? 'badge ok' : 'badge off' }, i.up ? 'Up' : 'No link')),
-            el('td', { className: i.addresses.length ? 'wrap' : 'wrap muted' }, i.addresses.join(', ') || 'None'),
-          ),
-        )
-      : [el('tr', {}, el('td', { colSpan: 4, className: 'muted' }, 'No wired interfaces found.'))]),
-  );
   $('side-host').textContent = s.hostname;
   // What is set, as the form would send it: edits in progress are kept
   // unless what is set changed under them.
@@ -3334,7 +3398,7 @@ function renderSystem(info) {
 }
 
 function systemFields() {
-  return ['system-hostname', 'system-timezone', 'system-network', 'system-interface', 'system-address', 'system-gateway', 'system-dns', 'system-keys'].map($);
+  return ['system-hostname', 'system-timezone', 'system-keys'].map($);
 }
 
 // The settings as saved, in the form's terms.
@@ -3352,20 +3416,11 @@ function systemSettingsOf(s) {
 
 // The settings as the form has them.
 function systemForm() {
-  const network =
-    $('system-network').value === 'static'
-      ? {
-          mode: 'static',
-          interface: $('system-interface').value,
-          address: $('system-address').value.trim(),
-          gateway: $('system-gateway').value.trim() || null,
-          dns: $('system-dns').value.split(',').map((d) => d.trim()).filter(Boolean),
-        }
-      : { mode: 'dhcp' };
   return {
     hostname: $('system-hostname').value.trim(),
     timezone: $('system-timezone').value,
-    network,
+    // Changed on Settings › Network.
+    network: lastSystem ? systemSettingsOf(lastSystem.settings).network : { mode: 'dhcp' },
     ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
   };
 }
@@ -3409,35 +3464,14 @@ async function setClock(button) {
   refreshSystem(true);
 }
 
-function syncNetwork() {
-  $('system-static').hidden = $('system-network').value !== 'static';
-}
-
 function fillSystem(info) {
   const s = info.settings;
   $('system-hostname').value = s.hostname;
   const zones = info.timezones.includes(s.timezone) ? info.timezones : [s.timezone, ...info.timezones];
   $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
   $('system-timezone').value = s.timezone;
-  $('system-network').value = s.network.mode;
-  const names = info.interfaces.map((i) => i.name);
-  if (s.network.mode === 'static' && !names.includes(s.network.interface)) names.unshift(s.network.interface);
-  $('system-interface').replaceChildren(
-    ...names.map((n) => {
-      const found = info.interfaces.find((i) => i.name === n);
-      const label = found ? `${n} (${found.up ? 'link up' : 'no link'}${found.addresses.length ? `, now ${found.addresses[0]}` : ''})` : `${n} (not found)`;
-      return el('option', { value: n }, label);
-    }),
-  );
-  const up = info.interfaces.find((i) => i.up);
-  const net = s.network.mode === 'static' ? s.network : null;
-  $('system-interface').value = net ? net.interface : (up || info.interfaces[0] || {}).name || '';
-  $('system-address').value = net ? net.address : (up && up.addresses.find((a) => a.includes('.'))) || '';
-  $('system-gateway').value = net ? net.gateway || '' : '';
-  $('system-dns').value = net ? net.dns.join(', ') : '';
   $('system-keys').value = s.ssh_keys.join('\n');
   $('system-error').textContent = '';
-  syncNetwork();
 }
 
 // ----- A network change waiting to be confirmed, shown on every page -----
@@ -3512,6 +3546,7 @@ async function answerPendingNetwork(keep) {
   else showNotice('ok', capitalise(body.done));
   await refreshPendingNetwork(true);
   refreshSystem(true);
+  window.paritasNetwork?.refresh();
 }
 
 async function submitSystem(event) {
@@ -4411,7 +4446,6 @@ $('system-panel').addEventListener('input', syncSystemActions);
 $('system-panel').addEventListener('change', syncSystemActions);
 $('system-reset').addEventListener('click', resetSystem);
 $('root-form').addEventListener('submit', submitRoot);
-$('system-network').addEventListener('change', syncNetwork);
 $('net-keep').addEventListener('click', () => answerPendingNetwork(true));
 $('net-revert').addEventListener('click', () => answerPendingNetwork(false));
 $('notify-form').addEventListener('submit', applyNotify);

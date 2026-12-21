@@ -1340,6 +1340,19 @@ tr.judged td:first-child, tr.judged td:nth-child(2) { font-weight: 600; }
 .chassis.arranging .bay.chosen { box-shadow: 0 0 0 2px var(--busy); }
 .chassis.arranging .bay.drop { box-shadow: 0 0 0 2px var(--ok); }
 .chassis.arranging .bay.dragging { opacity: 0.45; }
+/* Disks outside the chassis: a dashed area beside it, below it when narrow */
+.chassis-and-external { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 1rem 1.5rem; }
+.chassis-and-external > .chassis-stage { flex: 4 1 26rem; min-width: 0; }
+.external-drives { position: relative; flex: 1 1 13rem; max-width: 22rem; padding: 1.2rem 1rem 1rem; border: 2px dashed var(--border-strong); border-radius: var(--radius); }
+.external-drives.drop { border-color: var(--ok); background: var(--ok-bg); }
+.external-list { display: grid; gap: 8px; }
+.external-list .bay { height: 2.9rem; }
+.external-drives.arranging .bay { cursor: grab; }
+.external-drives.arranging .bay.chosen { box-shadow: 0 0 0 2px var(--busy); }
+.external-drives.arranging .bay.drop { box-shadow: 0 0 0 2px var(--ok); }
+.external-drives.arranging .bay.dragging { opacity: 0.45; }
+.external-here { font: inherit; font-size: 0.85rem; min-height: 2.9rem; padding: 0.4rem 0.7rem; border: 0; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
+.external-here:enabled { cursor: pointer; color: var(--accent); font-weight: 600; }
 .bay-no.disk-no { font-size: 0.8rem; color: #c9d0de; }
 .check-line { display: flex; align-items: center; gap: 0.5rem; }
 
@@ -1572,3 +1585,113 @@ pre.diag-text { max-height: 70vh; }
   .hw-tools-end { margin-left: 0; }
   .hw-filter { max-width: none; flex-basis: 100%; }
 }
+
+/* Settings › Network: the diagram */
+#network-form .table-wrap { margin-top: 1rem; }
+.netmap {
+  --nm-lan: var(--role-data);
+  --nm-bridge: var(--role-parity);
+  --nm-direct: var(--role-cache);
+  --nm-host: var(--muted);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(10rem, 11.5rem) minmax(13rem, 15.5rem) minmax(0, 1fr);
+  align-items: center;
+  gap: 1.5rem clamp(2.5rem, 4vw, 5rem);
+  padding: 1rem 0.2rem 1.4rem;
+}
+.nm-lines { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.nm-line { fill: none; stroke-width: 2; stroke-linecap: round; opacity: 0.55; transition: opacity 0.15s, stroke-width 0.15s; }
+.nm-line.lan { stroke: var(--nm-lan); }
+.nm-line.bridge { stroke: var(--nm-bridge); }
+.nm-line.direct { stroke: var(--nm-direct); stroke-dasharray: 6 5; }
+.nm-line.host { stroke: var(--nm-host); stroke-dasharray: 1 6; stroke-width: 2.5; }
+.nm-column { display: grid; gap: 1.1rem; min-width: 0; }
+.nm-node { position: relative; min-width: 0; transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s; }
+.nm-lan, .nm-net, .nm-container, .nm-server { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-sm, 0 1px 2px rgb(15 23 42 / 0.06)); }
+.nm-lan, .nm-net { display: grid; gap: 0.15rem; padding: 0.7rem 0.9rem; border-left: 4px solid var(--nm-tone); }
+.nm-lan { --nm-tone: var(--nm-lan); }
+.nm-net.bridge, .nm-container.bridge { --nm-tone: var(--nm-bridge); }
+.nm-net.direct, .nm-container.direct { --nm-tone: var(--nm-direct); }
+.nm-net.host, .nm-container.host { --nm-tone: var(--nm-host); }
+.nm-kicker { font-size: 0.68rem; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
+.nm-address { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 0.86rem; overflow-wrap: anywhere; }
+.nm-note { font-size: 0.8rem; color: var(--muted); }
+.nm-name { font-weight: 650; color: var(--text); text-decoration: none; overflow-wrap: anywhere; }
+.nm-name:hover { color: var(--accent); text-decoration: underline; }
+.nm-server { padding: 0.9rem; border-color: var(--border-strong); background: var(--surface-2); }
+.nm-server-head { display: grid; padding: 0 0.2rem 0.6rem; }
+.nm-host { font-size: 1.15rem; font-weight: 700; overflow-wrap: anywhere; }
+.nm-interface { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0.55rem; padding: 0.5rem 0.65rem; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.nm-interface + .nm-interface { margin-top: 0.4rem; }
+.nm-interface-name { font-weight: 600; font-size: 0.88rem; }
+.nm-addresses { display: grid; justify-items: end; font-size: 0.78rem; overflow-wrap: anywhere; text-align: right; }
+.nm-lane { display: grid; grid-template-columns: minmax(9rem, 11.5rem) minmax(0, 1fr); align-items: center; gap: 0 clamp(2rem, 4vw, 3.5rem); }
+.nm-containers { display: grid; gap: 0.5rem; min-width: 0; }
+.nm-container { display: grid; gap: 0.1rem; justify-self: start; min-width: min(13rem, 100%); max-width: 100%; padding: 0.45rem 0.75rem; }
+.nm-container .nm-name { font-size: 0.9rem; }
+.nm-ports { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.2rem; }
+.nm-port { padding: 0.05rem 0.45rem; border-radius: 99px; background: color-mix(in srgb, var(--nm-tone) 13%, transparent); font-size: 0.74rem; font-variant-numeric: tabular-nums; }
+.nm-faint { opacity: 0.6; border-style: dashed; }
+.netmap.lit .nm-node:not(.on) { opacity: 0.3; }
+.netmap.lit .nm-node.on { opacity: 1; }
+.netmap.lit .nm-line { opacity: 0.12; }
+.netmap.lit .nm-line.on { opacity: 1; stroke-width: 3; }
+.nm-swatch { display: inline-block; width: 1.6rem; height: 0; margin-right: 0.45rem; vertical-align: middle; border-top: 3px solid var(--role-data); }
+.nm-swatch.bridge { border-top-color: var(--role-parity); }
+.nm-swatch.direct { border-top: 3px dashed var(--role-cache); }
+.nm-swatch.host { border-top: 3px dotted var(--muted); }
+@media (max-width: 1100px) {
+  .netmap { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
+  .nm-lans, .nm-server { max-width: 24rem; width: 100%; }
+  .nm-lanes { padding-left: 2.2rem; }
+  .nm-lane { grid-template-columns: minmax(0, 1fr); gap: 0.6rem; }
+  .nm-net { max-width: 22rem; }
+  .nm-containers { padding-left: 2.2rem; }
+}
+
+/* Console: a terminal, dark in both themes */
+.page[data-page="console"] { display: flex; flex-direction: column; min-height: 0; }
+.page[data-page="console"][hidden] { display: none; }
+.console-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.console-size { margin-right: 0.4rem; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.console-panel { position: relative; height: max(20rem, calc(100dvh - 17rem)); }
+.console-panel:fullscreen { height: 100%; background: #0d1117; }
+.term {
+  --term-bg: #0d1117; --term-fg: #d7dee8;
+  --term-0: #3b4252; --term-1: #f07178; --term-2: #7fd18b; --term-3: #e6c07b;
+  --term-4: #6cb2ff; --term-5: #cf9bf5; --term-6: #5fd0cf; --term-7: #c3ccd8;
+  --term-8: #6d7a8f; --term-9: #ff8b92; --term-10: #9be8a6; --term-11: #ffd88f;
+  --term-12: #93c8ff; --term-13: #e2b8ff; --term-14: #8ae9e8; --term-15: #ffffff;
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 0.7rem 0.8rem;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  line-height: 1.25;
+  font-variant-ligatures: none;
+  cursor: text;
+}
+.console-panel:fullscreen .term { border: 0; border-radius: 0; }
+.term.focused { border-color: var(--accent); box-shadow: var(--ring); }
+.term-line { white-space: pre; height: 1.25em; }
+.term-probe { position: absolute; visibility: hidden; white-space: pre; }
+.t-bold { font-weight: 700; }
+.t-dim { opacity: 0.65; }
+.t-italic { font-style: italic; }
+.t-underline { text-decoration: underline; }
+.t-strike { text-decoration: line-through; }
+.t-hidden { visibility: hidden; }
+.t-wide { display: inline-block; width: 2ch; overflow: hidden; vertical-align: bottom; }
+.t-cursor { outline: 1px solid var(--term-fg); outline-offset: -1px; }
+.term.focused .t-cursor { outline: 0; background: var(--term-fg) !important; color: var(--term-bg) !important; }
+#console-input { position: absolute; width: 1px; height: 1.25em; padding: 0; border: 0; opacity: 0; resize: none; overflow: hidden; font: inherit; }
+.console-message { position: absolute; left: 50%; bottom: 1.2rem; transform: translateX(-50%); display: flex; align-items: center; gap: 0.9rem; padding: 0.6rem 0.9rem; border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg); }
+.console-message[hidden] { display: none; }
+.console-note { margin: 0.6rem 0 0; }

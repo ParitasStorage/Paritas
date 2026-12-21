@@ -412,7 +412,7 @@ groups that open and close: **Dashboard**; **Storage** (**Array**,
 **Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Files**; **Users**;
 **Docker** (**Overview**, **Templates**, **Stacks**, **Containers**,
 **Networks**, **Volumes**, **Docker Settings**); **Hardware** (**Overview**,
-**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; and **Settings** (**System**, **Boot Disk**, **Notification
+**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Console**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
 Delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
@@ -455,7 +455,10 @@ front (most towers and rack servers: drawn from the front) or from the top
 how many are in a row; the disks fill the bays in order, data disks, then
 parity, then the cache disk (*C*, leading to **Storage › Cache**), until *Arrange* puts them where they are: click a disk then a bay
 (or the arrow keys and Enter), or drag a disk to a bay, to swap them;
-*Reset order* goes back to the default. Each bay shows the disk's number
+*Back to the default order* undoes that. A disk that is not in the chassis
+(in a USB enclosure, say) goes in the dashed **External** area beside it:
+drop it there while arranging, or click it and then the area; it then
+fills no bay, and stays there until dragged back to one. Each bay shows the disk's number
 (*P* and *Q* for parity, *C* for the cache) beside it and its size; hovering over it shows
 its serial number. Every block and bay leads to the disk's page. The
 view last chosen, and the chassis and its order, are kept on the server,
@@ -536,7 +539,7 @@ alive; or the server restarted), the page goes to the login page, saying
 the session has ended, as soon as it next asks the server anything. The header's sun/moon button switches
 between the light and dark look, or follows the computer's setting.
 
-After a network change on **Settings › System**, every page shows how
+After a network change on **Settings › Network**, every page shows how
 long it has until it is undone, with *Keep these settings* and *Go back
 now*, and the address to open if this one stops answering (the new fixed
 address, or `<name>.local` for DHCP): log in there and keep them.
@@ -632,11 +635,37 @@ Logged in, it can also:
 - **Manage users** (logged in), on the Users page: add users, change their
   passwords and remove them, and see the shares each may use over SMB.
 - **Change the system's settings** (logged in), on Settings › System, as
-  `paritas system` does: host name and time zone, the network (with each
-  interface's MAC address, link and addresses), root's SSH keys and root's
-  console password. When the server's clock is more than 2 minutes from
+  `paritas system` does: host name and time zone, root's SSH keys and
+  root's console password. When the server's clock is more than 2 minutes from
   the browser's and NTP does not keep it (a board without a clock battery,
   or no internet), it offers to set it to the browser's time.
+- **Change the network, and see it drawn** (logged in), on Settings ›
+  Network: DHCP or a fixed address, as `paritas system set` does, with each
+  wired interface's link, addresses, router and MAC address; and under it
+  a diagram, made from what is there now and kept current: each local
+  network (its subnet and router), the server's interfaces with their
+  addresses, Docker's networks with their subnets, and the running
+  containers on each, with their addresses and published ports. The lines
+  tell apart a bridge network (reached through the server), a macvlan or
+  ipvlan one (on the local network, from the interface it uses) and the
+  server's own (`host`). Pointing at anything lights what it is connected
+  through; containers and networks link to their pages. A container on
+  several networks is drawn on each. In a narrow window it is a tree.
+- **Use the command line** (logged in), on Console: root's shell, in the
+  page. It is a terminal with colours, full-screen programs (`nano`,
+  `less`, `top`), 3000 lines to scroll back, copying (select, then Ctrl-C;
+  with nothing selected Ctrl-C interrupts, as usual) and pasting (Ctrl-V),
+  text size and *Full screen*. The session goes on while other pages are
+  visited or the page is reloaded; *New session* ends it and starts
+  another. It ends when the login that opened it does (logging out, or the
+  time without use: typing counts as use, a command running does not) and
+  when `paritas web` restarts. Whoever has the web password is root here,
+  so it can be used only as logging in can: over HTTPS, or on localhost.
+  Opening and closing one is logged, what is typed is not. `paritas serve`
+  starts the shell, in a systemd scope of its own, and passes its
+  terminal to `paritas web`, which stays in its sandbox; a folder of the
+  array open in it (`cd /mnt/disk1`) keeps the array from stopping, as in
+  any shell.
 - **See the boot disk** (logged in), on Settings › Boot Disk: the USB stick
   the system started from, as `paritas system stick` shows it, with its
   device, size, model, serial number and connection (USB 2 is enough for

@@ -1917,3 +1917,134 @@ fn docker_objects() {
     );
     assert_eq!(app.respond(&get("/api/docker/volume")).status, 405);
 }
+
+/// The console: opened, typed into and closed only by the login that
+/// opened it, its output streamed (and again from its start), its end seen.
+#[test]
+fn console() {
+    let app = static_app(true, false);
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    assert_eq!(app.respond(&get("/console.js")).status, 200);
+    assert_eq!(app.respond(&get("/network.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/console")).status, 401);
+    assert_eq!(app.respond(&get("/api/console/open")).status, 405);
+    let without_csrf = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..post("/api/console/open", r#"{"cols":80,"rows":24}"#)
+    });
+    assert_eq!(without_csrf.status, 403);
+    assert_eq!(send("/api/console/open", r#"{"cols":80}"#).0, 400);
+    let (status, body) = send("/api/console/open", r#"{"cols":80,"rows":24}"#);
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let with_id = |more: &str| format!(r#"{{"id":"{id}"{more}}}"#);
+    let listed = |cookie: &str| {
+        json(&app.respond(&HttpRequest {
+            cookie: Some(cookie),
+            ..get("/api/console")
+        }))["consoles"]
+            .clone()
+    };
+    assert_eq!(listed(&cookie), json!([id]));
+
+    // Another login neither sees nor uses it.
+    let (other, other_csrf) = login(&app);
+    assert_eq!(listed(&other), json!([]));
+    let stolen = app.respond(&HttpRequest {
+        cookie: Some(&other),
+        csrf: Some(&other_csrf),
+        ..post("/api/console/input", &with_id(r#","data":"ls\r""#))
+    });
+    assert_eq!(stolen.status, 409);
+
+    let web = Web::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    with_server(web, app.clone(), |addr| {
+        let output = |cookie: &str| {
+            raw(
+                addr,
+                &format!(
+                    "GET /api/console/output?id={id}&from=0 HTTP/1.1\r\nHost: localhost\r\n\
+                     Cookie: {cookie}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+        };
+        assert!(output(&other).starts_with("HTTP/1.1 404"));
+        assert!(output("").starts_with("HTTP/1.1 401"));
+        assert_eq!(
+            send("/api/console/resize", &with_id(r#","cols":90,"rows":20"#)).0,
+            200
+        );
+        assert_eq!(
+            send(
+                "/api/console/input",
+                &with_id(r#","data":"echo hi there\r""#)
+            )
+            .0,
+            200
+        );
+        // Streamed until the shell ends, which typing `exit` makes it do.
+        let streamed = thread::scope(|s| {
+            let reader = s.spawn(|| output(&cookie));
+            thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(
+                send("/api/console/input", &with_id(r#","data":"exit\r""#)).0,
+                200
+            );
+            reader.join().unwrap()
+        });
+        assert!(streamed.contains("Paritas demo's console"), "{streamed}");
+        assert!(streamed.contains("\r\nhi there\r\n"), "{streamed}");
+        assert!(
+            streamed.to_ascii_lowercase().contains("x-paritas-at: 0 "),
+            "{streamed}"
+        );
+    });
+    assert_eq!(listed(&cookie), json!([]), "ended");
+
+    // Logging out closes what the login opened.
+    let (_, body) = send("/api/console/open", r#"{"cols":80,"rows":24}"#);
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(send("/api/logout", "{}").0, 200);
+    assert!(
+        app.consoles
+            .get(cookie.split_once('=').unwrap().1, &id)
+            .is_err()
+    );
+}
+
+/// Settings › Network has a page of its own, with what its diagram draws.
+#[test]
+fn network_page() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let page = String::from_utf8(app.respond(&get("/")).body).unwrap();
+    for id in [
+        "data-page=\"settings/network\"",
+        "data-page=\"console\"",
+        "id=\"netmap\"",
+        "src=\"/network.js\"",
+        "src=\"/console.js\"",
+    ] {
+        assert!(page.contains(id), "{id}");
+    }
+    let system = json(&get_in(&app, "/api/system"));
+    assert_eq!(system["system"]["interfaces"][0]["gateway"], "192.168.1.1");
+    let objects = json(&get_in(&app, "/api/docker/objects"));
+    let network = objects["objects"]["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "media_default")
+        .unwrap()
+        .clone();
+    assert_eq!(network["attached"][0]["name"], "media-jellyfin-1");
+    assert_eq!(network["attached"][0]["address"], "172.18.0.2");
+}

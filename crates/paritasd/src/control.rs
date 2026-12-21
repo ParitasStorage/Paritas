@@ -541,6 +541,14 @@ pub enum Request {
         #[serde(default)]
         lines: Option<u32>,
     },
+    /// Open a terminal running root's shell (see [`crate::console`]):
+    /// answered with [`Response::Opened`] and its master side.
+    OpenConsole {
+        /// Its width, in characters.
+        cols: u16,
+        /// Its height, in lines.
+        rows: u16,
+    },
     /// Every container, network and volume (see
     /// [`crate::docker_objects`]).
     DockerObjects,

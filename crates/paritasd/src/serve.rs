@@ -680,6 +680,16 @@ fn answer_common(
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
+    if let Request::OpenConsole { cols, rows } = req {
+        return Ok(match crate::console::open(cols, rows) {
+            Ok(fd) => Response::Opened(crate::control::Opened {
+                name: "console".into(),
+                bytes: 0,
+                file: crate::control::PassedFile(Some(Arc::new(fd))),
+            }),
+            Err(why) => Response::Error(why),
+        });
+    }
     let req = match crate::docker::answer(&options.docker, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
@@ -1792,6 +1802,7 @@ impl Shared<'_> {
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
+            | Request::OpenConsole { .. }
             | Request::DockerObjects
             | Request::ContainerDetail { .. }
             | Request::ContainerAction { .. }
@@ -3754,6 +3765,7 @@ impl Idle<'_> {
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
+            | Request::OpenConsole { .. }
             | Request::DockerObjects
             | Request::ContainerDetail { .. }
             | Request::ContainerAction { .. }

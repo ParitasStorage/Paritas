@@ -59,6 +59,16 @@ pub struct ContainerInfo {
     pub mounts: Vec<String>,
 }
 
+/// A running container on a network.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attached {
+    /// The container.
+    pub name: String,
+    /// Its address there, without the prefix length; empty on `host`,
+    /// where it has the server's own.
+    pub address: String,
+}
+
 /// A network.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInfo {
@@ -89,6 +99,12 @@ pub struct NetworkInfo {
     /// The containers on it.
     #[serde(default)]
     pub containers: Vec<String>,
+    /// The running ones among them, with their addresses.
+    #[serde(default)]
+    pub attached: Vec<Attached>,
+    /// For `macvlan` and `ipvlan`: the server's interface it uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// When it was made.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created: String,
@@ -362,7 +378,25 @@ pub fn parse_networks(text_: &str, containers: &[ContainerInfo]) -> Vec<NetworkI
                     .map(str::to_string)
                     .collect()
             };
+            let mut attached: Vec<Attached> = n["Containers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .map(|c| Attached {
+                    name: text(&c["Name"]),
+                    address: [&c["IPv4Address"], &c["IPv6Address"]]
+                        .into_iter()
+                        .filter_map(|a| a.as_str()?.split('/').next())
+                        .find(|a| !a.is_empty())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .filter(|a| !a.name.is_empty())
+                .collect();
+            attached.sort_by(|a, b| a.name.cmp(&b.name));
             NetworkInfo {
+                attached,
+                parent: n["Options"]["parent"].as_str().map(str::to_string),
                 id: short_id(&text(&n["Id"])),
                 driver: text(&n["Driver"]),
                 scope: text(&n["Scope"]),
@@ -736,6 +770,8 @@ mod tests {
         let nets = parse_networks(
             r#"[{"Name":"media_default","Id":"abcdefabcdefabcdef","Driver":"bridge","Scope":"local","Internal":false,
                  "IPAM":{"Config":[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1"}]},
+                 "Options":{"parent":"eth0"},
+                 "Containers":{"0123":{"Name":"media-jellyfin-1","IPv4Address":"172.18.0.2/16","IPv6Address":""}},
                  "Labels":{"com.docker.compose.project":"media"}},
                 {"Name":"bridge","Id":"1","Driver":"bridge","IPAM":{"Config":[]},"Labels":{}}]"#,
             &containers,
@@ -748,6 +784,15 @@ mod tests {
         assert_eq!(nets[1].stack.as_deref(), Some("media"));
         assert_eq!(nets[1].containers, ["media-jellyfin-1"]);
         assert!(!nets[1].builtin);
+        assert_eq!(nets[1].parent.as_deref(), Some("eth0"));
+        assert_eq!(
+            nets[1].attached,
+            [Attached {
+                name: "media-jellyfin-1".into(),
+                address: "172.18.0.2".into()
+            }]
+        );
+        assert!(nets[0].attached.is_empty());
         let vols = parse_volumes(
             r#"[{"Name":"media_cache","Driver":"local","Mountpoint":"/x","Labels":{"com.docker.compose.project":"media"}},
                 {"Name":"spare","Driver":"local","Mountpoint":"/y","Labels":null}]"#,

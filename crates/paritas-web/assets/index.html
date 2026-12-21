@@ -15,6 +15,8 @@
 <script src="/cache.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
+<script src="/network.js" defer></script>
+<script src="/console.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -105,10 +107,12 @@
       </ul>
     </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
+    <li><a href="#/console" data-route="console" title="Console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v14H4zM7.5 9.5l3 2.5-3 2.5M12.5 15h4"/></svg><span class="side-text">Console</span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/network" data-route="settings/network" data-keywords="ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
@@ -241,7 +245,8 @@
           arranged with <strong>Arrange</strong>.</p>
       </form>
       <p class="callout info with-action chassis-arranging" id="chassis-arranging" hidden>
-        <span>Drag a disk to the bay it is in, or choose a bay and then another to swap them.</span>
+        <span>Drag a disk to the bay it is in, or choose a bay and then another to swap them.
+          A disk that is not in the chassis, such as one in a USB enclosure, goes in <strong>External</strong>.</span>
         <span class="panel-head-end">
           <button type="button" class="button small secondary" id="chassis-arrange-reset">Back to the default order</button>
           <button type="button" class="button small primary" id="chassis-arrange-done">Done</button>
@@ -1130,6 +1135,32 @@
     </form>
   </div>
 
+  <!-- Console: root's shell -->
+  <div class="page" data-page="console" hidden>
+    <div class="page-head">
+      <h1>Console</h1>
+      <div class="console-tools" id="console-tools" hidden>
+        <span class="muted console-size" id="console-size"></span>
+        <button type="button" class="button small secondary" id="console-smaller" aria-label="Smaller text">A−</button>
+        <button type="button" class="button small secondary" id="console-larger" aria-label="Larger text">A+</button>
+        <button type="button" class="button small secondary" id="console-full">Full screen</button>
+        <button type="button" class="button small secondary" id="console-new">New session</button>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to use the server’s command line.</p>
+    </section>
+    <div class="console-panel" id="console-panel" hidden>
+      <div class="term" id="console-screen">
+        <textarea id="console-input" aria-label="Type into the console (F6 leaves it)" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+      </div>
+      <div class="console-message" id="console-message" role="status" hidden></div>
+    </div>
+    <p class="note console-note">You are <code>root</code> here: commands run at once, with nothing to undo them.
+      The session goes on while you visit other pages, and ends when you log out. <kbd>F6</kbd> leaves
+      the console with the keyboard.</p>
+  </div>
+
   <!-- Settings -->
   <!-- Hardware › Overview -->
   <div class="page" data-page="hardware" hidden>
@@ -1308,7 +1339,11 @@
     <nav class="cards" aria-label="Settings">
       <a class="card" href="#/settings/system">
         <span class="card-title">System</span>
-        <span class="card-text">Host name, time zone, network, SSH keys and the root password</span>
+        <span class="card-text">Host name, time zone, SSH keys and the root password</span>
+      </a>
+      <a class="card" href="#/settings/network">
+        <span class="card-title">Network</span>
+        <span class="card-text">How the server gets its address, and a diagram of its networks and containers</span>
       </a>
       <a class="card" href="#/settings/boot">
         <span class="card-title">Boot Disk</span>
@@ -1590,6 +1625,78 @@
     </form>
   </div>
 
+  <!-- Settings › Network: the server's address, and a diagram of its networks -->
+  <div class="page" data-page="settings/network" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Network</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change the network’s settings.</p>
+    </section>
+    <div class="stack" id="network-page" hidden>
+      <form id="network-form" class="stack settings-form" novalidate>
+        <p class="callout info" id="network-unmanaged" hidden>This system is not running the
+          Paritas OS: its network is shown here, but is changed with its own tools.</p>
+        <section class="panel">
+          <h2>Interfaces</h2>
+          <div class="field-grid">
+            <label for="system-network">Addresses</label>
+            <select id="system-network">
+              <option value="dhcp">DHCP: from the router, on every wired interface</option>
+              <option value="static">A fixed address, on one interface</option>
+            </select>
+          </div>
+          <div class="field-grid" id="system-static" hidden>
+            <label for="system-interface">Interface</label>
+            <select id="system-interface"></select>
+            <label for="system-address">Address</label>
+            <div>
+              <input type="text" id="system-address" autocomplete="off" spellcheck="false" placeholder="192.168.1.10/24">
+              <p class="field-note">With its prefix length. Other interfaces keep using DHCP.</p>
+            </div>
+            <label for="system-gateway">Gateway (router)</label>
+            <input type="text" id="system-gateway" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+            <label for="system-dns">DNS servers</label>
+            <div>
+              <input type="text" id="system-dns" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
+              <p class="field-note">Separated by commas.</p>
+            </div>
+            <p class="callout warn field-wide">If this changes the address you reached this page at,
+              the page stops answering here: open it at the new address.</p>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Interface</th>
+                  <th scope="col">Link</th>
+                  <th scope="col">Addresses</th>
+                  <th scope="col">Router</th>
+                  <th scope="col">MAC address</th>
+                </tr>
+              </thead>
+              <tbody id="system-interfaces"></tbody>
+            </table>
+          </div>
+        </section>
+        <div class="apply-bar" id="network-actions" hidden>
+          <p class="form-error" id="network-error" role="alert"></p>
+          <span class="apply-state muted" id="network-state">No changes</span>
+          <button type="button" class="button secondary" id="network-reset" disabled>Reset</button>
+          <button type="submit" class="button primary" id="network-submit" disabled>Apply</button>
+        </div>
+      </form>
+      <section class="panel netmap-panel">
+        <h2>Network diagram</h2>
+        <div class="netmap" id="netmap" role="group" aria-label="The server's networks"></div>
+        <ul class="disk-legend" id="netmap-legend" aria-label="Lines"></ul>
+      </section>
+    </div>
+  </div>
+
   <!-- Settings › Boot Disk: the USB stick the system started from -->
   <div class="page" data-page="settings/boot" hidden>
     <div class="page-head">
@@ -1665,48 +1772,6 @@
         <div class="callout warn with-action" id="system-clock-warning" hidden>
           <p id="system-clock-text"></p>
           <button type="button" class="button small" id="clock-set">Set it to this computer’s time</button>
-        </div>
-      </section>
-      <section class="panel">
-        <h2>Network</h2>
-        <div class="field-grid">
-          <label for="system-network">Addresses</label>
-          <select id="system-network">
-            <option value="dhcp">DHCP: from the router, on every wired interface</option>
-            <option value="static">A fixed address, on one interface</option>
-          </select>
-        </div>
-        <div class="field-grid" id="system-static" hidden>
-          <label for="system-interface">Interface</label>
-          <select id="system-interface"></select>
-          <label for="system-address">Address</label>
-          <div>
-            <input type="text" id="system-address" autocomplete="off" spellcheck="false" placeholder="192.168.1.10/24">
-            <p class="field-note">With its prefix length. Other interfaces keep using DHCP.</p>
-          </div>
-          <label for="system-gateway">Gateway (router)</label>
-          <input type="text" id="system-gateway" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
-          <label for="system-dns">DNS servers</label>
-          <div>
-            <input type="text" id="system-dns" autocomplete="off" spellcheck="false" placeholder="192.168.1.1">
-            <p class="field-note">Separated by commas.</p>
-          </div>
-          <p class="callout warn field-wide">If this changes the address you reached this page at,
-            the page stops answering here: open it at the new address.</p>
-        </div>
-        <h3 class="subhead">Interfaces</h3>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Interface</th>
-                <th scope="col">MAC address</th>
-                <th scope="col">Link</th>
-                <th scope="col">Addresses</th>
-              </tr>
-            </thead>
-            <tbody id="system-interfaces"></tbody>
-          </table>
         </div>
       </section>
       <section class="panel">

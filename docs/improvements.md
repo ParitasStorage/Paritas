@@ -730,8 +730,19 @@ ParitasOS's list; and last, *No scale-out*.
 - **HTTPS and HTTP share one port.** Plain HTTP to the HTTPS port is
   redirected, which needs a peek at the first byte; there is no separate
   port 80 redirect, so `http://nas/` without the port does not find it.
+- **The Console is a first version** (added 2026-12-21). Its terminal is
+  Paritas' own, with no mouse in programs (`htop`, `mc`), no reflow of
+  long lines when the window changes size, no links or images, and
+  one session a page. It cannot be turned off, nor asks for the password
+  again when opened: whoever holds a login's browser has a root shell
+  (they could already run containers as root). There is no container
+  console yet (see Docker), which could use the same terminal.
+- **The network diagram shows wired interfaces and Docker only** (added
+  2026-12-21): not bonds, VLANs, bridges made by hand or Tailscale and
+  WireGuard links, nor which shares and services listen where.
 - **One web password, no users.** There is one administrator password, set
-  from a shell. Several users, roles (a read-only user), or the system's
+  from a shell. Several users, roles (a read-only user, who must not get
+  the Console), or the system's
   own accounts (PAM) may be wanted. Changing the password does not end the
   sessions already logged in.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
@@ -902,7 +913,7 @@ ParitasOS's list; and last, *No scale-out*.
     Networks, Volumes, added 2026-12-21), but there is no Images page yet:
     no list of images, and no pruning of unused ones (they fill Docker's
     disk over time). Nor is there a container console (Portainer's
-    *Console*, which needs a terminal over a WebSocket), live resource
+    *Console*: `docker exec` on the terminal the Console page has), live resource
     use (*Stats*), a way to make a single container outside a stack
     (Portainer's *Add container*), or bulk actions on stacks.
   - Containers, networks and volumes have no `paritas` commands: only the

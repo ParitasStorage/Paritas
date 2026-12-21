@@ -104,6 +104,10 @@ pub struct Chassis {
     /// for an empty bay. Disks not listed fill the empty bays in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// The disks outside the chassis (in a USB enclosure, say), by name as
+    /// in `order`: drawn beside it, in no bay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external: Vec<String>,
 }
 
 impl WebPrefs {
@@ -123,7 +127,13 @@ impl WebPrefs {
             return Err(format!("a row has at most {MAX_BAYS} bays"));
         }
         if self.chassis.order.len() > MAX_BAYS as usize
-            || self.chassis.order.iter().any(|n| n.len() > 32)
+            || self.chassis.external.len() > MAX_BAYS as usize
+            || self
+                .chassis
+                .order
+                .iter()
+                .chain(&self.chassis.external)
+                .any(|n| n.len() > 32)
         {
             return Err(format!("a chassis has at most {MAX_BAYS} bays here"));
         }
@@ -131,11 +141,12 @@ impl WebPrefs {
             .chassis
             .order
             .iter()
+            .chain(&self.chassis.external)
             .filter(|n| !n.is_empty())
             .collect();
         named.sort();
         if named.windows(2).any(|w| w[0] == w[1]) {
-            return Err("a disk can be in only one bay".into());
+            return Err("a disk can be in only one bay, or outside the chassis".into());
         }
         match self
             .skipped_steps
@@ -214,6 +225,7 @@ mod tests {
             bays: 15,
             per_row: 5,
             order: vec!["parity P".into(), String::new(), "disk 1".into()],
+            external: vec!["disk 9".into()],
         };
         prefs.set(p.clone()).unwrap();
         assert_eq!(
@@ -250,6 +262,11 @@ mod tests {
         }
         let mut twice = WebPrefs::default();
         twice.chassis.order = vec!["disk 1".into(), String::new(), "disk 1".into()];
+        assert!(twice.check().unwrap_err().contains("one bay"));
+        twice.chassis.order = vec!["disk 1".into()];
+        twice.chassis.external = vec!["disk 2".into()];
+        assert!(twice.check().is_ok(), "one in a bay, one outside");
+        twice.chassis.external.push("disk 1".into());
         assert!(twice.check().unwrap_err().contains("one bay"));
         p.skipped_steps.insert("array".into());
         assert!(prefs.set(p).unwrap_err().contains("cannot be skipped"));
