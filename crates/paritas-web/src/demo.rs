@@ -1897,6 +1897,25 @@ impl Backend for Demo {
             .ok_or_else(|| format!("{name}: no such log"))
     }
 
+    fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
+        Ok(crate::demo_hardware::hardware())
+    }
+
+    fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
+        Ok(crate::demo_hardware::kernel_log(
+            crate::demo_hardware::unix_now(),
+        ))
+    }
+
+    fn diagnostics_local(&self) -> paritasd::diagnostics::Local {
+        let hostname = self
+            .system()
+            .map(|s| s.settings.hostname)
+            .unwrap_or_default();
+        let log = self.current_log().unwrap_or_default();
+        crate::demo_hardware::local(crate::demo_hardware::unix_now(), &hostname, &log)
+    }
+
     fn current_log(&self) -> Result<String, String> {
         Ok(
             "2026-12-17T08:00:01+0000 systemd[1]: Started paritas.service - Paritas parity array.\n\

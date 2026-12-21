@@ -51,6 +51,9 @@
 //! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
 //! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
+//! | `GET /api/hardware` | `{"hardware":{…}}` ([`Hardware`](paritasd::hardware::Hardware)): the system (processor, memory, board, firmware, sensors) and its PCI and USB devices with their drivers. Logged in. |
+//! | `GET /api/hardware/kernel-log` | `{"log":{"boot_time":…,"messages":[…]}}` ([`KernelLog`](paritasd::hardware::KernelLog)): the kernel's messages since the system started. Logged in. |
+//! | `GET /api/diagnostics` | The diagnostics report, as a text file to download: versions, hardware, the array, settings and recent logs, with personal and sensitive details taken out ([`paritasd::diagnostics`]). Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
 //! | `POST /api/system/network/confirm` | `{}`: keeps the network change waiting (`pending_network` in `GET /api/system`), which is undone otherwise once its time is up. Logged in. |
 //! | `POST /api/system/network/revert` | `{}`: undoes the network change waiting, now. Logged in. |
@@ -97,6 +100,8 @@ pub mod demo;
 mod demo_cache;
 mod demo_docker;
 mod demo_files;
+mod demo_hardware;
+pub mod diagnostics;
 mod server;
 pub mod tls;
 
@@ -109,6 +114,7 @@ const APP_JS: &str = include_str!("../assets/app.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
+const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -487,6 +493,7 @@ impl<'a> App<'a> {
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
+            "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -553,6 +560,31 @@ impl<'a> App<'a> {
                     Ok(logs) => Reply::json(200, json!({ "logs": logs })),
                     Err(why) => Reply::error(502, &why),
                 },
+            },
+            // Hardware and diagnostics: logged in only, as the logs.
+            "/api/hardware" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.hardware() {
+                    Ok(hw) => Reply::json(200, json!({ "hardware": hw })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/hardware/kernel-log" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.kernel_log() {
+                    Ok(log) => Reply::json(200, json!({ "log": log })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/diagnostics" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    log(req, "make the diagnostics report");
+                    let text = diagnostics::report(self.backend);
+                    let mut r = Reply::new(200, "text/plain; charset=utf-8", text);
+                    r.download = Some(format!("paritas-diagnostics-{}.txt", today()));
+                    r
+                }
             },
             "/api/logs/current" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),

@@ -68,6 +68,7 @@ that undo themselves are done (2026-12-17).
 
 **4. Roadmap:** larger features, in rough order. *No array encryption*;
 *Points of failure are not shown*; *No backup of removable media*; *No
+recovery of deleted or formatted-over files*; *No
 SNMP monitoring*; *Only one array*; cache pools (one cache disk was
 begun 2026-12-18: see *The cache is a first version*); VMs (Docker with Compose was begun 2026-12-17: see *Docker is
 a first version*); *No replication to another server*; the OS
@@ -360,6 +361,26 @@ ParitasOS's list; and last, *No scale-out*.
 
 ## Usability
 
+- **The diagnostics report's redaction is by rule, not by understanding**
+  (added 2026-12-20). Settings and status keep only fields known to be
+  safe, which errs on hiding; free text (logs, the kernel's messages) is
+  scrubbed of the values hidden from the settings and of what looks like
+  an address, a serial number, a key or a file name below a share. A name
+  a program writes in its own words (a person's name in an SMB client's
+  machine name, a folder path outside `/mnt` and `/home`, a host under a
+  domain not in its list) can still slip through; the page and the
+  command say to read it before posting. It is one text file, read whole
+  into memory (a few hundred KB at most, each section cut to its last
+  256 KB). Ideas: a list of words to hide, typed on the page; a check
+  against the names of shares' top folders.
+- **The Hardware pages are read, not watched** (added 2026-12-20). They
+  are read when opened and on *Refresh*: the kernel log does not follow
+  new messages, sensors are not charted over time, and nothing warns
+  of a device without a driver or a sensor running hot. Sensors need
+  their driver: on boards whose chip Linux does not detect by itself
+  (some ITE and Nuvoton chips), none are shown. Disks' own temperatures
+  are on their pages (SMART), not here.
+
 - **No schedule for SMART self-tests.** They are started by hand only;
   Unraid users often run an extended test monthly. A schedule per disk (or
   all disks, one at a time) would catch failing sectors before a rebuild
@@ -543,6 +564,41 @@ ParitasOS's list; and last, *No scale-out*.
   page. Later: remembering a medium and backing it up again when plugged
   in, copying only what changed, and restoring an archive to a medium.
   The medium is never written to, and the boot stick is never offered.
+- **No recovery of deleted or formatted-over files** (roadmap, added
+  2026-12-20). Parity does not help here: deleting a file updates parity
+  with it, so the file is gone from the array as from a single disk.
+  Getting files back today means taking the disk out and using tools on
+  another computer. Wanted: data recovery and forensics tools on the
+  server, under a *Recovery* page (and `paritas recover`), working on
+  one disk at a time, never on a running array's member while it is in
+  use:
+  - **Image first.** A failing or important disk is copied to an image
+    on another disk with GNU `ddrescue` (read-only, a map file so it can
+    stop and resume, easy areas first, then retries of the bad ones),
+    with its SHA-256 taken, so every later step works on the image and
+    the disk is read once. The source is made read-only (`blockdev
+    --setro`) and never mounted read-write.
+  - **Undelete by filesystem**, on the image or a read-only disk: XFS
+    (`xfs_undelete`), ext4 (`ext4magic`/`extundelete`, best soon after
+    the delete), Btrfs (`btrfs restore`, from older tree roots), NTFS
+    (`ntfsundelete`), FAT/exFAT (`fsck.fat`'s and TestDisk's undelete).
+  - **After a format or a lost partition table**: TestDisk to find and
+    rewrite lost partitions, and PhotoRec to carve files by their content
+    (photos, videos, documents, archives) when the filesystem is gone,
+    losing names and folders.
+  - **Forensics**: The Sleuth Kit (`fls`, `icat`, `mactime`) to list deleted
+    entries with their times and build a timeline, with the image's hash
+    recorded and every tool working read-only on it.
+  - **Where results go**: a share or disk chosen by the user, never the
+    disk being recovered from (writing to it overwrites what is to be
+    found), with a report of what was found, recovered whole, or partly.
+
+  Each tool is a package in the image (some tens of MB, so perhaps an
+  add-on), run in the background with progress, cancellable, and
+  explained on the page in plain words, as most users reach it after a
+  mistake. Prevention would come first and is cheaper: a recycle bin for
+  SMB shares (Samba's `vfs_recycle`, emptied after N days) and snapshots
+  (Btrfs disks) would make most of these recoveries unnecessary.
 - **A share's used space is not shown** (roadmap). Status shows the free
   space on the disks a share may use, not how much the share holds. Wanted:
   the share's size and file count on the Shares page, in total and per

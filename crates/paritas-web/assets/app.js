@@ -438,6 +438,11 @@ const PAGES = {
   'settings/notifications': { title: 'Settings › Notifications' },
   'settings/update': { title: 'Settings › Update' },
   'settings/logs': { title: 'Settings › Logs' },
+  'settings/diagnostics': { title: 'Settings › Diagnostics' },
+  hardware: { title: 'Hardware › Overview' },
+  'hardware/pci': { title: 'Hardware › PCI devices' },
+  'hardware/usb': { title: 'Hardware › USB devices' },
+  'hardware/kernel': { title: 'Hardware › Kernel log' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
@@ -813,6 +818,7 @@ function showRoute() {
   if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
   if ((route === 'docker' || route === 'docker/settings') && window.paritasDocker) window.paritasDocker.show();
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
+  if (window.paritasHardware) window.paritasHardware.show(route);
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -828,6 +834,7 @@ function showRoute() {
 // Pages that need a login say so until one exists.
 function renderLocks() {
   for (const lock of document.querySelectorAll('[data-locked]')) lock.hidden = session.logged_in;
+  if (window.paritasHardware) window.paritasHardware.show(route);
   if (!session.logged_in) {
     $('notify-form').hidden = true;
     $('update-page').hidden = true;

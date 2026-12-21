@@ -137,6 +137,15 @@ enum SystemCommand {
         /// The log to print.
         log: Option<String>,
     },
+    /// Make the diagnostics report to attach to an issue on GitHub:
+    /// versions, hardware, the array, settings and the recent logs, with
+    /// personal and sensitive details (names, addresses, serial numbers,
+    /// file names, passwords) taken out. Read it through before posting it.
+    Diagnostics {
+        /// Write it to FILE instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        to: Option<PathBuf>,
+    },
     /// Back up the stick's settings (its config folder) to the array now,
     /// as paritas serve does daily when they changed; or, with --to,
     /// write a backup to a file (a tar archive) instead.
@@ -2921,6 +2930,23 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
                 None => paritasd::stick::status(Some(Path::new(paritasd::fs::DEFAULT_MOUNT_ROOT))),
             };
             print_stick(&s);
+            return Ok(());
+        }
+        SystemCommand::Diagnostics { to } => {
+            let socket = SOCKET.get().expect("set at start");
+            let backend = paritas_web::SocketBackend::new(socket.clone());
+            let text = paritas_web::diagnostics::report(&backend);
+            match to {
+                Some(file) if file.as_os_str() != "-" => {
+                    std::fs::write(&file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+                    println!(
+                        "wrote {} ({}): read it through before posting it",
+                        file.display(),
+                        human(text.len() as u64)
+                    );
+                }
+                _ => print!("{text}"),
+            }
             return Ok(());
         }
         SystemCommand::Backup { to: Some(file) } => {

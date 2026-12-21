@@ -82,6 +82,9 @@ fn nothing_without_a_login() {
         "/api/files/list?place=share/media",
         "/api/files/jobs",
         "/api/files/download?place=share/media&path=readme.txt",
+        "/api/hardware",
+        "/api/hardware/kernel-log",
+        "/api/diagnostics",
     ] {
         assert_eq!(app.respond(&get(url)).status, 401, "{url}");
     }
@@ -1626,4 +1629,109 @@ fn cache() {
         "the cache's disk is not unassigned"
     );
     assert!(paths.contains(&"/dev/nvme1n1"), "the old cache's disk is");
+}
+
+/// Hardware › Overview, PCI, USB and Kernel log.
+#[test]
+fn hardware() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/hardware.js")).status, 200);
+    let hw = json(&get_in(&app, "/api/hardware"))["hardware"].clone();
+    assert_eq!(hw["overview"]["cpu"], "Intel(R) N100");
+    assert!(hw["overview"]["sensors"].as_array().unwrap().len() >= 3);
+    let pci = hw["pci"].as_array().unwrap();
+    assert!(
+        pci.iter()
+            .any(|d| d["driver"] == "ahci" && d["class_id"] == "0106")
+    );
+    assert!(
+        pci.iter().any(|d| d["driver"].is_null()),
+        "one without a driver"
+    );
+    let usb = hw["usb"].as_array().unwrap();
+    assert!(
+        usb.iter()
+            .any(|d| d["drivers"][0] == "uas" && d["speed"] == 5000.0)
+    );
+    let log = json(&get_in(&app, "/api/hardware/kernel-log"))["log"].clone();
+    let messages = log["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| m["level"] == 3), "errors");
+    assert!(log["boot_time"].as_u64().unwrap() > 1_700_000_000);
+    // Only GET.
+    let (cookie, csrf) = login(&app);
+    let r = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        ..post("/api/hardware", "{}")
+    });
+    assert_ne!(r.status, 200);
+}
+
+/// Settings › Diagnostics: a text file, with nothing personal in it.
+#[test]
+fn diagnostics() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let r = get_in(&app, "/api/diagnostics");
+    assert_eq!(r.status, 200);
+    assert!(
+        r.content_type.starts_with("text/plain"),
+        "{}",
+        r.content_type
+    );
+    let name = r.download.clone().unwrap();
+    assert!(
+        name.starts_with("paritas-diagnostics-") && name.ends_with(".txt"),
+        "{name}"
+    );
+    let text = String::from_utf8(r.body).unwrap();
+    for section in [
+        "# Paritas system diagnostics",
+        "## System",
+        "processor Intel(R) N100",
+        "## Array (running)",
+        "## Disks outside the array",
+        "## Shares",
+        "## Users",
+        "\"count\": 2",
+        "## System settings",
+        "## Docker",
+        "## Notification settings",
+        "## Recent notifications",
+        "## PCI devices",
+        "## USB devices",
+        "## Kernel warnings and errors",
+        "## Services",
+        "WDC WD80EFZZ",
+        "\"filesystem\": \"xfs\"",
+        "jellyfin/jellyfin:10.10",
+    ] {
+        assert!(text.contains(section), "{section} in:\n{text}");
+    }
+    // The demo's personal details: users, share names, serial numbers,
+    // addresses, e-mail, the ntfy topic, the password, a file's name.
+    for personal in [
+        "alice",
+        "bob",
+        "\"backup\"",
+        "/mnt/user/backup",
+        "isos",
+        "DEMOSDE4",
+        "4C530001230915117283",
+        "192.168.1.",
+        "52:54:00:12:34",
+        "10:ff:e0",
+        "nas@example.com",
+        "admin@example.com",
+        "smtp.example.com",
+        "ntfy.sh/paritas-demo",
+        "birthday.mp4",
+        "kids",
+        "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71",
+        "media-jellyfin-1",
+        "appdata",
+    ] {
+        assert!(!text.contains(personal), "{personal} left in:\n{text}");
+    }
 }

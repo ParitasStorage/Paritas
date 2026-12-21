@@ -12,6 +12,7 @@
 <script src="/files.js" defer></script>
 <script src="/docker.js" defer></script>
 <script src="/cache.js" defer></script>
+<script src="/hardware.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -86,6 +87,15 @@
         <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="containers engine enable disable disk images volumes"><span class="side-text">Docker settings</span></a></li>
       </ul>
     </li>
+    <li class="group" data-group="hardware">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-hardware" title="Hardware"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg><span class="side-text">Hardware</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-hardware-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-hardware">
+        <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel"><span class="side-text">Overview</span></a></li>
+        <li><a href="#/hardware/pci" data-route="hardware/pci" data-keywords="lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module"><span class="side-text">PCI devices</span></a></li>
+        <li><a href="#/hardware/usb" data-route="hardware/usb" data-keywords="lsusb usb devices hub external drive enclosure stick ups speed uas driver"><span class="side-text">USB devices</span></a></li>
+        <li><a href="#/hardware/kernel" data-route="hardware/kernel" data-keywords="dmesg kernel log messages driver errors warnings boot ring buffer"><span class="side-text">Kernel log</span></a></li>
+      </ul>
+    </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
@@ -94,6 +104,7 @@
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
+        <li><a href="#/settings/diagnostics" data-route="settings/diagnostics" data-keywords="diagnostics report bug issue github support troubleshooting help problem download redacted"><span class="side-text">Diagnostics</span></a></li>
       </ul>
     </li>
   </ul>
@@ -863,6 +874,178 @@
   </div>
 
   <!-- Settings -->
+  <!-- Hardware › Overview -->
+  <div class="page" data-page="hardware" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">Hardware <span aria-hidden="true">›</span></p>
+        <h1>Overview</h1>
+      </div>
+      <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the hardware.</p>
+    </section>
+    <div class="stack" id="hw-overview-page" hidden>
+      <p class="form-error" id="hw-overview-error" hidden></p>
+      <section class="panel">
+        <h2>System</h2>
+        <dl class="fb-dl hw-facts" id="hw-system"></dl>
+      </section>
+      <section class="panel">
+        <h2>Sensors</h2>
+        <p class="note" id="hw-sensors-none" hidden>No temperature, fan or voltage sensors were found.
+          Some boards need a driver Linux does not load by itself.</p>
+        <div class="table-wrap" id="hw-sensors-table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Chip</th>
+                <th scope="col">Sensor</th>
+                <th scope="col" class="num">Reading</th>
+              </tr>
+            </thead>
+            <tbody id="hw-sensors"></tbody>
+          </table>
+        </div>
+      </section>
+      <nav class="cards" aria-label="Hardware">
+        <a class="card" href="#/hardware/pci">
+          <span class="card-title">PCI devices</span>
+          <span class="card-text">Controllers and cards, with the driver of each (as <code>lspci</code> shows them)</span>
+        </a>
+        <a class="card" href="#/hardware/usb">
+          <span class="card-title">USB devices</span>
+          <span class="card-text">What is plugged in, its speed and driver (as <code>lsusb</code> shows them)</span>
+        </a>
+        <a class="card" href="#/hardware/kernel">
+          <span class="card-title">Kernel log</span>
+          <span class="card-text">The kernel’s messages since the start: drivers, disks, errors (as <code>dmesg</code> shows them)</span>
+        </a>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Hardware › PCI devices -->
+  <div class="page" data-page="hardware/pci" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
+        <h1>PCI devices</h1>
+      </div>
+      <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the hardware.</p>
+    </section>
+    <div class="stack" id="hw-pci-page" hidden>
+      <p class="form-error" id="hw-pci-error" hidden></p>
+      <section class="panel">
+        <div class="panel-head">
+          <label class="hw-filter"><span class="visually-hidden">Filter the devices</span>
+            <input type="search" id="hw-pci-filter" placeholder="Filter: name, ID, driver" autocomplete="off" spellcheck="false"></label>
+          <span class="muted" id="hw-pci-count"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Address</th>
+                <th scope="col">Device</th>
+                <th scope="col">Kind</th>
+                <th scope="col">ID</th>
+                <th scope="col">Driver</th>
+              </tr>
+            </thead>
+            <tbody id="hw-pci"></tbody>
+          </table>
+        </div>
+        <p class="muted">A device without a driver is not used: its driver may be missing from
+          the system, or need firmware. The ID (<code>vendor:device</code>) is what to search for.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Hardware › USB devices -->
+  <div class="page" data-page="hardware/usb" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
+        <h1>USB devices</h1>
+      </div>
+      <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the hardware.</p>
+    </section>
+    <div class="stack" id="hw-usb-page" hidden>
+      <p class="form-error" id="hw-usb-error" hidden></p>
+      <section class="panel">
+        <div class="panel-head">
+          <label class="hw-filter"><span class="visually-hidden">Filter the devices</span>
+            <input type="search" id="hw-usb-filter" placeholder="Filter: name, ID, driver" autocomplete="off" spellcheck="false"></label>
+          <span class="muted" id="hw-usb-count"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Port</th>
+                <th scope="col">Device</th>
+                <th scope="col">Kind</th>
+                <th scope="col">ID</th>
+                <th scope="col" class="num">Speed</th>
+                <th scope="col">Driver</th>
+              </tr>
+            </thead>
+            <tbody id="hw-usb"></tbody>
+          </table>
+        </div>
+        <p class="muted">Disks on USB use <code>uas</code> (USB Attached SCSI, the faster) or
+          <code>usb-storage</code>. A disk on a 480 Mbit/s link is on a USB 2 port or cable, or
+          behind a USB 2 hub: it works, at about 40 MB/s.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Hardware › Kernel log -->
+  <div class="page" data-page="hardware/kernel" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
+        <h1>Kernel log</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the kernel’s messages.</p>
+    </section>
+    <div class="stack" id="hw-kernel-page" hidden>
+      <p class="form-error" id="hw-kernel-error" hidden></p>
+      <section class="panel">
+        <div class="hw-tools">
+          <label>Show
+            <select id="hw-kernel-level">
+              <option value="7">All messages</option>
+              <option value="4">Warnings and errors</option>
+              <option value="3">Errors</option>
+            </select>
+          </label>
+          <label class="hw-filter"><span class="visually-hidden">Filter the messages</span>
+            <input type="search" id="hw-kernel-filter" placeholder="Filter: sda, usb, error…" autocomplete="off" spellcheck="false"></label>
+          <span class="muted" id="hw-kernel-count"></span>
+          <span class="hw-tools-end">
+            <button type="button" class="button small secondary" id="hw-kernel-refresh">Refresh</button>
+            <button type="button" class="button small secondary" id="hw-kernel-download">Download</button>
+          </span>
+        </div>
+        <p class="note" id="hw-kernel-none" hidden>No messages match.</p>
+        <ol class="klog" id="hw-kernel-list" tabindex="0" aria-label="Kernel messages"></ol>
+        <p class="muted">The messages since the system started, as many as the kernel still
+          keeps; the whole system log is under <a href="#/settings/logs">Settings › Logs</a>.</p>
+      </section>
+    </div>
+  </div>
+
   <div class="page" data-page="settings" hidden>
     <div class="page-head"><h1>Settings</h1></div>
     <nav class="cards" aria-label="Settings">
@@ -882,11 +1065,60 @@
         <span class="card-title">Logs</span>
         <span class="card-text">The logs of this boot and of earlier ones, kept on the USB stick</span>
       </a>
+      <a class="card" href="#/settings/diagnostics">
+        <span class="card-title">Diagnostics</span>
+        <span class="card-text">A report of the system for a problem report on GitHub, with personal details taken out</span>
+      </a>
     </nav>
     <div class="callout info with-action settings-start" id="settings-start" hidden>
       <p>The Dashboard’s <strong>Getting started</strong> list is hidden, or some of its
         steps were skipped.</p>
       <button type="button" class="button small" id="settings-start-show">Show Getting started again</button>
+    </div>
+  </div>
+
+  <!-- Settings › Diagnostics: the report to attach to an issue -->
+  <div class="page" data-page="settings/diagnostics" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Diagnostics</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to make a diagnostics report.</p>
+    </section>
+    <div class="stack" id="diag-page" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>System diagnostics</h2>
+          <div class="panel-head-end">
+            <button type="button" class="button small secondary" id="diag-show">Show</button>
+            <a class="button small" href="/api/diagnostics" download>Download</a>
+          </div>
+        </div>
+        <p>When you report a problem, attach this file to the issue on
+          <a href="https://github.com/ParitasStorage/Paritas/issues" target="_blank" rel="noopener noreferrer">GitHub</a>:
+          it tells whoever helps what they would otherwise ask for.</p>
+        <ul class="diag-list">
+          <li>Versions: Paritas, the OS and the kernel</li>
+          <li>Hardware: processor, memory, board, sensors, PCI and USB devices and their drivers</li>
+          <li>The array, its disks and their health, the disks outside it, and the USB stick</li>
+          <li>The settings of shares, the cache, Docker, the network and notifications</li>
+          <li>Services, the kernel’s warnings and errors, and the recent logs</li>
+        </ul>
+        <p class="callout info">Personal and sensitive details are taken out: the host name, IP
+          and MAC addresses, e-mail and web addresses, serial numbers, the names of shares, users,
+          containers and Docker projects, file and folder names, and passwords, keys and tokens.
+          Each is replaced by a placeholder such as <code>[name-1]</code>, the same one wherever
+          it appears. Read the report through before posting it: a name typed into a log message
+          by a program can still slip through.</p>
+        <p class="muted" id="diag-status" role="status"></p>
+      </section>
+      <section class="panel" id="diag-preview" hidden>
+        <h2>The report</h2>
+        <pre class="docker-logs diag-text" id="diag-text" tabindex="0"></pre>
+      </section>
     </div>
   </div>
 

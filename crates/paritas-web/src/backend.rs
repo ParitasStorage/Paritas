@@ -16,6 +16,7 @@ pub const UPLOAD_DIR: &str = paritasd::update::UPLOADS;
 /// Why files cannot be browsed with this backend.
 const DOCKER_HERE: &str = "Docker is run by paritas serve on the Paritas OS";
 const CACHE_HERE: &str = "the cache is run by paritas serve, on Linux";
+const HARDWARE_HERE: &str = "the hardware is read on the server, on Linux";
 const FILES_HERE: &str = "files are browsed on Linux, with paritas serve running";
 
 /// The array's state: `None` if it is not being served.
@@ -404,6 +405,19 @@ pub trait Backend: Send + Sync {
         None
     }
     /// Starts a self-test on a member's disk, or stops it.
+    /// The hardware: the system, its PCI and USB devices (Hardware pages).
+    fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
+        Err(HARDWARE_HERE.into())
+    }
+    /// The kernel's messages (Hardware › Kernel log).
+    fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
+        Err(HARDWARE_HERE.into())
+    }
+    /// What the diagnostics report reads on the system itself: the
+    /// hardware, services and logs.
+    fn diagnostics_local(&self) -> paritasd::diagnostics::Local {
+        paritasd::diagnostics::Local::default()
+    }
     fn self_test(&self, _member: &str, _test: SelfTest) -> Result<String, String> {
         Err("needs Linux".into())
     }
@@ -1083,6 +1097,18 @@ mod socket {
 
         fn current_log(&self) -> Result<String, String> {
             paritasd::logs::current(100_000)
+        }
+
+        fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
+            Ok(paritasd::hardware::read())
+        }
+
+        fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
+            paritasd::hardware::kernel_log()
+        }
+
+        fn diagnostics_local(&self) -> paritasd::diagnostics::Local {
+            paritasd::diagnostics::Local::gather()
         }
 
         fn upload_dir(&self) -> Option<PathBuf> {

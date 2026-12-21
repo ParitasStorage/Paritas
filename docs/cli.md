@@ -400,8 +400,9 @@ the rebuild from its checkpoint.
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
 **Cache**, **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
-**Docker** (**Compose projects**, **Docker settings**); **Notifications**; and **Settings** (**System**, **Notification
-delivery**, **Update**, **Logs**). Each disk on the Array page leads to its own page (**Storage
+**Docker** (**Compose projects**, **Docker settings**); **Hardware** (**Overview**,
+**PCI devices**, **USB devices**, **Kernel log**); **Notifications**; and **Settings** (**System**, **Notification
+delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
 a parity check's progress, how many disks are unassigned, how many
@@ -415,7 +416,7 @@ keeps the array's health and the notification bell on every page; the bell
 shows how many notifications are unread and opens the latest few, with
 *Mark all read* and a link to the **Notifications** page. Each page has
 its own address (`#/storage`, `#/storage/check`, `#/storage/unassigned`,
-`#/settings/system`, `#/disk/disk2`, `#/files/share%2Fmedia/photos`,
+`#/settings/system`, `#/hardware/usb`, `#/disk/disk2`, `#/files/share%2Fmedia/photos`,
 `#/notifications`, …; `#/main`, of
 earlier versions, leads to the Array page), so it can be bookmarked and
 reloaded.
@@ -620,6 +621,21 @@ Logged in, it can also:
 - **Read the logs** (logged in), on Settings › Logs: download this boot's
   log so far, or one kept on the stick from an earlier boot (as `paritas
   system logs`).
+- **Make a diagnostics report** (logged in), on Settings › Diagnostics:
+  *Show* it on the page, or *Download* it to attach to an issue on GitHub,
+  as `paritas system diagnostics` does, with personal and sensitive
+  details taken out.
+- **See the hardware** (logged in), under Hardware: *Overview* (the
+  system's maker and model, mainboard, firmware and how it started,
+  processor, memory, kernel, how long it has run, and its temperature,
+  fan and voltage sensors), *PCI devices* (as `lspci` lists them: address,
+  device and maker, kind, `vendor:device` ID and driver, or none, with a
+  filter), *USB devices* (as `lsusb` does, as a tree under each bus: device,
+  kind, ID, link speed and driver, such as `uas` or `usb-storage` for a
+  disk) and *Kernel log* (as `dmesg` does: the kernel's messages since the
+  system started with their time, all or only warnings and errors, or
+  errors, with a filter, *Refresh* and *Download*). Serial numbers are not
+  shown.
 - **Choose where notifications go** (logged in), on Settings ›
   Notifications: email, push services and how full a disk may get, each
   destination with the least level it gets and how its last sending went;
@@ -1174,7 +1190,7 @@ digits, `-` and `_`. Needs `paritas serve`.
 Also on the web page's **Docker › Compose projects**, where a project's
 published ports link to the server's address.
 
-### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -1235,6 +1251,32 @@ would drop what the newer version put in it.
   2026-12-16-213000.log.gz           2026-12-16 21:30:00 UTC   210.4 KiB  the whole log, kept at shutdown
   2026-12-15-080000-warnings.log     2026-12-15 08:00:00 UTC     3.0 KiB  warnings and errors only: it ended without a shutdown (a power cut, a hang)
   ```
+- **`diagnostics`** makes the diagnostics report to attach to an issue
+  on GitHub (to standard output, or to `FILE` with `--to`), as Settings ›
+  Diagnostics does: Paritas's and the OS's versions, the kernel, the
+  hardware (processor, memory, board, firmware, sensors, PCI and USB
+  devices with their drivers), the array or why it is not running, its
+  disks and their health, the disks outside it, shares, users (how many),
+  the system's settings, the update state, the stick, Docker,
+  notification settings and the latest notifications, the services'
+  states, block devices and mounts, the kernel's warnings and errors and
+  its last 150 messages, Paritas's log and the system log's warnings
+  (this boot, in UTC), and the logs kept on the stick. Works without
+  `paritas serve` (saying what it could not read). Run as root, for the
+  kernel's messages and the journal.
+
+  Personal and sensitive details are taken out: of the settings and
+  status, only fields known to hold nothing personal keep their text
+  (states, models, filesystems, errors); every other string, such as a
+  share's, user's, project's or container's name, a serial number, an
+  address, a path or a password, becomes a placeholder (`[name-1]`,
+  `[serial-2]`), the same one for the same value throughout. Then, in
+  all the text, those values are replaced wherever they appear, along
+  with IP and MAC addresses, e-mail and web addresses (but the project's
+  and Debian's), host names under common domains, UUIDs, serial numbers
+  after `Serial`, values after `password=`, `token:` and the like, long
+  keys and tokens, file names below a disk or share (`/mnt/user/media/[path]`),
+  home folders and disk IDs. Read it through before posting it.
 - **`stick`** shows the USB stick the system started from: its partition,
   whether it is read-only (the kernel makes a failing stick read-only:
   settings can then not be saved), space free, I/O errors and bytes
