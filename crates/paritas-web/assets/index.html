@@ -10,6 +10,7 @@
 <script src="/theme.js"></script>
 <script src="/app.js" defer></script>
 <script src="/files.js" defer></script>
+<script src="/docker-templates.js" defer></script>
 <script src="/docker.js" defer></script>
 <script src="/cache.js" defer></script>
 <script src="/hardware.js" defer></script>
@@ -72,11 +73,11 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
-        <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign disks</span></a></li>
+        <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
         <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
-        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity check</span><span class="mark" id="mark-check" hidden></span></a></li>
-        <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin down</span></a></li>
-        <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
+        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin Down</span></a></li>
+        <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
     </li>
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
@@ -85,17 +86,22 @@
     <li class="group" data-group="docker">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-docker" title="Docker"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="side-text">Docker</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-docker-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-docker">
-        <li><a href="#/docker" data-route="docker" data-keywords="containers compose apps applications services images stacks"><span class="side-text">Compose projects</span><span class="mark" id="mark-docker" hidden></span></a></li>
-        <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="containers engine enable disable disk images volumes"><span class="side-text">Docker settings</span></a></li>
+        <li><a href="#/docker" data-route="docker" data-keywords="docker dashboard engine containers running stopped summary"><span class="side-text">Overview</span></a></li>
+        <li><a href="#/docker/templates" data-route="docker/templates" data-keywords="apps applications app store install deploy catalog jellyfin nextcloud"><span class="side-text">Templates</span></a></li>
+        <li><a href="#/docker/stacks" data-route="docker/stacks" data-keywords="compose projects yaml apps applications services up down"><span class="side-text">Stacks</span><span class="mark" id="mark-docker" hidden></span></a></li>
+        <li><a href="#/docker/containers" data-route="docker/containers" data-keywords="container start stop restart kill pause logs inspect"><span class="side-text">Containers</span></a></li>
+        <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
+        <li><a href="#/docker/volumes" data-route="docker/volumes" data-keywords="volume data storage persistent unused"><span class="side-text">Volumes</span></a></li>
+        <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location"><span class="side-text">Docker Settings</span></a></li>
       </ul>
     </li>
     <li class="group" data-group="hardware">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-hardware" title="Hardware"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg><span class="side-text">Hardware</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-hardware-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-hardware">
         <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel"><span class="side-text">Overview</span></a></li>
-        <li><a href="#/hardware/pci" data-route="hardware/pci" data-keywords="lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module"><span class="side-text">PCI devices</span></a></li>
-        <li><a href="#/hardware/usb" data-route="hardware/usb" data-keywords="lsusb usb devices hub external drive enclosure stick ups speed uas driver"><span class="side-text">USB devices</span></a></li>
-        <li><a href="#/hardware/kernel" data-route="hardware/kernel" data-keywords="dmesg kernel log messages driver errors warnings boot ring buffer"><span class="side-text">Kernel log</span></a></li>
+        <li><a href="#/hardware/pci" data-route="hardware/pci" data-keywords="lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module"><span class="side-text">PCI Devices</span></a></li>
+        <li><a href="#/hardware/usb" data-route="hardware/usb" data-keywords="lsusb usb devices hub external drive enclosure stick ups speed uas driver"><span class="side-text">USB Devices</span></a></li>
+        <li><a href="#/hardware/kernel" data-route="hardware/kernel" data-keywords="dmesg kernel log messages driver errors warnings boot ring buffer"><span class="side-text">Kernel Log</span></a></li>
       </ul>
     </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
@@ -103,8 +109,8 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
-        <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot disk</span></a></li>
-        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
+        <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
+        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
         <li><a href="#/settings/diagnostics" data-route="settings/diagnostics" data-keywords="diagnostics report bug issue github support troubleshooting help problem download redacted"><span class="side-text">Diagnostics</span></a></li>
@@ -379,12 +385,12 @@
 
   </div>
 
-  <!-- Storage › Assign disks: the array's slots and the disk in each -->
+  <!-- Storage › Assign Disks: the array's slots and the disk in each -->
   <div class="page" data-page="storage/assign" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Assign disks</h1>
+        <h1>Assign Disks</h1>
       </div>
     </div>
     <section class="panel locked" id="assign-locked" hidden>
@@ -437,12 +443,12 @@
     </section>
   </div>
 
-  <!-- Storage › Parity check -->
+  <!-- Storage › Parity Check -->
   <div class="page" data-page="storage/check" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Parity check</h1>
+        <h1>Parity Check</h1>
       </div>
     </div>
     <section class="callout info" id="check-stopped" hidden>
@@ -549,12 +555,12 @@
     </div>
   </div>
 
-  <!-- Storage › Spin down -->
+  <!-- Storage › Spin Down -->
   <div class="page" data-page="storage/spindown" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Spin down</h1>
+        <h1>Spin Down</h1>
       </div>
     </div>
     <div class="stack">
@@ -577,12 +583,12 @@
     </div>
   </div>
 
-  <!-- Storage › Unassigned disks -->
+  <!-- Storage › Unassigned Disks -->
   <div class="page" data-page="storage/unassigned" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Unassigned disks</h1>
+        <h1>Unassigned Disks</h1>
       </div>
     </div>
     <section class="panel" id="unassigned-panel" hidden>
@@ -590,7 +596,7 @@
         <div>
           <p class="note">Disks attached to the server that are not in the array.</p>
           <p class="note" id="unassigned-add-note" hidden>To add one to the array, as a data or a
-            parity disk, use <a href="#/storage/assign">Storage › Assign disks</a> (with the array
+            parity disk, use <a href="#/storage/assign">Storage › Assign Disks</a> (with the array
             stopped: it starts again by itself).</p>
         </div>
         <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
@@ -767,7 +773,7 @@
     <section class="panel" id="notes-panel" hidden>
       <ol class="notes" id="notes"></ol>
       <p class="note">The newest 200 are kept. Where they are sent is set in
-        <a href="#/settings/notifications">Settings › Notifications</a>.</p>
+        <a href="#/settings/notifications">Settings › Notification Delivery</a>.</p>
     </section>
   </div>
 
@@ -870,37 +876,227 @@
     </div>
   </div>
 
-  <!-- Docker › Compose projects -->
+  <!-- Docker › Overview -->
   <div class="page" data-page="docker" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs">Docker <span aria-hidden="true">›</span></p>
-        <h1>Compose projects</h1>
+        <h1>Overview</h1>
       </div>
-      <button type="button" class="button primary" id="docker-add" hidden>Add project…</button>
     </div>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see and run the Docker containers.</p>
     </section>
-    <div class="stack" id="docker-page" hidden>
-      <p class="callout info" id="docker-state" hidden></p>
-      <p class="form-error" id="docker-error" hidden></p>
-      <div class="stack" id="docker-projects"></div>
-      <section class="panel" id="docker-empty" hidden>
-        <h2>No projects yet</h2>
-        <p class="muted">A project is a Docker Compose file: the containers of an app, with their
-          images, ports and folders. Add one with <strong>Add project…</strong>, pasting a
-          <code>compose.yaml</code>.</p>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <nav class="cards docker-tiles" aria-label="Docker" id="docker-tiles"></nav>
+    </div>
+  </div>
+
+  <!-- Docker › Templates: apps to deploy as a stack -->
+  <div class="page" data-page="docker/templates" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Templates</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the templates</span>
+            <input type="search" id="docker-templates-filter" placeholder="Filter the templates" autocomplete="off" spellcheck="false"></label>
+          <label class="docker-category"><span class="visually-hidden">Category</span>
+            <select id="docker-templates-category"><option value="">All categories</option></select></label>
+        </div>
+        <p class="note">Each template is a stack: a Compose file, filled in with what you choose. Its
+          relative paths, such as <code>./config</code>, go in the stack’s folder in <code>appdata</code>.</p>
+        <div class="docker-templates" id="docker-templates"></div>
+        <p class="note" id="docker-templates-none" hidden>No template matches.</p>
       </section>
     </div>
   </div>
 
-  <!-- Docker › Docker settings -->
+  <!-- Docker › Stacks: the Compose projects -->
+  <div class="page" data-page="docker/stacks" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Stacks</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the stacks</span>
+            <input type="search" id="docker-stacks-filter" placeholder="Filter the stacks" autocomplete="off" spellcheck="false"></label>
+          <span class="spacer"></span>
+          <button type="button" class="button primary small" id="docker-add" hidden>Add Stack…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">Containers</th><th scope="col">Starts with Docker</th><th scope="col">Ports</th></tr></thead>
+            <tbody id="docker-stacks"></tbody>
+          </table>
+        </div>
+        <p class="note" id="docker-stacks-none" hidden>No stacks yet. A stack is a Docker Compose file: the
+          containers of an app, with their images, ports and folders. Add one with <strong>Add Stack…</strong>,
+          pasting a <code>compose.yaml</code>, or deploy one of the <a href="#/docker/templates">Templates</a>.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Docker › Stacks › <name> -->
+  <div class="page" data-page="docker/stack" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span> <a href="#/docker/stacks">Stacks</a> <span aria-hidden="true">›</span></p>
+        <h1 id="docker-stack-title">Stack</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <div id="docker-stack"></div>
+    </div>
+  </div>
+
+  <!-- Docker › Containers -->
+  <div class="page" data-page="docker/containers" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Containers</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the containers</span>
+            <input type="search" id="docker-containers-filter" placeholder="Filter the containers" autocomplete="off" spellcheck="false"></label>
+          <div class="docker-actions" id="docker-containers-actions" role="toolbar" aria-label="For the selected containers"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col" class="check-col"><input type="checkbox" id="docker-containers-all" aria-label="Select all"></th><th scope="col">Name</th><th scope="col">State</th><th scope="col">Stack</th><th scope="col">Image</th><th scope="col">Created</th><th scope="col">Ports</th></tr></thead>
+            <tbody id="docker-containers"></tbody>
+          </table>
+        </div>
+        <p class="note" id="docker-containers-none" hidden></p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Docker › Containers › <name> -->
+  <div class="page" data-page="docker/container" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span> <a href="#/docker/containers">Containers</a> <span aria-hidden="true">›</span></p>
+        <h1 id="docker-container-title">Container</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <div class="stack" id="docker-container"></div>
+    </div>
+  </div>
+
+  <!-- Docker › Networks -->
+  <div class="page" data-page="docker/networks" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Networks</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the networks</span>
+            <input type="search" id="docker-networks-filter" placeholder="Filter the networks" autocomplete="off" spellcheck="false"></label>
+          <button type="button" class="button small danger-outline" id="docker-networks-remove" disabled>Remove</button>
+          <span class="spacer"></span>
+          <button type="button" class="button primary small" id="docker-network-add">Add Network…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col" class="check-col"><input type="checkbox" id="docker-networks-all" aria-label="Select all"></th><th scope="col">Name</th><th scope="col">Stack</th><th scope="col">Driver</th><th scope="col">Subnet</th><th scope="col">Gateway</th><th scope="col">Containers</th></tr></thead>
+            <tbody id="docker-networks"></tbody>
+          </table>
+        </div>
+        <p class="note" id="docker-networks-none" hidden></p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Docker › Volumes -->
+  <div class="page" data-page="docker/volumes" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Volumes</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the volumes</span>
+            <input type="search" id="docker-volumes-filter" placeholder="Filter the volumes" autocomplete="off" spellcheck="false"></label>
+          <label class="confirm docker-unused"><input type="checkbox" id="docker-volumes-unused"><span>Unused only</span></label>
+          <button type="button" class="button small danger-outline" id="docker-volumes-remove" disabled>Remove</button>
+          <span class="spacer"></span>
+          <button type="button" class="button primary small" id="docker-volume-add">Add Volume…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col" class="check-col"><input type="checkbox" id="docker-volumes-all" aria-label="Select all"></th><th scope="col">Name</th><th scope="col">Stack</th><th scope="col">Used by</th><th scope="col">Mount point</th><th scope="col">Created</th></tr></thead>
+            <tbody id="docker-volumes"></tbody>
+          </table>
+        </div>
+        <p class="note" id="docker-volumes-none" hidden></p>
+      </section>
+    </div>
+  </div>
+
+  <!-- Docker › Docker Settings -->
   <div class="page" data-page="docker/settings" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
-        <h1>Docker settings</h1>
+        <h1>Docker Settings</h1>
       </div>
     </div>
     <section class="panel locked" data-locked hidden>
@@ -972,27 +1168,27 @@
       </section>
       <nav class="cards" aria-label="Hardware">
         <a class="card" href="#/hardware/pci">
-          <span class="card-title">PCI devices</span>
+          <span class="card-title">PCI Devices</span>
           <span class="card-text">Controllers and cards, with the driver of each (as <code>lspci</code> shows them)</span>
         </a>
         <a class="card" href="#/hardware/usb">
-          <span class="card-title">USB devices</span>
+          <span class="card-title">USB Devices</span>
           <span class="card-text">What is plugged in, its speed and driver (as <code>lsusb</code> shows them)</span>
         </a>
         <a class="card" href="#/hardware/kernel">
-          <span class="card-title">Kernel log</span>
+          <span class="card-title">Kernel Log</span>
           <span class="card-text">The kernel’s messages since the start: drivers, disks, errors (as <code>dmesg</code> shows them)</span>
         </a>
       </nav>
     </div>
   </div>
 
-  <!-- Hardware › PCI devices -->
+  <!-- Hardware › PCI Devices -->
   <div class="page" data-page="hardware/pci" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>PCI devices</h1>
+        <h1>PCI Devices</h1>
       </div>
       <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
     </div>
@@ -1027,12 +1223,12 @@
     </div>
   </div>
 
-  <!-- Hardware › USB devices -->
+  <!-- Hardware › USB Devices -->
   <div class="page" data-page="hardware/usb" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>USB devices</h1>
+        <h1>USB Devices</h1>
       </div>
       <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
     </div>
@@ -1069,12 +1265,12 @@
     </div>
   </div>
 
-  <!-- Hardware › Kernel log -->
+  <!-- Hardware › Kernel Log -->
   <div class="page" data-page="hardware/kernel" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>Kernel log</h1>
+        <h1>Kernel Log</h1>
       </div>
     </div>
     <section class="panel locked" data-locked hidden>
@@ -1115,11 +1311,11 @@
         <span class="card-text">Host name, time zone, network, SSH keys and the root password</span>
       </a>
       <a class="card" href="#/settings/boot">
-        <span class="card-title">Boot disk</span>
+        <span class="card-title">Boot Disk</span>
         <span class="card-text">The USB stick the system starts from: its health, space, and the backups of the settings kept on it</span>
       </a>
       <a class="card" href="#/settings/notifications">
-        <span class="card-title">Notifications</span>
+        <span class="card-title">Notification Delivery</span>
         <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
       </a>
       <a class="card" href="#/settings/update">
@@ -1299,12 +1495,12 @@
     </div>
   </div>
 
-  <!-- Settings › Notifications -->
+  <!-- Settings › Notification Delivery -->
   <div class="page" data-page="settings/notifications" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
-        <h1>Notifications</h1>
+        <h1>Notification Delivery</h1>
       </div>
     </div>
     <section class="panel locked" data-locked hidden>
@@ -1394,12 +1590,12 @@
     </form>
   </div>
 
-  <!-- Settings › Boot disk: the USB stick the system started from -->
+  <!-- Settings › Boot Disk: the USB stick the system started from -->
   <div class="page" data-page="settings/boot" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
-        <h1>Boot disk</h1>
+        <h1>Boot Disk</h1>
       </div>
     </div>
     <section class="panel locked" data-locked hidden>
@@ -1602,9 +1798,79 @@
   </form>
 </dialog>
 
+<dialog id="docker-template-dialog" class="wide" aria-labelledby="docker-template-title">
+  <form id="docker-template-form" novalidate>
+    <h2 id="docker-template-title">Deploy</h2>
+    <p class="muted" id="docker-template-text"></p>
+    <label for="docker-template-name">Stack name</label>
+    <input type="text" id="docker-template-name" autocomplete="off" spellcheck="false" maxlength="40" required>
+    <p class="dialog-note">Lowercase letters, digits, <code>-</code> and <code>_</code>.</p>
+    <div id="docker-template-fields"></div>
+    <details class="docker-template-compose">
+      <summary>Customise the Compose file</summary>
+      <p class="dialog-note">Made from the fields above until you change it here.</p>
+      <textarea id="docker-template-compose" rows="16" spellcheck="false" autocomplete="off" aria-label="Compose file"></textarea>
+    </details>
+    <label class="confirm"><input type="checkbox" id="docker-template-autostart" checked>
+      <span>Start it with Docker, and now</span></label>
+    <p class="form-error" id="docker-template-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="docker-template-submit">Deploy the Stack</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="docker-network-dialog" aria-labelledby="docker-network-title">
+  <form id="docker-network-form" novalidate>
+    <h2 id="docker-network-title">Add a Network</h2>
+    <label for="docker-network-name">Name</label>
+    <input type="text" id="docker-network-name" autocomplete="off" spellcheck="false" maxlength="128" required>
+    <label for="docker-network-driver">Driver</label>
+    <select id="docker-network-driver">
+      <option value="bridge">Bridge: a private network on this server</option>
+      <option value="macvlan">Macvlan: containers on the local network, each with its own address</option>
+      <option value="ipvlan">IPvlan: as macvlan, sharing the server’s network card address</option>
+    </select>
+    <div id="docker-network-parent-row" hidden>
+      <label for="docker-network-parent">Parent network interface</label>
+      <input type="text" id="docker-network-parent" autocomplete="off" spellcheck="false" placeholder="eth0">
+    </div>
+    <label for="docker-network-subnet">Subnet</label>
+    <input type="text" id="docker-network-subnet" autocomplete="off" spellcheck="false" placeholder="172.30.0.0/16">
+    <p class="dialog-note" id="docker-network-subnet-note">Docker chooses one if left empty.</p>
+    <label for="docker-network-gateway">Gateway</label>
+    <input type="text" id="docker-network-gateway" autocomplete="off" spellcheck="false" placeholder="172.30.0.1">
+    <label for="docker-network-range">Address range for containers</label>
+    <input type="text" id="docker-network-range" autocomplete="off" spellcheck="false" placeholder="172.30.5.0/24">
+    <label class="confirm"><input type="checkbox" id="docker-network-internal">
+      <span>Internal: no traffic to or from outside the network</span></label>
+    <p class="form-error" id="docker-network-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="docker-network-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="docker-volume-dialog" aria-labelledby="docker-volume-title">
+  <form id="docker-volume-form" novalidate>
+    <h2 id="docker-volume-title">Add a Volume</h2>
+    <label for="docker-volume-name">Name</label>
+    <input type="text" id="docker-volume-name" autocomplete="off" spellcheck="false" maxlength="128" required>
+    <p class="dialog-note">Kept with Docker’s data, with the local driver. Stacks name their own
+      volumes when they start.</p>
+    <p class="form-error" id="docker-volume-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="docker-volume-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="docker-edit-dialog" class="wide" aria-labelledby="docker-edit-title">
   <form id="docker-edit-form" novalidate>
-    <h2 id="docker-edit-title">Add a project</h2>
+    <h2 id="docker-edit-title">Add a Stack</h2>
     <label for="docker-edit-name">Name</label>
     <input type="text" id="docker-edit-name" autocomplete="off" spellcheck="false" maxlength="40" required>
     <p class="dialog-note">Lowercase letters, digits, <code>-</code> and <code>_</code>. Its relative
@@ -1632,7 +1898,7 @@
 
 <dialog id="docker-remove-dialog" aria-labelledby="docker-remove-title">
   <form id="docker-remove-form">
-    <h2 id="docker-remove-title">Remove the project?</h2>
+    <h2 id="docker-remove-title">Remove?</h2>
     <p id="docker-remove-text"></p>
     <p class="form-error" id="docker-remove-error" role="alert"></p>
     <div class="dialog-actions">
@@ -1737,7 +2003,7 @@
     <label for="cache-pick">Disk</label>
     <select id="cache-pick"></select>
     <p class="dialog-note" id="cache-pick-none" hidden>No unassigned disk can be used: see
-      <a href="#/storage/unassigned">Unassigned disks</a>.</p>
+      <a href="#/storage/unassigned">Unassigned Disks</a>.</p>
     <label for="cache-fs">Filesystem</label>
     <select id="cache-fs">
       <option value="xfs" selected>XFS (recommended)</option>

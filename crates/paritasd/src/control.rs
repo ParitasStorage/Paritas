@@ -541,6 +541,50 @@ pub enum Request {
         #[serde(default)]
         lines: Option<u32>,
     },
+    /// Every container, network and volume (see
+    /// [`crate::docker_objects`]).
+    DockerObjects,
+    /// A container in detail.
+    ContainerDetail {
+        /// The container, by name or ID.
+        name: String,
+    },
+    /// `start`, `stop`, `restart`, `kill`, `pause`, `unpause` or `remove`
+    /// a container.
+    ContainerAction {
+        /// The container, by name or ID.
+        name: String,
+        /// What to do.
+        action: String,
+    },
+    /// A container's log.
+    ContainerLogs {
+        /// The container, by name or ID.
+        name: String,
+        /// How many lines, from the end.
+        #[serde(default)]
+        lines: Option<u32>,
+    },
+    /// Make a Docker network.
+    CreateNetwork {
+        /// The network.
+        network: crate::docker_objects::NewNetwork,
+    },
+    /// Remove a Docker network.
+    RemoveNetwork {
+        /// The network.
+        name: String,
+    },
+    /// Make a Docker volume.
+    CreateVolume {
+        /// The volume.
+        name: String,
+    },
+    /// Remove a Docker volume, and its files.
+    RemoveVolume {
+        /// The volume.
+        name: String,
+    },
 }
 
 impl Request {
@@ -595,6 +639,9 @@ impl Request {
                 | Request::Docker
                 | Request::ComposeFile { .. }
                 | Request::ProjectLogs { .. }
+                | Request::DockerObjects
+                | Request::ContainerDetail { .. }
+                | Request::ContainerLogs { .. }
         )
     }
 }
@@ -689,6 +736,10 @@ pub enum Response {
     Stopped(StoppedStatus),
     /// The answer to [`Request::Docker`].
     Docker(crate::docker::DockerInfo),
+    /// The answer to [`Request::DockerObjects`].
+    DockerObjects(crate::docker_objects::DockerObjects),
+    /// The answer to [`Request::ContainerDetail`].
+    ContainerDetail(Box<crate::docker_objects::ContainerDetail>),
     /// Text: a Compose file, or logs.
     Text(String),
     /// The request was carried out; a message for the user.

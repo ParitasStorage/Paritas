@@ -869,7 +869,7 @@ button.bell { border: none; background: none; cursor: pointer; font: inherit; }
 
 /* Creating the array */
 dialog.wide { width: min(860px, calc(100vw - 2rem)); }
-/* Storage › Assign disks: one row a slot, a disk chosen in each empty one */
+/* Storage › Assign Disks: one row a slot, a disk chosen in each empty one */
 .assign-table th[scope="row"] { white-space: nowrap; font-weight: 600; }
 .assign-table td { vertical-align: middle; }
 .assign-table select { margin: 0; width: 100%; max-width: 26rem; min-width: 12rem; padding: 0.3rem 0.45rem; }
@@ -1480,6 +1480,56 @@ pre.docker-logs {
   overflow-wrap: anywhere;
 }
 #docker-edit-compose { min-height: 18rem; }
+#docker-template-compose { min-height: 14rem; }
+/* Docker's pages, after Portainer's: tools above each list, a checkbox a row */
+.docker-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 0.6rem; margin-bottom: 0.6rem; }
+.docker-tools .hw-filter { margin-bottom: 0; }
+.docker-tools .spacer { flex: 1; }
+.docker-tools h2 { margin: 0; }
+.docker-tools select, .docker-category select {
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+}
+.docker-tools .confirm { display: flex; align-items: center; gap: 0.4rem; margin: 0; font-size: 0.9rem; }
+.docker-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.docker-table td, .docker-table th { vertical-align: middle; }
+.docker-table .badge + .badge, .docker-table a + .badge { margin-left: 0.3rem; }
+.check-col { width: 2rem; text-align: center; }
+.check-col input { margin: 0; width: 1rem; height: 1rem; accent-color: var(--accent); }
+.docker-wrap { overflow-wrap: anywhere; word-break: break-word; }
+.docker-facts { margin-bottom: 0.9rem; }
+.docker-facts code { overflow-wrap: anywhere; }
+.docker-tile { gap: 0.15rem; }
+.docker-count { font-size: 1.9rem; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.docker-templates { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 0.9rem; margin-top: 0.4rem; }
+.docker-template { font: inherit; text-align: left; cursor: pointer; align-items: flex-start; }
+.docker-template:disabled { cursor: not-allowed; opacity: 0.6; }
+.docker-template .card-text { flex: 1; }
+.docker-template-head { display: flex; align-items: center; gap: 0.6rem; }
+.docker-template .card-title::after { content: none; }
+.docker-logo {
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-weight: 700;
+}
+.docker-template-field { margin-bottom: 0.2rem; }
+.docker-template-compose { margin: 0.4rem 0 0.8rem; }
+.docker-template-compose summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.4rem; }
+#docker-network-dialog label.confirm, #docker-template-dialog label.confirm { margin: 0.5rem 0; }
+@media (max-width: 760px) {
+  .docker-tools .hw-filter { max-width: none; flex-basis: 100%; }
+  .docker-tools .spacer { display: none; }
+}
 
 /* Hardware pages and Settings › Diagnostics */
 .hw-facts { grid-template-columns: minmax(8rem, auto) 1fr; font-size: 0.92rem; }

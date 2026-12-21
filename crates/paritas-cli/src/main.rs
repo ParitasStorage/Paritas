@@ -854,6 +854,8 @@ fn done(response: Response) -> CmdResult {
         | Response::Releases(_)
         | Response::DiskDetail(_)
         | Response::Docker(_)
+        | Response::DockerObjects(_)
+        | Response::ContainerDetail(_)
         | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
 }

@@ -369,7 +369,7 @@ ParitasOS's list; and last, *No scale-out*.
   be grown into the rest. Ideas: `paritas grow <disk>` and a *Grow* button
   on Assign disks, extending the partition, folding the new range into
   parity, then growing the filesystem.
-- **Assign disks offers two parity disks** (added 2026-12-21). The format
+- **Assign Disks offers two parity disks** (added 2026-12-21). The format
   and `paritas add --parity` take up to six parity rows; the page, like
   Unraid, stops at Q. Taking a disk out of the array (folding it out) and
   moving parity to a larger disk are not on the page either: the format
@@ -486,7 +486,7 @@ ParitasOS's list; and last, *No scale-out*.
   by-id path until the next start, where other rows show `/dev/sdX`; the
   path should be resolved, as at a start.
 - **A check's estimate is not in its notifications.** `paritas status`,
-  Storage › Parity check and the side menu's tooltip show the time left
+  Storage › Parity Check and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
   minutes, not counting pauses and waits). The notification a scheduled
   check sends when it starts cannot say yet, and none follows once it is
@@ -898,11 +898,24 @@ ParitasOS's list; and last, *No scale-out*.
     stick's backups, wears the stick, is fixed in size (under 4 GiB, FAT's
     limit, though a 16 GB stick has room for more) and cannot be grown; and Docker still runs only while the
     array is started, though its data does not need it.
-  - No view of images, volumes or networks, no pruning of unused images
-    (they fill Docker's disk over time), and no single containers outside
-    Compose.
-  - Logs are read on demand, not followed; a project's `pull` or `update`
-    shows no progress, only when it ends.
+  - The web pages follow Portainer's (Templates, Stacks, Containers,
+    Networks, Volumes, added 2026-12-21), but there is no Images page yet:
+    no list of images, and no pruning of unused ones (they fill Docker's
+    disk over time). Nor is there a container console (Portainer's
+    *Console*, which needs a terminal over a WebSocket), live resource
+    use (*Stats*), a way to make a single container outside a stack
+    (Portainer's *Add container*), or bulk actions on stacks.
+  - Containers, networks and volumes have no `paritas` commands: only the
+    web pages and the control socket reach them.
+  - The templates are built into the page: no list fetched from a URL
+    (Portainer's templates URL), and no logos; a new template needs a
+    release. Their images are taken as `latest` or a major version, and
+    were not each tried on the OS.
+  - A volume's size is not shown (it would need `docker system df -v`,
+    slow on a large disk).
+  - Logs are followed by reading them again every 3 seconds, not
+    streamed; a project's `pull` or `update` shows no progress, only
+    when it ends.
   - The engine's version is Debian's (26.x, Compose 2.26), updated with
     the OS only.
   - Containers are not stopped before a disk spins down or is formatted,

@@ -423,28 +423,37 @@ function setBanner(tone, title, detail) {
 const PAGES = {
   dashboard: { title: 'Dashboard' },
   storage: { title: 'Storage › Array' },
-  'storage/assign': { title: 'Storage › Assign disks' },
+  'storage/assign': { title: 'Storage › Assign Disks' },
   'storage/cache': { title: 'Storage › Cache' },
-  'storage/check': { title: 'Storage › Parity check' },
-  'storage/spindown': { title: 'Storage › Spin down' },
-  'storage/unassigned': { title: 'Storage › Unassigned disks' },
+  'storage/check': { title: 'Storage › Parity Check' },
+  'storage/spindown': { title: 'Storage › Spin Down' },
+  'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
   // #/files/<place>/<folder>
   files: { title: 'Files' },
   users: { title: 'Users' },
-  docker: { title: 'Docker › Compose projects' },
-  'docker/settings': { title: 'Docker › Docker settings' },
+  docker: { title: 'Docker › Overview' },
+  'docker/templates': { title: 'Docker › Templates' },
+  'docker/stacks': { title: 'Docker › Stacks' },
+  // #/docker/stacks/<name>
+  'docker/stack': { title: 'Docker › Stack', menu: 'docker/stacks' },
+  'docker/containers': { title: 'Docker › Containers' },
+  // #/docker/containers/<name>
+  'docker/container': { title: 'Docker › Container', menu: 'docker/containers' },
+  'docker/networks': { title: 'Docker › Networks' },
+  'docker/volumes': { title: 'Docker › Volumes' },
+  'docker/settings': { title: 'Docker › Docker Settings' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
-  'settings/boot': { title: 'Settings › Boot disk' },
-  'settings/notifications': { title: 'Settings › Notifications' },
+  'settings/boot': { title: 'Settings › Boot Disk' },
+  'settings/notifications': { title: 'Settings › Notification Delivery' },
   'settings/update': { title: 'Settings › Update' },
   'settings/logs': { title: 'Settings › Logs' },
   'settings/diagnostics': { title: 'Settings › Diagnostics' },
   hardware: { title: 'Hardware › Overview' },
-  'hardware/pci': { title: 'Hardware › PCI devices' },
-  'hardware/usb': { title: 'Hardware › USB devices' },
-  'hardware/kernel': { title: 'Hardware › Kernel log' },
+  'hardware/pci': { title: 'Hardware › PCI Devices' },
+  'hardware/usb': { title: 'Hardware › USB Devices' },
+  'hardware/kernel': { title: 'Hardware › Kernel Log' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
@@ -503,7 +512,7 @@ function closeSide() {
 // The menu entry of the page shown, and its group, are marked; the group
 // opens.
 function markMenu() {
-  const active = route === 'disk' ? 'storage' : route;
+  const active = (PAGES[route] && PAGES[route].menu) || route;
   for (const link of document.querySelectorAll('#menu a')) {
     if (link.dataset.route === active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -778,6 +787,9 @@ const OLD_ROUTES = { main: 'storage' };
 
 let route = 'dashboard';
 let routeArg = null;
+// The part of the address after the page's own: a stack's or container's
+// name on their pages.
+let pageArg = null;
 
 function showRoute() {
   const wanted = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
@@ -791,6 +803,12 @@ function showRoute() {
     page = 'files';
     arg = wanted.slice(6);
   }
+  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container']]) {
+    if (wanted.startsWith(prefix)) {
+      page = detail;
+      arg = decodeURIComponent(wanted.slice(prefix.length));
+    }
+  }
   if (OLD_ROUTES[page]) {
     location.replace(`#/${OLD_ROUTES[page]}`);
     return;
@@ -800,6 +818,7 @@ function showRoute() {
   closeSide();
   const changedDisk = route === 'disk' && arg !== routeArg;
   routeArg = route === 'disk' ? arg : null;
+  pageArg = arg;
   for (const p of document.querySelectorAll('.page')) p.hidden = p.dataset.page !== route;
   markMenu();
   if (route === 'notifications') $('bell').setAttribute('aria-current', 'page');
@@ -819,7 +838,7 @@ function showRoute() {
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
   if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
-  if ((route === 'docker' || route === 'docker/settings') && window.paritasDocker) window.paritasDocker.show();
+  if (isDockerPage() && window.paritasDocker) window.paritasDocker.show();
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
@@ -833,6 +852,10 @@ function showRoute() {
     }
     refreshDisk(true);
   }
+}
+
+function isDockerPage() {
+  return route === 'docker' || route.startsWith('docker/');
 }
 
 // Pages that need a login say so until one exists.
@@ -1210,7 +1233,7 @@ async function loadSession() {
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
   if (route === 'disk') refreshDisk(true);
-  if (route === 'docker' || route === 'docker/settings') window.paritasDocker?.show();
+  if (isDockerPage()) window.paritasDocker?.show();
   else window.paritasDocker?.load();
 }
 
@@ -1229,7 +1252,7 @@ function renderAccountItems() {
 }
 
 // POSTs JSON; returns [ok, body]. A lost session reloads to the sign-in screen.
-// ----- Storage › Spin down -----
+// ----- Storage › Spin Down -----
 
 const SPIN_CHOICES = [0, 15, 30, 45, 60, 120, 180, 240, 360, 480, 720, 1440];
 
@@ -1288,7 +1311,7 @@ function renderSpin(force) {
         : m.spin.down_since
           ? el('span', { className: 'badge off' }, 'Spun down')
           : el('span', {}, `Spinning, idle ${m.spin.idle_seconds < 60 ? 'under a minute' : duration(m.spin.idle_seconds)}`);
-      const button = el('button', { type: 'button', className: 'button small secondary', hidden: !session.logged_in || Boolean(m.spin.down_since) || Boolean(m.spin.refused) }, 'Spin down now');
+      const button = el('button', { type: 'button', className: 'button small secondary', hidden: !session.logged_in || Boolean(m.spin.down_since) || Boolean(m.spin.refused) }, 'Spin Down now');
       button.addEventListener('click', async () => {
         button.disabled = true;
         const [ok, res] = await post('/api/spindown/now', { disks: [m.name] });
@@ -1405,7 +1428,7 @@ async function submitSetup(event) {
     return;
   }
   await loadSession();
-  showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notifications.');
+  showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notification Delivery.');
   refresh();
 }
 
@@ -1560,8 +1583,23 @@ function roleOf(m) {
 
 // The view chosen last (kept on the server), until the page knows it.
 let diskViewChosen = null;
+// The view this browser drew last, so that a reload draws it at once
+// rather than the other one until the server's preferences arrive.
+function storedDiskView() {
+  try {
+    return localStorage.getItem('paritas.dashboardView');
+  } catch (e) {
+    return null;
+  }
+}
+// The view to draw; null while it is not known yet (nothing remembered in
+// this browser, and the preferences not loaded).
 function diskView() {
-  return diskViewChosen || (dashPrefs && dashPrefs.dashboard_view) || 'array';
+  const known = diskViewChosen || (dashPrefs && dashPrefs.dashboard_view);
+  if (known) return known;
+  const stored = storedDiskView();
+  if (stored === 'array' || stored === 'chassis') return stored;
+  return dashPrefs ? 'array' : null;
 }
 
 // What a disk's state says, in words, with a tone for its light.
@@ -1589,9 +1627,14 @@ function diskSummary(m, d) {
 let diskViewStatus = null;
 function renderDiskView(s, devices) {
   diskViewStatus = s;
-  $('dash-view-panel').hidden = !s;
-  if (!s) return;
   const view = diskView();
+  $('dash-view-panel').hidden = !s || !view;
+  if (!s || !view) return;
+  if (dashPrefs || diskViewChosen) {
+    try {
+      localStorage.setItem('paritas.dashboardView', view);
+    } catch (e) {}
+  }
   for (const b of document.querySelectorAll('.segmented [data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === view));
   $('dash-view-title').textContent = view === 'chassis' ? 'Chassis' : 'Array';
   $('chassis-edit').hidden = view !== 'chassis';
@@ -1601,7 +1644,7 @@ function renderDiskView(s, devices) {
     $('chassis-form').hidden = true;
     $('chassis-edit').setAttribute('aria-expanded', 'false');
   }
-  const present = new Set(s.members.map(roleOf));
+  const present = new Set((view === 'chassis' ? bayDisks(s) : s.members).map(roleOf));
   $('disk-legend').replaceChildren(
     ...Object.entries(ROLES)
       .filter(([role]) => present.has(role))
@@ -1662,10 +1705,33 @@ function diskBlock(m, d) {
 let arranging = null;
 let arrangeChosen = null;
 
+// The cache's disk, as a member for the chassis: it sits in a bay like the
+// array's disks. Null without a cache.
+function cacheMember(s) {
+  const c = s && s.cache;
+  if (!c || !c.config) return null;
+  return {
+    name: 'cache',
+    state: c.device ? 'active' : 'missing',
+    bytes: (c.space && c.space.bytes) || 0,
+    health: c.health || null,
+    checkpoint: null,
+  };
+}
+
+// Every disk with a bay: the array's, and the cache's.
+function bayDisks(s) {
+  const cache = cacheMember(s);
+  return cache ? [...s.members, cache] : s.members;
+}
+
+const BAY_RANK = { data: 0, parity: 1, cache: 2 };
+
 // Which disk is in each bay: as arranged (kept by member name, so a disk
-// replaced stays in its bay), then the others in order, data before parity.
+// replaced stays in its bay), then the others in order: data, parity, the
+// cache.
 function bayOrder(s, c) {
-  const disks = [...s.members].sort((a, b) => (roleOf(a) === roleOf(b) ? 0 : roleOf(a) === 'data' ? -1 : 1)).map((m) => m.name);
+  const disks = [...bayDisks(s)].sort((a, b) => BAY_RANK[roleOf(a)] - BAY_RANK[roleOf(b)]).map((m) => m.name);
   const kept = (c.order || []).map((n) => (disks.includes(n) ? n : ''));
   const rest = disks.filter((n) => !kept.includes(n));
   for (let i = 0; i < kept.length && rest.length; i++) if (!kept[i]) kept[i] = rest.shift();
@@ -1681,7 +1747,7 @@ function chassisView(s, devices) {
   const c = (dashPrefs && dashPrefs.chassis) || {};
   const layout = c.layout === 'top' ? 'top' : 'front';
   const order = arranging || bayOrder(s, c);
-  const byName = new Map(s.members.map((m) => [m.name, m]));
+  const byName = new Map(bayDisks(s).map((m) => [m.name, m]));
   const bays = order.length;
   const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
   const grid = el('div', { className: 'bays' });
@@ -1693,12 +1759,12 @@ function chassisView(s, devices) {
       bay = el('div', { className: 'bay empty', title: `Bay ${i + 1}: empty` }, el('span', { className: 'bay-no' }, ''));
       if (layout === 'front') bay.append(el('span', { className: 'bay-name' }, 'Empty'));
     } else {
-      const d = devices.get(m.name);
+      const d = m.name === 'cache' ? { space: s.cache.space } : devices.get(m.name);
       const [cond, tone] = diskCondition(m);
       const serial = m.health && m.health.serial;
       const summary = `Bay ${i + 1}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
       bay = el('a', {
-        href: diskHref(m.name),
+        href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
         className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`,
         title: serial ? `Serial number ${serial}\n${capitalise(m.name)}` : `${capitalise(m.name)} (serial number unknown)`,
       });
@@ -1799,6 +1865,7 @@ $('chassis-arrange-done').addEventListener('click', async () => {
 
 // "1", "P", "Q": a disk's number, or parity's letter, as on its bay.
 function shortName(name) {
+  if (name === 'cache') return 'C';
   if (name.startsWith('disk ')) return name.slice(5);
   if (name.startsWith('parity ')) return name.slice(7);
   return name;
@@ -1884,7 +1951,7 @@ function renderChecklist(body) {
     {
       done: arrayExists,
       text: 'Create the array from the disks',
-      link: ['#/storage/assign', 'Storage › Assign disks'],
+      link: ['#/storage/assign', 'Storage › Assign Disks'],
     },
     { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
     {
@@ -2603,7 +2670,7 @@ let systemReadAt = 0;
 const SYSTEM_EVERY_MS = 30000;
 
 // Creating the array: a role for each unassigned disk.
-// Storage › Unassigned disks: the disks not in the array. The server reuses
+// Storage › Unassigned Disks: the disks not in the array. The server reuses
 // what it read from the disks until one changes, so asking is cheap.
 const UNASSIGNED_EVERY_MS = 15000;
 let unassignedReadAt = 0;
@@ -2738,8 +2805,8 @@ function addSizeNote(d) {
   const whole = d.data_bytes || d.bytes;
   return whole > limit
     ? `It becomes a data disk using ${human(limit)} of its ${human(whole)}: no more than the smallest ` +
-        'parity disk (the rest is unused until parity is on larger disks). To add it as a parity disk, use Storage › Assign disks.'
-    : 'It becomes a data disk. To add it as a parity disk instead, use Storage › Assign disks.';
+        'parity disk (the rest is unused until parity is on larger disks). To add it as a parity disk, use Storage › Assign Disks.'
+    : 'It becomes a data disk. To add it as a parity disk instead, use Storage › Assign Disks.';
 }
 
 function openAdd(path) {
@@ -3632,7 +3699,7 @@ async function clearNotes() {
   refreshNotes(true);
 }
 
-// --- Settings › Notifications ---
+// --- Settings › Notification Delivery ---
 
 let notifyInfo = null;
 let notifyDirty = false;

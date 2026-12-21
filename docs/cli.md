@@ -409,10 +409,11 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Assign disks**, **Cache**, **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
-**Docker** (**Compose projects**, **Docker settings**); **Hardware** (**Overview**,
-**PCI devices**, **USB devices**, **Kernel log**); **Notifications**; and **Settings** (**System**, **Boot disk**, **Notification
-delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
+**Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Files**; **Users**;
+**Docker** (**Overview**, **Templates**, **Stacks**, **Containers**,
+**Networks**, **Volumes**, **Docker Settings**); **Hardware** (**Overview**,
+**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; and **Settings** (**System**, **Boot Disk**, **Notification
+Delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
 a parity check's progress, how many disks are unassigned, how many
@@ -451,14 +452,16 @@ outline, with each disk's size, space used and any problem; and the
 and a light for its state. *Chassis…* sets whether drives go in from the
 front (most towers and rack servers: drawn from the front) or from the top
 (such as 45Drives' servers: drawn from above), how many bays there are and
-how many are in a row; the disks fill the bays in order, data disks then
-parity, until *Arrange* puts them where they are: click a disk then a bay
+how many are in a row; the disks fill the bays in order, data disks, then
+parity, then the cache disk (*C*, leading to **Storage › Cache**), until *Arrange* puts them where they are: click a disk then a bay
 (or the arrow keys and Enter), or drag a disk to a bay, to swap them;
 *Reset order* goes back to the default. Each bay shows the disk's number
-(*P* and *Q* for parity) beside it and its size; hovering over it shows
+(*P* and *Q* for parity, *C* for the cache) beside it and its size; hovering over it shows
 its serial number. Every block and bay leads to the disk's page. The
 view last chosen, and the chassis and its order, are kept on the server,
-so the Dashboard opens with them on every computer.
+so the Dashboard opens with them on every computer; the browser also
+remembers the view it drew last, so a reload draws it at once rather than
+the other view until the server's preferences arrive.
 
 **Files** browses the shares, the array's disks one by one, and the
 unassigned disks mounted to browse them, picked on its left (with each
@@ -538,14 +541,17 @@ long it has until it is undone, with *Keep these settings* and *Go back
 now*, and the address to open if this one stops answering (the new fixed
 address, or `<name>.local` for DHCP): log in there and keep them.
 
-Logged in, **Storage › Unassigned disks** lists the disks not in the array:
+Logged in, **Storage › Unassigned Disks** lists the disks not in the array:
 every disk attached that is not in the array, with its model, serial
 number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
 speed, marked *Slow* at USB 2 speed), its health (read with the list, as
 for array disks, without waking a disk that spun down; not for a disk in
 use or unreadable) and what is on it: blank, data, a
 member of this or another array, in use, or unreadable. The boot stick
-is not listed: it is the system's own, shown on **Settings › Boot disk**. *Look for new disks* asks the controllers to look again, as
+is not listed: it is the system's own, shown on **Settings › Boot Disk**;
+nor is the cache's disk, shown on **Storage › Cache** (making an array,
+adding a disk, mounting it or writing an image to it is refused too, until
+`paritas cache remove`). *Look for new disks* asks the controllers to look again, as
 `paritas rescan` does. The list is shown with the array stopped, or with
 no array yet, too.
 
@@ -571,7 +577,7 @@ could.
 
 Logged in, it can also:
 
-- **Assign disks to the array**, on **Storage › Assign disks**: a row a
+- **Assign disks to the array**, on **Storage › Assign Disks**: a row a
   slot, parity P and Q, each data disk and the cache, with the disk in it,
   its size used and its state.
   - **With no array yet** (*Create array…* on Storage leads there), each
@@ -631,7 +637,7 @@ Logged in, it can also:
   console password. When the server's clock is more than 2 minutes from
   the browser's and NTP does not keep it (a board without a clock battery,
   or no internet), it offers to set it to the browser's time.
-- **See the boot disk** (logged in), on Settings › Boot disk: the USB stick
+- **See the boot disk** (logged in), on Settings › Boot Disk: the USB stick
   the system started from, as `paritas system stick` shows it, with its
   device, size, model, serial number and connection (USB 2 is enough for
   it), its partition, space, I/O errors and bytes written; the backups of
@@ -655,11 +661,11 @@ Logged in, it can also:
 - **See the hardware** (logged in), under Hardware: *Overview* (the
   system's maker and model, mainboard, firmware and how it started,
   processor, memory, kernel, how long it has run, and its temperature,
-  fan and voltage sensors), *PCI devices* (as `lspci` lists them: address,
+  fan and voltage sensors), *PCI Devices* (as `lspci` lists them: address,
   device and maker, kind, `vendor:device` ID and driver, or none, with a
-  filter), *USB devices* (as `lsusb` does, as a tree under each bus: device,
+  filter), *USB Devices* (as `lsusb` does, as a tree under each bus: device,
   kind, ID, link speed and driver, such as `uas` or `usb-storage` for a
-  disk) and *Kernel log* (as `dmesg` does: the kernel's messages since the
+  disk) and *Kernel Log* (as `dmesg` does: the kernel's messages since the
   system started with their time, all or only warnings and errors, or
   errors, with a filter, *Refresh* and *Download*). Serial numbers are not
   shown.
@@ -820,7 +826,7 @@ a virtual disk; nothing is sent over USB but the ATA command, as some USB
 bridges take a stop for an eject) is not tried again until the server
 restarts; `spin-down`, the status and a notification say why. The health
 reading leaves a spun-down disk alone. `paritas status` marks a spun-down
-disk `spun down`; the web page's **Storage › Spin down** shows the same and
+disk `spun down`; the web page's **Storage › Spin Down** shows the same and
 sets the delays.
 
 ### `paritas stop [--exit]`
@@ -1181,7 +1187,7 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   page, as **Data on**: *Auto*, *Boot USB* or a disk.
 - **`disable`** stops it and its containers, and no longer starts it.
 
-Also on the web page's **Docker › Docker settings**.
+Also on the web page's **Docker › Docker Settings**.
 
 ### `paritas compose list | show <NAME> | set <NAME> <FILE> [--manual | --autostart] | up | down | restart | pull | update | logs <NAME> [--lines <N>] | remove <NAME>`
 
@@ -1214,8 +1220,46 @@ digits, `-` and `_`. Needs `paritas serve`.
 - **`remove <NAME>`** takes it down and deletes its Compose file; its
   volumes, and its folder in `appdata`, are kept.
 
-Also on the web page's **Docker › Compose projects**, where a project's
-published ports link to the server's address.
+On the web page, Docker's pages follow Portainer's (logged in):
+
+- **Docker › Overview**: how many stacks, containers (running, stopped,
+  paused, healthy or not), networks and volumes (and how many are
+  unused) there are, each leading to its page, and the engine's state.
+- **Docker › Templates**: apps to deploy (Jellyfin, Nextcloud,
+  Vaultwarden, Home Assistant, databases and more), filtered by words or
+  category. Deploying one asks for the stack's name and the template's
+  fields (ports, folders such as a share under `/mnt/user`, passwords
+  made up in the browser), shows the Compose file they make, which can be
+  changed before deploying, and adds it as a stack, as
+  `paritas compose set` does.
+- **Docker › Stacks**: the projects above (a stack is Portainer's word
+  for one), with their state, containers and published ports, and
+  **Add Stack…** (a Compose file pasted). Each leads to its own page
+  (**Docker › Stacks › media**): its containers, *Start*, *Restart*,
+  *Update*, *Stop*, its logs, *Edit…* (its Compose file) and *Remove…*.
+- **Docker › Containers**: every container, of a stack or not, with its
+  state, stack, image, creation time and published ports (linked to the
+  server's address), filtered by words. Ticked ones can be started,
+  stopped, killed, restarted, paused, resumed or removed (stopped first;
+  their volumes are kept; a stack's container comes back with its
+  stack). Each leads to its own page (**Docker › Containers ›
+  media-jellyfin-1**): its status (image, times, exit code, health,
+  restart policy, command), ports, networks with its addresses, volumes
+  and folders, environment and labels, the same buttons, and its log
+  (the last 100 to 5000 lines, refreshed by hand or followed).
+- **Docker › Networks**: every network with its stack, driver, subnet,
+  gateway and the containers on it. **Add Network…** makes a bridge
+  network (its subnet chosen by Docker unless given), or a macvlan or
+  ipvlan one on a network interface of the server, which puts
+  containers on the local network with their own addresses (its subnet
+  needed; an address range for the containers, and a gateway, optional);
+  any can be internal (no traffic outside it). Ticked ones are removed if
+  no container is on them; Docker's own (`bridge`, `host`, `none`) stay.
+- **Docker › Volumes**: every volume with its stack, the containers using
+  it (or *Unused*), where its files are and when it was made; *Unused
+  only* lists the others. **Add Volume…** makes one (local driver);
+  ticked ones are removed, with their files, if no container uses them,
+  even a stopped one.
 
 ### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
@@ -1446,7 +1490,7 @@ disagreed with the data. The last 50 checks are kept.
 | `--cancel` | Cancel it; what it found so far is kept in the history. |
 | `--every <DAYS>` | Run a check every `DAYS` days, counted from the last one that finished (`0`: never). The default is every 30 days. Scheduled checks only report. |
 
-The web page's **Storage › Parity check** page shows the same,
+The web page's **Storage › Parity Check** page shows the same,
 with *Check parity* (report only, or repair), *Pause*, *Resume*,
 *Cancel*, the history and the schedule.
 

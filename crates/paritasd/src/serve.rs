@@ -999,13 +999,28 @@ fn run_mover_when_due(shared: &Shared<'_>) {
 /// Checks that `path` is a disk that is not in use (and not one of
 /// `in_use`) and blank, or may be erased: one a new member or the cache may
 /// be made of.
+/// The whole disk the cache is on, from the settings in `shares_file`, if
+/// there is a cache and its disk is attached. Lists of unassigned disks
+/// leave it out, as they do the array's disks and the boot stick.
+fn configured_cache_disk(shares_file: &Path) -> Option<PathBuf> {
+    let config = SharesFile::load(shares_file).ok()?.cache?;
+    crate::cache::whole_disk(&crate::cache::find(&config.uuid).ok()?)
+}
+
 fn usable_disk(
     path: &Path,
     erase: bool,
     in_use: &[PathBuf],
+    cache: Option<&Path>,
 ) -> std::result::Result<PathBuf, String> {
     use crate::control::DiskContents;
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if cache == Some(path.as_path()) {
+        return Err(format!(
+            "{} is the cache's disk: stop using it as the cache first (paritas cache remove)",
+            path.display()
+        ));
+    }
     let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, in_use)
         .map_err(|e| e.to_string())?;
     let Some(disk) = disks.iter().find(|d| d.path == path) else {
@@ -1171,7 +1186,7 @@ impl Shared<'_> {
             return Err("there is a cache already: remove it first (paritas cache remove)".into());
         }
         let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
-        let disk = usable_disk(disk, erase, &members)?;
+        let disk = usable_disk(disk, erase, &members, None)?;
         eprintln!("paritasd: making the cache on {} ({fs})", disk.display());
         let part = crate::cache::prepare(&disk)?;
         crate::fs::make(&part, fs, "cache")?;
@@ -1777,6 +1792,14 @@ impl Shared<'_> {
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
+            | Request::DockerObjects
+            | Request::ContainerDetail { .. }
+            | Request::ContainerAction { .. }
+            | Request::ContainerLogs { .. }
+            | Request::CreateNetwork { .. }
+            | Request::RemoveNetwork { .. }
+            | Request::CreateVolume { .. }
+            | Request::RemoveVolume { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -1804,8 +1827,9 @@ impl Shared<'_> {
             | Request::OpenZip { .. }
             | Request::FetchUrl { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
-                let in_use: Vec<PathBuf> =
+                let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
+                in_use.extend(self.cache_disk());
                 let uuid = self.array.superblock().array_uuid;
                 let limits = self.options.limits;
                 return match self.disks.get(|| {
@@ -1818,8 +1842,9 @@ impl Shared<'_> {
                 };
             }
             Request::MountDisk { disk } => {
-                let in_use: Vec<PathBuf> =
+                let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
+                in_use.extend(self.cache_disk());
                 let uuid = self.array.superblock().array_uuid;
                 let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
@@ -1837,8 +1862,9 @@ impl Shared<'_> {
                 disk,
                 confirm,
             } => {
-                let in_use: Vec<PathBuf> =
+                let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
+                in_use.extend(self.cache_disk());
                 let uuid = self.array.superblock().array_uuid;
                 let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
@@ -2026,7 +2052,7 @@ impl Shared<'_> {
                 .to_string(),
             Err(e) => format!(
                 "A parity check rewriting parity could not start ({e}): start one with \
-                 `paritas check --policy rewrite` or from Storage › Parity check."
+                 `paritas check --policy rewrite` or from Storage › Parity Check."
             ),
         };
         let body = format!(
@@ -3606,7 +3632,8 @@ impl Idle<'_> {
             Request::Disks => {
                 let find = self.find.lock().unwrap().clone();
                 return match self.disks.get(|| {
-                    let (uuid, in_use) = find.array_disks();
+                    let (uuid, mut in_use) = find.array_disks();
+                    in_use.extend(configured_cache_disk(&self.options.shares_file));
                     crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
                         .map(|d| unassigned_health(d, &self.options.limits))
                         .map_err(|e| e.to_string())
@@ -3617,7 +3644,8 @@ impl Idle<'_> {
             }
             Request::MountDisk { disk } => {
                 let find = self.find.lock().unwrap().clone();
-                let (uuid, in_use) = find.array_disks();
+                let (uuid, mut in_use) = find.array_disks();
+                in_use.extend(configured_cache_disk(&self.options.shares_file));
                 let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
                     .map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
@@ -3636,7 +3664,8 @@ impl Idle<'_> {
                 confirm,
             } => {
                 let find = self.find.lock().unwrap().clone();
-                let (uuid, in_use) = find.array_disks();
+                let (uuid, mut in_use) = find.array_disks();
+                in_use.extend(configured_cache_disk(&self.options.shares_file));
                 let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
                     .map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
@@ -3725,6 +3754,14 @@ impl Idle<'_> {
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
+            | Request::DockerObjects
+            | Request::ContainerDetail { .. }
+            | Request::ContainerAction { .. }
+            | Request::ContainerLogs { .. }
+            | Request::CreateNetwork { .. }
+            | Request::RemoveNetwork { .. }
+            | Request::CreateVolume { .. }
+            | Request::RemoveVolume { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -3797,8 +3834,11 @@ impl Idle<'_> {
         // Any name of a disk (/dev/disk/by-id/…) is its /dev name; making
         // each disk a member wipes the start and end of it, so `erase` is
         // the administrator's consent to that for disks that are not blank.
+        let cache = configured_cache_disk(&self.options.shares_file);
         let check = |v: Vec<PathBuf>| -> std::result::Result<Vec<PathBuf>, String> {
-            v.iter().map(|p| usable_disk(p, erase, &[])).collect()
+            v.iter()
+                .map(|p| usable_disk(p, erase, &[], cache.as_deref()))
+                .collect()
         };
         let (parity, data) = (check(parity)?, check(data)?);
         self.stopped.forget();
@@ -3896,7 +3936,8 @@ impl Idle<'_> {
             .iter()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
-        let disk = usable_disk(&disk, erase, &[])?;
+        let cache = configured_cache_disk(&self.options.shares_file);
+        let disk = usable_disk(&disk, erase, &[], cache.as_deref())?;
         if ours.contains(&disk) {
             return Err(format!("{} is already in the array", disk.display()));
         }
@@ -4093,7 +4134,8 @@ pub fn daemon(
     }
     #[cfg(target_os = "linux")]
     {
-        let (uuid, in_use) = find.array_disks();
+        let (uuid, mut in_use) = find.array_disks();
+        in_use.extend(configured_cache_disk(&options.shares_file));
         if let Ok(disks) = crate::scan::inventory(uuid.unwrap_or_default(), &in_use) {
             mount_again(options, &disks);
         }

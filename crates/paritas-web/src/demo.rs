@@ -1565,7 +1565,7 @@ impl Backend for Demo {
         let spares = self.disks()?;
         let Some(found) = spares.iter().find(|d| d.path == disk) else {
             return Err(format!(
-                "{} is not an unassigned disk: see Storage › Unassigned disks",
+                "{} is not an unassigned disk: see Storage › Unassigned Disks",
                 disk.display()
             ));
         };
@@ -1650,6 +1650,44 @@ impl Backend for Demo {
 
     fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
         self.docker.logs(name, lines)
+    }
+
+    fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {
+        self.docker.objects()
+    }
+
+    fn container_detail(
+        &self,
+        name: &str,
+    ) -> Result<paritasd::docker_objects::ContainerDetail, String> {
+        self.docker.detail(name)
+    }
+
+    fn container_action(&self, name: &str, action: &str) -> Result<String, String> {
+        self.docker.container_action(name, action)
+    }
+
+    fn container_logs(&self, name: &str, lines: u32) -> Result<String, String> {
+        self.docker.container_logs(name, lines)
+    }
+
+    fn create_network(
+        &self,
+        network: &paritasd::docker_objects::NewNetwork,
+    ) -> Result<String, String> {
+        self.docker.create_network(network)
+    }
+
+    fn remove_network(&self, name: &str) -> Result<String, String> {
+        self.docker.remove_network(name)
+    }
+
+    fn create_volume(&self, name: &str) -> Result<String, String> {
+        self.docker.create_volume(name)
+    }
+
+    fn remove_volume(&self, name: &str) -> Result<String, String> {
+        self.docker.remove_volume(name)
     }
 
     fn confirm_network(&self) -> Result<String, String> {

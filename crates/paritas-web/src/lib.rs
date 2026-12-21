@@ -75,6 +75,14 @@
 //! | `POST /api/docker/project` | `{"name":"web","compose":"services: …","autostart":true}`: adds or changes a project, checked by Compose. Logged in. |
 //! | `POST /api/docker/project/remove` | `{"name":"web"}`: takes it down and removes it (volumes and folder kept). Logged in. |
 //! | `POST /api/docker/project/action` | `{"name":"web","action":"up"}` (`down`, `restart`, `pull`, `update`): in the background. Logged in. |
+//! | `GET /api/docker/objects` | `{"objects":{"containers":[…],"networks":[…],"volumes":[…]}}` ([`DockerObjects`](paritasd::docker_objects::DockerObjects)): every container, network and volume. Logged in. |
+//! | `GET /api/docker/container?name=<c>` | `{"container":{…}}` ([`ContainerDetail`](paritasd::docker_objects::ContainerDetail)): a container in detail. Logged in. |
+//! | `GET /api/docker/container/logs?name=<c>&lines=<n>` | `{"name":…,"logs":"…"}`: its log, the last `n` lines (200). Logged in. |
+//! | `POST /api/docker/container/action` | `{"name":"web","action":"stop"}` (`start`, `restart`, `kill`, `pause`, `unpause`, `remove`). Logged in. |
+//! | `POST /api/docker/network` | `{"name":"lan","driver":"macvlan","parent":"eth0","subnet":"192.168.1.0/24","gateway":"192.168.1.1","ip_range":"192.168.1.192/27","internal":false}` (only `name` needed): makes a network. Logged in. |
+//! | `POST /api/docker/network/remove` | `{"name":"lan"}`: removes a network no container is on. Logged in. |
+//! | `POST /api/docker/volume` | `{"name":"data"}`: makes a volume. Logged in. |
+//! | `POST /api/docker/volume/remove` | `{"name":"data"}`: removes a volume no container uses, with its files. Logged in. |
 //! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
@@ -113,6 +121,7 @@ const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
+const DOCKER_TEMPLATES_JS: &str = include_str!("../assets/docker-templates.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
@@ -493,6 +502,9 @@ impl<'a> App<'a> {
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
+            "/docker-templates.js" => {
+                Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
+            }
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
@@ -751,6 +763,36 @@ impl<'a> App<'a> {
                     }
                 }
             },
+            "/api/docker/objects" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.docker_objects() {
+                    Ok(o) => Reply::json(200, json!({ "objects": o })),
+                    Err(why) => Reply::error(409, &why),
+                },
+            },
+            "/api/docker/container" | "/api/docker/container/logs" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let q = query(req.url);
+                    let Some(name) = param(&q, "name") else {
+                        return Reply::error(400, "give name");
+                    };
+                    if path == "/api/docker/container" {
+                        match self.backend.container_detail(name) {
+                            Ok(d) => Reply::json(200, json!({ "container": d })),
+                            Err(why) => Reply::error(409, &why),
+                        }
+                    } else {
+                        let lines = param(&q, "lines")
+                            .and_then(|l| l.parse().ok())
+                            .unwrap_or(200);
+                        match self.backend.container_logs(name, lines) {
+                            Ok(t) => Reply::json(200, json!({ "name": name, "logs": t })),
+                            Err(why) => Reply::error(409, &why),
+                        }
+                    }
+                }
+            },
             "/api/system" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.system() {
@@ -846,6 +888,11 @@ impl<'a> App<'a> {
             | "/api/docker/project"
             | "/api/docker/project/remove"
             | "/api/docker/project/action"
+            | "/api/docker/container/action"
+            | "/api/docker/network"
+            | "/api/docker/network/remove"
+            | "/api/docker/volume"
+            | "/api/docker/volume/remove"
             | "/api/cache"
             | "/api/cache/remove"
             | "/api/cache/settings"
@@ -1119,6 +1166,11 @@ impl<'a> App<'a> {
                 | "/api/docker/project"
                 | "/api/docker/project/remove"
                 | "/api/docker/project/action"
+                | "/api/docker/container/action"
+                | "/api/docker/network"
+                | "/api/docker/network/remove"
+                | "/api/docker/volume"
+                | "/api/docker/volume/remove"
                 | "/api/cache"
                 | "/api/cache/remove"
                 | "/api/cache/settings"
@@ -1604,6 +1656,42 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("{action} the Compose project {name}"));
                 Reply::done(self.backend.project_action(name, action))
+            }
+            "/api/docker/container/action" => {
+                let (Some(name), Some(action)) = (body["name"].as_str(), body["action"].as_str())
+                else {
+                    return Reply::error(400, "give name and action");
+                };
+                log(req, &format!("{action} the container {name}"));
+                Reply::done(self.backend.container_action(name, action))
+            }
+            "/api/docker/network" => {
+                let network: paritasd::docker_objects::NewNetwork =
+                    match serde_json::from_value(body.clone()) {
+                        Ok(n) => n,
+                        Err(_) => return Reply::error(400, "give name, and driver, subnet…"),
+                    };
+                log(req, &format!("make the Docker network {}", network.name));
+                Reply::done(self.backend.create_network(&network))
+            }
+            "/api/docker/network/remove" | "/api/docker/volume" | "/api/docker/volume/remove" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                match path {
+                    "/api/docker/network/remove" => {
+                        log(req, &format!("remove the Docker network {name}"));
+                        Reply::done(self.backend.remove_network(name))
+                    }
+                    "/api/docker/volume" => {
+                        log(req, &format!("make the Docker volume {name}"));
+                        Reply::done(self.backend.create_volume(name))
+                    }
+                    _ => {
+                        log(req, &format!("remove the Docker volume {name}"));
+                        Reply::done(self.backend.remove_volume(name))
+                    }
+                }
             }
             "/api/system/clock" => {
                 let Some(time) = body["time"].as_u64() else {

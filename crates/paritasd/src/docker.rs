@@ -419,6 +419,25 @@ pub fn answer(
             Ok(t) => Response::Text(t),
             Err(e) => Response::Error(e),
         },
+        Request::DockerObjects => match docker.objects() {
+            Ok(o) => Response::DockerObjects(o),
+            Err(e) => Response::Error(e),
+        },
+        Request::ContainerDetail { name } => match docker.container_detail(&name) {
+            Ok(d) => Response::ContainerDetail(Box::new(d)),
+            Err(e) => Response::Error(e),
+        },
+        Request::ContainerAction { name, action } => done(docker.container_action(&name, &action)),
+        Request::ContainerLogs { name, lines } => {
+            match docker.container_logs(&name, lines.unwrap_or(200)) {
+                Ok(t) => Response::Text(t),
+                Err(e) => Response::Error(e),
+            }
+        }
+        Request::CreateNetwork { network } => done(docker.create_network(&network)),
+        Request::RemoveNetwork { name } => done(docker.remove_network(&name)),
+        Request::CreateVolume { name } => done(docker.create_volume(&name)),
+        Request::RemoveVolume { name } => done(docker.remove_volume(&name)),
         other => return Err(Box::new(other)),
     })
 }
@@ -505,7 +524,7 @@ impl Docker {
             .map_err(|_| format!("there is no project {name}"))
     }
 
-    fn docker(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn docker(&self, args: &[&str]) -> Result<String, String> {
         self.programs.run("docker", args)
     }
 
@@ -861,7 +880,7 @@ impl Docker {
         Ok(())
     }
 
-    fn need_engine(&self) -> Result<(), String> {
+    pub(crate) fn need_engine(&self) -> Result<(), String> {
         if self.state.lock().unwrap().running.is_some() {
             return Ok(());
         }
@@ -1133,6 +1152,113 @@ not json"#;
         );
         assert_eq!(web[0].ports, "0.0.0.0:8080->80/tcp");
         assert_eq!(web[1].state, "exited");
+    }
+
+    /// Containers, networks and volumes: refused without the engine, then
+    /// run as `docker` commands with the names given, checked first.
+    #[test]
+    fn docker_objects_commands() {
+        let dir = std::env::temp_dir().join(format!("paritas-dobj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mnt/disk1")).unwrap();
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let (ran, mounts) = (fake.ran.clone(), fake.mounts.clone());
+        let docker = Arc::new(Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        ));
+        assert!(
+            docker
+                .container_action("web", "stop")
+                .unwrap_err()
+                .contains("Docker is off")
+        );
+        assert!(docker.objects().is_err());
+        docker.set(Some(true), None).unwrap();
+        let mount_root = dir.join("mnt");
+        mounts
+            .lock()
+            .unwrap()
+            .insert(crate::fs::mount_point(&mount_root, 0), 10);
+        docker.array_started(&mount_root);
+        assert!(docker.info().error.is_none());
+        let last = || ran.lock().unwrap().last().cloned().unwrap();
+
+        assert_eq!(
+            docker.container_action("web", "stop").unwrap(),
+            "web stopped"
+        );
+        assert_eq!(last(), "docker stop --time 10 web");
+        docker.container_action("web", "remove").unwrap();
+        assert_eq!(last(), "docker rm --force web");
+        docker.container_action("web", "unpause").unwrap();
+        assert_eq!(last(), "docker unpause web");
+        for (name, action) in [("--all", "stop"), ("web", "exec"), ("a b", "start")] {
+            let before = ran.lock().unwrap().len();
+            assert!(
+                docker.container_action(name, action).is_err(),
+                "{name} {action}"
+            );
+            assert_eq!(ran.lock().unwrap().len(), before, "nothing run");
+        }
+        docker.container_logs("web", 50).unwrap();
+        assert_eq!(last(), "docker logs --timestamps --tail 50 web");
+
+        let net =
+            |name: &str, driver: &str, subnet: Option<&str>| crate::docker_objects::NewNetwork {
+                name: name.into(),
+                driver: driver.into(),
+                parent: Some("eth0".into()),
+                subnet: subnet.map(str::to_string),
+                ..Default::default()
+            };
+        docker.create_network(&net("apps", "", None)).unwrap();
+        assert_eq!(last(), "docker network create --driver bridge apps");
+        docker
+            .create_network(&net("lan", "macvlan", Some("192.0.2.0/24")))
+            .unwrap();
+        assert_eq!(
+            last(),
+            "docker network create --driver macvlan --subnet 192.0.2.0/24 --opt parent=eth0 lan"
+        );
+        assert!(docker.create_network(&net("lan", "macvlan", None)).is_err());
+        assert!(docker.create_network(&net("lan", "overlay", None)).is_err());
+        assert!(
+            docker
+                .create_network(&net("lan", "bridge", Some("192.0.2.0/40")))
+                .is_err()
+        );
+        let mut bad_gateway = net("lan", "bridge", None);
+        bad_gateway.gateway = Some("192.0.2.1".into());
+        assert!(
+            docker
+                .create_network(&bad_gateway)
+                .unwrap_err()
+                .contains("subnet"),
+            "a gateway needs its subnet"
+        );
+        assert!(docker.remove_network("host").is_err());
+        docker.remove_network("apps").unwrap();
+        assert_eq!(last(), "docker network rm apps");
+        docker.create_volume("data").unwrap();
+        assert_eq!(last(), "docker volume create --driver local data");
+        docker.remove_volume("data").unwrap();
+        assert_eq!(last(), "docker volume rm data");
+        // The fake engine has one container, no networks or volumes.
+        let objects = docker.objects().unwrap();
+        assert_eq!(objects.containers.len(), 1);
+        assert!(
+            ran.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r == "docker ps -a --no-trunc --format json")
+        );
+        docker.array_stopping().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

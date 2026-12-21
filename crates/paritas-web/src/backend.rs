@@ -293,6 +293,45 @@ pub trait Backend: Send + Sync {
     fn project_logs(&self, _name: &str, _lines: u32) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
+    /// Every container, network and volume.
+    fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// A container in detail.
+    fn container_detail(
+        &self,
+        _name: &str,
+    ) -> Result<paritasd::docker_objects::ContainerDetail, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Starts, stops, restarts, kills, pauses, resumes or removes a
+    /// container.
+    fn container_action(&self, _name: &str, _action: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// A container's log, its last `lines`.
+    fn container_logs(&self, _name: &str, _lines: u32) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Makes a Docker network.
+    fn create_network(
+        &self,
+        _network: &paritasd::docker_objects::NewNetwork,
+    ) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Removes a Docker network.
+    fn remove_network(&self, _name: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Makes a Docker volume.
+    fn create_volume(&self, _name: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Removes a Docker volume.
+    fn remove_volume(&self, _name: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
     /// Sets root's password.
     /// Sets the system clock, in seconds since 1970.
     fn set_clock(&self, _time: u64) -> Result<String, String> {
@@ -410,7 +449,7 @@ pub trait Backend: Send + Sync {
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Err(HARDWARE_HERE.into())
     }
-    /// The kernel's messages (Hardware › Kernel log).
+    /// The kernel's messages (Hardware › Kernel Log).
     fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
         Err(HARDWARE_HERE.into())
     }
@@ -951,6 +990,62 @@ mod socket {
                 name: name.into(),
                 lines: Some(lines),
             })
+        }
+
+        fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {
+            match self.ask(&Request::DockerObjects)? {
+                Some(Response::DockerObjects(o)) => Ok(o),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn container_detail(
+            &self,
+            name: &str,
+        ) -> Result<paritasd::docker_objects::ContainerDetail, String> {
+            match self.ask(&Request::ContainerDetail { name: name.into() })? {
+                Some(Response::ContainerDetail(d)) => Ok(*d),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn container_action(&self, name: &str, action: &str) -> Result<String, String> {
+            self.done(&Request::ContainerAction {
+                name: name.into(),
+                action: action.into(),
+            })
+        }
+
+        fn container_logs(&self, name: &str, lines: u32) -> Result<String, String> {
+            self.text(&Request::ContainerLogs {
+                name: name.into(),
+                lines: Some(lines),
+            })
+        }
+
+        fn create_network(
+            &self,
+            network: &paritasd::docker_objects::NewNetwork,
+        ) -> Result<String, String> {
+            self.done(&Request::CreateNetwork {
+                network: network.clone(),
+            })
+        }
+
+        fn remove_network(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveNetwork { name: name.into() })
+        }
+
+        fn create_volume(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::CreateVolume { name: name.into() })
+        }
+
+        fn remove_volume(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveVolume { name: name.into() })
         }
 
         fn set_clock(&self, time: u64) -> Result<String, String> {

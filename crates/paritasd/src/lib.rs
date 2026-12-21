@@ -22,6 +22,7 @@ pub mod deadline;
 pub mod device;
 pub mod diagnostics;
 pub mod docker;
+pub mod docker_objects;
 pub mod elsewhere;
 pub mod error;
 pub mod exports;

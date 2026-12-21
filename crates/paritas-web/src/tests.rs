@@ -1736,7 +1736,7 @@ fn diagnostics() {
     }
 }
 
-/// Storage › Assign disks and Settings › Boot disk: their pages, adding a
+/// Storage › Assign Disks and Settings › Boot Disk: their pages, adding a
 /// disk (as a data or a parity disk) only with the array stopped and every
 /// member active, and the boot stick's own details.
 #[test]
@@ -1756,7 +1756,7 @@ fn assigning_disks() {
     }
     assert!(
         !page.contains("create-dialog"),
-        "Assign disks makes the array"
+        "Assign Disks makes the array"
     );
     let (cookie, csrf) = login(&app);
     let send = |path: &str, body: &str| {
@@ -1800,4 +1800,120 @@ fn assigning_disks() {
     assert_eq!(stick["transport"], "usb");
     assert_eq!(stick["link_mbps"], 480);
     assert!(stick["disk_bytes"].as_u64().unwrap() > stick["bytes"].as_u64().unwrap());
+}
+
+/// Docker's pages, after Portainer's: every container, network and volume,
+/// what is done to each, and a container's details and log.
+#[test]
+fn docker_objects() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/docker-templates.js")).status, 200);
+    let page = String::from_utf8(app.respond(&get("/")).body).unwrap();
+    for id in [
+        "data-page=\"docker/templates\"",
+        "data-page=\"docker/stacks\"",
+        "data-page=\"docker/stack\"",
+        "data-page=\"docker/containers\"",
+        "data-page=\"docker/container\"",
+        "data-page=\"docker/networks\"",
+        "data-page=\"docker/volumes\"",
+        "src=\"/docker-templates.js\"",
+    ] {
+        assert!(page.contains(id), "{id}");
+    }
+    assert_eq!(app.respond(&get("/api/docker/objects")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    let objects = json(&get_in(&app, "/api/docker/objects"))["objects"].clone();
+    let names: Vec<&str> = objects["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["hello", "media-jellyfin-1"]);
+    let jelly = &objects["containers"][1];
+    assert_eq!(jelly["stack"], "media");
+    assert!(jelly["networks"].is_array() && jelly["mounts"].is_array());
+    assert!(
+        objects["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "bridge" && n["builtin"] == true)
+    );
+    let used = objects["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "media_transcodes")
+        .unwrap()
+        .clone();
+    assert_eq!(used["containers"][0], "media-jellyfin-1");
+
+    let detail = json(&get_in(&app, "/api/docker/container?name=media-jellyfin-1"));
+    assert_eq!(detail["container"]["stack"], "media");
+    assert_eq!(detail["container"]["ports"][0]["container"], "8096/tcp");
+    assert_eq!(get_in(&app, "/api/docker/container").status, 400);
+    let logs = json(&get_in(
+        &app,
+        "/api/docker/container/logs?name=hello&lines=2",
+    ));
+    assert_eq!(logs["logs"].as_str().unwrap().lines().count(), 2);
+
+    let (status, body) = send(
+        "/api/docker/container/action",
+        r#"{"name":"media-jellyfin-1","action":"stop"}"#,
+    );
+    assert_eq!(status, 200, "{body:?}");
+    let (status, _) = send(
+        "/api/docker/container/action",
+        r#"{"name":"--all","action":"stop"}"#,
+    );
+    assert_eq!(status, 409, "an option is not a name");
+    let (status, _) = send(
+        "/api/docker/container/action",
+        r#"{"name":"hello","action":"exec"}"#,
+    );
+    assert_eq!(status, 409);
+    let state =
+        json(&get_in(&app, "/api/docker"))["docker"]["projects"][0]["containers"][0]["state"]
+            .clone();
+    assert_eq!(state, "exited");
+
+    let (status, body) = send(
+        "/api/docker/network",
+        r#"{"name":"lan","driver":"macvlan"}"#,
+    );
+    assert_eq!(status, 409, "{body:?}");
+    assert!(body["error"].as_str().unwrap().contains("subnet"));
+    assert_eq!(send("/api/docker/network", r#"{"driver":"bridge"}"#).0, 400);
+    assert_eq!(send("/api/docker/network", r#"{"name":"lan"}"#).0, 200);
+    assert_eq!(
+        send("/api/docker/network/remove", r#"{"name":"bridge"}"#).0,
+        409
+    );
+    assert_eq!(
+        send("/api/docker/network/remove", r#"{"name":"lan"}"#).0,
+        200
+    );
+    let (status, body) = send(
+        "/api/docker/volume/remove",
+        r#"{"name":"media_transcodes"}"#,
+    );
+    assert_eq!(status, 409, "in use, even stopped: {body:?}");
+    assert_eq!(send("/api/docker/volume", r#"{"name":"spare"}"#).0, 200);
+    assert_eq!(
+        send("/api/docker/volume/remove", r#"{"name":"spare"}"#).0,
+        200
+    );
+    assert_eq!(app.respond(&get("/api/docker/volume")).status, 405);
 }

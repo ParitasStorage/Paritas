@@ -337,7 +337,7 @@
     const groups = [
       ['share/', 'Shares', 'share'],
       ['disk/', 'Array disks', 'disk'],
-      ['unassigned/', 'Unassigned disks', 'usb'],
+      ['unassigned/', 'Unassigned Disks', 'usb'],
     ];
     const items = [];
     for (const [prefix, title, kind] of groups) {

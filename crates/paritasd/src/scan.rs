@@ -99,7 +99,7 @@ pub fn inventory(
     let mut out = Vec::new();
     for path in candidates()? {
         // The array's disks, and the boot stick: the system's own, shown
-        // on its own (Settings › Boot disk), never a disk to use.
+        // on its own (Settings › Boot Disk), never a disk to use.
         if in_use.contains(&canonical(&path)) || sys::is_boot(&path) {
             continue;
         }

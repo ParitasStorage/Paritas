@@ -2,6 +2,11 @@
 //! is done to them, without an engine.
 
 use paritasd::docker::{ACTIONS, Container, DockerInfo, Location, ProjectInfo, check_name};
+use paritasd::docker_objects::{
+    BUILTIN_NETWORKS, CONTAINER_ACTIONS, ContainerDetail, ContainerInfo, DockerObjects, MountInfo,
+    NETWORK_DRIVERS, NetworkInfo, NetworkLink, NewNetwork, PortLink, VolumeInfo, check_object_name,
+};
+use std::collections::BTreeSet;
 
 /// The disk the demo's `auto` chooses: disk 2, the emptiest.
 const AUTO_SLOT: usize = 1;
@@ -15,8 +20,11 @@ const MEDIA: &str = "services:
       - 8096:8096
     volumes:
       - ./config:/config
+      - transcodes:/cache
       - /mnt/user/media:/media:ro
     restart: unless-stopped
+volumes:
+  transcodes:
 ";
 
 const TOOLS: &str = "services:
@@ -39,6 +47,17 @@ struct Project {
 }
 
 struct State {
+    /// Containers of the projects stopped or paused by hand, by name: their
+    /// state.
+    held: BTreeMap<String, String>,
+    /// Containers of the projects removed by hand, until brought up again.
+    removed: BTreeSet<String>,
+    /// Containers of no project: their image and state.
+    lone: BTreeMap<String, (String, String)>,
+    /// Networks made here.
+    networks: BTreeMap<String, NewNetwork>,
+    /// Volumes of no project.
+    volumes: BTreeSet<String>,
     enabled: bool,
     location: Location,
     /// Whether the array is started: Docker runs with it.
@@ -63,6 +82,14 @@ impl Default for DemoDocker {
             up,
         };
         DemoDocker(Mutex::new(State {
+            held: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            lone: BTreeMap::from([(
+                "hello".into(),
+                ("hello-world:latest".into(), "exited".into()),
+            )]),
+            networks: BTreeMap::new(),
+            volumes: BTreeSet::from(["old_data".into()]),
             enabled: true,
             location: Location::Auto,
             array: true,
@@ -72,6 +99,41 @@ impl Default for DemoDocker {
             ]),
         }))
     }
+}
+
+/// What each service of a Compose file mounts: named volumes (`media_transcodes`,
+/// as Compose names them for project `project`) and host folders.
+fn mounts(project: &str, compose: &str) -> BTreeMap<String, Vec<String>> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut service = None;
+    let mut inside = false;
+    for line in compose.lines() {
+        if !line.starts_with(' ') {
+            inside = line.trim_end() == "services:";
+            continue;
+        }
+        let trimmed = line.trim();
+        if inside && line.starts_with("  ") && !line.starts_with("   ") && trimmed.ends_with(':') {
+            service = Some(trimmed.trim_end_matches(':').to_string());
+        } else if let (true, Some(svc), Some(item)) = (inside, &service, trimmed.strip_prefix("- "))
+        {
+            let Some((source, _)) = item.trim_matches('"').split_once(':') else {
+                continue;
+            };
+            if source.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            let source = if let Some(rel) = source.strip_prefix("./") {
+                format!("/mnt/disk2/appdata/{project}/{rel}")
+            } else if source.starts_with('/') {
+                source.to_string()
+            } else {
+                format!("{project}_{source}")
+            };
+            found.entry(svc.clone()).or_default().push(source);
+        }
+    }
+    found
 }
 
 /// Each service of a Compose file, with its image and first port: the
@@ -97,7 +159,11 @@ fn services(compose: &str) -> Vec<(String, String, String)> {
         } else if let Some(last) = found.last_mut() {
             if let Some(image) = trimmed.strip_prefix("image:") {
                 last.1 = image.trim().to_string();
-            } else if let Some(port) = trimmed.strip_prefix("- ").filter(|p| p.contains(':')) {
+            } else if let Some(port) = trimmed
+                .strip_prefix("- ")
+                .map(|p| p.trim_matches('"'))
+                .filter(|p| p.contains(':'))
+            {
                 if last.2.is_empty() && port.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     let (host, inner) = port.split_once(':').unwrap_or((port, port));
                     last.2 = format!("0.0.0.0:{host}->{inner}/tcp");
@@ -160,21 +226,18 @@ impl DemoDocker {
                         .as_ref()
                         .filter(|_| running)
                         .map(|r| format!("{r}/appdata/{name}")),
-                    containers: if running && p.up {
-                        services(&p.compose)
-                            .into_iter()
-                            .map(|(service, image, ports)| Container {
-                                name: format!("{name}-{service}-1"),
-                                service,
-                                image,
-                                state: "running".into(),
-                                status: "Up 3 hours".into(),
-                                ports,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
+                    containers: Self::listed(&s)
+                        .into_iter()
+                        .filter(|c| c.stack.as_deref() == Some(name))
+                        .map(|c| Container {
+                            service: c.service.unwrap_or_default(),
+                            name: c.name,
+                            image: c.image,
+                            state: c.state,
+                            status: c.status,
+                            ports: c.ports,
+                        })
+                        .collect(),
                     busy: None,
                     error: None,
                 })
@@ -273,7 +336,419 @@ impl DemoDocker {
             "pull" => {}
             _ => p.up = true,
         }
+        let prefix = format!("{name}-");
+        s.held.retain(|c, _| !c.starts_with(&prefix));
+        s.removed.retain(|c| !c.starts_with(&prefix));
         Ok(format!("{name}: {action} started"))
+    }
+
+    /// Every container, as `docker ps -a` would list them.
+    fn listed(s: &State) -> Vec<ContainerInfo> {
+        let mut found = Vec::new();
+        if !Self::running(s) {
+            return found;
+        }
+        for (project, p) in s.projects.iter().filter(|(_, p)| p.up) {
+            let mounts = mounts(project, &p.compose);
+            for (service, image, ports) in services(&p.compose) {
+                let name = format!("{project}-{service}-1");
+                if s.removed.contains(&name) {
+                    continue;
+                }
+                let state = s.held.get(&name).cloned().unwrap_or("running".into());
+                found.push(ContainerInfo {
+                    id: demo_id(&name),
+                    status: status_words(&state),
+                    ports: if state == "exited" {
+                        String::new()
+                    } else {
+                        ports
+                    },
+                    state,
+                    image,
+                    created: "2026-12-21 06:00:00 +0000 UTC".into(),
+                    stack: Some(project.clone()),
+                    networks: vec![format!("{project}_default")],
+                    mounts: mounts.get(&service).cloned().unwrap_or_default(),
+                    service: Some(service),
+                    name,
+                });
+            }
+        }
+        for (name, (image, state)) in &s.lone {
+            found.push(ContainerInfo {
+                id: demo_id(name),
+                name: name.clone(),
+                image: image.clone(),
+                state: state.clone(),
+                status: status_words(state),
+                created: "2026-12-19 18:30:00 +0000 UTC".into(),
+                networks: vec!["bridge".into()],
+                ..ContainerInfo::default()
+            });
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        found
+    }
+
+    fn need_running(s: &State) -> Result<(), String> {
+        if Self::running(s) {
+            Ok(())
+        } else if s.enabled {
+            Err("Docker is not running: it runs while the array is started".into())
+        } else {
+            Err("Docker is off: turn it on first (paritas docker enable)".into())
+        }
+    }
+
+    /// Every container, network and volume.
+    pub fn objects(&self) -> Result<DockerObjects, String> {
+        let s = self.0.lock().unwrap();
+        Self::need_running(&s)?;
+        let containers = Self::listed(&s);
+        let on = |net: &str| -> Vec<String> {
+            containers
+                .iter()
+                .filter(|c| c.networks.iter().any(|n| n == net))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        let mut networks: Vec<NetworkInfo> = BUILTIN_NETWORKS
+            .iter()
+            .map(|n| NetworkInfo {
+                id: demo_id(n),
+                name: n.to_string(),
+                driver: if *n == "none" {
+                    "null".into()
+                } else {
+                    n.to_string()
+                },
+                scope: "local".into(),
+                subnets: if *n == "bridge" {
+                    vec!["172.17.0.0/16".into()]
+                } else {
+                    Vec::new()
+                },
+                gateways: if *n == "bridge" {
+                    vec!["172.17.0.1".into()]
+                } else {
+                    Vec::new()
+                },
+                builtin: true,
+                containers: on(n),
+                ..NetworkInfo::default()
+            })
+            .collect();
+        for (i, (project, _)) in s.projects.iter().filter(|(_, p)| p.up).enumerate() {
+            let name = format!("{project}_default");
+            networks.push(NetworkInfo {
+                id: demo_id(&name),
+                driver: "bridge".into(),
+                scope: "local".into(),
+                subnets: vec![format!("172.{}.0.0/16", 18 + i)],
+                gateways: vec![format!("172.{}.0.1", 18 + i)],
+                stack: Some(project.clone()),
+                containers: on(&name),
+                created: "2026-12-21T06:00:00Z".into(),
+                name,
+                ..NetworkInfo::default()
+            });
+        }
+        for (name, n) in &s.networks {
+            networks.push(NetworkInfo {
+                id: demo_id(name),
+                name: name.clone(),
+                driver: if n.driver.is_empty() {
+                    "bridge".into()
+                } else {
+                    n.driver.clone()
+                },
+                scope: "local".into(),
+                subnets: n.subnet.iter().cloned().collect(),
+                gateways: n.gateway.iter().cloned().collect(),
+                internal: n.internal,
+                containers: on(name),
+                created: "2026-12-21T08:00:00Z".into(),
+                ..NetworkInfo::default()
+            });
+        }
+        networks.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut volumes: Vec<VolumeInfo> = Vec::new();
+        let mut add = |name: String, stack: Option<String>| {
+            if volumes.iter().any(|v| v.name == name) {
+                return;
+            }
+            volumes.push(VolumeInfo {
+                mountpoint: format!("/mnt/disk2/.paritas/docker/volumes/{name}/_data"),
+                driver: "local".into(),
+                containers: containers
+                    .iter()
+                    .filter(|c| c.mounts.contains(&name))
+                    .map(|c| c.name.clone())
+                    .collect(),
+                created: "2026-12-20T12:00:00Z".into(),
+                name,
+                stack,
+            });
+        };
+        for (project, p) in &s.projects {
+            for list in mounts(project, &p.compose).into_values() {
+                for m in list.into_iter().filter(|m| !m.starts_with('/')) {
+                    add(m, Some(project.clone()));
+                }
+            }
+        }
+        for v in &s.volumes {
+            add(v.clone(), None);
+        }
+        volumes.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(DockerObjects {
+            containers,
+            networks,
+            volumes,
+        })
+    }
+
+    /// A container in detail.
+    pub fn detail(&self, name: &str) -> Result<ContainerDetail, String> {
+        check_object_name(name)?;
+        let objects = self.objects()?;
+        let (i, c) = objects
+            .containers
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == name || c.id == name)
+            .ok_or_else(|| format!("Error: No such container: {name}"))?;
+        let mut labels = BTreeMap::new();
+        if let (Some(stack), Some(service)) = (&c.stack, &c.service) {
+            labels.insert("com.docker.compose.project".into(), stack.clone());
+            labels.insert("com.docker.compose.service".into(), service.clone());
+        }
+        let ports = c
+            .ports
+            .split(',')
+            .filter_map(|p| p.trim().split_once("->"))
+            .map(|(host, inner)| PortLink {
+                container: inner.into(),
+                host: Some(host.into()),
+            })
+            .collect();
+        Ok(ContainerDetail {
+            id: format!("{}{}", c.id, "0".repeat(52)),
+            name: c.name.clone(),
+            image: c.image.clone(),
+            created: "2026-12-21T06:00:00Z".into(),
+            started: Some("2026-12-21T06:00:02Z".into()),
+            finished: (c.state == "exited").then(|| "2026-12-21T07:15:00Z".into()),
+            exit_code: (c.state == "exited").then_some(0),
+            health: None,
+            state: c.state.clone(),
+            restart_policy: if c.stack.is_some() {
+                "unless-stopped"
+            } else {
+                "no"
+            }
+            .into(),
+            restart_count: 0,
+            command: "/init".into(),
+            env: vec![
+                "TZ=Etc/UTC".into(),
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            ],
+            ports,
+            mounts: c
+                .mounts
+                .iter()
+                .map(|m| MountInfo {
+                    kind: if m.starts_with('/') { "bind" } else { "volume" }.into(),
+                    source: m.clone(),
+                    destination: if m.starts_with('/') {
+                        "/media".into()
+                    } else {
+                        "/cache".into()
+                    },
+                    read_only: m.starts_with("/mnt/user"),
+                })
+                .collect(),
+            networks: c
+                .networks
+                .iter()
+                .map(|n| NetworkLink {
+                    name: n.clone(),
+                    address: if c.state == "running" {
+                        format!("172.18.0.{}", i + 2)
+                    } else {
+                        String::new()
+                    },
+                    gateway: "172.18.0.1".into(),
+                })
+                .collect(),
+            stack: c.stack.clone(),
+            labels,
+        })
+    }
+
+    /// Does `action` to a container.
+    pub fn container_action(&self, name: &str, action: &str) -> Result<String, String> {
+        check_object_name(name)?;
+        if !CONTAINER_ACTIONS.contains(&action) {
+            return Err(format!(
+                "{action}: not one of {}",
+                CONTAINER_ACTIONS.join(", ")
+            ));
+        }
+        let mut s = self.0.lock().unwrap();
+        Self::need_running(&s)?;
+        let found = Self::listed(&s)
+            .into_iter()
+            .find(|c| c.name == name || c.id == name)
+            .ok_or_else(|| format!("Error: No such container: {name}"))?;
+        let state = found.state.as_str();
+        let new = match action {
+            "start" | "restart" if state == "paused" => {
+                return Err(format!("{name} is paused: resume it first"));
+            }
+            "start" | "restart" | "unpause" => "running",
+            "stop" | "kill" => "exited",
+            "pause" if state != "running" => return Err(format!("{name} is not running")),
+            "pause" => "paused",
+            _ => "removed",
+        };
+        let name = found.name;
+        if let Some(lone) = s.lone.get_mut(&name) {
+            if new == "removed" {
+                s.lone.remove(&name);
+            } else {
+                lone.1 = new.into();
+            }
+        } else if new == "removed" {
+            s.held.remove(&name);
+            s.removed.insert(name.clone());
+        } else if new == "running" {
+            s.held.remove(&name);
+        } else {
+            s.held.insert(name.clone(), new.into());
+        }
+        let done = match action {
+            "start" => "started",
+            "stop" => "stopped",
+            "restart" => "restarted",
+            "kill" => "killed",
+            "pause" => "paused",
+            "unpause" => "resumed",
+            _ => "removed",
+        };
+        Ok(format!("{name} {done}"))
+    }
+
+    /// A container's log.
+    pub fn container_logs(&self, name: &str, lines: u32) -> Result<String, String> {
+        let c = self.detail(name)?;
+        let mut out = String::new();
+        for i in 0..lines.min(5) {
+            out.push_str(&format!(
+                "2026-12-21T06:0{i}:00.000000000Z [{}] step {i}: ready\n",
+                c.image
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Makes a network.
+    pub fn create_network(&self, n: &NewNetwork) -> Result<String, String> {
+        check_object_name(&n.name)?;
+        let driver = if n.driver.is_empty() {
+            "bridge"
+        } else {
+            n.driver.as_str()
+        };
+        if !NETWORK_DRIVERS.contains(&driver) {
+            return Err(format!(
+                "{driver}: not one of {}",
+                NETWORK_DRIVERS.join(", ")
+            ));
+        }
+        if driver != "bridge" && n.subnet.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(format!(
+                "a {driver} network needs its subnet: the one of the host's network"
+            ));
+        }
+        let objects = self.objects()?;
+        if objects.networks.iter().any(|x| x.name == n.name) {
+            return Err(format!(
+                "the network {} was not made: network with name {} already exists",
+                n.name, n.name
+            ));
+        }
+        let mut n = n.clone();
+        if n.subnet.as_deref().unwrap_or("").trim().is_empty() {
+            n.subnet = Some("172.30.0.0/16".into());
+            n.gateway = Some("172.30.0.1".into());
+        }
+        let name = n.name.clone();
+        self.0.lock().unwrap().networks.insert(name.clone(), n);
+        Ok(format!("network {name} made"))
+    }
+
+    /// Removes a network.
+    pub fn remove_network(&self, name: &str) -> Result<String, String> {
+        check_object_name(name)?;
+        if BUILTIN_NETWORKS.contains(&name) {
+            return Err(format!("{name} is one of Docker's own networks: it stays"));
+        }
+        let objects = self.objects()?;
+        let n = objects
+            .networks
+            .iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| {
+                format!("the network {name} was not removed: network {name} not found")
+            })?;
+        if !n.containers.is_empty() {
+            return Err(format!(
+                "the network {name} was not removed: it has active endpoints ({})",
+                n.containers.join(", ")
+            ));
+        }
+        if n.stack.is_some() {
+            return Err(format!(
+                "the network {name} was not removed: its stack is up; stop the stack instead"
+            ));
+        }
+        self.0.lock().unwrap().networks.remove(name);
+        Ok(format!("network {name} removed"))
+    }
+
+    /// Makes a volume.
+    pub fn create_volume(&self, name: &str) -> Result<String, String> {
+        check_object_name(name)?;
+        Self::need_running(&self.0.lock().unwrap())?;
+        self.0.lock().unwrap().volumes.insert(name.into());
+        Ok(format!("volume {name} made"))
+    }
+
+    /// Removes a volume no container uses.
+    pub fn remove_volume(&self, name: &str) -> Result<String, String> {
+        check_object_name(name)?;
+        let objects = self.objects()?;
+        let v = objects
+            .volumes
+            .iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| format!("the volume {name} was not removed: no such volume"))?;
+        if !v.containers.is_empty() {
+            return Err(format!(
+                "the volume {name} was not removed: volume is in use - [{}]",
+                v.containers.join(", ")
+            ));
+        }
+        if v.stack.is_some() {
+            return Err(format!(
+                "the volume {name} was not removed: the demo keeps its stacks' volumes"
+            ));
+        }
+        self.0.lock().unwrap().volumes.remove(name);
+        Ok(format!("volume {name} removed, with its files"))
     }
 
     pub fn logs(&self, name: &str, lines: u32) -> Result<String, String> {
@@ -297,9 +772,87 @@ impl DemoDocker {
     }
 }
 
+/// A made-up container or network ID, from its name.
+fn demo_id(name: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{h:012x}").chars().take(12).collect()
+}
+
+fn status_words(state: &str) -> String {
+    match state {
+        "running" => "Up 3 hours".into(),
+        "paused" => "Up 3 hours (Paused)".into(),
+        _ => "Exited (0) 2 minutes ago".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_objects_follow_actions() {
+        let d = DemoDocker::default();
+        let o = d.objects().unwrap();
+        let names: Vec<&str> = o.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["hello", "media-jellyfin-1"]);
+        let jelly = &o.containers[1];
+        assert_eq!(jelly.mounts[1], "media_transcodes");
+        let v = o
+            .volumes
+            .iter()
+            .find(|v| v.name == "media_transcodes")
+            .unwrap();
+        assert_eq!(v.containers, ["media-jellyfin-1"]);
+        assert!(d.remove_volume("media_transcodes").is_err(), "in use");
+        assert!(d.remove_volume("old_data").is_ok());
+        assert!(
+            o.networks
+                .iter()
+                .any(|n| n.name == "media_default" && n.containers.len() == 1)
+        );
+        assert!(d.remove_network("bridge").is_err());
+        assert!(d.remove_network("media_default").is_err());
+        d.container_action("media-jellyfin-1", "stop").unwrap();
+        assert_eq!(d.info().projects[0].containers[0].state, "exited");
+        assert!(d.container_action("media-jellyfin-1", "pause").is_err());
+        d.container_action("media-jellyfin-1", "remove").unwrap();
+        assert!(d.info().projects[0].containers.is_empty());
+        d.act("media", "up").unwrap();
+        assert_eq!(d.info().projects[0].containers[0].state, "running");
+        assert!(d.container_action("--all", "stop").is_err());
+        assert!(
+            d.detail("media-jellyfin-1").unwrap().ports[0]
+                .host
+                .is_some()
+        );
+        d.create_network(&NewNetwork {
+            name: "lan".into(),
+            ..NewNetwork::default()
+        })
+        .unwrap();
+        assert!(
+            d.create_network(&NewNetwork {
+                name: "lan".into(),
+                ..NewNetwork::default()
+            })
+            .is_err()
+        );
+        assert!(
+            d.create_network(&NewNetwork {
+                name: "mv".into(),
+                driver: "macvlan".into(),
+                ..NewNetwork::default()
+            })
+            .is_err()
+        );
+        assert!(d.remove_network("lan").is_ok());
+        d.create_volume("new").unwrap();
+        assert!(d.objects().unwrap().volumes.iter().any(|v| v.name == "new"));
+    }
 
     #[test]
     fn demo_projects_follow_actions() {

@@ -1,4 +1,4 @@
-// Storage › Assign disks: every slot of the array (parity P and Q, the
+// Storage › Assign Disks: every slot of the array (parity P and Q, the
 // data disks, the cache) with the disk in it, and a choice of disk for each
 // empty one. With no array yet, the roles chosen make it (/api/create);
 // with one, an empty slot takes a new disk (/api/add, with the array
