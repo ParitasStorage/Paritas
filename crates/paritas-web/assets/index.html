@@ -13,6 +13,7 @@
 <script src="/docker.js" defer></script>
 <script src="/cache.js" defer></script>
 <script src="/hardware.js" defer></script>
+<script src="/assign.js" defer></script>
 </head>
 <body class="gated">
 <!-- Before logging in: nothing about the system, only a way in. -->
@@ -71,6 +72,7 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
+        <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign disks</span></a></li>
         <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity check</span><span class="mark" id="mark-check" hidden></span></a></li>
         <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin down</span></a></li>
@@ -101,6 +103,7 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock network address ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
@@ -171,7 +174,7 @@
     </p>
     <p class="callout info with-action" id="dash-restore" hidden>
       <span id="dash-restore-text"></span>
-      <a class="button small" href="#/settings/system">Restore settings</a>
+      <a class="button small" href="#/settings/boot">Restore settings</a>
     </p>
     <section class="panel" id="dash-start" hidden>
       <div class="panel-head">
@@ -274,7 +277,7 @@
       <div class="panel-head">
         <h2 id="stopped-title">The array is not running</h2>
         <button type="button" class="button primary" id="start-array" hidden>Start array</button>
-        <button type="button" class="button primary" id="create-open" hidden>Create array…</button>
+        <a class="button primary" id="create-open" href="#/storage/assign" hidden>Create array…</a>
         <button type="button" class="button primary" id="trust-open" hidden>Accept as it is…</button>
       </div>
       <p id="stopped-text"></p>
@@ -374,6 +377,64 @@
       </section>
     </div>
 
+  </div>
+
+  <!-- Storage › Assign disks: the array's slots and the disk in each -->
+  <div class="page" data-page="storage/assign" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Assign disks</h1>
+      </div>
+    </div>
+    <section class="panel locked" id="assign-locked" hidden>
+      <p>Log in to assign disks to the array.</p>
+    </section>
+    <section class="panel" id="assign-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <p class="note" id="assign-intro-create" hidden>There is no array yet. Give disks their
+            roles: <strong>parity</strong> disks protect the others (with one, the array survives any
+            one disk failing; with two, any two), and each <strong>data</strong> disk holds files in its
+            own filesystem. A data disk larger than the smallest parity disk uses only as much as that.</p>
+          <p class="note" id="assign-intro-array" hidden>Each slot of the array and its disk. Put a
+            disk in an empty slot to add it (a data disk, or a second parity disk), with the array
+            stopped: it starts again by itself, and the new disk is brought in in the background.
+            A missing disk is replaced while the array runs. Disks cannot be taken out of the array yet.</p>
+          <p class="note" id="assign-none" hidden>The server is not running: nothing can be assigned.</p>
+        </div>
+        <div class="panel-head-end">
+          <button type="button" class="button small secondary" id="assign-rescan">Look again</button>
+          <button type="button" class="button small" id="assign-stop" hidden>Stop the array</button>
+        </div>
+      </div>
+      <p class="form-error" id="assign-error-load" hidden></p>
+      <div class="table-wrap" id="assign-table">
+        <table class="assign-table">
+          <thead>
+            <tr>
+              <th scope="col">Slot</th>
+              <th scope="col">Disk</th>
+              <th scope="col" class="num">Size used</th>
+              <th scope="col">State</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="assign-slots"></tbody>
+        </table>
+      </div>
+      <p class="create-summary" id="assign-summary" role="status"></p>
+      <p class="callout warn" id="assign-slow" hidden></p>
+      <div class="callout info" id="assign-plan" hidden><p id="assign-plan-text"></p></div>
+      <label class="confirm" id="assign-erase-label" hidden>
+        <input type="checkbox" id="assign-erase">
+        <span id="assign-erase-text"></span>
+      </label>
+      <p class="form-error" id="assign-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="button primary" id="assign-apply" hidden disabled>Create array</button>
+      </div>
+    </section>
   </div>
 
   <!-- Storage › Parity check -->
@@ -528,9 +589,9 @@
       <div class="panel-head">
         <div>
           <p class="note">Disks attached to the server that are not in the array.</p>
-          <p class="note" id="unassigned-add-note" hidden>To add one to the array as a data
-            disk, stop the array (<a href="#/storage">Storage › Array</a>): each disk then has an
-            <em>Add to array…</em> button, and the array starts again by itself.</p>
+          <p class="note" id="unassigned-add-note" hidden>To add one to the array, as a data or a
+            parity disk, use <a href="#/storage/assign">Storage › Assign disks</a> (with the array
+            stopped: it starts again by itself).</p>
         </div>
         <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
       </div>
@@ -1053,6 +1114,10 @@
         <span class="card-title">System</span>
         <span class="card-text">Host name, time zone, network, SSH keys and the root password</span>
       </a>
+      <a class="card" href="#/settings/boot">
+        <span class="card-title">Boot disk</span>
+        <span class="card-text">The USB stick the system starts from: its health, space, and the backups of the settings kept on it</span>
+      </a>
       <a class="card" href="#/settings/notifications">
         <span class="card-title">Notifications</span>
         <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
@@ -1329,6 +1394,48 @@
     </form>
   </div>
 
+  <!-- Settings › Boot disk: the USB stick the system started from -->
+  <div class="page" data-page="settings/boot" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Boot disk</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the boot disk.</p>
+    </section>
+    <section class="panel" id="stick-none" hidden>
+      <p class="muted">This system did not start from a Paritas USB stick: it is not running the
+        Paritas OS, and starts from its own system disk.</p>
+    </section>
+    <section class="panel" id="stick-panel" hidden>
+      <div class="panel-head">
+        <h2>The stick</h2>
+        <div class="panel-head-end">
+          <a class="button small secondary" id="stick-download" href="/api/stick/archive" download>Download settings</a>
+          <button type="button" class="button small" id="stick-backup">Back up now</button>
+        </div>
+      </div>
+      <p class="muted">The system starts from this USB stick, and every setting is kept on it. They are backed
+        up to every data disk (in <code>.paritas/stick-backups</code>) once a day when they changed,
+        keeping the last 10. To move to a new stick, write it without settings and start from it: this
+        page then offers to restore the newest backup.</p>
+      <div class="callout crit" id="stick-alert" hidden><p id="stick-alert-text"></p></div>
+      <div class="callout info with-action" id="stick-offer" hidden>
+        <p id="stick-offer-text"></p>
+        <button type="button" class="button small" id="stick-offer-restore">Restore</button>
+      </div>
+      <div class="callout warn with-action" id="stick-restored" hidden>
+        <p>Settings restored. Restart the system to use them.</p>
+        <button type="button" class="button small" id="stick-restart">Restart now</button>
+      </div>
+      <div class="field-grid" id="stick-facts"></div>
+      <h3 class="subhead">Backups on the array</h3>
+      <ul class="plain-list" id="stick-backups"></ul>
+    </section>
+  </div>
+
   <!-- Settings › System -->
   <div class="page" data-page="settings/system" hidden>
     <div class="page-head">
@@ -1456,31 +1563,6 @@
         logged in here can change the server until that browser logs out: choose <strong>Never</strong>
         only on computers no one else uses.</p>
     </section>
-    <section class="panel" id="stick-panel" hidden>
-      <div class="panel-head">
-        <h2>USB stick</h2>
-        <div class="panel-head-end">
-          <a class="button small secondary" id="stick-download" href="/api/stick/archive" download>Download settings</a>
-          <button type="button" class="button small" id="stick-backup">Back up now</button>
-        </div>
-      </div>
-      <p class="muted">The system starts from this stick, and every setting is kept on it. They are backed
-        up to every data disk (in <code>.paritas/stick-backups</code>) once a day when they changed,
-        keeping the last 10. To move to a new stick, write it without settings and start from it: this
-        page then offers to restore the newest backup.</p>
-      <div class="callout crit" id="stick-alert" hidden><p id="stick-alert-text"></p></div>
-      <div class="callout info with-action" id="stick-offer" hidden>
-        <p id="stick-offer-text"></p>
-        <button type="button" class="button small" id="stick-offer-restore">Restore</button>
-      </div>
-      <div class="callout warn with-action" id="stick-restored" hidden>
-        <p>Settings restored. Restart the system to use them.</p>
-        <button type="button" class="button small" id="stick-restart">Restart now</button>
-      </div>
-      <div class="field-grid" id="stick-facts"></div>
-      <h3 class="subhead">Backups on the array</h3>
-      <ul class="plain-list" id="stick-backups"></ul>
-    </section>
   </div>
 </main>
 
@@ -1516,47 +1598,6 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="replace-submit">Replace and rebuild</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="create-dialog" class="wide" aria-labelledby="create-title">
-  <form id="create-form">
-    <h2 id="create-title">Create the array</h2>
-    <p>Give each disk a role. <strong>Data</strong> disks hold your files, each
-      with its own filesystem. <strong>Parity</strong> disks protect them: with
-      one, the array survives any one disk failing; with two, any two. A parity
-      disk must be at least as large as the largest data disk. More data
-      disks can be added later (with the array stopped); none can be taken
-      out yet.</p>
-    <div class="table-wrap">
-      <table class="create-table">
-        <thead>
-          <tr>
-            <th scope="col">Disk</th>
-            <th scope="col" class="num">Size</th>
-            <th scope="col">Connection</th>
-            <th scope="col">Contents</th>
-            <th scope="col">Role</th>
-          </tr>
-        </thead>
-        <tbody id="create-disks"></tbody>
-      </table>
-    </div>
-    <p class="create-summary" id="create-summary" role="status"></p>
-    <p class="callout warn" id="create-slow" hidden></p>
-    <label class="confirm" id="create-erase-label" hidden>
-      <input type="checkbox" id="create-erase">
-      <span id="create-erase-text"></span>
-    </label>
-    <p class="dialog-note">Parity is computed when the array starts, in the
-      background, reading every data disk; the array can be used meanwhile, but
-      is not protected until it is done. Then format the data disks (Format…,
-      on this page) and make a share.</p>
-    <p class="form-error" id="create-error" role="alert"></p>
-    <div class="dialog-actions">
-      <button type="button" class="button secondary" data-close>Cancel</button>
-      <button type="submit" class="button primary" id="create-submit" disabled>Create array</button>
     </div>
   </form>
 </dialog>

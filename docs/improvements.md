@@ -361,6 +361,26 @@ ParitasOS's list; and last, *No scale-out*.
 
 ## Usability
 
+- **A larger data disk's extra space waits for larger parity** (added
+  2026-12-21). A data disk larger than the smallest parity disk is
+  added, but only that much of it is used; the rest stays unpartitioned.
+  Nothing yet grows it later: once parity is on larger disks (which itself
+  needs moving parity to a larger disk, not yet possible), the data region and its filesystem should
+  be grown into the rest. Ideas: `paritas grow <disk>` and a *Grow* button
+  on Assign disks, extending the partition, folding the new range into
+  parity, then growing the filesystem.
+- **Assign disks offers two parity disks** (added 2026-12-21). The format
+  and `paritas add --parity` take up to six parity rows; the page, like
+  Unraid, stops at Q. Taking a disk out of the array (folding it out) and
+  moving parity to a larger disk are not on the page either: the format
+  has the fold-out state, but no command uses it yet.
+- **The boot stick is hidden from the disk lists by its mount at /boot**
+  (added 2026-12-21). On the Paritas OS that is the stick; on a Debian
+  system with a separate `/boot` partition, the system disk is hidden
+  from Unassigned disks for the same reason (it is in use anyway). If the
+  stick is not mounted (it failed or was pulled), it shows up as an
+  ordinary disk until the next start.
+
 - **The diagnostics report's redaction is by rule, not by understanding**
   (added 2026-12-20). Settings and status keep only fields known to be
   safe, which errs on hiding; free text (logs, the kernel's messages) is

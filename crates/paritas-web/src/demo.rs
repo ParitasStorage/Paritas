@@ -85,6 +85,9 @@ struct State {
     detached: Vec<PathBuf>,
     /// Whether a rescan after a detach found the new disk.
     inserted: bool,
+    /// Data disks added in the demo: each disk, the bytes it uses, and
+    /// when (folded in over a minute).
+    added: Vec<(PathBuf, u64, Instant)>,
     /// The filesystem made on disk 4, if any.
     formatted: Option<String>,
     /// Shares with settings, and whether each has files.
@@ -600,8 +603,14 @@ impl Demo {
         ssd.data_bytes = Some(TB / 2);
         disks.push(ssd);
         disks.retain(|d| Some(d.path.as_path()) != cache);
+        // A disk larger than parity: used only in part as a data disk.
+        disks.push(disk("/dev/sdn", 10, "Demo HDD 10TB", DiskContents::Blank));
         let used = state.replaced.as_ref().map(|(p, _)| p);
-        disks.retain(|d| !state.detached.contains(&d.path) && Some(&d.path) != used);
+        disks.retain(|d| {
+            !state.detached.contains(&d.path)
+                && Some(&d.path) != used
+                && !state.added.iter().any(|(p, ..)| p == &d.path)
+        });
         // Health, as the server reads it for disks it can read: the used
         // 4 TB disk has a few reallocated sectors, the USB one hides SMART.
         for d in &mut disks {
@@ -955,7 +964,23 @@ impl Backend for Demo {
                 ..member("parity Q", "/dev/sdb", 8)
             },
         ];
-        let devices = [8, 8, 4, 4]
+        for (k, (path, bytes, at)) in state.added.iter().enumerate() {
+            let folding = at.elapsed() < REBUILD;
+            members.insert(
+                4 + k,
+                MemberStatus {
+                    state: if folding { "folding_in" } else { "active" }.into(),
+                    checkpoint: folding.then(|| {
+                        let done = at.elapsed().as_secs_f64() / REBUILD.as_secs_f64();
+                        (done * *bytes as f64) as u64 / 4096 * 4096
+                    }),
+                    bytes: *bytes,
+                    health: healthy(30, 12, "Demo HDD"),
+                    ..member(&format!("disk {}", 5 + k), &path.to_string_lossy(), 0)
+                },
+            );
+        }
+        let mut devices: Vec<DeviceStatus> = [8, 8, 4, 4]
             .into_iter()
             .enumerate()
             .map(|(slot, tb)| {
@@ -986,6 +1011,19 @@ impl Backend for Demo {
                 }
             })
             .collect();
+        for (k, (_, bytes, _)) in state.added.iter().enumerate() {
+            devices.push(DeviceStatus {
+                name: format!("disk {}", 5 + k),
+                path: format!("/dev/ublkb{}", 4 + k).into(),
+                bytes: *bytes,
+                emulated: false,
+                mount_point: None,
+                space: None,
+                filesystem: None,
+                mount_error: None,
+                pending: false,
+            });
+        }
         Ok(Some(ArrayStatus {
             pid: std::process::id(),
             array_uuid: DEMO_UUID.into(),
@@ -1025,10 +1063,68 @@ impl Backend for Demo {
 
     fn disks(&self) -> Result<Vec<DiskInfo>, String> {
         let state = self.state.lock().unwrap();
-        if state.stopped {
-            return Err("the array is not running".into());
-        }
         Ok(Demo::spares(&state, self.cache.disk().as_deref()))
+    }
+
+    fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
+        let spares = self.disks()?;
+        let mut state = self.state.lock().unwrap();
+        if !state.stopped {
+            return Err(
+                "disks are added while the array is stopped: stop it first, then add \
+                        the disk (the array starts again by itself)"
+                    .into(),
+            );
+        }
+        if parity {
+            return Err("this demo array has two parity disks, P and Q, already".into());
+        }
+        let busy = match &state.replaced {
+            None => Some("disk 3 is Missing"),
+            Some((_, at)) if at.elapsed() < REBUILD => Some("disk 3 is Rebuilding"),
+            _ => state
+                .added
+                .iter()
+                .any(|(.., at)| at.elapsed() < REBUILD)
+                .then_some("the disk added last is FoldingIn"),
+        };
+        if let Some(busy) = busy {
+            return Err(format!(
+                "{busy}: a disk can be added only when every member is active"
+            ));
+        }
+        let Some(spare) = spares.iter().find(|d| d.path == disk) else {
+            return Err(format!("{}: no such disk", disk.display()));
+        };
+        match &spare.contents {
+            DiskContents::Blank => {}
+            DiskContents::InUse { why } => {
+                return Err(format!("{} is in use: {why}", disk.display()));
+            }
+            DiskContents::Unreadable { why } => return Err(why.clone()),
+            _ if !erase => {
+                return Err(format!(
+                    "{} is not blank; pass --erase to destroy its contents",
+                    disk.display()
+                ));
+            }
+            _ => {}
+        }
+        // Parity holds 8 TB: a larger disk uses that much.
+        let whole = spare.data_bytes.unwrap_or(spare.bytes);
+        let bytes = whole.min(8 * TB);
+        let slot = 4 + state.added.len();
+        state
+            .added
+            .push((disk.to_path_buf(), bytes, Instant::now()));
+        state.stopped = false;
+        self.docker.set_array(true);
+        let added = paritasd::runtime::Added {
+            member: paritasd::names::parse_member(&format!("disk{}", slot + 1))?,
+            data_bytes: bytes,
+            unused: whole - bytes,
+        };
+        Ok(added.words(disk, None))
     }
 
     fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
@@ -1726,7 +1822,13 @@ impl Backend for Demo {
         times.sort_unstable_by(|a, b| b.cmp(a));
         Ok(StickStatus {
             present: true,
-            device: Some("/dev/sdb1".into()),
+            device: Some("/dev/sdm1".into()),
+            disk: Some("/dev/sdm".into()),
+            disk_bytes: 15_728_640_000,
+            model: Some("Demo USB Flash Disk".into()),
+            serial: Some("DEMOSTICK0001".into()),
+            transport: Some("usb".into()),
+            link_mbps: Some(480),
             read_only: false,
             bytes: 15_500_000_000,
             free: 14_870_000_000,

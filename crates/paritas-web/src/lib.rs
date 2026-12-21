@@ -35,7 +35,7 @@
 //! | `POST /api/logout` | Ends the session. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
-//! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false}`: adds a data disk to the stopped array, then starts it. Logged in. |
+//! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false,"parity":false}`: adds a data disk (or, with `parity`, a parity disk) to the stopped array, then starts it. A data disk larger than the smallest parity disk is used as far as that. Logged in. |
 //! | `POST /api/check` | `{"action":"start","policy":"report"}`: starts a parity check while the array is served (`policy`: `report`, `rewrite` or `repair`); `{"action":"pause"}`, `resume`, `cancel`; `{"action":"schedule","every_days":30}` (0: never). Logged in. |
 //! | `POST /api/trust` | `{"members":["disk 2"]}`: accepts out-of-date data disks as they are, rebuilding parity, and starts the stopped array. Logged in. |
 //! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists. Logged in. |
@@ -115,6 +115,7 @@ const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
+const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -494,6 +495,7 @@ impl<'a> App<'a> {
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
+            "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -1199,14 +1201,16 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give disk");
                 };
                 let erase = body["erase"].as_bool().unwrap_or(false);
+                let parity = body["parity"].as_bool().unwrap_or(false);
                 log(
                     req,
                     &format!(
-                        "add {disk} to the array{}",
+                        "add {disk} to the array as a {} disk{}",
+                        if parity { "parity" } else { "data" },
                         if erase { ", erasing it" } else { "" }
                     ),
                 );
-                Reply::done(self.backend.add_disk(Path::new(disk), erase))
+                Reply::done(self.backend.add_disk(Path::new(disk), erase, parity))
             }
             "/api/check" => {
                 let Some(action) = body["action"].as_str() else {

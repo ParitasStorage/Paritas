@@ -869,13 +869,16 @@ button.bell { border: none; background: none; cursor: pointer; font: inherit; }
 
 /* Creating the array */
 dialog.wide { width: min(860px, calc(100vw - 2rem)); }
-.create-table td { vertical-align: middle; }
-.create-table tr.disabled td { color: var(--muted); }
-.create-table select { margin: 0; width: auto; min-width: 7rem; padding: 0.25rem 0.4rem; }
-.create-table th, .create-table td { padding-left: 0.4rem; padding-right: 0.4rem; }
-.create-table td.wrap { min-width: 7rem; max-width: 13rem; }
-.create-table .badge { margin-left: 0.35rem; }
-.block { display: block; font-size: 0.85rem; }
+/* Storage › Assign disks: one row a slot, a disk chosen in each empty one */
+.assign-table th[scope="row"] { white-space: nowrap; font-weight: 600; }
+.assign-table td { vertical-align: middle; }
+.assign-table select { margin: 0; width: 100%; max-width: 26rem; min-width: 12rem; padding: 0.3rem 0.45rem; }
+.assign-table td.assign-disk { min-width: 14rem; }
+.assign-note { display: block; margin-top: 0.25rem; max-width: 34rem; font-size: 0.85rem; color: var(--muted); }
+#assign-plan { margin-top: 0.9rem; }
+@media (max-width: 640px) {
+  .assign-table select { min-width: 9rem; }
+}
 .create-summary { margin-top: 0.9rem; font-weight: 600; }
 .create-summary.ok { color: var(--ok); }
 

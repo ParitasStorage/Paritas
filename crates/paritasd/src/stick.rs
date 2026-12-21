@@ -51,6 +51,24 @@ pub struct StickStatus {
     pub present: bool,
     /// Its partition, such as `/dev/sdb1`.
     pub device: Option<String>,
+    /// The whole disk, such as `/dev/sdb`.
+    #[serde(default)]
+    pub disk: Option<String>,
+    /// The disk's size, in bytes.
+    #[serde(default)]
+    pub disk_bytes: u64,
+    /// Its model, as it tells.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Its serial number, as it tells.
+    #[serde(default)]
+    pub serial: Option<String>,
+    /// How it is connected: `usb`, `sata`, `nvme`, `mmc`, …
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// On USB, the link's speed in Mbit/s (480 on USB 2).
+    #[serde(default)]
+    pub link_mbps: Option<u32>,
     /// Whether it is mounted read-only (the kernel does that after an
     /// error): settings can no longer be saved.
     pub read_only: bool,
@@ -585,6 +603,15 @@ pub fn status(mount_root: Option<&Path>) -> StickStatus {
     let disk = fs::canonicalize(&sys)
         .ok()
         .and_then(|p| Some(p.parent()?.file_name()?.to_str()?.to_string()));
+    if let Some(d) = &disk {
+        let path = Path::new("/dev").join(d);
+        (s.model, s.serial, s.transport, s.link_mbps) = crate::scan::describe(&path);
+        s.disk_bytes = fs::read_to_string(format!("/sys/block/{d}/size"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .map_or(0, |sectors| sectors * 512);
+        s.disk = Some(path.display().to_string());
+    }
     // The kernel's count includes commands a stick fails while it is first
     // probed (asking for pages it does not have), which are no sign of
     // trouble: errors are counted from the first look of this boot, kept in

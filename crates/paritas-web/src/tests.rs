@@ -1735,3 +1735,69 @@ fn diagnostics() {
         assert!(!text.contains(personal), "{personal} left in:\n{text}");
     }
 }
+
+/// Storage › Assign disks and Settings › Boot disk: their pages, adding a
+/// disk (as a data or a parity disk) only with the array stopped and every
+/// member active, and the boot stick's own details.
+#[test]
+fn assigning_disks() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/assign.js")).status, 200);
+    let page = String::from_utf8(app.respond(&get("/")).body).unwrap();
+    for id in [
+        "data-page=\"storage/assign\"",
+        "data-page=\"settings/boot\"",
+        "id=\"assign-slots\"",
+        "id=\"stick-panel\"",
+        "src=\"/assign.js\"",
+    ] {
+        assert!(page.contains(id), "{id}");
+    }
+    assert!(
+        !page.contains("create-dialog"),
+        "Assign disks makes the array"
+    );
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        })
+    };
+    let add = |body: &str| {
+        let r = send("/api/add", body);
+        (r.status, json(&r))
+    };
+    // Running: refused.
+    let (status, body) = add(r#"{"disk":"/dev/sdn"}"#);
+    assert_eq!(status, 409, "{body:?}");
+    assert!(body["error"].as_str().unwrap().contains("stopped"));
+    assert_eq!(send("/api/stop", "").status, 200);
+    // Stopped, with disk 3 missing: replaced first.
+    let (status, body) = add(r#"{"disk":"/dev/sdn"}"#);
+    assert_eq!(status, 409, "{body:?}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("every member is active"),
+        "{body:?}"
+    );
+    let (status, body) = add(r#"{"disk":"/dev/sdn","parity":true}"#);
+    assert_eq!(status, 409, "{body:?}");
+    assert!(body["error"].as_str().unwrap().contains("two parity disks"));
+    // The disks can be listed while stopped, to choose from.
+    let disks = json(&get_in(&app, "/api/disks"));
+    let list = disks["disks"].as_array().unwrap();
+    let big = list.iter().find(|d| d["path"] == "/dev/sdn").unwrap();
+    assert!(big["bytes"].as_u64().unwrap() > 8_000_000_000_000);
+    // The boot stick is never among them; its own page tells of it.
+    assert!(!disks.to_string().contains("/dev/sdm"));
+    let stick = json(&get_in(&app, "/api/stick"))["stick"].clone();
+    assert_eq!(stick["disk"], "/dev/sdm");
+    assert_eq!(stick["transport"], "usb");
+    assert_eq!(stick["link_mbps"], 480);
+    assert!(stick["disk_bytes"].as_u64().unwrap() > stick["bytes"].as_u64().unwrap());
+}

@@ -44,7 +44,9 @@ pub fn write_superblocks(disks: &[(&MemberDisk, Uuid)], sb: &Superblock) -> Resu
     Ok(())
 }
 
-/// Creates a new array, destroying the contents of every disk.
+/// Creates a new array, destroying the contents of every disk. A data
+/// disk larger than the smallest parity disk is used only as far as that
+/// (see [`unused`]).
 ///
 /// The data disks start `active` and empty of any filesystem; the parity
 /// disks start `rebuilding` from zero, so the first start computes parity
@@ -95,23 +97,19 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
                 .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
         planned.push((member, dev, layout.data_bytes));
     }
+    // A data disk larger than the smallest parity disk is used only as
+    // far as that: a parity disk must be at least as large as every data
+    // disk (ADR 0002, rule 4). The rest of it is left unpartitioned.
     let smallest_parity = planned
         .iter()
         .filter(|(m, ..)| matches!(m, Member::Parity(_)))
         .map(|(.., bytes)| *bytes)
         .min()
         .unwrap();
-    if let Some((_, dev, bytes)) = planned
-        .iter()
-        .find(|(m, _, bytes)| matches!(m, Member::Data(_)) && *bytes > smallest_parity)
-    {
-        return Err(Error::Invalid(format!(
-            "{} ({} of data) is larger than the smallest parity disk ({}): \
-             parity disks must be at least as large as every data disk",
-            dev.path().display(),
-            crate::notify::human_bytes(*bytes),
-            crate::notify::human_bytes(smallest_parity)
-        )));
+    for (member, _, bytes) in planned.iter_mut() {
+        if matches!(member, Member::Data(_)) {
+            *bytes = (*bytes).min(smallest_parity);
+        }
     }
     let largest_parity = planned
         .iter()
@@ -126,7 +124,7 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
     let mut members = Vec::new();
     let mut disks = Vec::new();
     for (member, dev, data_bytes) in planned {
-        let disk = MemberDisk::initialise(dev, Role::of(member))?;
+        let disk = MemberDisk::initialise_sized(dev, Role::of(member), Some(data_bytes))?;
         let uuid = uuid_v4();
         let parity = matches!(member, Member::Parity(_));
         members.push(MemberEntry {
@@ -165,6 +163,40 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         disk.reread_partitions()?;
     }
     Ok(sb)
+}
+
+/// The data disks of `sb` that it uses only in part, as they are larger
+/// than its smallest parity disk: each with its whole disk's data bytes and
+/// those used. `data` are the data disks in slot order, as given to
+/// [`create`].
+pub fn unused(sb: &Superblock, data: &[PathBuf]) -> Vec<(PathBuf, u64, u64)> {
+    data.iter()
+        .enumerate()
+        .filter_map(|(slot, path)| {
+            let used = sb
+                .members
+                .iter()
+                .find(|e| e.member == Member::Data(slot))?
+                .data_region_bytes;
+            let dev = BlockDevice::open(path, false).ok()?;
+            let whole =
+                crate::member::Layout::plan(dev.size(), dev.logical_block_size(), Role::Data)?
+                    .data_bytes;
+            (whole > used).then(|| (path.clone(), whole, used))
+        })
+        .collect()
+}
+
+/// How a disk used only in part is told: "/dev/sdc uses 2.0 TB of its
+/// 4.0 TB".
+pub fn unused_words(path: &Path, whole: u64, used: u64) -> String {
+    format!(
+        "{} uses {} of its {} (no more than the smallest parity disk; \
+         the rest is unused until parity is on larger disks)",
+        path.display(),
+        crate::notify::human_bytes(used),
+        crate::notify::human_bytes(whole)
+    )
 }
 
 /// Whether a disk's first and last MiB are all zeros: no partition table,
@@ -492,6 +524,38 @@ mod tests {
         assert!(e.contains("not blank"), "{e}");
     }
 
+    /// A data disk larger than parity is used as far as parity goes.
+    #[test]
+    fn create_caps_a_larger_data_disk() {
+        let d = disks(&[100, 120, 60]);
+        let path = |i: usize| d[i].path.clone();
+        let data = vec![path(1), path(2)];
+        let sb = create(&CreateSpec {
+            parity: vec![path(0)],
+            data: data.clone(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let bytes = |m| {
+            sb.members
+                .iter()
+                .find(|e| e.member == m)
+                .unwrap()
+                .data_region_bytes
+        };
+        assert_eq!(bytes(Member::Data(0)), bytes(Member::Parity(0)));
+        assert!(bytes(Member::Data(1)) < bytes(Member::Parity(0)));
+        let unused = unused(&sb, &data);
+        assert_eq!(unused.len(), 1);
+        let (p, whole, used) = &unused[0];
+        assert_eq!((p, *used), (&path(1), bytes(Member::Parity(0))));
+        assert!(*whole > *used + 15 * MIB, "{whole} {used}");
+        // Its partition is that size, the rest of the disk unpartitioned.
+        let m = MemberDisk::open(&path(1), false).unwrap();
+        assert_eq!(m.layout().data_bytes, *used);
+        assert!(matches!(crate::scan::probe(&path(1)), Probe::Member { .. }));
+    }
+
     #[test]
     fn create_refuses_bad_specs() {
         let d = disks(&[100, 120, 60]);
@@ -501,12 +565,6 @@ mod tests {
             data,
             region_size: MIB,
         };
-        // Data disk larger than parity.
-        let e = create(&spec(vec![path(0)], vec![path(1)])).unwrap_err();
-        assert!(
-            e.to_string().contains("larger than the smallest parity"),
-            "{e}"
-        );
         // Same disk twice.
         assert!(create(&spec(vec![path(0)], vec![path(0)])).is_err());
         // No parity, or no data.

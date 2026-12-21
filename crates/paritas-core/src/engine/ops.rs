@@ -17,7 +17,8 @@
 //!
 //! # Starting and finishing
 //!
-//! [`start_rebuild`], [`start_fold_in`] and [`start_fold_out`] change the
+//! [`start_rebuild`], [`start_fold_in`], [`start_parity_add`] and
+//! [`start_fold_out`] change the
 //! member table; [`advance`] moves the checkpoint and, at the end, completes
 //! the operation. Each change must be persisted as a new superblock
 //! generation. These functions check the operation's own preconditions;
@@ -25,7 +26,7 @@
 
 use super::ArrayView;
 use super::exec::{ExecError, MemberIo, reconstruct_all};
-use crate::coefficients::{MAX_DATA_SLOTS, coefficient};
+use crate::coefficients::{MAX_DATA_SLOTS, MAX_PARITY, coefficient};
 use crate::format::Uuid;
 use crate::format::superblock::{MemberEntry, MemberState, Superblock};
 use crate::gf;
@@ -49,6 +50,8 @@ pub enum OpError {
     },
     /// The data slot is already in use or out of range.
     SlotUnavailable(usize),
+    /// The parity row is already in use, out of range, or not the next one.
+    RowUnavailable(usize),
     /// The replacement disk is too small.
     TooSmall {
         /// Bytes needed.
@@ -68,6 +71,10 @@ impl fmt::Display for OpError {
                 write!(f, "{member} is {state:?}, which does not allow this")
             }
             OpError::SlotUnavailable(s) => write!(f, "data slot {s} is in use or out of range"),
+            OpError::RowUnavailable(r) => write!(
+                f,
+                "parity row {r} is in use, out of range, or not the next one"
+            ),
             OpError::TooSmall { needed, offered } => {
                 write!(f, "disk offers {offered} bytes but {needed} are needed")
             }
@@ -133,6 +140,49 @@ pub fn start_fold_in(
         uuid,
         member,
         state: MemberState::FoldingIn,
+        data_region_bytes,
+        checkpoint: 0,
+    });
+    Ok(())
+}
+
+/// Adds a new parity row `row`, the next after the existing ones, on a new
+/// disk with a data region of `data_region_bytes`. It starts `rebuilding`
+/// from zero, as a replaced parity disk does: computed from the data disks
+/// in the background, and covering nothing until then. It must be at least
+/// as large as every data disk.
+pub fn start_parity_add(
+    sb: &mut Superblock,
+    row: usize,
+    uuid: Uuid,
+    data_region_bytes: u64,
+) -> Result<(), OpError> {
+    let rows = sb
+        .members
+        .iter()
+        .filter(|e| matches!(e.member, Member::Parity(_)))
+        .count();
+    let member = Member::Parity(row);
+    if row >= MAX_PARITY || row != rows || sb.members.iter().any(|e| e.member == member) {
+        return Err(OpError::RowUnavailable(row));
+    }
+    let largest_data = sb
+        .members
+        .iter()
+        .filter(|e| matches!(e.member, Member::Data(_)))
+        .map(|e| e.data_region_bytes)
+        .max()
+        .unwrap_or(0);
+    if data_region_bytes < largest_data {
+        return Err(OpError::TooSmall {
+            needed: largest_data,
+            offered: data_region_bytes,
+        });
+    }
+    sb.members.push(MemberEntry {
+        uuid,
+        member,
+        state: MemberState::Rebuilding,
         data_region_bytes,
         checkpoint: 0,
     });
@@ -562,6 +612,28 @@ mod tests {
             Err(OpError::SlotUnavailable(MAX_DATA_SLOTS))
         );
         start_fold_in(&mut sb, 7, uuid(3), 50).unwrap();
+        // A new parity row: the next one only, and as large as every data disk.
+        assert_eq!(
+            start_parity_add(&mut sb, 2, uuid(4), 200),
+            Err(OpError::RowUnavailable(2))
+        );
+        assert_eq!(
+            start_parity_add(&mut sb, 0, uuid(4), 200),
+            Err(OpError::RowUnavailable(0))
+        );
+        assert_eq!(
+            start_parity_add(&mut sb, 1, uuid(4), 99),
+            Err(OpError::TooSmall {
+                needed: 100,
+                offered: 99
+            })
+        );
+        start_parity_add(&mut sb, 1, uuid(4), 100).unwrap();
+        let q = sb.members.last().unwrap();
+        assert_eq!(
+            (q.member, q.state, q.checkpoint, q.data_region_bytes),
+            (Member::Parity(1), Rebuilding, 0, 100)
+        );
         start_fold_out(&mut sb, 0).unwrap();
         assert_eq!(
             start_fold_out(&mut sb, 7),

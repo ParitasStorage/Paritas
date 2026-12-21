@@ -47,6 +47,22 @@ pub fn probe(path: &Path) -> Probe {
     }
 }
 
+/// Whether `path` is the disk the system started from (its `/boot`).
+pub fn is_boot_disk(path: &Path) -> bool {
+    sys::is_boot(path)
+}
+
+/// What a disk says of itself: its model, serial number, connection
+/// (`usb`, `sata`, …) and, on USB, its link speed in Mbit/s.
+pub fn describe(path: &Path) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
+    (
+        sys::model(path),
+        sys::serial(path),
+        sys::transport(path),
+        sys::link_mbps(path),
+    )
+}
+
 /// Probes each of `paths`.
 pub fn probe_all(paths: &[PathBuf]) -> Vec<(PathBuf, Probe)> {
     paths.iter().map(|p| (p.clone(), probe(p))).collect()
@@ -82,7 +98,9 @@ pub fn inventory(
     };
     let mut out = Vec::new();
     for path in candidates()? {
-        if in_use.contains(&canonical(&path)) {
+        // The array's disks, and the boot stick: the system's own, shown
+        // on its own (Settings › Boot disk), never a disk to use.
+        if in_use.contains(&canonical(&path)) || sys::is_boot(&path) {
             continue;
         }
         if let Some(why) = sys::busy(&path) {
@@ -212,7 +230,14 @@ mod sys {
         })
     }
 
-    /// A disk's model, or a device-mapper device's name.
+    /// Whether the system started from this disk: it or a partition is
+    /// mounted at `/boot` (the Paritas OS's stick).
+    pub(super) fn is_boot(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| mount_points(name).iter().any(|m| m == "/boot"))
+    }
+
     /// Where the disk `name` or its partitions are mounted.
     fn mount_points(name: &str) -> Vec<String> {
         let sys = Path::new("/sys/class/block").join(name);
@@ -224,7 +249,14 @@ mod sys {
             }
         }
         let mut out = Vec::new();
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        // The system's mounts as well as this process's own: `paritas serve`
+        // runs in a mount namespace of its own, made when it starts, which
+        // does not see mounts made later (such as the boot stick's /boot).
+        let mountinfo = ["/proc/1/mountinfo", "/proc/self/mountinfo"]
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
         for line in mountinfo.lines() {
             let fields: Vec<&str> = line.split(' ').collect();
             if fields.len() > 4 && devs.iter().any(|d| d == fields[2]) {
@@ -294,6 +326,7 @@ mod sys {
             })
     }
 
+    /// A disk's model, or a device-mapper device's name.
     pub(super) fn model(path: &Path) -> Option<String> {
         let name = path.file_name()?.to_str()?;
         let sys = Path::new("/sys/class/block").join(name);
@@ -368,6 +401,10 @@ mod sys {
 
     pub(super) fn link_mbps(_path: &std::path::Path) -> Option<u32> {
         None
+    }
+
+    pub(super) fn is_boot(_path: &std::path::Path) -> bool {
+        false
     }
 
     pub(super) fn busy(_path: &std::path::Path) -> Option<String> {

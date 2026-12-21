@@ -423,6 +423,7 @@ function setBanner(tone, title, detail) {
 const PAGES = {
   dashboard: { title: 'Dashboard' },
   storage: { title: 'Storage › Array' },
+  'storage/assign': { title: 'Storage › Assign disks' },
   'storage/cache': { title: 'Storage › Cache' },
   'storage/check': { title: 'Storage › Parity check' },
   'storage/spindown': { title: 'Storage › Spin down' },
@@ -435,6 +436,7 @@ const PAGES = {
   'docker/settings': { title: 'Docker › Docker settings' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
+  'settings/boot': { title: 'Settings › Boot disk' },
   'settings/notifications': { title: 'Settings › Notifications' },
   'settings/update': { title: 'Settings › Update' },
   'settings/logs': { title: 'Settings › Logs' },
@@ -653,7 +655,7 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system'];
+const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/boot'];
 
 function settingsIndex() {
   const found = [];
@@ -809,6 +811,7 @@ function showRoute() {
   }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
+  if (route === 'settings/boot') refreshStick();
   if (route === 'settings/update') refreshUpdate(true);
   if (route === 'settings/logs') refreshLogs();
   if (route === 'storage/spindown') renderSpin(true);
@@ -819,6 +822,7 @@ function showRoute() {
   if ((route === 'docker' || route === 'docker/settings') && window.paritasDocker) window.paritasDocker.show();
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasHardware) window.paritasHardware.show(route);
+  if (window.paritasAssign) window.paritasAssign.show(route);
   if (route === 'disk') {
     if (changedDisk) {
       lastDisk = null;
@@ -835,6 +839,7 @@ function showRoute() {
 function renderLocks() {
   for (const lock of document.querySelectorAll('[data-locked]')) lock.hidden = session.logged_in;
   if (window.paritasHardware) window.paritasHardware.show(route);
+  if (window.paritasAssign) window.paritasAssign.show(route);
   if (!session.logged_in) {
     $('notify-form').hidden = true;
     $('update-page').hidden = true;
@@ -1089,6 +1094,8 @@ function render(body) {
   document.body.classList.remove('stale');
   lastStatus = body;
   trackPace(body.running && body.status ? body.status.members : []);
+  // Its own check for a change: a choice on it is kept until one.
+  if (window.paritasAssign) window.paritasAssign.show(route);
   // Re-render only on change, so that buttons are not replaced under the
   // pointer.
   const key = JSON.stringify([body, session.logged_in]);
@@ -1877,7 +1884,7 @@ function renderChecklist(body) {
     {
       done: arrayExists,
       text: 'Create the array from the disks',
-      link: ['#/storage', 'Storage ›'],
+      link: ['#/storage/assign', 'Storage › Assign disks'],
     },
     { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
     {
@@ -2596,130 +2603,6 @@ let systemReadAt = 0;
 const SYSTEM_EVERY_MS = 30000;
 
 // Creating the array: a role for each unassigned disk.
-let createDisks = [];
-
-async function openCreate() {
-  $('create-error').textContent = '';
-  $('create-erase').checked = false;
-  $('create-disks').replaceChildren(el('tr', {}, el('td', { colSpan: 5, className: 'muted' }, 'Looking for disks…')));
-  $('create-dialog').showModal();
-  let body = {};
-  try {
-    const response = await fetch('/api/disks', { cache: 'no-store' });
-    body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || 'Cannot list the disks.');
-  } catch (e) {
-    $('create-disks').replaceChildren(el('tr', {}, el('td', { colSpan: 5, className: 'form-error' }, e.message)));
-    return;
-  }
-  createDisks = body.disks;
-  $('create-disks').replaceChildren(
-    ...createDisks.map((d, i) => {
-      const [link, slow] = connection(d);
-      const [what, tone] = contentsText(d.contents);
-      const short = d.contents.kind === 'data' ? 'Has data' : what;
-      const usable = d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable';
-      const select = el(
-        'select',
-        { id: `create-role-${i}`, disabled: !usable, ariaLabel: `Role of ${d.path}` },
-        el('option', { value: '' }, usable ? 'Not used' : 'Cannot be used'),
-        el('option', { value: 'data' }, 'Data'),
-        el('option', { value: 'parity' }, 'Parity'),
-      );
-      select.dataset.createRole = String(i);
-      return el(
-        'tr',
-        { className: usable ? '' : 'disabled' },
-        el(
-          'td',
-          {},
-          el('span', { className: 'mono' }, d.path),
-          el('span', { className: 'muted block' }, [d.model, d.serial].filter(Boolean).join(' · ')),
-        ),
-        el('td', { className: 'num' }, d.bytes ? human(d.bytes) : '—'),
-        el('td', {}, link, slow && usable ? el('span', { className: 'badge warn', title: slow }, 'Slow') : null),
-        el('td', { className: 'wrap' }, tone ? el('span', { className: `badge ${tone}` }, short) : short),
-        el('td', {}, select),
-      );
-    }),
-  );
-  updateCreate();
-}
-
-// The chosen roles, and what is wrong with them (null if nothing).
-function createPlan() {
-  const parity = [];
-  const data = [];
-  createDisks.forEach((d, i) => {
-    const role = $(`create-role-${i}`)?.value;
-    if (role === 'parity') parity.push(d);
-    if (role === 'data') data.push(d);
-  });
-  const chosen = [...parity, ...data];
-  let problem = null;
-  const largestData = Math.max(0, ...data.map((d) => d.bytes));
-  const small = parity.filter((d) => d.bytes < largestData);
-  if (!parity.length && !data.length) problem = 'Give each disk you want in the array a role.';
-  else if (!parity.length) problem = 'Choose a parity disk.';
-  else if (parity.length > 2) problem = 'Choose at most 2 parity disks.';
-  else if (!data.length) problem = 'Choose at least one data disk.';
-  else if (small.length) {
-    problem =
-      `${small.map((d) => d.path).join(' and ')} cannot be parity: smaller than ` +
-      `the largest data disk (${human(largestData)}). Make the largest disk parity.`;
-  }
-  return { parity, data, chosen, problem };
-}
-
-function updateCreate() {
-  const plan = createPlan();
-  const usable = plan.data.reduce((sum, d) => sum + d.bytes, 0);
-  $('create-summary').className = `create-summary ${plan.problem ? 'muted' : 'ok'}`;
-  $('create-summary').textContent = plan.problem
-    ? plan.problem
-    : `${plural(plan.data.length, 'data disk', 'data disks')} and ` +
-      `${plural(plan.parity.length, 'parity disk', 'parity disks')}: ${human(usable)} for files, ` +
-      `surviving any ${plan.parity.length === 1 ? 'one disk' : 'two disks'} failing.`;
-  const slow = plan.chosen.filter((d) => connection(d)[1]);
-  $('create-slow').hidden = !slow.length;
-  $('create-slow').textContent = slow.length
-    ? `${slow.map((d) => d.path).join(', ')} ${slow.length === 1 ? 'is' : 'are'} on a USB 2 link: computing ` +
-      'parity, checks and rebuilds will be slow (about 35 MB/s, shared by the disks on one hub). ' +
-      'A USB 3 port or hub is much faster.'
-    : '';
-  const dirty = plan.chosen.filter((d) => d.contents.kind !== 'blank');
-  $('create-erase-label').hidden = !dirty.length;
-  $('create-erase-text').textContent = dirty.length
-    ? `Erase ${dirty.map((d) => `${d.path}${d.model ? ` (${d.model})` : ''}`).join(', ')}: ` +
-      `${dirty.length === 1 ? 'it is not blank, and everything on it' : 'they are not blank, and everything on them'} is lost.`
-    : '';
-  $('create-submit').disabled = !!plan.problem || (dirty.length > 0 && !$('create-erase').checked);
-}
-
-async function submitCreate(event) {
-  event.preventDefault();
-  const plan = createPlan();
-  if (plan.problem) return;
-  $('create-error').textContent = '';
-  $('create-submit').disabled = true;
-  $('create-submit').textContent = 'Creating…';
-  const [ok, body] = await post('/api/create', {
-    parity: plan.parity.map((d) => d.path),
-    data: plan.data.map((d) => d.path),
-    erase: $('create-erase').checked,
-  });
-  $('create-submit').textContent = 'Create array';
-  if (!ok) {
-    $('create-error').textContent = body.error || 'The array could not be created.';
-    updateCreate();
-    return;
-  }
-  $('create-dialog').close();
-  showNotice('ok', `${capitalise(body.done)}.`);
-  lastUnassignedKey = '';
-  refreshUnassigned(true);
-}
-
 // Storage › Unassigned disks: the disks not in the array. The server reuses
 // what it read from the disks until one changes, so asking is cheap.
 const UNASSIGNED_EVERY_MS = 15000;
@@ -2846,6 +2729,19 @@ function addButton(d) {
 
 let adding = null;
 
+// How much of a disk added as a data disk is used: no more than the
+// smallest parity disk.
+function addSizeNote(d) {
+  const parity = (lastStatus?.stopped?.members || []).filter((m) => m.name.startsWith('parity'));
+  if (!parity.length) return 'It becomes a data disk.';
+  const limit = Math.min(...parity.map((m) => m.bytes));
+  const whole = d.data_bytes || d.bytes;
+  return whole > limit
+    ? `It becomes a data disk using ${human(limit)} of its ${human(whole)}: no more than the smallest ` +
+        'parity disk (the rest is unused until parity is on larger disks). To add it as a parity disk, use Storage › Assign disks.'
+    : 'It becomes a data disk. To add it as a parity disk instead, use Storage › Assign disks.';
+}
+
 function openAdd(path) {
   adding = unassignedDisks.find((d) => d.path === path);
   if (!adding) return;
@@ -2854,7 +2750,7 @@ function openAdd(path) {
   $('add-intro').textContent =
     `${[d.model, d.serial].filter(Boolean).join(' · ') || d.path}, ${human(d.bytes)}` +
     `${connection(d)[1] ? ', on a USB 2 link (folding it in will be slow)' : ''}. ` +
-    'It must not be larger than the parity disks.';
+    addSizeNote(d);
   const dirty = d.contents.kind !== 'blank';
   $('add-erase').checked = false;
   $('add-erase-label').hidden = !dirty;
@@ -2950,6 +2846,7 @@ async function refreshSystem(force) {
   if (!session.logged_in) {
     $('system-panel').hidden = true;
     $('stick-panel').hidden = true;
+    $('stick-none').hidden = true;
     $('web-login-panel').hidden = true;
     lastSystem = null;
     lastSystemKey = '';
@@ -2966,7 +2863,6 @@ async function refreshSystem(force) {
     }
     systemReadAt = Date.now();
     renderSystem((await response.json()).system);
-    refreshStick();
     refreshWebLogin();
   } catch {
     // The status poll reports a lost connection.
@@ -3198,7 +3094,12 @@ $('update-restart-now').addEventListener('click', async () => {
 // ----- The USB stick: its state, and backups of its settings -----
 
 async function refreshStick() {
-  if (!session.logged_in || route !== 'settings/system') return;
+  if (!session.logged_in) {
+    $('stick-panel').hidden = true;
+    $('stick-none').hidden = true;
+    return;
+  }
+  if (route !== 'settings/boot') return;
   try {
     const response = await fetch('/api/stick', { cache: 'no-store' });
     if (!response.ok) return;
@@ -3210,6 +3111,7 @@ async function refreshStick() {
 
 function renderStick(s) {
   $('stick-panel').hidden = !s || !s.present;
+  $('stick-none').hidden = Boolean(s && s.present);
   if (!s || !s.present) return;
   let alert = '';
   if (!s.device) alert = 'The stick is not mounted: settings cannot be saved. Check that it is plugged in.';
@@ -3220,8 +3122,15 @@ function renderStick(s) {
   $('stick-alert').hidden = !alert;
   $('stick-alert-text').textContent = alert;
   const facts = [];
+  if (s.disk) {
+    facts.push(['Disk', `${s.disk}${s.disk_bytes ? `, ${human(s.disk_bytes)}` : ''}`]);
+    if (s.model) facts.push(['Model', s.model]);
+    if (s.serial) facts.push(['Serial', s.serial]);
+    const [link, slow] = connection(s);
+    facts.push(['Connection', slow ? `${link}: enough for the boot disk` : link]);
+  }
   if (s.device) {
-    facts.push(['Device', s.device]);
+    facts.push(['Partition', s.device]);
     facts.push(['Space', `${human(s.free)} free of ${human(s.bytes)}`]);
   }
   if (s.io_errors != null) facts.push(['I/O errors', s.io_errors ? `${s.io_errors} since the system started` : 'None since the system started']);
@@ -4386,7 +4295,6 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.detach) detachDisk(target);
   else if (target.id === 'rescan') rescanDisks(target);
   else if (target.id === 'unassigned-rescan') rescanUnassigned(target);
-  else if (target.id === 'create-open') openCreate();
   else if (target.id === 'trust-open') openTrust();
   else if (target.dataset.addDisk) openAdd(target.dataset.addDisk);
   else if (target.dataset.diskMount) mountDisk(target, true);
@@ -4415,7 +4323,6 @@ $('hotswap').addEventListener('change', () => {
 $('login-form').addEventListener('submit', submitLogin);
 $('setup-form').addEventListener('submit', submitSetup);
 $('replace-form').addEventListener('submit', submitReplace);
-$('create-form').addEventListener('submit', submitCreate);
 $('add-form').addEventListener('submit', submitAdd);
 $('trust-form').addEventListener('submit', submitTrust);
 $('check-form').addEventListener('submit', submitCheck);
@@ -4426,7 +4333,6 @@ $('trust-consent').addEventListener('change', () => {
 $('add-erase').addEventListener('change', () => {
   $('add-submit').disabled = !$('add-erase').checked;
 });
-$('create-form').addEventListener('change', updateCreate);
 $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
 $('share-form').addEventListener('submit', submitShare);

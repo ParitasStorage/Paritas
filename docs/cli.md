@@ -85,7 +85,7 @@ Creates a new array. **Destroys everything on the named disks.**
 | Option | Meaning |
 | --- | --- |
 | `--parity <DISK>` | A parity disk. Repeat for more; the order gives P, Q, then further rows. At least one. |
-| `--data <DISK>` | A data disk. Repeat for more; the order gives the slots. Each must be no larger than the smallest parity disk. |
+| `--data <DISK>` | A data disk. Repeat for more; the order gives the slots. One larger than the smallest parity disk is used only as far as that (the rest of it left unpartitioned and unused; the command says how much of it is used). |
 | `--region-size <SIZE>` | Granularity of the dirty bitmap used for crash resync. Default `64M`. Smaller regions mean less to resync after a crash, at the cost of more bitmap writes. |
 | `--force` | Allow disks that are not blank (have a partition table or other data). Without it, such disks are refused. |
 
@@ -297,7 +297,7 @@ If the server is killed instead, the devices disappear (mounted filesystems
 get I/O errors) and the array is left unclean; the next start resyncs the
 regions that were being written.
 
-### `paritas add <DISK> [--erase] [--array <UUID>] [DEVICES]...`
+### `paritas add <DISK> [--erase] [--parity] [--array <UUID>] [DEVICES]...`
 
 Adds a disk to the array as a new data disk, in the lowest free slot
 (disk 4 after disks 1–3), and folds it into parity: each region of the
@@ -305,13 +305,23 @@ disk is added to parity in turn. The disk can be formatted and used at
 once; its own files are protected once the fold is done, and the other
 disks stay protected throughout.
 
+With `--parity`, it is added as a new parity disk instead, in the next
+row (Q after P): it is computed from the data disks, as a replaced parity
+disk is rebuilt, and protects nothing until that is done (the array
+survives no more failures than before meanwhile). It must be at least as
+large as the largest data disk; a larger one is used as far as the
+largest parity disk already in the array.
+
 - The disk must be blank, or `--erase` given: it is partitioned as a
   member, which destroys what is on it. Whatever data lies in its data
   region is folded in, so no slow zeroing pass is needed first.
-- It must not be larger than the smallest parity disk's data region,
-  nor have larger logical blocks than the array. Parity cannot yet be
-  moved to a larger disk: `replace` keeps the member's recorded size, so
-  a larger parity disk does not raise this limit.
+- A data disk larger than the smallest parity disk is added and used only
+  as far as that: its data partition is made that size, and the rest of
+  the disk is left unpartitioned and unused (the command says how much of
+  it is used). It must not have larger logical blocks than the array.
+  Parity cannot yet be moved to a larger disk: `replace` keeps the
+  member's recorded size, so a larger parity disk does not raise this
+  limit.
 - With the server running, the array is opened (and closed again) to
   add the disk, even when the disk is then refused.
 - Every member must be active: missing disks are replaced, and a rebuild
@@ -399,9 +409,9 @@ the rebuild from its checkpoint.
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Cache**, **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
+**Assign disks**, **Cache**, **Parity check**, **Spin down**, **Unassigned disks**); **Shares**; **Files**; **Users**;
 **Docker** (**Compose projects**, **Docker settings**); **Hardware** (**Overview**,
-**PCI devices**, **USB devices**, **Kernel log**); **Notifications**; and **Settings** (**System**, **Notification
+**PCI devices**, **USB devices**, **Kernel log**); **Notifications**; and **Settings** (**System**, **Boot disk**, **Notification
 delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
@@ -534,8 +544,8 @@ number, size, connection (SATA, SAS, NVMe, eMMC/SD, or USB with its link
 speed, marked *Slow* at USB 2 speed), its health (read with the list, as
 for array disks, without waking a disk that spun down; not for a disk in
 use or unreadable) and what is on it: blank, data, a
-member of this or another array, in use (such as the boot stick), or
-unreadable. *Look for new disks* asks the controllers to look again, as
+member of this or another array, in use, or unreadable. The boot stick
+is not listed: it is the system's own, shown on **Settings › Boot disk**. *Look for new disks* asks the controllers to look again, as
 `paritas rescan` does. The list is shown with the array stopped, or with
 no array yet, too.
 
@@ -561,22 +571,35 @@ could.
 
 Logged in, it can also:
 
-- **Create the array**, while there is none: *Create array…* on Storage
-  lists the unassigned disks and gives each a role, *Data*, *Parity* or
-  *Not used*, as `paritas create` does. It shows the space for files and
-  how many disks may fail, refuses more than 2 parity disks or a parity
-  disk smaller than the largest data disk, warns of disks on USB 2 links,
-  and asks before erasing disks that are not blank (each disk's first
-  18 MiB and last 1 MiB are zeroed and it is partitioned, so no old
-  partition table or filesystem shows through). Disks in use,
-  such as the boot stick, cannot be chosen. The array then starts by
-  itself, computing parity in the background. More data disks can be
-  added later; none can be taken out yet.
-- **Add a data disk**, with the array stopped: each unassigned disk has
-  an *Add to array…* button, as `paritas add` does. It asks before
-  erasing a disk that is not blank; the array then starts by itself and
-  folds the disk into parity in the background. While the array runs, the
-  Unassigned disks page says to stop it first.
+- **Assign disks to the array**, on **Storage › Assign disks**: a row a
+  slot, parity P and Q, each data disk and the cache, with the disk in it,
+  its size used and its state.
+  - **With no array yet** (*Create array…* on Storage leads there), each
+    slot has a choice of the unassigned disks: parity P and disk 1 at least,
+    then parity Q and more data disks as wanted, as `paritas create` does.
+    It shows the space for files and how many disks may fail, how much of
+    each data disk larger than the smallest parity disk is used (and that
+    making the largest disks parity uses all of every disk), warns of disks
+    on USB 2 links, and asks before erasing disks that are not blank (each
+    disk's first 18 MiB and last 1 MiB are zeroed and it is partitioned, so
+    no old partition table or filesystem shows through). Disks in use
+    cannot be chosen. The array then starts by itself, computing parity in
+    the background.
+  - **With an array**, the empty slots (the next data disk, and parity Q
+    while there is only P) take a disk, as `paritas add` (and `--parity`)
+    does: with the array stopped (a *Stop the array* button is there while
+    it runs), every member active (it says which to wait for or replace
+    first), and after asking before erasing a disk that is not blank. It
+    says how much of a larger disk is used. The array then starts by itself
+    and brings the disk in in the background. A missing member has
+    *Replace…* (below), and an empty cache slot, with the array running,
+    takes a disk as the cache (formatted XFS, as on Storage › Cache). Disks
+    cannot be taken out of the array yet.
+- **Add a data disk**, with the array stopped, from Storage › Unassigned
+  disks too: each unassigned disk has an *Add to array…* button, which says
+  how much of the disk will be used. It asks before erasing a disk that is
+  not blank; the array then starts by itself and folds the disk into
+  parity in the background.
 - **Replace a missing disk.** A *Replace…* button next to the missing
   member lists the disks not in the array, with what is on each. Only a
   blank disk at least as large as the member, or the member's own disk
@@ -607,15 +630,19 @@ Logged in, it can also:
   interface's MAC address, link and addresses), root's SSH keys and root's
   console password. When the server's clock is more than 2 minutes from
   the browser's and NTP does not keep it (a board without a clock battery,
-  or no internet), it offers to set it to the browser's time. Its
-  *USB stick* panel shows the stick as `paritas system stick` does, the
-  backups of its settings on the array (with the disks each is on), *Back
-  up now* (as `paritas system backup`), *Download settings*, which saves
-  the stick's `config` folder as a tar file on the computer (as `paritas
-  system backup --to`), and *Restore* on each backup (as `paritas system
-  restore`, after asking), then *Restart now* to use the settings. A new
-  stick without settings, on a system whose disks have backups, is
-  offered the newest there and on the Dashboard.
+  or no internet), it offers to set it to the browser's time.
+- **See the boot disk** (logged in), on Settings › Boot disk: the USB stick
+  the system started from, as `paritas system stick` shows it, with its
+  device, size, model, serial number and connection (USB 2 is enough for
+  it), its partition, space, I/O errors and bytes written; the backups of
+  its settings on the array (with the disks each is on), *Back up now* (as
+  `paritas system backup`), *Download settings*, which saves the stick's
+  `config` folder as a tar file on the computer (as `paritas system backup
+  --to`), and *Restore* on each backup (as `paritas system restore`, after
+  asking), then *Restart now* to use the settings. A new stick without
+  settings, on a system whose disks have backups, is offered the newest
+  there and on the Dashboard. Off the Paritas OS, it says the system
+  started from its own disk.
 - **Read notifications** (logged in), on the Notifications page: newest
   first, unread ones marked, to mark read or clear, as `paritas notify` does.
 - **Read the logs** (logged in), on Settings › Logs: download this boot's

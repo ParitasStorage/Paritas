@@ -26,10 +26,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+/// The version, and whether this build trusts a test release key.
+const VERSION: &str = if paritasd::update::TEST_RELEASE_KEY.is_some() {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (a test build: it also takes releases signed with a test key)"
+    )
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Parser)]
 #[command(
     name = "paritas",
-    version,
+    version = VERSION,
     about = "Create and inspect Paritas parity arrays"
 )]
 struct Cli {
@@ -330,18 +340,23 @@ enum Command {
         devices: Vec<PathBuf>,
     },
     /// Add a disk to the array as a new data disk (destroying its contents),
-    /// folding it into parity. The disk can be used at once. While `serve`
-    /// runs, the array must be stopped (`paritas stop`): the server adds the
-    /// disk and starts the array again, folding in the background.
-    /// Otherwise this starts the array, adds the disk, folds it in, and
-    /// stops cleanly; Ctrl-C stops after the current step, and `run` or
-    /// `serve` resumes the fold.
+    /// folding it into parity; it can be used at once. A data disk larger
+    /// than the smallest parity disk is used as far as that. With --parity,
+    /// add it as a new parity disk instead (Q after P), computed from the
+    /// data disks. While `serve` runs, the array must be stopped (`paritas
+    /// stop`): the server adds the disk and starts the array again, the
+    /// work going on in the background. Otherwise this starts the array,
+    /// adds the disk, runs the work, and stops cleanly; Ctrl-C stops after
+    /// the current step, and `run` or `serve` resumes it.
     Add {
         /// The new disk.
         disk: PathBuf,
         /// Allow a disk that is not blank (has a partition table or other data).
         #[arg(long)]
         erase: bool,
+        /// Add it as a parity disk.
+        #[arg(long)]
+        parity: bool,
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
@@ -690,9 +705,10 @@ fn main() -> ExitCode {
         Command::Add {
             disk,
             erase,
+            parity,
             array,
             devices,
-        } => add(disk, erase, array, devices),
+        } => add(disk, erase, parity, array, devices),
         Command::Trust {
             members,
             yes,
@@ -1099,10 +1115,13 @@ fn create_cmd(
     }
     let sb = create(&CreateSpec {
         parity,
-        data,
+        data: data.clone(),
         region_size,
     })?;
     println!("created array {}", sb.array_uuid);
+    for (path, whole, used) in paritasd::array::unused(&sb, &data) {
+        println!("{}", paritasd::array::unused_words(&path, whole, used));
+    }
     println!("parity will be computed when the array first starts; until then it is unprotected");
     Ok(())
 }
@@ -1574,10 +1593,17 @@ fn trust(
     Ok(())
 }
 
-fn add(disk: PathBuf, erase: bool, array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
+fn add(
+    disk: PathBuf,
+    erase: bool,
+    parity: bool,
+    array: Option<String>,
+    devices: Vec<PathBuf>,
+) -> CmdResult {
     let request = Request::AddDisk {
         disk: std::path::absolute(&disk)?,
         erase,
+        parity,
     };
     if let Some(response) = ask_server(&request)? {
         done(response)?;
@@ -1593,17 +1619,25 @@ fn add(disk: PathBuf, erase: bool, array: Option<String>, devices: Vec<PathBuf>)
     }
     let stop = interrupt_flag()?;
     let started = start_array(array, devices)?;
-    let member = match BlockDevice::open(&disk, true).and_then(|dev| started.add_data_disk(dev)) {
-        Ok(member) => member,
+    let added = BlockDevice::open(&disk, true).and_then(|dev| {
+        if parity {
+            started.add_parity_disk(dev)
+        } else {
+            started.add_data_disk(dev)
+        }
+    });
+    let added = match added {
+        Ok(added) => added,
         Err(e) => {
             stop_array(started)?;
             return Err(e.into());
         }
     };
     println!(
-        "{} added as {}; folding it into parity",
-        disk.display(),
-        member_name(member)
+        "{}",
+        added
+            .words(&disk, None)
+            .replace("the array is starting, and ", "")
     );
     run_operations(&started, &stop)?;
     report_health(&started);

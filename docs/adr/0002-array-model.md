@@ -14,7 +14,7 @@ The Paritas array follows these rules:
 1. **Dedicated parity disks.** One or more disks hold only parity. Parity covers every data disk in the array.
 2. **Independent data disks.** Each data disk holds its own complete filesystem. Data is never striped across disks. Any data disk can be read on its own, in another machine, without the array.
 3. **Position-aligned parity.** The parity at byte offset *X* is computed from the bytes at offset *X* on every data disk. A data disk smaller than *X* contributes zeros at that offset.
-4. **Mixed sizes.** A data disk may be any size up to the size of the smallest parity disk. No other size rule applies.
+4. **Mixed sizes.** A data disk may be any size up to the size of the smallest parity disk. No other size rule applies. (The rule is on the data region: a larger disk is still accepted, with a data region as large as the smallest parity disk's and the rest of it left unused.)
 5. **Grow one disk at a time.** A disk of any allowed size can be added to an existing array without rebuilding or reshaping the other disks.
 6. **Partial-failure safety.** If more disks fail than parity can cover, only the failed disks' data is lost. Data on every surviving disk remains readable.
 7. **Parity algorithms.** Parity 1 is XOR (P). Parity 2 is Reed–Solomon over GF(2^8) (Q), as in RAID 6. Additional parity disks, if supported, extend the same code.

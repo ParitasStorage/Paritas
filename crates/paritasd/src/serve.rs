@@ -1009,6 +1009,12 @@ fn usable_disk(
     let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, in_use)
         .map_err(|e| e.to_string())?;
     let Some(disk) = disks.iter().find(|d| d.path == path) else {
+        if crate::scan::is_boot_disk(&path) {
+            return Err(format!(
+                "{} is in use: it is the boot stick, which the system runs from",
+                path.display()
+            ));
+        }
         return Err(format!("{} is not an unassigned disk", path.display()));
     };
     match &disk.contents {
@@ -3586,7 +3592,11 @@ impl Idle<'_> {
                 data,
                 erase,
             } => self.create(parity, data, erase),
-            Request::AddDisk { disk, erase } => self.add_disk(disk, erase),
+            Request::AddDisk {
+                disk,
+                erase,
+                parity,
+            } => self.add_disk(disk, erase, parity),
             Request::Trust { members } => self.trust(&members),
             Request::Stop { exit: true } => {
                 self.exit.store(true, Ordering::SeqCst);
@@ -3795,19 +3805,26 @@ impl Idle<'_> {
         self.disks.forget();
         let sb = crate::array::create(&crate::array::CreateSpec {
             parity,
-            data,
+            data: data.clone(),
             region_size: paritas_core::format::DEFAULT_REGION_SIZE,
         })
         .map_err(|e| e.to_string())?;
+        let unused: String = crate::array::unused(&sb, &data)
+            .iter()
+            .map(|(p, whole, used)| format!(". {}", crate::array::unused_words(p, *whole, *used)))
+            .collect();
         self.stopped.forget();
         self.disks.forget();
         Ok(match self.start(false) {
             Ok(_) => format!(
                 "array {} created and starting; parity is computed in the background, \
-                 and the array is unprotected until it is done",
+                 and the array is unprotected until it is done{unused}",
                 sb.array_uuid
             ),
-            Err(e) => format!("array {} created, but it did not start: {e}", sb.array_uuid),
+            Err(e) => format!(
+                "array {} created, but it did not start: {e}{unused}",
+                sb.array_uuid
+            ),
         })
     }
 
@@ -3849,8 +3866,14 @@ impl Idle<'_> {
         })
     }
 
-    /// Adds a disk to the stopped array as a new data disk, then starts it.
-    fn add_disk(&self, disk: PathBuf, erase: bool) -> std::result::Result<String, String> {
+    /// Adds a disk to the stopped array as a new data or parity disk, then
+    /// starts it.
+    fn add_disk(
+        &self,
+        disk: PathBuf,
+        erase: bool,
+        parity: bool,
+    ) -> std::result::Result<String, String> {
         let find = self.find.lock().unwrap().clone();
         let status = find.stopped_status();
         if status.array_uuid.is_none() {
@@ -3887,25 +3910,28 @@ impl Idle<'_> {
             .map_err(|e| format!("cannot open the array: {e}"))?;
         let added = BlockDevice::open(&disk, true)
             .map_err(|e| e.to_string())
-            .and_then(|dev| array.add_data_disk(dev).map_err(|e| e.to_string()));
+            .and_then(|dev| {
+                if parity {
+                    array.add_parity_disk(dev)
+                } else {
+                    array.add_data_disk(dev)
+                }
+                .map_err(|e| e.to_string())
+            });
         array
             .stop()
             .map_err(|e| format!("stopping the array: {e}"))?;
         self.stopped.forget();
         self.disks.forget();
-        let member = added?;
-        let name = member_name(member);
-        Ok(match self.start(false) {
-            Ok(_) => format!(
-                "{} added as {name}; the array is starting, and {name} is folded into parity in \
-                 the background (it can be formatted and used meanwhile)",
-                disk.display()
-            ),
-            Err(e) => format!(
-                "{} added as {name}, but the array did not start: {e}",
-                disk.display()
-            ),
-        })
+        let added = added?;
+        // A server given its disks by name looks for the new one too.
+        {
+            let mut find = self.find.lock().unwrap();
+            if !find.devices.is_empty() && !find.devices.contains(&disk) {
+                find.devices.push(disk.clone());
+            }
+        }
+        Ok(added.words(&disk, self.start(false).err()))
     }
 
     fn start(&self, force: bool) -> std::result::Result<String, String> {
@@ -4338,7 +4364,7 @@ fn install_update(
                 update::install(
                     &zip,
                     &root,
-                    update::RELEASE_KEYS,
+                    &update::trusted_keys(),
                     allow_unsigned,
                     &|phase, done, total| updater.progress(phase, done, total),
                 )

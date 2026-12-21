@@ -48,9 +48,10 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, String> {
         Err("parity checks are not possible here".into())
     }
-    /// Adds a disk to the stopped array as a new data disk and starts the
-    /// array, erasing the disk if it is not blank and `erase`.
-    fn add_disk(&self, _disk: &Path, _erase: bool) -> Result<String, String> {
+    /// Adds a disk to the stopped array as a new data disk, or a new
+    /// parity disk if `parity`, and starts the array, erasing the disk if
+    /// it is not blank and `erase`.
+    fn add_disk(&self, _disk: &Path, _erase: bool, _parity: bool) -> Result<String, String> {
         Err("adding a disk is not possible here".into())
     }
     /// Creates an array on unassigned disks and starts it, erasing disks
@@ -548,10 +549,11 @@ mod socket {
             })
         }
 
-        fn add_disk(&self, disk: &Path, erase: bool) -> Result<String, String> {
+        fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
             self.done(&Request::AddDisk {
                 disk: disk.into(),
                 erase,
+                parity,
             })
         }
 

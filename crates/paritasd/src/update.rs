@@ -40,6 +40,22 @@ pub const RELEASES_URL: &str = "https://api.github.com/repos/ParitasStorage/Pari
 /// more).
 pub const RELEASE_KEYS: &str = include_str!("../release-key.pub");
 
+/// A test build's extra key: the public key (minisign's base64 line) that
+/// was in `PARITAS_TEST_RELEASE_KEY` when it was built, so that test images
+/// can be signed without the release key (the OS's boot test). The release
+/// build refuses to run with it set (`tools/release/ci-build.sh` in
+/// ParitasOS), and `paritas --version` says when a build trusts one.
+pub const TEST_RELEASE_KEY: Option<&str> = option_env!("PARITAS_TEST_RELEASE_KEY");
+
+/// Every key a release may be signed with: [`RELEASE_KEYS`], and a test
+/// build's [`TEST_RELEASE_KEY`].
+pub fn trusted_keys() -> String {
+    match TEST_RELEASE_KEY {
+        Some(test) => format!("{RELEASE_KEYS}\n{test}\n"),
+        None => RELEASE_KEYS.to_string(),
+    }
+}
+
 /// Where the stick is mounted on Paritas OS.
 pub const STICK_ROOT: &str = "/boot";
 
@@ -1203,12 +1219,14 @@ mod tests {
                 .contains("does not know")
         );
         assert!(verify_signature(b"hello", "nonsense", &key).is_err());
-        // The key built in parses.
+        // The key built in parses, and is always trusted.
         assert!(
             RELEASE_KEYS
                 .lines()
                 .any(|l| !l.starts_with("untrusted comment:") && l.len() > 40)
         );
+        assert!(trusted_keys().starts_with(RELEASE_KEYS));
+        assert_eq!(trusted_keys() == RELEASE_KEYS, TEST_RELEASE_KEY.is_none());
     }
 
     #[test]

@@ -59,16 +59,21 @@ pub enum Request {
         /// The data disks, as status names them: "disk 2", "disk2".
         members: Vec<String>,
     },
-    /// Add a disk to the stopped array as a new data disk, then start the
-    /// array; the disk is folded into parity in the background. Refused
-    /// while the array runs, and for disks that are not blank unless
-    /// `erase` is set.
+    /// Add a disk to the stopped array as a new data disk (folded into
+    /// parity in the background), or as a new parity disk if `parity`
+    /// (computed in the background), then start the array. Refused while
+    /// the array runs, and for disks that are not blank unless `erase` is
+    /// set. A data disk larger than the smallest parity disk is used as far
+    /// as that.
     AddDisk {
         /// The disk.
         disk: PathBuf,
         /// Erase it if it is not blank.
         #[serde(default)]
         erase: bool,
+        /// Add it as a parity disk (the next row: Q after P).
+        #[serde(default)]
+        parity: bool,
     },
     /// Stop serving and stop the array cleanly. Refused while an array
     /// device is in use. The server keeps running, ready to start the
