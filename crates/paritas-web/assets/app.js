@@ -4629,7 +4629,10 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh();
 });
 showRoute();
-loadSession().then(refresh);
+// Once the scripts after this one, which draw most pages, are there: an
+// answer that came before them would find nothing to show its page with.
+if (document.readyState === 'complete') loadSession().then(refresh);
+else document.addEventListener('DOMContentLoaded', () => loadSession().then(refresh));
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !$('bell-menu').hidden) {

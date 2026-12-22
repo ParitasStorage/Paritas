@@ -76,6 +76,8 @@ export class Demo {
       this.errors.push(m.params.args.map((a) => a.value ?? a.description).join(' '));
     } else if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error' && m.params.entry.source !== 'network') {
       this.errors.push(m.params.entry.text);
+    } else if (m.method === 'Fetch.requestPaused') {
+      setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }), this.slow);
     } else if (m.method === 'Page.loadEventFired') {
       this.loads = (this.loads || 0) + 1;
     } else if (m.method === 'Page.javascriptDialogOpening') {
@@ -114,9 +116,20 @@ export class Demo {
     const end = Date.now() + wait;
     for (;;) {
       if (typeof check === 'string' ? await this.js(check, 3000).catch(() => false) : await check()) return;
-      if (Date.now() > end) throw new Error(`waited too long: ${what || check}`);
+      if (Date.now() > end) {
+        // What the page shows instead, to tell why.
+        const shown = this.socket ? await this.js(`[...document.querySelectorAll('.page:not([hidden]), #gate:not([hidden])')].map((p) => (p.dataset.page || 'login') + ': ' + p.innerText.replace(/\\s+/g, ' ').slice(0, 600)).join(' | ')`, 3000).catch(() => '') : '';
+        throw new Error(`waited too long: ${what || check}${shown ? `\n  the page shows ${shown}` : ''}`);
+      }
       await sleep(100);
     }
+  }
+
+  /// Has files whose address has `part` in it come `ms` late; none, if 0.
+  async delay(part, ms) {
+    this.slow = ms;
+    if (ms) await this.send('Fetch.enable', { patterns: [{ urlPattern: `*${part}*` }] });
+    else await this.send('Fetch.disable');
   }
 
   size(width, height) {

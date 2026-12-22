@@ -68,6 +68,16 @@ test('each disk of the array shows its connection and serial number', async () =
   await d.until('/USB 2 \\(480 Mbit/.test(document.getElementById("disk-health").innerText)');
 });
 
+test('a reload shows its page, however late its scripts come', async () => {
+  await d.delay('.js', 400);
+  const shown = { console: '.term', vms: '#vm-rows', 'docker/containers': '[data-page="docker/containers"] tbody', 'settings/network': '#netmap', 'storage/cache': '[data-page="storage/cache"]', packages: '#packages-list' };
+  for (const [route, selector] of Object.entries(shown)) {
+    await d.load(route);
+    await d.until(`document.querySelector('${selector}').innerText.trim().length > 20`, `${route} is drawn`, 8000);
+  }
+  await d.delay('', 0);
+});
+
 test('a dark theme and a light one', async () => {
   const shade = 'getComputedStyle(document.body).backgroundColor';
   await d.js('paritasTheme.set("light")');
