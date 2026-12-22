@@ -412,7 +412,8 @@ dialog form { max-height: 85vh; overflow-y: auto; }
 table.access { margin: 0 0 0.75rem; }
 table.access th, table.access td { padding: 0.3rem 0.5rem; }
 table.access select { margin: 0; width: auto; padding: 0.2rem 0.4rem; }
-.table-wrap { overflow-x: auto; }
+/* Relative, so that what is hidden from sight in it scrolls with it. */
+.table-wrap { position: relative; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td {
   text-align: left;

@@ -33,6 +33,8 @@
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
 //! | `POST /api/setup` | `{"password":"…"}`: sets the first password while none is set, and logs in (409 once one is set). HTTPS or localhost only. |
 //! | `POST /api/logout` | Ends the session. |
+//! | `POST /api/logout/all` | Ends every login, this one too. Logged in. |
+//! | `POST /api/password` | `{"current":"…","new":"…"}`: changes the web password; every other login ends. Logged in. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
 //! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false,"parity":false}`: adds a data disk (or, with `parity`, a parity disk) to the stopped array, then starts it. A data disk larger than the smallest parity disk is used as far as that. Logged in. |
@@ -920,6 +922,8 @@ impl<'a> App<'a> {
             | "/api/setup"
             | "/api/system/clock"
             | "/api/logout"
+            | "/api/logout/all"
+            | "/api/password"
             | "/api/replace"
             | "/api/create"
             | "/api/add"
@@ -1341,6 +1345,8 @@ impl<'a> App<'a> {
         if !matches!(
             path,
             "/api/logout"
+                | "/api/logout/all"
+                | "/api/password"
                 | "/api/replace"
                 | "/api/create"
                 | "/api/add"
@@ -1427,6 +1433,41 @@ impl<'a> App<'a> {
                 self.reap_consoles();
                 Reply::json(200, json!({ "done": "logged out" }))
                     .with_cookie(cookie("", 0, self.tls))
+            }
+            "/api/logout/all" => {
+                let count = self.auth.logout_all();
+                self.reap_consoles();
+                log(req, &format!("logged everyone out ({count})"));
+                Reply::json(200, json!({ "done": "everyone is logged out" }))
+                    .with_cookie(cookie("", 0, self.tls))
+            }
+            "/api/password" => {
+                let (Some(current), Some(new)) = (body["current"].as_str(), body["new"].as_str())
+                else {
+                    return Reply::error(400, "give current and new");
+                };
+                let session = req.cookie.and_then(session_cookie).unwrap_or("");
+                let from = req.remote.map(|r| r.ip());
+                match self.auth.change_password(session, from, current, new) {
+                    Ok(Login::Ok { .. }) => {
+                        self.reap_consoles();
+                        log(req, "changed the web password; other logins ended");
+                        Reply::json(
+                            200,
+                            json!({ "done": "the password is changed, and every other login ended" }),
+                        )
+                    }
+                    // Not 401, which the page takes for the end of its login.
+                    Ok(Login::Wrong) => {
+                        log(req, "wrong password, changing it");
+                        Reply::error(403, "the current password is wrong")
+                    }
+                    Ok(Login::TooMany) => {
+                        Reply::error(429, "too many failed attempts; wait a minute")
+                    }
+                    Ok(Login::NoPassword) => Reply::error(409, "no password is set"),
+                    Err(why) => Reply::error(409, &why),
+                }
             }
             "/api/replace" => {
                 let (Some(member), Some(disk)) = (body["member"].as_str(), body["disk"].as_str())

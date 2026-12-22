@@ -21,58 +21,56 @@ after each, and a full check at the end without a mismatch), as did the
 hub failure tests and checks while served. Left:
 
 1. *Power cuts were tried on one board only*: a SATA disk with its write
-   cache on, once one is on the board (see 2.3).
+   cache on, once one is on the board (see 2.1).
 2. What *A member written to elsewhere is noticed by its superblock only*
    and *Parity in doubt is recomputed only at a start* still leave out.
 
-**2. Before a first release.** A server keeps the version it was given
-until its owner hears of another, so what tells them, and what guards the
-way in, comes first.
+**2. Before 1.0.0**, the first version others run: the repositories become
+public with it, and until then formats, names and defaults can still
+change.
 
-1. *Changing the web password ends no session*. A login is a root shell
-   since the Console: whoever took one must be shut out by a new password.
-2. *New releases are not announced*: a server on 0.1.0 would never hear of
-   a fix, and no later release can change that.
-3. *Spinning down has not been tried on a real hard disk*, with
+1. *Spinning down has not been tried on a real hard disk*, with
    *Detaching has not been tried on real hardware*: the main reason to
    choose an Unraid-style array over RAID. Needs a SATA hard disk on the
    test board.
-4. The OS image's and the installer's (their lists): publishing itself.
+2. What people meet on their first day, and what a later version could not
+   change under them: *Whoever reaches the console first chooses the root
+   password*, *Array disks do not show their connection or serial*, and an
+   installed guest tried in a virtual machine.
+3. The OS image's and the installer's (their lists): publishing itself.
+
+A new password ending every login, announcing releases, and tests of the
+web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. *The web interface's script has no automated tests*: it is the part
-   that grew most, and every change to it is checked by hand.
-2. Disks that warn too late: *No schedule for SMART self-tests*, *Disks
-   outside the array are not watched*, *Array disks do not show their
-   connection or serial*.
-3. Taking a disk out: *A data disk cannot be emptied onto the others*, then
+1. Disks that warn too late: *No schedule for SMART self-tests*, *Disks
+   outside the array are not watched*.
+2. Taking a disk out: *A data disk cannot be emptied onto the others*, then
    *Disks are added only with the array stopped, and none can be taken
    out*.
-4. The first versions' gaps that people meet first. Docker: images that
+3. The first versions' gaps that people meet first. Docker: images that
    are never pruned fill its disk, then a container's console (the
-   terminal is there). Virtual machines: an installed guest tried on
-   hardware, USB devices for Home Assistant, a TPM for Windows 11. Both:
+   terminal is there). Virtual machines: USB devices for Home Assistant, a TPM for Windows 11. Both:
    their data on the cache.
-5. Who may do what: *One web password, no users*, *The Console is a first
-   version* (a way to turn it off), *Whoever reaches the console first
-   chooses the root password*, *SMB permissions are share-wide*, *The web
+4. Who may do what: *One web password, no users*, *The Console is a first
+   version* (a way to turn it off), *SMB permissions are share-wide*, *The web
    certificate is self-signed*.
-6. Safety's remainder: *Partitions are writable for a moment when udev
+5. Safety's remainder: *Partitions are writable for a moment when udev
    remakes them*, *Block size can change*, *Corrections trust parity*,
    *Stop checks only mounts, holders and exclusive opens*, *Some missing
    disks are not tracked*, *A replacement disk's extra space is unused*.
-7. *A server that dies takes the shares with it* (it recovers by itself
+6. *A server that dies takes the shares with it* (it recovers by itself
    within a minute; ublk recovery would make it invisible, but is a large
    change).
-8. Shares and files: *A share's used space is not shown*, *Shares cannot
+7. Shares and files: *A share's used space is not shown*, *Shares cannot
    be renamed*, *A parity check's findings name bytes, not files*, *No
    high-water allocation*, *Keeping folders together is all or nothing*,
    *A download from a URL cannot always be cancelled*, *A zip that fails
    part-way is cut short*.
-9. Performance, after *Measuring on real disks*: no point tuning before
+8. Performance, after *Measuring on real disks*: no point tuning before
    measuring on hard disks and SATA, not USB sticks.
-10. Polish: *A release is held in memory while it is installed*, *The web
+9. Polish: *A release is held in memory while it is installed*, *The web
     interface polls*, *The chassis is only a grid of bays*, *The Dashboard
     is fixed*.
 
@@ -754,11 +752,6 @@ and last, *No scale-out*.
   from a shell. Several users, roles (a read-only user, who must not get
   the Console), or the system's
   own accounts (PAM) may be wanted.
-- **Changing the web password ends no session.** Whoever is logged in stays
-  so (up to 12 hours, or for ever with *Never*), and since the Console a
-  login is a root shell. A new password should end every other session,
-  with their consoles; and the page should have a *Log out everywhere* and
-  a way to change the password, which only `paritas web-password` does now.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
 - **Spinning down has not been tried on a real hard disk.** The server
@@ -854,11 +847,10 @@ and last, *No scale-out*.
   seconds, and each request opens a connection to the control socket. Fine
   for a few viewers; events (server-sent events fed by the control API)
   would be cheaper and more immediate.
-- **The web interface's script has no automated tests.** It was checked
-  by driving headless Edge through the DevTools protocol (log in, replace,
-  stop, log out) with a script kept outside the repository, and by
-  screenshots. A browser test in the repository (with its own dependency
-  on a browser) would keep it checked.
+- **The web page is tested in the demo only** (added 2026-12-21).
+  `tools/web-tests` opens every page in a browser, at two sizes, and tries
+  the main ones. Not tried there: the file browser, making and changing the
+  array, users and shares, touch, Firefox and Safari.
 - **The control API has no events.** A client sees progress only by asking
   for status again; the web UI will want a stream of events (failures,
   progress, rebuild done). Requests that take time (none yet) would also
@@ -1088,9 +1080,9 @@ and last, *No scale-out*.
   the whole system, until it is on the stick: a server with 2 GB has room,
   but little to spare. Unpacking straight from the download onto the stick
   would need none, at the cost of checking the signature only after.
-- **New releases are not announced.** Nothing checks for a newer release
-  by itself: the update page lists them when opened. A daily check, with
-  a notification and a mark in the side menu, as Unraid does.
+- **Announcing releases is set on the web page only** (added 2026-12-21):
+  `paritas system update` has no way to turn the daily look for a new
+  release on or off, or to count development versions.
 - **Newer settings block every change, not only theirs.** A version that
   finds settings in a newer format (`format.json`) changes none, rather
   than knowing which files changed; and only the server's requests and

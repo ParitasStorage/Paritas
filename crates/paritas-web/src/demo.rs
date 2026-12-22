@@ -1975,6 +1975,7 @@ impl Backend for Demo {
             unsupported: None,
             running: DEMO_RUNNING.into(),
             booted_from: paritasd::update::SYSTEM.into(),
+            newer: next.is_none().then(|| "0.2.0".into()),
             restart_needed: next.is_some(),
             installed_unsigned: false,
             running_unsigned: false,

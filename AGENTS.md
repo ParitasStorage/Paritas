@@ -67,7 +67,9 @@ repository as its `runtime` submodule and an `AGENTS.md` of its own.
   Content-Security-Policy allows only the page's own files).
 - Check changes in a browser with the demo (`paritas web --demo`,
   password `demo`, any OS): light and dark themes, a wide window and a
-  phone-sized one, with the browser console free of errors.
+  phone-sized one, with the browser console free of errors. The page's
+  tests do part of that (`tools/web-tests/README.md`): they must pass, and
+  a new page gets one.
 - The web server is sandboxed (no capabilities, read-only system): work
   needing root goes through `paritas serve`'s control socket.
 

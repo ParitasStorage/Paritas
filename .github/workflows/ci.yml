@@ -1,0 +1,37 @@
+# Checks every change: formatting, lints, the tests, and the web page in a
+# browser (tools/web-tests).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+          node --version
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: The web page
+        run: |
+          cargo build --locked -p paritas-cli
+          node --test tools/web-tests/web.test.mjs

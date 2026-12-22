@@ -137,6 +137,9 @@ pub fn same(a: &str, b: &str) -> bool {
 #[derive(Debug)]
 struct Session {
     csrf: String,
+    /// The hash of the password it was logged in with: another password,
+    /// set anywhere, ends it.
+    hash: String,
     created: Instant,
     last_seen: Instant,
 }
@@ -277,6 +280,7 @@ impl Auth {
             session.clone(),
             Session {
                 csrf: csrf.clone(),
+                hash,
                 created: now,
                 last_seen: now,
             },
@@ -293,9 +297,12 @@ impl Auth {
     /// rather than the page asking on its own) keeps it alive.
     pub fn session_seen(&self, session: &str, used: bool) -> Option<String> {
         let now = Instant::now();
+        // Not known whether the password is still the same: refused, but
+        // not ended.
+        let hash = self.hash().ok()?;
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get_mut(session) {
-            Some(s) if self.live(s, now) => {
+            Some(s) if self.live(s, now) && hash.as_ref() == Some(&s.hash) => {
                 if used {
                     s.last_seen = now;
                 }
@@ -307,6 +314,55 @@ impl Auth {
             }
             None => None,
         }
+    }
+
+    /// Changes the password, from session `session` of someone at `from`
+    /// who gives the `current` one: every other session ends. A wrong one
+    /// counts as a failed login.
+    pub fn change_password(
+        &self,
+        session: &str,
+        from: Option<std::net::IpAddr>,
+        current: &str,
+        new: &str,
+    ) -> Result<Login, String> {
+        let PasswordSource::File(path) = &self.source else {
+            return Err("the demo's password stays as it is".into());
+        };
+        check_new_password(new)?;
+        let _setting_up = self.setting_up.lock().unwrap();
+        let checked = match self.login_from(from, current)? {
+            Login::Ok { session, .. } => session,
+            other => return Ok(other),
+        };
+        // That login was only to check it.
+        self.logout(&checked);
+        let hash = hash_password(new)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        if !sessions.contains_key(session) {
+            return Err("log in again".into());
+        }
+        write_password_file(path, &hash)?;
+        sessions.retain(|id, _| id == session);
+        let csrf = sessions
+            .get_mut(session)
+            .map(|s| {
+                s.hash = hash;
+                s.csrf.clone()
+            })
+            .ok_or("log in again")?;
+        Ok(Login::Ok {
+            session: session.into(),
+            csrf,
+        })
+    }
+
+    /// Ends every session: how many there were.
+    pub fn logout_all(&self) -> usize {
+        let mut sessions = self.sessions.lock().unwrap();
+        let count = sessions.len();
+        sessions.clear();
+        count
     }
 
     /// Ends a session.
@@ -457,6 +513,51 @@ mod tests {
             a.login_from(ip("10.2.0.1"), "hunter22").unwrap(),
             Login::Ok { .. }
         ));
+    }
+
+    /// A new password ends the other sessions, however it was set.
+    #[test]
+    fn a_new_password_ends_sessions() {
+        let dir = std::env::temp_dir().join(format!("paritas-web-change-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("web-password");
+        write_password_file(&path, &hash_password("first pass").unwrap()).unwrap();
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        let login = |password: &str| match a.login(password).unwrap() {
+            Login::Ok { session, .. } => session,
+            other => panic!("{other:?}"),
+        };
+        let (mine, other) = (login("first pass"), login("first pass"));
+        let change = |current: &str, new: &str| a.change_password(&mine, None, current, new);
+        assert_eq!(change("nope", "second pass").unwrap(), Login::Wrong);
+        assert!(change("first pass", "short").is_err());
+        assert!(a.session(&other).is_some(), "nothing changed");
+        assert!(matches!(
+            change("first pass", "second pass").unwrap(),
+            Login::Ok { .. }
+        ));
+        assert!(a.session(&mine).is_some(), "the one that changed it stays");
+        assert!(a.session(&other).is_none());
+        assert_eq!(a.login("first pass").unwrap(), Login::Wrong);
+        // From a shell, all end.
+        write_password_file(&path, &hash_password("third pass").unwrap()).unwrap();
+        assert!(a.session(&mine).is_none());
+        let (x, y) = (login("third pass"), login("third pass"));
+        assert_eq!(a.logout_all(), 2);
+        assert!(a.session(&x).is_none() && a.session(&y).is_none());
+        // Guessing the current one is as slow as logging in.
+        let mine = login("third pass");
+        while a
+            .change_password(&mine, None, "guess", "fourth pass")
+            .unwrap()
+            == Login::Wrong
+        {}
+        assert_eq!(
+            a.change_password(&mine, None, "third pass", "fourth pass")
+                .unwrap(),
+            Login::TooMany
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub struct ServeOptions {
     pub acks: Arc<crate::health::Acknowledgements>,
     /// The update being made (see [`crate::update`]).
     pub updater: Arc<crate::update::Updater>,
+    /// What is known of new releases (see [`crate::announce`]).
+    pub announcer: Arc<crate::announce::Announcer>,
     /// Spins idle disks down (see [`crate::spindown`]).
     pub spin_down: Arc<crate::spindown::SpinDown>,
     /// Where the release list is fetched from.
@@ -149,6 +151,7 @@ impl Default for ServeOptions {
             prefs: Arc::default(),
             acks: Arc::default(),
             updater: Arc::default(),
+            announcer: Arc::default(),
             spin_down: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
             files: Arc::default(),
@@ -4429,13 +4432,90 @@ fn stick_root() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn update_status(options: &ServeOptions) -> Response {
-    Response::Update(crate::update::status(&stick_root(), &options.updater))
+    let mut status = crate::update::status(&stick_root(), &options.updater);
+    let development = options.prefs.get().development_releases;
+    // Not once it is there to start.
+    status.newer = options
+        .announcer
+        .newer(&status.running, development)
+        .filter(|n| status.installed.as_ref() != Some(n));
+    Response::Update(status)
 }
+
+/// Looks for a new release now and then, for as long as the server runs,
+/// and tells of one once.
+#[cfg(target_os = "linux")]
+pub fn announce_releases(options: &ServeOptions) {
+    use crate::update;
+    if !Path::new(crate::system::RELEASE).exists() {
+        return;
+    }
+    let (url, prefs) = (options.releases_url.clone(), options.prefs.clone());
+    let (announcer, updater) = (options.announcer.clone(), options.updater.clone());
+    let notifier = options.notifier.clone();
+    // Some time after the start, and not every server at the same time. A
+    // list served elsewhere is a test's, which does not wait.
+    let mut random = [0u8; 2];
+    let _ = getrandom::fill(&mut random);
+    let first = if url == update::RELEASES_URL {
+        600 + u64::from(u16::from_le_bytes(random)) % 1800
+    } else {
+        5
+    };
+    let _ = thread::Builder::new()
+        .name("paritas-releases".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_secs(first));
+            loop {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let wanted = prefs.get();
+                if wanted.announce_releases && announcer.due(now) {
+                    match update::releases(&url) {
+                        Ok(list) => announcer.read(&list, now),
+                        Err(e) => {
+                            eprintln!("paritasd: looking for a new release: {e}");
+                            announcer.failed(now);
+                        }
+                    }
+                }
+                if wanted.announce_releases {
+                    let status = update::status(&stick_root(), &updater);
+                    if let Some(version) = announcer.to_tell(
+                        &status.running,
+                        status.installed.as_deref(),
+                        wanted.development_releases,
+                    ) {
+                        notifier.notify(
+                            crate::notify::Level::Info,
+                            format!("Paritas {version} is available"),
+                            format!(
+                                "This server runs {}. See what is new and install it on the web \
+                                 page, under Settings › Update, or with paritas system update.",
+                                status.running
+                            ),
+                        );
+                    }
+                }
+                thread::sleep(Duration::from_secs(60));
+            }
+        });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn announce_releases(_: &ServeOptions) {}
 
 #[cfg(target_os = "linux")]
 fn releases(options: &ServeOptions) -> Response {
     match crate::update::releases(&options.releases_url) {
-        Ok(r) => Response::Releases(r),
+        Ok(r) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            options.announcer.read(&r, now);
+            Response::Releases(r)
+        }
         Err(e) => Response::Error(e),
     }
 }

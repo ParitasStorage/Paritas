@@ -20,6 +20,12 @@ pub struct WebPrefs {
     /// for never, which also lifts the limit of [`LOGIN_HOURS`] hours.
     #[serde(default = "default_logout_after")]
     pub logout_after_minutes: u32,
+    /// Look for new releases every day, and tell of them.
+    #[serde(default = "yes")]
+    pub announce_releases: bool,
+    /// Development versions are listed, and told of, too.
+    #[serde(default)]
+    pub development_releases: bool,
     /// *Getting started* is hidden from the Dashboard.
     #[serde(default)]
     pub getting_started_hidden: bool,
@@ -43,6 +49,10 @@ pub const LOGIN_HOURS: u32 = 12;
 /// The longest [`WebPrefs::logout_after_minutes`] (a week).
 pub const MAX_LOGOUT_AFTER: u32 = 7 * 24 * 60;
 
+fn yes() -> bool {
+    true
+}
+
 fn default_logout_after() -> u32 {
     DEFAULT_LOGOUT_AFTER
 }
@@ -51,6 +61,8 @@ impl Default for WebPrefs {
     fn default() -> WebPrefs {
         WebPrefs {
             logout_after_minutes: DEFAULT_LOGOUT_AFTER,
+            announce_releases: true,
+            development_releases: false,
             getting_started_hidden: false,
             skipped_steps: BTreeSet::new(),
             dashboard_view: DashboardView::default(),

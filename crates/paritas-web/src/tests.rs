@@ -2192,3 +2192,42 @@ fn machines_and_packages() {
     );
     assert!(machine("new").is_none());
 }
+
+/// Logging everyone out ends every login and its consoles; the demo's
+/// password cannot be changed.
+#[test]
+fn everyone_logged_out() {
+    let app = static_app(true, false);
+    let ((mine, csrf), (other, _)) = (login(&app), login(&app));
+    let send = |path: &str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&mine),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        })
+    };
+    assert_eq!(send("/api/password", r#"{"current":"x"}"#).status, 400);
+    let fixed = send(
+        "/api/password",
+        &format!(r#"{{"current":"{PASSWORD}","new":"another pass"}}"#),
+    );
+    assert_eq!(fixed.status, 409);
+    assert_eq!(app.respond(&post("/api/logout/all", "{}")).status, 401);
+    let id = json(&send("/api/console/open", r#"{"cols":80,"rows":24}"#))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(send("/api/logout/all", "{}").status, 200);
+    for cookie in [&mine, &other] {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(cookie),
+            ..get("/api/status")
+        });
+        assert_eq!(r.status, 401);
+    }
+    assert!(
+        app.consoles
+            .get(mine.split_once('=').unwrap().1, &id)
+            .is_err()
+    );
+}

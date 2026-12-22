@@ -13,6 +13,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod announce;
 pub mod array;
 pub mod cache;
 pub mod catch_up;

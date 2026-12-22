@@ -1987,16 +1987,50 @@ $('chassis-form').addEventListener('submit', async (event) => {
 });
 
 // Settings › System › Web page: when logins end.
-async function refreshWebLogin() {
+async function readPrefs() {
   try {
     const response = await fetch('/api/prefs', { cache: 'no-store' });
-    if (!response.ok) return;
+    if (!response.ok) return false;
     dashPrefs = (await response.json()).prefs;
+    return true;
   } catch {
+    return false;
+  }
+}
+
+async function refreshWebLogin() {
+  if (await readPrefs()) renderWebLogin();
+}
+
+$('web-password-open').addEventListener('click', () => {
+  $('web-password-form').reset();
+  $('web-password-error').textContent = '';
+  $('web-password-dialog').showModal();
+});
+
+$('web-password-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const [current, next] = [$('web-password-current').value, $('web-password-new').value];
+  const problem = next.length < 8 ? 'The new password must have at least 8 characters.' : next !== $('web-password-again').value ? 'The new passwords differ.' : '';
+  $('web-password-error').textContent = problem;
+  if (problem) return;
+  $('web-password-submit').disabled = true;
+  const [ok, body] = await post('/api/password', { current, new: next });
+  $('web-password-submit').disabled = false;
+  if (!ok) {
+    $('web-password-error').textContent = capitalise(body.error || 'The password was not changed.');
     return;
   }
-  renderWebLogin();
-}
+  $('web-password-dialog').close();
+  $('web-password-form').reset();
+  showNotice('ok', capitalise(body.done));
+});
+
+$('web-logout-all').addEventListener('click', async () => {
+  if (!window.confirm('Log out every browser, this one too? Their Consoles end with them.')) return;
+  await post('/api/logout/all');
+  location.reload();
+});
 
 function renderWebLogin() {
   const minutes = String(dashPrefs ? dashPrefs.logout_after_minutes ?? 30 : 30);
@@ -2019,6 +2053,12 @@ $('web-logout-after').addEventListener('change', async () => {
 
 // The first steps on a new system, until all are done.
 async function savePrefs(change) {
+  // All of them are sent: they must have been read.
+  if (!dashPrefs) await readPrefs();
+  if (!dashPrefs) {
+    showNotice('crit', 'The change was not kept: the page’s settings could not be read.');
+    return;
+  }
   const prefs = { getting_started_hidden: false, skipped_steps: [], ...(dashPrefs || {}) };
   change(prefs);
   const [ok, body] = await post('/api/prefs', prefs);
@@ -3070,12 +3110,36 @@ function renderLogs(logs) {
 
 let releasesRead = false;
 
+// The mark in the menu, on every page: read now and then.
+let updateMarkReadAt = 0;
+const UPDATE_MARK_EVERY_MS = 10 * 60000;
+function markUpdate(u) {
+  updateMarkReadAt = Date.now();
+  if (u.restart_needed) setMark('update', 'Restart', 'warn');
+  else setMark('update', u.newer ? 'New' : '', 'busy');
+}
+
 async function refreshUpdate(entered) {
   if (!session.logged_in || route !== 'settings/update') {
     $('update-page').hidden = true;
+    if (!session.logged_in || Date.now() - updateMarkReadAt < UPDATE_MARK_EVERY_MS) return;
+    updateMarkReadAt = Date.now();
+    try {
+      const response = await fetch('/api/update', { cache: 'no-store' });
+      if (response.ok) markUpdate((await response.json()).update);
+    } catch {
+      // The status poll reports a lost connection.
+    }
     return;
   }
   if (entered) releasesRead = false;
+  // Not only on entering: a reload enters before the login is known.
+  if (!releasesRead) {
+    if (await readPrefs()) {
+      $('update-announce').checked = dashPrefs.announce_releases !== false;
+      $('update-development').checked = Boolean(dashPrefs.development_releases);
+    }
+  }
   try {
     const response = await fetch('/api/update', { cache: 'no-store' });
     const body = await response.json();
@@ -3133,7 +3197,7 @@ function renderUpdate(u) {
     facts.push(['Stick', `${human(u.free)} free of ${human(u.bytes)}`]);
   }
   $('update-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
-  $('mark-update').hidden = !u.restart_needed;
+  markUpdate(u);
   for (const b of document.querySelectorAll('#update-releases button')) b.disabled = running;
   $('update-file-submit').disabled = running;
 }
@@ -3192,7 +3256,12 @@ function drawReleases() {
   );
 }
 
-$('update-development').addEventListener('change', drawReleases);
+$('update-development').addEventListener('change', async () => {
+  drawReleases();
+  await savePrefs((p) => (p.development_releases = $('update-development').checked));
+  updateMarkReadAt = 0;
+});
+$('update-announce').addEventListener('change', () => savePrefs((p) => (p.announce_releases = $('update-announce').checked)));
 
 async function installRelease(r) {
   const what = r.newer ? `Install Paritas ${r.version}?` : `Install Paritas ${r.version}, which is not newer than the version running?`;

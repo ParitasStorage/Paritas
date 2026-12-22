@@ -588,10 +588,10 @@
             <select id="spin-default"></select>
           </div>
           <p class="form-error" id="spin-error" hidden></p>
-          <table class="table">
+          <div class="table-wrap"><table class="table">
             <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col" aria-label="Actions"></th></tr></thead>
             <tbody id="spin-disks"></tbody>
-          </table>
+          </table></div>
         </div>
       </section>
     </div>
@@ -1647,6 +1647,9 @@
         <h2>Releases</h2>
         <p class="note" id="update-releases-note">Reading the releases published…</p>
         <ul class="release-list" id="update-releases"></ul>
+        <label class="check-line"><input type="checkbox" id="update-announce">
+          <span>Look for a new version every day, and tell me (it reads the project’s list on GitHub;
+            nothing about this server is sent)</span></label>
         <label class="check-line"><input type="checkbox" id="update-development">
           <span>Show development versions: test releases, for trying things out, not for a server you
             rely on</span></label>
@@ -1971,6 +1974,10 @@
       <p class="callout warn" id="web-logout-never" hidden>Anyone who can use a browser that
         logged in here can change the server until that browser logs out: choose <strong>Never</strong>
         only on computers no one else uses.</p>
+      <div class="form-actions">
+        <button type="button" class="button small secondary" id="web-password-open">Change password…</button>
+        <button type="button" class="button small secondary" id="web-logout-all">Log out everywhere</button>
+      </div>
     </section>
   </div>
 </main>
@@ -2466,6 +2473,25 @@
   </form>
 </dialog>
 
+
+<dialog id="web-password-dialog" aria-labelledby="web-password-title">
+  <form id="web-password-form" novalidate>
+    <h2 id="web-password-title">Change the Web Password</h2>
+    <p>It logs in to this page. Every other browser logged in, and its Console, is logged out.</p>
+    <label for="web-password-current">Current password</label>
+    <input type="password" id="web-password-current" autocomplete="current-password" required>
+    <label for="web-password-new">New password</label>
+    <input type="password" id="web-password-new" autocomplete="new-password" minlength="8" required>
+    <label for="web-password-again">Again</label>
+    <input type="password" id="web-password-again" autocomplete="new-password" minlength="8" required>
+    <p class="dialog-note">At least 8 characters.</p>
+    <p class="form-error" id="web-password-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="web-password-submit">Change</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="root-dialog" aria-labelledby="root-title">
   <form id="root-form">

@@ -574,7 +574,8 @@ says so, and picks the array up once it starts. Needs root, to reach the control
 
 While no password is set, the first visit (over HTTPS, or on localhost)
 offers to choose it, as TrueNAS and others do, and logs in with it; once
-set, it is only changed with `paritas web-password`. Choose it as soon as
+set, it is changed on Settings › System, given the current one, or with
+`paritas web-password`. Choose it as soon as
 the server is on the network: until then, anyone who can reach the page
 could.
 
@@ -750,7 +751,10 @@ from when it was closed), 12 hours after logging in, or when `paritas web`
 restarts. **Settings › System** changes the 30 minutes (15 minutes to a
 day) or turns it off (*Never*: a session then lasts its 12 hours, which
 it warns about); it is kept in `web-ui.json` in the state folder, and
-applies to sessions already logged in. Logins, failed logins and actions are logged on stderr (the
+applies to sessions already logged in. **Change password…** there changes
+the web password, given the current one, and ends every other session with
+its Consoles; setting one with `paritas web-password` ends them all. **Log
+out everywhere** ends every session without a new password. Logins, failed logins and actions are logged on stderr (the
 journal, under systemd).
 
 | Option | Meaning |
@@ -771,7 +775,8 @@ network over HTTPS.
 Sets the web interface's password: asks for it twice (without echoing),
 or with `--stdin` reads one line from standard input. It must have at least
 8 characters. Stored as an argon2id hash in `--password-file` (default
-`/etc/paritas/web-password`), readable by root only. Takes effect at once,
+`/etc/paritas/web-password`), readable by root only. Every login to the
+web page ends. Takes effect at once,
 without restarting `paritas web`; sessions already logged in stay logged
 in.
 
@@ -1550,7 +1555,12 @@ would drop what the newer version put in it.
   The web page's **Settings › Update** shows the same (test releases only
   with *Show development versions* ticked), installs a release from the
   list, or one uploaded (the upload is kept in memory until it
-  is installed), and offers the restart. Its *Allow unsigned update files*
+  is installed), and offers the restart. Once a day the server reads that
+  list by itself, and tells of a newer version once, as a notification; the
+  menu marks **Update** with *New* until it is installed. Only the list is
+  asked for: nothing about the server is sent. *Look for a new version every
+  day* turns that off, and *Show development versions* counts test releases
+  too; both are kept on the server. Its *Allow unsigned update files*
   box does what `--allow-unsigned` does, for the upload, after a warning.
 
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`

@@ -1761,6 +1761,9 @@ fn serve(
         acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
             state_dir.join("health-acks.json"),
         ))),
+        announcer: Arc::new(paritasd::announce::Announcer::new(Some(
+            state_dir.join("releases.json"),
+        ))),
         spin_down: Arc::new(paritasd::spindown::SpinDown::new(Some(
             state_dir.join("spin-down.json"),
         ))),
@@ -1801,6 +1804,7 @@ fn serve(
         // For tests: a release list served elsewhere.
         options.releases_url = url;
     }
+    paritasd::serve::announce_releases(&options);
     let notifier = options.notifier.clone();
     // A new system that came up after an update keeps its place; the
     // previous one, started because it did not, puts itself back.
@@ -3414,6 +3418,7 @@ fn web_password(path: &Path, stdin: bool) -> CmdResult {
     check_new_password(&password)?;
     write_password_file(path, &hash_password(&password)?)?;
     println!("password set in {}", path.display());
+    println!("whoever was logged in to the web page is logged out");
     Ok(())
 }
 /// The server's health summary: its headline, then what it means, wrapped.

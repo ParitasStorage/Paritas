@@ -168,8 +168,30 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Greater,
         (Some(_), None) => Ordering::Less,
-        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(x), Some(y)) => compare_parts(&x, &y),
     })
+}
+
+/// Compares what follows a version's `-` part by part: `rc.10` is after
+/// `rc.9`, and a number before a word.
+fn compare_parts(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                _ => x.cmp(y),
+            },
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
 }
 
 // --- Checking a release ---
@@ -489,6 +511,10 @@ pub struct UpdateStatus {
     pub installed: Option<String>,
     /// The version kept in `paritas.previous/`.
     pub previous: Option<String>,
+    /// A newer version that is published, if one is known of (see
+    /// [`crate::announce`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<String>,
     /// Whether a new system was put in place since this one started.
     pub restart_needed: bool,
     /// Whether the system in `paritas/` was installed without a valid
@@ -641,16 +667,27 @@ mod stick_ops {
     pub fn status(root: &Path, updater: &Updater) -> UpdateStatus {
         let cmdline = cmdline();
         let (free, bytes) = space(root).unwrap_or((0, 0));
+        // The previous version, once it has put itself back after an update
+        // that failed, is where the system is.
+        let folder = booted_from(&cmdline)
+            .map(|f| {
+                if f == PREVIOUS && !root.join(PREVIOUS).is_dir() {
+                    SYSTEM.to_string()
+                } else {
+                    f
+                }
+            })
+            .unwrap_or_default();
         UpdateStatus {
             unsupported: unsupported(root, &cmdline),
             running: running_version(),
-            booted_from: booted_from(&cmdline).unwrap_or_default(),
+            booted_from: folder.clone(),
             installed: version_in(&root.join(SYSTEM)),
             previous: version_in(&root.join(PREVIOUS)),
+            newer: None,
             restart_needed: Path::new(INSTALLED_MARK).exists(),
             installed_unsigned: root.join(SYSTEM).join(UNSIGNED).exists(),
-            running_unsigned: booted_from(&cmdline)
-                .is_some_and(|f| root.join(f).join(UNSIGNED).exists()),
+            running_unsigned: root.join(&folder).join(UNSIGNED).exists(),
             free,
             bytes,
             job: updater.job(),
@@ -1140,6 +1177,9 @@ mod tests {
 
     #[test]
     fn versions() {
+        assert_eq!(compare_versions("1.0-rc.10", "1.0-rc.9"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0-rc.1", "1.0-rc"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0-2", "1.0-beta"), Ordering::Less);
         assert_eq!(compare_versions("0.10.0", "0.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("v1.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
