@@ -22,6 +22,54 @@ use std::path::{Path, PathBuf};
 /// Where backups go, under a data disk's mount point.
 pub const BACKUP_DIR: &str = ".paritas/stick-backups";
 
+/// In the settings' folder of a recovery drive: the newest backup on the
+/// array is restored onto it at its first start, without asking.
+pub const RECOVER: &str = "recover";
+
+/// What a stick's [`RECOVER`] file asks for, at a start with the array's
+/// disks mounted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// It has none, or its settings were made since: nothing.
+    None,
+    /// Its settings are restored from this backup: restart to use them.
+    Restored(PathBuf),
+    /// It could not be done; why. It is not tried again.
+    Failed(String),
+}
+
+/// Restores the newest of the backups in `dirs` onto the stick whose
+/// settings are in `config`, if it is a recovery drive that has not yet.
+/// The file asking for it goes first, and must: were it to stay, the
+/// system would restore and restart for ever.
+pub fn recover(config: &Path, dirs: &[PathBuf]) -> Recovery {
+    let asked = config.join(RECOVER);
+    if !asked.is_file() {
+        return Recovery::None;
+    }
+    let has_settings = configured(config);
+    if let Err(e) = fs::remove_file(&asked) {
+        return Recovery::Failed(format!("{}: {e}", asked.display()));
+    }
+    if has_settings {
+        return Recovery::None;
+    }
+    let mut why = "no backup of the settings was found on the array's disks".to_string();
+    // An older one, if the newest is damaged.
+    for b in backups_in(dirs) {
+        for path in std::iter::once(&b.path).chain(&b.copies) {
+            match fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|tar| restore(&tar, config))
+            {
+                Ok(_) => return Recovery::Restored(path.clone()),
+                Err(e) => why = format!("{}: {e}", path.display()),
+            }
+        }
+    }
+    Recovery::Failed(why)
+}
+
 /// How many backups are kept.
 pub const KEEP: usize = 10;
 
@@ -929,6 +977,44 @@ mod tests {
         let mut h = Vec::new();
         header(&mut h, name, size as u64, 0, kind, 0o600).unwrap();
         h
+    }
+
+    #[test]
+    fn a_recovery_drive_restores_itself_once() {
+        let dir = temp("recover");
+        let old = dir.join("old/config");
+        fs::create_dir_all(old.join("paritas")).unwrap();
+        fs::write(old.join("paritas/shares.json"), "{}").unwrap();
+        fs::write(old.join("hostname"), "tower\n").unwrap();
+        let disk = dir.join("disk1");
+        back_up(&old, &disk, 1000).unwrap().unwrap();
+        // A newer backup, damaged: the one before is used.
+        fs::write(disk.join("stick-2000.tar"), "not a backup").unwrap();
+        let dirs = [disk];
+
+        let new = dir.join("new/config");
+        fs::create_dir_all(&new).unwrap();
+        assert_eq!(recover(&new, &dirs), Recovery::None, "not asked");
+        fs::write(new.join(RECOVER), "").unwrap();
+        assert!(
+            matches!(recover(&new, &dirs), Recovery::Restored(p) if p.ends_with("stick-1000.tar"))
+        );
+        assert_eq!(fs::read_to_string(new.join("hostname")).unwrap(), "tower\n");
+        assert!(!new.join(RECOVER).exists());
+        assert_eq!(recover(&new, &dirs), Recovery::None, "once");
+
+        // Settings made since are kept.
+        fs::write(new.join("hostname"), "mine\n").unwrap();
+        fs::write(new.join(RECOVER), "").unwrap();
+        assert_eq!(recover(&new, &dirs), Recovery::None);
+        assert_eq!(fs::read_to_string(new.join("hostname")).unwrap(), "mine\n");
+        // Nothing to restore: said, once.
+        let bare = dir.join("bare/config");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join(RECOVER), "").unwrap();
+        assert!(matches!(recover(&bare, &[]), Recovery::Failed(w) if w.contains("no backup")));
+        assert_eq!(recover(&bare, &[]), Recovery::None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

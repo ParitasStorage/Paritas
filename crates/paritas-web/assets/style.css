@@ -1600,7 +1600,7 @@ pre.diag-text { max-height: 70vh; }
   gap: 1.5rem clamp(2.5rem, 4vw, 5rem);
   padding: 1rem 0.2rem 1.4rem;
 }
-.nm-lines { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.nm-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .nm-line { fill: none; stroke-width: 2; stroke-linecap: round; opacity: 0.55; transition: opacity 0.15s, stroke-width 0.15s; }
 .nm-line.lan { stroke: var(--nm-lan); }
 .nm-line.bridge { stroke: var(--nm-bridge); }
@@ -1695,3 +1695,21 @@ pre.diag-text { max-height: 70vh; }
 .console-message { position: absolute; left: 50%; bottom: 1.2rem; transform: translateX(-50%); display: flex; align-items: center; gap: 0.9rem; padding: 0.6rem 0.9rem; border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg); }
 .console-message[hidden] { display: none; }
 .console-note { margin: 0.6rem 0 0; }
+.nm-vm-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; }
+.nm-tag { flex: none; padding: 0 0.4rem; border: 1px solid color-mix(in srgb, var(--nm-tone) 55%, transparent); border-radius: 5px; font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }
+
+/* Virtual machines: the screen, and the form */
+.vm-screen { position: relative; display: grid; place-items: center; min-height: 12rem; border-radius: var(--radius); background: #0b0e14; overflow: hidden; }
+.vm-screen canvas { display: block; max-width: 100%; max-height: 80vh; outline: none; touch-action: none; cursor: default; }
+.vm-screen:focus-within { box-shadow: var(--ring); }
+.vm-screen:fullscreen canvas { width: 100%; height: 100%; max-height: none; object-fit: contain; }
+.vm-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0 1.2rem; }
+.vm-fields .vm-wide { grid-column: 1 / -1; }
+#vm-edit-dialog label.confirm, #vm-remove-dialog label.confirm { margin: 0.5rem 0; }
+
+/* Packages */
+.packages { display: grid; grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: 1rem; margin-top: 0.6rem; }
+.package { display: flex; flex-direction: column; gap: 0.5rem; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: var(--radius); }
+.package h2 { margin: 0; font-size: 1.02rem; }
+.package p { margin: 0; }
+.package .form-actions { margin-top: auto; padding-top: 0.4rem; }

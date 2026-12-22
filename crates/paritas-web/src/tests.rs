@@ -2048,3 +2048,147 @@ fn network_page() {
     assert_eq!(network["attached"][0]["name"], "media-jellyfin-1");
     assert_eq!(network["attached"][0]["address"], "172.18.0.2");
 }
+
+/// Virtual machines and packages: listed, changed, and a machine's screen
+/// relayed whole, which is no console.
+#[test]
+fn machines_and_packages() {
+    let app = static_app(true, false);
+    assert_eq!(app.respond(&get("/vms.js")).status, 200);
+    for api in ["/api/vms", "/api/vms/images", "/api/packages"] {
+        assert_eq!(app.respond(&get(api)).status, 401, "{api}");
+    }
+    let page = String::from_utf8(app.respond(&get("/")).body).unwrap();
+    for id in [
+        "data-page=\"vms\"",
+        "data-page=\"vms/machine\"",
+        "data-page=\"vms/settings\"",
+        "data-page=\"packages\"",
+        "src=\"/vms.js\"",
+    ] {
+        assert!(page.contains(id), "{id}");
+    }
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    let read = |path: &str| {
+        json(&app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get(path)
+        }))
+    };
+
+    // Packages.
+    let package = || read("/api/packages")["packages"]["packages"][0].clone();
+    assert_eq!(package()["name"], "iperf3");
+    assert_eq!(package()["installed"], false);
+    assert_eq!(send("/api/packages/install", "{}").0, 400);
+    assert_eq!(send("/api/packages/install", r#"{"name":"nmap"}"#).0, 409);
+    assert_eq!(send("/api/packages/install", r#"{"name":"iperf3"}"#).0, 200);
+    assert_eq!(package()["installed"], true);
+    assert_eq!(send("/api/packages/remove", r#"{"name":"iperf3"}"#).0, 200);
+
+    // Machines.
+    let machine = |name: &str| {
+        read("/api/vms")["vms"]["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .cloned()
+    };
+    assert_eq!(machine("debian-test").unwrap()["state"], "running");
+    assert_eq!(
+        machine("debian-test").unwrap()["addresses"][0]["network"],
+        "private"
+    );
+    assert!(
+        !read("/api/vms/images")["images"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let spec = |name: &str, iso: &str| {
+        format!(
+            r#"{{"new":true,"spec":{{"name":"{name}","cpus":1,"memory_mib":512,"disk_gib":8,"iso":"{iso}"}}}}"#
+        )
+    };
+    assert_eq!(send("/api/vms/save", r#"{"new":true,"spec":{}}"#).0, 400);
+    assert_eq!(
+        send("/api/vms/save", &spec("Bad Name", "/mnt/user/a.iso")).0,
+        409
+    );
+    assert_eq!(send("/api/vms/save", &spec("new", "/etc/shadow")).0, 409);
+    assert_eq!(
+        send("/api/vms/save", &spec("new", "/mnt/user/a.iso")).0,
+        200
+    );
+    assert_eq!(machine("new").unwrap()["state"], "stopped");
+    let act = |action: &str| {
+        send(
+            "/api/vms/action",
+            &format!(r#"{{"name":"new","action":"{action}"}}"#),
+        )
+        .0
+    };
+    assert_eq!(act("explode"), 409);
+    assert_eq!(send("/api/vms/screen", r#"{"name":"new"}"#).0, 409, "off");
+    assert_eq!(act("start"), 200);
+    assert_eq!(
+        send("/api/vms/remove", r#"{"name":"new","disk":true}"#).0,
+        409
+    );
+
+    // Its screen.
+    let (status, body) = send("/api/vms/screen", r#"{"name":"new"}"#);
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(read("/api/console")["consoles"], json!([]), "not a shell");
+    let input = |hex: &str| {
+        send(
+            "/api/console/input",
+            &format!(r#"{{"id":"{id}","hex":"{hex}"}}"#),
+        )
+        .0
+    };
+    assert_eq!(input("0"), 400);
+    assert_eq!(input("zz"), 400);
+    // Its version, no security, shared; then the whole picture asked for.
+    let hello: String = b"RFB 003.008\n"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(input(&format!("{hello}0101")), 200);
+    assert_eq!(input("03000000000002800190"), 200);
+    let web = Web::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    with_server(web, app.clone(), |addr| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "GET /api/console/output?id={id}&from=0 HTTP/1.1\r\nHost: localhost\r\n\
+             Cookie: {cookie}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        // More than is kept for a console, and all of it comes.
+        let (mut got, mut buf) = (Vec::new(), [0u8; 65536]);
+        while got.len() < 640 * 400 * 4 {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "cut off at {}", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        let start = String::from_utf8_lossy(&got[..1500]).into_owned();
+        assert!(start.contains("RFB 003.008"), "{start}");
+    });
+    assert_eq!(act("force-off"), 200);
+    assert_eq!(
+        send("/api/vms/remove", r#"{"name":"new","disk":true}"#).0,
+        200
+    );
+    assert!(machine("new").is_none());
+}

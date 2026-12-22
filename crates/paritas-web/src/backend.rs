@@ -301,6 +301,42 @@ pub trait Backend: Send + Sync {
     ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
         Err("needs Linux".into())
     }
+    /// The optional packages.
+    fn packages(&self) -> Result<paritasd::packages::PackagesInfo, String> {
+        Err(paritasd::packages::NOT_MANAGED.into())
+    }
+    /// Installs an optional package, or removes it.
+    fn set_package(&self, _name: &str, _installed: bool) -> Result<String, String> {
+        Err(paritasd::packages::NOT_MANAGED.into())
+    }
+    /// The virtual machines.
+    fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// Turns virtual machines on or off, or chooses their data disk.
+    fn set_vms(&self, _enabled: Option<bool>, _location: Option<String>) -> Result<String, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// Makes or changes a virtual machine.
+    fn save_vm(&self, _spec: paritasd::vms::VmSpec, _new: bool) -> Result<String, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// Removes a virtual machine, and its disk if `disk`.
+    fn remove_vm(&self, _name: &str, _disk: bool) -> Result<String, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// Starts, shuts down, or otherwise acts on a virtual machine.
+    fn vm_action(&self, _name: &str, _action: &str) -> Result<String, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// The disc images in the shares.
+    fn vm_images(&self) -> Result<Vec<String>, String> {
+        Err(paritasd::vms::NOT_MANAGED.into())
+    }
+    /// Opens a running machine's screen.
+    fn open_vm_screen(&self, _name: &str) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        Err("needs Linux".into())
+    }
     /// Every container, network and volume.
     fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {
         Err(DOCKER_HERE.into())
@@ -1011,6 +1047,75 @@ mod socket {
             paritasd::console::Terminal::new(fd)
                 .map(|t| Box::new(t) as Box<dyn crate::consoles::Terminal>)
                 .map_err(|e| format!("cannot use the terminal: {e}"))
+        }
+
+        fn packages(&self) -> Result<paritasd::packages::PackagesInfo, String> {
+            match self.ask(&Request::Packages)? {
+                Some(Response::Packages(p)) => Ok(p),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_package(&self, name: &str, installed: bool) -> Result<String, String> {
+            let name = name.into();
+            self.done(&if installed {
+                Request::InstallPackage { name }
+            } else {
+                Request::RemovePackage { name }
+            })
+        }
+
+        fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {
+            match self.ask(&Request::Vms)? {
+                Some(Response::Vms(v)) => Ok(*v),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_vms(
+            &self,
+            enabled: Option<bool>,
+            location: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::SetVms { enabled, location })
+        }
+
+        fn save_vm(&self, spec: paritasd::vms::VmSpec, new: bool) -> Result<String, String> {
+            self.done(&Request::SaveVm { spec, new })
+        }
+
+        fn remove_vm(&self, name: &str, disk: bool) -> Result<String, String> {
+            self.done(&Request::RemoveVm {
+                name: name.into(),
+                disk,
+            })
+        }
+
+        fn vm_action(&self, name: &str, action: &str) -> Result<String, String> {
+            self.done(&Request::VmAction {
+                name: name.into(),
+                action: action.into(),
+            })
+        }
+
+        fn vm_images(&self) -> Result<Vec<String>, String> {
+            match self.ask(&Request::VmImages)? {
+                Some(Response::VmImages(v)) => Ok(v),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn open_vm_screen(&self, name: &str) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+            let o = self.opened(&Request::OpenVmScreen { name: name.into() })?;
+            let fd = o.file.take().ok_or("the server passed no screen")?;
+            Ok(Box::new(crate::consoles::Screen(fd.into())))
         }
 
         fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {

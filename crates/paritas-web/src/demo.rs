@@ -516,6 +516,7 @@ pub struct Demo {
     files: crate::demo_files::DemoFiles,
     /// The demo's Docker.
     docker: crate::demo_docker::DemoDocker,
+    vms: crate::demo_vms::DemoVms,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
 }
@@ -1119,6 +1120,7 @@ impl Backend for Demo {
             .push((disk.to_path_buf(), bytes, Instant::now()));
         state.stopped = false;
         self.docker.set_array(true);
+        self.vms.set_array(true);
         let added = paritasd::runtime::Added {
             member: paritasd::names::parse_member(&format!("disk{}", slot + 1))?,
             data_bytes: bytes,
@@ -1163,6 +1165,7 @@ impl Backend for Demo {
         }
         state.stopped = true;
         self.docker.set_array(false);
+        self.vms.set_array(false);
         Ok("stopping: the array devices are being removed".into())
     }
 
@@ -1185,6 +1188,7 @@ impl Backend for Demo {
             spun_down: Default::default(),
             files: Default::default(),
             docker: Default::default(),
+            vms: crate::demo_vms::DemoVms::default(),
             cache: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
@@ -1224,6 +1228,7 @@ impl Backend for Demo {
         }
         state.stopped = false;
         self.docker.set_array(true);
+        self.vms.set_array(true);
         Ok("starting the array".into())
     }
 
@@ -1665,6 +1670,46 @@ impl Backend for Demo {
     ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
         let (cols, rows) = paritasd::console::size(cols, rows);
         Ok(Box::new(crate::demo_console::DemoTerminal::new(cols, rows)))
+    }
+
+    fn packages(&self) -> Result<paritasd::packages::PackagesInfo, String> {
+        Ok(self.vms.packages())
+    }
+
+    fn set_package(&self, name: &str, installed: bool) -> Result<String, String> {
+        if installed {
+            self.vms.install(name)
+        } else {
+            self.vms.uninstall(name)
+        }
+    }
+
+    fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {
+        Ok(self.vms.info())
+    }
+
+    fn set_vms(&self, enabled: Option<bool>, location: Option<String>) -> Result<String, String> {
+        self.vms.set(enabled, location)
+    }
+
+    fn save_vm(&self, spec: paritasd::vms::VmSpec, new: bool) -> Result<String, String> {
+        self.vms.save(spec, new)
+    }
+
+    fn remove_vm(&self, name: &str, disk: bool) -> Result<String, String> {
+        self.vms.remove(name, disk)
+    }
+
+    fn vm_action(&self, name: &str, action: &str) -> Result<String, String> {
+        self.vms.act(name, action)
+    }
+
+    fn vm_images(&self) -> Result<Vec<String>, String> {
+        Ok(self.vms.images())
+    }
+
+    fn open_vm_screen(&self, name: &str) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        self.vms.screen(name)
     }
 
     fn docker_objects(&self) -> Result<paritasd::docker_objects::DockerObjects, String> {

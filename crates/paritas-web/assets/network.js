@@ -1,6 +1,7 @@
 // Settings › Network: how the server gets its address, and under it a
 // diagram of its networks: the local network, the server's interfaces,
-// Docker's networks and the running containers on each. Loaded after
+// Docker's networks and the running containers on each, and the virtual
+// machines that run. Loaded after
 // app.js, whose helpers ($, el, human, capitalise, post, session, route,
 // systemSettingsOf, refreshPendingNetwork, showNotice) it uses. Everything
 // from the server is inserted as text.
@@ -11,6 +12,7 @@
   let info = null;
   let docker = null;
   let objects = null;
+  let vms = null;
   let timer = null;
   // The network settings as saved (JSON): edits are kept unless they
   // change under them.
@@ -29,10 +31,11 @@
 
   async function refresh() {
     if (!session.logged_in || route !== 'settings/network') return;
-    const [system, d] = await Promise.all([getJson('/api/system'), getJson('/api/docker')]);
+    const [system, d, v] = await Promise.all([getJson('/api/system'), getJson('/api/docker'), getJson('/api/vms')]);
     if (!session.logged_in || route !== 'settings/network') return;
     if (system) info = system.system;
     docker = d ? d.docker : null;
+    vms = v ? v.vms : null;
     const o = docker && docker.running ? await getJson('/api/docker/objects') : null;
     objects = o ? o.objects : null;
     if (!info || !session.logged_in) return;
@@ -162,8 +165,8 @@
   const kindOf = (n) => (n.name === 'host' ? 'host' : DIRECT.includes(n.driver) ? 'direct' : 'bridge');
   const KINDS = {
     lan: 'Local network',
-    bridge: 'Docker network, reached through the server',
-    direct: 'Docker network on the local network',
+    bridge: 'Private network, reached through the server',
+    direct: 'On the local network, with its own addresses',
     host: 'Shares the server’s own network',
   };
 
@@ -182,7 +185,8 @@
   function drawMap() {
     const cs = objects ? objects.containers : [];
     const ns = (objects ? objects.networks : []).filter((n) => n.name !== 'none' && (n.attached.length || !n.builtin));
-    const key = JSON.stringify([info.settings.hostname, info.interfaces, ns, cs.map((c) => [c.name, c.ports]), docker && [docker.enabled, docker.running, docker.unavailable]]);
+    const up = vms ? vms.machines.filter((m) => m.state !== 'stopped') : [];
+    const key = JSON.stringify([up.map((m) => [m.name, m.state, m.network, m.addresses, m.on_interface]), vms && vms.private, info.settings.hostname, info.interfaces, ns, cs.map((c) => [c.name, c.ports]), docker && [docker.enabled, docker.running, docker.unavailable]]);
     if (key === drawnMap) return;
     drawnMap = key;
     edges = [];
@@ -255,6 +259,27 @@
       if (!n.attached.length) list.append(el('span', { className: 'nm-note nm-none' }, 'No running containers'));
       lanes.append(el('div', { className: 'nm-lane' }, card, list));
     }
+    // The virtual machines that run: on the local network through an
+    // interface, on the private one behind the server, or both.
+    const interfaces = [...new Set(up.filter((m) => m.on_interface).map((m) => m.on_interface))];
+    const groups = interfaces.map((i) => ({ id: `vm:${i}`, kind: 'direct', from: nodes.has(`if:${i}`) ? `if:${i}` : 'server', title: 'On the local network', note: `Through ${i}`, network: 'lan', machines: up.filter((m) => m.on_interface === i) }));
+    const inside = up.filter((m) => m.network === 'private' || m.network === 'both');
+    if (inside.length) groups.push({ id: 'vm:private', kind: 'bridge', from: 'server', title: 'Private network', address: vms.private ? vms.private.subnet : '', network: 'private', machines: inside });
+    for (const g of groups) {
+      edges.push({ from: g.from, to: g.id, kind: g.kind });
+      const card = node(g.id, `nm-net ${g.kind}`, el('span', { className: 'nm-kicker' }, 'Virtual machines'), el('a', { className: 'nm-name', href: '#/vms' }, g.title), g.address ? el('span', { className: 'nm-address' }, g.address) : null, g.note ? el('span', { className: 'nm-note' }, g.note) : null);
+      const list = el('div', { className: 'nm-containers' });
+      for (const m of g.machines) {
+        const id = `${g.id}:${m.name}`;
+        const address = (m.addresses.find((a) => a.network === g.network) || {}).address;
+        const chip = node(id, `nm-container nm-vm ${g.kind}`, el('span', { className: 'nm-vm-head' }, el('a', { className: 'nm-name', href: `#/vms/machines/${encodeURIComponent(m.name)}` }, m.name), el('span', { className: 'nm-tag' }, m.state === 'paused' ? 'VM, paused' : 'VM')), el('span', { className: `nm-note${address ? ' mono' : ''}` }, address || 'Address not known'));
+        chip.dataset.container = `vm ${m.name}`;
+        if (m.network === 'both') chip.append(el('span', { className: 'nm-note' }, 'On both networks'));
+        list.append(chip);
+        edges.push({ from: g.id, to: id, kind: g.kind });
+      }
+      lanes.append(el('div', { className: 'nm-lane' }, card, list));
+    }
     if (!lanes.childElementCount) {
       const words = !docker || docker.unavailable ? 'Docker is not managed here.' : docker.running ? 'No containers are running.' : docker.enabled ? 'Docker starts with the array.' : 'Docker is off.';
       lanes.append(el('p', { className: 'nm-note nm-none' }, words, ' ', el('a', { href: docker && docker.running ? '#/docker/templates' : '#/docker/settings' }, docker && docker.running ? 'Templates' : 'Docker Settings')));
@@ -290,8 +315,6 @@
       const [left, top] = [r.left - origin.left, r.top - origin.top];
       return { left, top, right: left + r.width, bottom: top + r.height, middle: top + r.height / 2 };
     };
-    svg.setAttribute('width', map.scrollWidth);
-    svg.setAttribute('height', map.scrollHeight);
     for (const e of edges) {
       let a = place(e.from);
       let b = place(e.to);
@@ -359,7 +382,7 @@
   }
 
   function clear() {
-    info = docker = objects = saved = null;
+    info = docker = objects = vms = saved = null;
     drawnForm = drawnMap = '';
     $('network-page').hidden = true;
     $('netmap').replaceChildren();

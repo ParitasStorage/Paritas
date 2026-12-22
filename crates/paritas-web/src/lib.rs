@@ -86,9 +86,18 @@
 //! | `GET /api/console` | `{"consoles":["3f…"]}`: this login's open consoles. Logged in. |
 //! | `POST /api/console/open` | `{"cols":120,"rows":40}`: opens a terminal running root's shell; answers `{"id":"3f…"}`. It ends with the login. Logged in. |
 //! | `GET /api/console/output?id=<c>&from=<n>` | Its output as it comes, from byte `n` on (or the oldest kept; `X-Paritas-At` gives that place, and where the output so far ends), until the shell ends or another request asks. Logged in. |
-//! | `POST /api/console/input` | `{"id":"3f…","data":"ls\r"}`: types into it. Logged in. |
+//! | `POST /api/console/input` | `{"id":"3f…","data":"ls\r"}`: types into it (`"hex":"6c73"` for bytes). Logged in. |
 //! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
 //! | `POST /api/console/close` | `{"id":"3f…"}`: hangs up on its shell. Logged in. |
+//! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
+//! | `POST /api/packages/install`, `/api/packages/remove` | `{"name":"iperf3"}`. Logged in. |
+//! | `GET /api/vms` | `{"vms":{…}}` ([`VmsInfo`](paritasd::vms::VmsInfo)): the virtual machines. Logged in. |
+//! | `POST /api/vms` | `{"enabled":true,"location":"disk2"}` (either): turns them on or off, or chooses their data disk. Logged in. |
+//! | `GET /api/vms/images` | `{"images":["/mnt/user/isos/…"]}`: the disc images in the shares. Logged in. |
+//! | `POST /api/vms/save` | `{"new":true,"spec":{…}}` ([`VmSpec`](paritasd::vms::VmSpec)): makes a machine, or changes one that is off. Logged in. |
+//! | `POST /api/vms/remove` | `{"name":"web","disk":false}`: removes one that is off, and its disk if so. Logged in. |
+//! | `POST /api/vms/action` | `{"name":"web","action":"start"}` (`shutdown`, `force-off`, `reset`, `pause`, `resume`). Logged in. |
+//! | `POST /api/vms/screen` | `{"name":"web"}`: opens its screen, a VNC connection read and written as a console is; answers `{"id":"3f…"}`. Logged in. |
 //! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
@@ -117,6 +126,7 @@ mod demo_console;
 mod demo_docker;
 mod demo_files;
 mod demo_hardware;
+mod demo_vms;
 pub mod diagnostics;
 mod server;
 pub mod tls;
@@ -131,6 +141,7 @@ const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const DOCKER_TEMPLATES_JS: &str = include_str!("../assets/docker-templates.js");
 const CONSOLE_JS: &str = include_str!("../assets/console.js");
+const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
@@ -383,6 +394,17 @@ impl Reply {
     }
 }
 
+/// Bytes from their hex digits.
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
 /// Seconds since 1970.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -521,6 +543,7 @@ impl<'a> App<'a> {
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
             "/console.js" => Reply::new(200, "text/javascript; charset=utf-8", CONSOLE_JS),
+            "/vms.js" => Reply::new(200, "text/javascript; charset=utf-8", VMS_JS),
             "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
@@ -790,6 +813,20 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": self.consoles.of(owner) }))
                 }
             },
+            "/api/packages" | "/api/vms" | "/api/vms/images" => {
+                if self.logged_in(req).is_none() {
+                    return Reply::error(401, "log in first");
+                }
+                let answer = match path {
+                    "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
+                    "/api/vms" => self.backend.vms().map(|v| json!({ "vms": v })),
+                    _ => self.backend.vm_images().map(|i| json!({ "images": i })),
+                };
+                match answer {
+                    Ok(v) => Reply::json(200, v),
+                    Err(why) => Reply::error(502, &why),
+                }
+            }
             "/api/docker/objects" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.docker_objects() {
@@ -924,6 +961,12 @@ impl<'a> App<'a> {
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close"
+            | "/api/packages/install"
+            | "/api/packages/remove"
+            | "/api/vms/save"
+            | "/api/vms/remove"
+            | "/api/vms/action"
+            | "/api/vms/screen"
             | "/api/cache"
             | "/api/cache/remove"
             | "/api/cache/settings"
@@ -938,6 +981,67 @@ impl<'a> App<'a> {
     }
 
     /// The CSRF token of the request's session, if it has a live one.
+    /// Changes the virtual machines, or opens one's screen.
+    fn vms_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
+        if path == "/api/vms" {
+            let enabled = body["enabled"].as_bool();
+            let location = body["location"].as_str().map(str::to_string);
+            if enabled.is_none() && location.is_none() {
+                return Reply::error(400, "give enabled or location");
+            }
+            log(
+                req,
+                &format!("change virtual machines: on {enabled:?}, disks on {location:?}"),
+            );
+            return Reply::done(self.backend.set_vms(enabled, location));
+        }
+        if path == "/api/vms/save" {
+            let spec = match serde_json::from_value::<paritasd::vms::VmSpec>(body["spec"].clone()) {
+                Ok(s) => s,
+                Err(e) => return Reply::error(400, &format!("spec: {e}")),
+            };
+            log(req, &format!("save the virtual machine {}", spec.name));
+            let new = body["new"].as_bool().unwrap_or(false);
+            return Reply::done(self.backend.save_vm(spec, new));
+        }
+        let Some(name) = body["name"].as_str() else {
+            return Reply::error(400, "give name");
+        };
+        match path {
+            "/api/vms/remove" => {
+                let disk = body["disk"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "remove the virtual machine {name}{}",
+                        if disk { ", and its disk" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.remove_vm(name, disk))
+            }
+            "/api/vms/action" => {
+                let Some(action) = body["action"].as_str() else {
+                    return Reply::error(400, "give action");
+                };
+                log(req, &format!("{action} the virtual machine {name}"));
+                Reply::done(self.backend.vm_action(name, action))
+            }
+            _ => {
+                let owner = req.cookie.and_then(session_cookie).unwrap_or("");
+                let opened = self.consoles.add(owner, consoles::Kind::Screen, || {
+                    self.backend.open_vm_screen(name)
+                });
+                match opened {
+                    Ok(id) => {
+                        log(req, &format!("open the screen of {name}"));
+                        Reply::json(200, json!({ "id": id }))
+                    }
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
+        }
+    }
+
     /// Opens, types into, resizes or closes one of the login's consoles.
     fn console_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
         let owner = req.cookie.and_then(session_cookie).unwrap_or("");
@@ -946,9 +1050,9 @@ impl<'a> App<'a> {
             let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
                 return Reply::error(400, "give cols and rows");
             };
-            let opened = self
-                .consoles
-                .add(owner, || self.backend.open_console(cols, rows));
+            let opened = self.consoles.add(owner, consoles::Kind::Shell, || {
+                self.backend.open_console(cols, rows)
+            });
             return match opened {
                 Ok(id) => {
                     log(req, "open a console");
@@ -961,9 +1065,13 @@ impl<'a> App<'a> {
             return Reply::error(400, "give id");
         };
         let done = match path {
-            "/api/console/input" => match body["data"].as_str() {
-                Some(data) => self.consoles.input(owner, id, data),
-                None => return Reply::error(400, "give data"),
+            "/api/console/input" => match (body["data"].as_str(), body["hex"].as_str()) {
+                (Some(data), _) => self.consoles.input(owner, id, data.as_bytes()),
+                (None, Some(hex)) => match from_hex(hex) {
+                    Some(data) => self.consoles.input(owner, id, &data),
+                    None => return Reply::error(400, "hex: not hex digits"),
+                },
+                _ => return Reply::error(400, "give data or hex"),
             },
             "/api/console/resize" => match (size("cols"), size("rows")) {
                 (Some(cols), Some(rows)) => self.consoles.resize(owner, id, cols, rows),
@@ -1264,6 +1372,7 @@ impl<'a> App<'a> {
                 | "/api/system/network/confirm"
                 | "/api/system/network/revert"
                 | "/api/docker"
+                | "/api/vms"
                 | "/api/docker/project"
                 | "/api/docker/project/remove"
                 | "/api/docker/project/action"
@@ -1276,6 +1385,12 @@ impl<'a> App<'a> {
                 | "/api/console/input"
                 | "/api/console/resize"
                 | "/api/console/close"
+                | "/api/packages/install"
+                | "/api/packages/remove"
+                | "/api/vms/save"
+                | "/api/vms/remove"
+                | "/api/vms/action"
+                | "/api/vms/screen"
                 | "/api/cache"
                 | "/api/cache/remove"
                 | "/api/cache/settings"
@@ -1767,6 +1882,17 @@ impl<'a> App<'a> {
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close" => self.console_post(path, req, body),
+            "/api/packages/install" | "/api/packages/remove" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                let install = path.ends_with("install");
+                let what = if install { "install" } else { "remove" };
+                log(req, &format!("{what} the package {name}"));
+                Reply::done(self.backend.set_package(name, install))
+            }
+            "/api/vms" | "/api/vms/save" | "/api/vms/remove" | "/api/vms/action"
+            | "/api/vms/screen" => self.vms_post(path, req, body),
             "/api/docker/container/action" => {
                 let (Some(name), Some(action)) = (body["name"].as_str(), body["action"].as_str())
                 else {

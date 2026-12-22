@@ -7,6 +7,7 @@
 mod alerts;
 mod cache;
 mod containers;
+mod machines;
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
@@ -540,6 +541,18 @@ enum Command {
         #[command(subcommand)]
         action: containers::DockerCommand,
     },
+    /// Virtual machines: run while the array is started, with their disks on
+    /// a data disk. The Paritas OS only; needs paritas serve.
+    Vm {
+        #[command(subcommand)]
+        action: machines::VmCommand,
+    },
+    /// Optional packages: tools that stay installed across restarts and
+    /// updates. The Paritas OS only; needs paritas serve.
+    Package {
+        #[command(subcommand)]
+        action: machines::PackageCommand,
+    },
     /// Docker Compose projects: their Compose files, kept with the
     /// settings, and their containers. Needs paritas serve.
     Compose {
@@ -673,6 +686,8 @@ fn main() -> ExitCode {
         Command::Cache { action } => cache::cache_cmd(action),
         Command::Docker { action } => containers::docker_cmd(action),
         Command::Compose { action } => containers::compose_cmd(action),
+        Command::Vm { action } => machines::vm_cmd(action),
+        Command::Package { action } => machines::package_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -855,6 +870,9 @@ fn done(response: Response) -> CmdResult {
         | Response::DiskDetail(_)
         | Response::Docker(_)
         | Response::DockerObjects(_)
+        | Response::Packages(_)
+        | Response::Vms(_)
+        | Response::VmImages(_)
         | Response::ContainerDetail(_)
         | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
@@ -1756,17 +1774,25 @@ fn serve(
             state_dir.join("filesystems.json"),
         ))),
         docker: Arc::new(serve_docker()),
+        vms: Arc::new(machines::serve_vms()),
+        packages: Arc::new(machines::serve_packages()),
         ..ServeOptions::default()
     };
-    {
+    let warn = || {
         let notifier = Arc::clone(&options.notifier);
-        options.docker.set_tell(move |subject, body| {
+        move |subject: &str, body: &str| {
             notifier.notify(
                 paritasd::notify::Level::Warning,
                 subject.to_string(),
                 body.to_string(),
             );
-        });
+        }
+    };
+    options.docker.set_tell(warn());
+    options.vms.set_tell(warn());
+    // The installed packages, before anything waits for disks.
+    if let Some(why) = options.packages.start() {
+        warn()("Packages are not all in use", &why);
     }
     if let Some(q) = queues {
         options.queues = q;

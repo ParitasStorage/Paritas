@@ -1,0 +1,357 @@
+//! `paritas vm` and `paritas package`: virtual machines, and the optional
+//! packages.
+
+use crate::{CmdResult, ask_server, done};
+use clap::{Args, Subcommand, ValueEnum};
+use paritasd::control::{Request, Response};
+use paritasd::vms::{GuestOs, VmNetwork, VmSpec, VmsInfo};
+
+#[derive(Subcommand)]
+pub enum VmCommand {
+    /// Show whether machines can run, where their disks are, and each
+    /// machine.
+    List,
+    /// Let machines run while the array is started.
+    Enable {
+        /// The data disk their disks go on: auto (the one with the most
+        /// free space; the default) or one such as disk2.
+        #[arg(long, value_name = "WHERE")]
+        on: Option<String>,
+    },
+    /// Shut every machine down, and no longer let them run.
+    Disable,
+    /// Make a machine.
+    Create {
+        /// Its name: lowercase letters, digits, - and _.
+        name: String,
+        #[command(flatten)]
+        with: Hardware,
+    },
+    /// Change a machine that is off; what is not given stays.
+    Set {
+        /// The machine.
+        name: String,
+        #[command(flatten)]
+        with: Hardware,
+    },
+    /// Start it.
+    Start {
+        /// The machine.
+        name: String,
+    },
+    /// Shut it down, as its power button would.
+    Shutdown {
+        /// The machine.
+        name: String,
+    },
+    /// Cut its power: what it had not written is lost.
+    ForceOff {
+        /// The machine.
+        name: String,
+    },
+    /// Press its reset button.
+    Reset {
+        /// The machine.
+        name: String,
+    },
+    /// Stop it where it is, keeping its memory.
+    Pause {
+        /// The machine.
+        name: String,
+    },
+    /// Go on after a pause.
+    Resume {
+        /// The machine.
+        name: String,
+    },
+    /// Remove it; its disk is kept.
+    Remove {
+        /// The machine.
+        name: String,
+        /// Delete its disk too.
+        #[arg(long)]
+        delete_disk: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Os {
+    Linux,
+    Windows,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Network {
+    /// The local network, with its own address there.
+    Lan,
+    /// A private one behind the server.
+    Private,
+    Both,
+    None,
+}
+
+#[derive(Args)]
+pub struct Hardware {
+    /// What it runs (linux: anything with virtio drivers).
+    #[arg(long, value_enum)]
+    os: Option<Os>,
+    /// Processors (2).
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// Memory, in MiB (2048).
+    #[arg(long, value_name = "MIB")]
+    memory: Option<u64>,
+    /// Its disk's size, in GiB (32); it takes space as it is filled. 0 for
+    /// none.
+    #[arg(long, value_name = "GIB")]
+    disk: Option<u64>,
+    /// An image for its CD drive, by full path; "none" takes it out.
+    #[arg(long, value_name = "FILE")]
+    iso: Option<String>,
+    /// Start it with a BIOS (true) rather than UEFI (false, the default).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    bios: Option<bool>,
+    /// The networks it is on (lan).
+    #[arg(long, value_enum)]
+    network: Option<Network>,
+    /// The server's interface to the local network; "auto" for one with a
+    /// link (the default).
+    #[arg(long)]
+    interface: Option<String>,
+    /// Start it with the array (false).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    autostart: Option<bool>,
+}
+
+impl Hardware {
+    /// `spec` with what was given changed.
+    fn over(self, mut spec: VmSpec) -> VmSpec {
+        if let Some(os) = self.os {
+            spec.os = match os {
+                Os::Linux => GuestOs::Linux,
+                Os::Windows => GuestOs::Windows,
+            };
+        }
+        if let Some(n) = self.network {
+            spec.network = match n {
+                Network::Lan => VmNetwork::Lan,
+                Network::Private => VmNetwork::Private,
+                Network::Both => VmNetwork::Both,
+                Network::None => VmNetwork::None,
+            };
+        }
+        spec.cpus = self.cpus.unwrap_or(spec.cpus);
+        spec.memory_mib = self.memory.unwrap_or(spec.memory_mib);
+        spec.disk_gib = self.disk.unwrap_or(spec.disk_gib);
+        spec.uefi = self.bios.map_or(spec.uefi, |b| !b);
+        spec.autostart = self.autostart.unwrap_or(spec.autostart);
+        if let Some(iso) = self.iso {
+            spec.iso = Some(iso).filter(|i| i != "none");
+        }
+        if let Some(i) = self.interface {
+            spec.interface = Some(i).filter(|i| i != "auto");
+        }
+        spec
+    }
+}
+
+const NOT_RUNNING: &str = "paritas serve is not running";
+
+fn ask(req: Request) -> Result<Response, Box<dyn std::error::Error>> {
+    ask_server(&req)?.ok_or_else(|| NOT_RUNNING.into())
+}
+
+fn vms() -> Result<VmsInfo, Box<dyn std::error::Error>> {
+    match ask(Request::Vms)? {
+        Response::Vms(info) => Ok(*info),
+        Response::Error(e) => Err(e.into()),
+        _ => Err("unexpected answer from paritas serve".into()),
+    }
+}
+
+/// `paritas vm`.
+pub fn vm_cmd(action: VmCommand) -> CmdResult {
+    let act = |name: String, action: &str| {
+        done(ask(Request::VmAction {
+            name,
+            action: action.into(),
+        })?)
+    };
+    match action {
+        VmCommand::List => {
+            print_vms(&vms()?);
+            Ok(())
+        }
+        VmCommand::Enable { on } => done(ask(Request::SetVms {
+            enabled: Some(true),
+            location: on,
+        })?),
+        VmCommand::Disable => done(ask(Request::SetVms {
+            enabled: Some(false),
+            location: None,
+        })?),
+        VmCommand::Create { name, with } => {
+            let spec = with.over(VmSpec {
+                name,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 32,
+                uefi: true,
+                ..VmSpec::default()
+            });
+            done(ask(Request::SaveVm { spec, new: true })?)
+        }
+        VmCommand::Set { name, with } => {
+            let now = vms()?
+                .machines
+                .into_iter()
+                .find(|m| m.config.spec.name == name)
+                .ok_or_else(|| format!("there is no virtual machine {name}"))?;
+            let spec = with.over(now.config.spec);
+            done(ask(Request::SaveVm { spec, new: false })?)
+        }
+        VmCommand::Start { name } => act(name, "start"),
+        VmCommand::Shutdown { name } => act(name, "shutdown"),
+        VmCommand::ForceOff { name } => act(name, "force-off"),
+        VmCommand::Reset { name } => act(name, "reset"),
+        VmCommand::Pause { name } => act(name, "pause"),
+        VmCommand::Resume { name } => act(name, "resume"),
+        VmCommand::Remove { name, delete_disk } => done(ask(Request::RemoveVm {
+            name,
+            disk: delete_disk,
+        })?),
+    }
+}
+
+fn print_vms(info: &VmsInfo) {
+    if let Some(why) = &info.unavailable {
+        println!("machines   {why}");
+        return;
+    }
+    let state = match (info.enabled, info.ready) {
+        (false, _) => "off",
+        (true, true) => "on",
+        (true, false) => "on: they start with the array",
+    };
+    println!("machines   {state}");
+    let disk = match (info.location.as_str(), &info.disk) {
+        ("auto", Some(d)) => format!("auto: {d}"),
+        ("auto", None) => "auto: the data disk with the most free space, chosen when on".into(),
+        (_, Some(d)) => d.clone(),
+        (other, None) => other.into(),
+    };
+    println!("disks on   {disk}");
+    if !info.accelerated {
+        println!("slow       no hardware virtualization: turn it on in the BIOS");
+    }
+    if let Some(p) = &info.private {
+        println!("private    {} (the server is {})", p.subnet, p.gateway);
+    }
+    if let Some(e) = &info.error {
+        println!("error      {e}");
+    }
+    if info.machines.is_empty() {
+        println!("no machines (make one with paritas vm create NAME)");
+    }
+    for m in &info.machines {
+        let s = &m.config.spec;
+        let addresses: Vec<&str> = m.addresses.iter().map(|a| a.address.as_str()).collect();
+        println!(
+            "{}: {}, {} processor(s), {} MiB, {} GiB disk{}{}{}",
+            s.name,
+            m.busy.as_deref().unwrap_or(&m.state),
+            s.cpus,
+            s.memory_mib,
+            s.disk_gib,
+            if s.autostart {
+                ", starts with the array"
+            } else {
+                ""
+            },
+            if addresses.is_empty() { "" } else { ", at " },
+            addresses.join(", ")
+        );
+        if let Some(e) = &m.error {
+            println!("  failed: {e}");
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum PackageCommand {
+    /// List the packages there are, and which are installed.
+    List,
+    /// Install a package.
+    Install {
+        /// The package.
+        name: String,
+    },
+    /// Remove a package; what it kept is left.
+    Remove {
+        /// The package.
+        name: String,
+    },
+}
+
+/// `paritas package`.
+pub fn package_cmd(action: PackageCommand) -> CmdResult {
+    match action {
+        PackageCommand::Install { name } => done(ask(Request::InstallPackage { name })?),
+        PackageCommand::Remove { name } => done(ask(Request::RemovePackage { name })?),
+        PackageCommand::List => {
+            let info = match ask(Request::Packages)? {
+                Response::Packages(info) => info,
+                Response::Error(e) => return Err(e.into()),
+                _ => return Err("unexpected answer from paritas serve".into()),
+            };
+            if let Some(why) = info.unavailable {
+                println!("{why}");
+                return Ok(());
+            }
+            for p in &info.packages {
+                println!(
+                    "{:<12} {:<20} {}",
+                    p.package.name,
+                    p.package.version,
+                    match (p.installed, p.active) {
+                        (true, true) => "installed",
+                        (true, false) => "installed, but not in use",
+                        (false, _) => "not installed",
+                    }
+                );
+                println!("  {}", p.package.summary);
+            }
+            for name in &info.missing {
+                println!("{name:<12} installed, but not in this version of Paritas");
+            }
+            if let Some(e) = &info.error {
+                println!("error: {e}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// On the Paritas OS, machines and packages are managed; elsewhere, by the
+/// system's own tools.
+#[cfg(target_os = "linux")]
+fn managed() -> bool {
+    std::path::Path::new(paritasd::system::RELEASE).exists()
+}
+
+/// The virtual machines, for `paritas serve`.
+#[cfg(target_os = "linux")]
+pub fn serve_vms() -> paritasd::vms::Vms {
+    use paritasd::vms::{DEFAULT_CONFIG, DEFAULT_MACHINES, Vms};
+    Vms::new(
+        managed().then(|| DEFAULT_CONFIG.into()),
+        DEFAULT_MACHINES.into(),
+    )
+}
+
+/// The optional packages, for `paritas serve`.
+#[cfg(target_os = "linux")]
+pub fn serve_packages() -> paritasd::packages::Packages {
+    use paritasd::packages::{DEFAULT_CONFIG, Packages};
+    Packages::new(managed().then(|| DEFAULT_CONFIG.into()))
+}

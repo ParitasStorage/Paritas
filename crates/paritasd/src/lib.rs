@@ -37,6 +37,7 @@ pub mod logs;
 pub mod member;
 pub mod names;
 pub mod notify;
+pub mod packages;
 pub mod prefs;
 pub mod record;
 pub mod runtime;
@@ -51,6 +52,7 @@ pub mod suspect;
 pub mod system;
 pub mod update;
 pub mod users;
+pub mod vms;
 
 mod aligned;
 mod chunkio;

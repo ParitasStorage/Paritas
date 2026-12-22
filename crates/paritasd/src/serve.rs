@@ -117,6 +117,10 @@ pub struct ServeOptions {
     pub signatures: Arc<crate::elsewhere::Signatures>,
     /// Docker and its Compose projects, run while the array is started.
     pub docker: Arc<crate::docker::Docker>,
+    /// The virtual machines, run while the array is started.
+    pub vms: Arc<crate::vms::Vms>,
+    /// The optional packages installed.
+    pub packages: Arc<crate::packages::Packages>,
     /// The cache's mover (see [`crate::cache`]).
     pub mover: Arc<crate::cache::Mover>,
 }
@@ -151,6 +155,8 @@ impl Default for ServeOptions {
             suspects: Arc::default(),
             signatures: Arc::default(),
             docker: Arc::default(),
+            vms: Arc::default(),
+            packages: Arc::default(),
             mover: Arc::default(),
         }
     }
@@ -691,6 +697,14 @@ fn answer_common(
         });
     }
     let req = match crate::docker::answer(&options.docker, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::vms::answer(&options.vms, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::packages::answer(&options.packages, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -1803,6 +1817,16 @@ impl Shared<'_> {
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
             | Request::OpenConsole { .. }
+            | Request::Packages
+            | Request::InstallPackage { .. }
+            | Request::RemovePackage { .. }
+            | Request::Vms
+            | Request::SetVms { .. }
+            | Request::SaveVm { .. }
+            | Request::RemoveVm { .. }
+            | Request::VmAction { .. }
+            | Request::VmImages
+            | Request::OpenVmScreen { .. }
             | Request::DockerObjects
             | Request::ContainerDetail { .. }
             | Request::ContainerAction { .. }
@@ -2082,10 +2106,62 @@ impl Shared<'_> {
         );
     }
 
-    /// Starts Docker, if it is on, once the disks are mounted.
-    fn start_docker(&self) {
+    /// On a recovery drive's first start: restores the newest backup of
+    /// the settings from the array's disks onto it, and restarts.
+    fn recover_stick(&self) {
+        use crate::notify::Level;
+        use crate::stick::{Recovery, in_system};
+        let Some(root) = &self.mount_root else {
+            return;
+        };
+        if !Path::new(crate::system::RELEASE).exists() {
+            return;
+        }
+        let mounts = std::fs::read_to_string(crate::stick::SYSTEM_MOUNTS).unwrap_or_default();
+        let dirs: Vec<PathBuf> = crate::stick::backup_dirs(&mounts, root)
+            .iter()
+            .map(|d| in_system(d))
+            .collect();
+        let notify = |level, title: &str, body: String| {
+            self.options.notifier.notify(level, title.to_string(), body);
+        };
+        match crate::stick::recover(&in_system(Path::new(crate::system::STICK)), &dirs) {
+            Recovery::None => {}
+            Recovery::Restored(from) => {
+                eprintln!(
+                    "paritasd: recovery drive: settings restored from {}, restarting to use them",
+                    from.display()
+                );
+                if let Err(e) = crate::fs::host_run(
+                    "systemctl",
+                    &["--no-block", "reboot"].map(std::ffi::OsStr::new),
+                ) {
+                    notify(
+                        Level::Warning,
+                        "The settings were restored",
+                        format!(
+                            "Restart the system to use them: it did not restart by itself ({e})."
+                        ),
+                    );
+                }
+            }
+            Recovery::Failed(why) => notify(
+                Level::Warning,
+                "The settings were not restored",
+                format!(
+                    "This is a recovery drive, but {why}. Set the system up on the web page, or \
+                     restore a backup of the settings with paritas system restore."
+                ),
+            ),
+        }
+    }
+
+    /// Starts Docker and the virtual machines, those that are on, once the
+    /// disks are mounted.
+    fn start_docker_and_vms(&self) {
         if let Some(root) = &self.mount_root {
             self.options.docker.array_started(root);
+            self.options.vms.array_started(root);
         }
     }
 
@@ -3329,8 +3405,9 @@ pub fn serve(
             }
             shared.written_elsewhere();
             shared.mount_all(&mut events);
+            shared.recover_stick();
             shared.sync_shares(&mut events);
-            shared.start_docker();
+            shared.start_docker_and_vms();
             maintain(&shared, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
@@ -3766,6 +3843,16 @@ impl Idle<'_> {
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
             | Request::OpenConsole { .. }
+            | Request::Packages
+            | Request::InstallPackage { .. }
+            | Request::RemovePackage { .. }
+            | Request::Vms
+            | Request::SetVms { .. }
+            | Request::SaveVm { .. }
+            | Request::RemoveVm { .. }
+            | Request::VmAction { .. }
+            | Request::VmImages
+            | Request::OpenVmScreen { .. }
             | Request::DockerObjects
             | Request::ContainerDetail { .. }
             | Request::ContainerAction { .. }
@@ -4442,6 +4529,17 @@ fn install_update(
                 if let Some(r) = &i.removed_previous {
                     m += &format!(" ({r}, kept before, was removed to make room)");
                 }
+                let gone = crate::packages::left_out(
+                    &root.join(update::SYSTEM),
+                    &crate::shares::host_path(Path::new(crate::packages::DEFAULT_CONFIG)),
+                );
+                if !gone.is_empty() {
+                    m += &format!(
+                        ". It does not have these packages installed here, which work again \
+                         only with a version that does: {}",
+                        gone.join(", ")
+                    );
+                }
                 if !i.boot_files.is_empty() {
                     // Both versions start through it: say so, and how back.
                     m += &format!(
@@ -4779,13 +4877,17 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                     busy.push("the mover is finishing a file".into());
                 }
             }
-            // Docker's containers hold files on the disks: stopped first,
-            // and started again if the stop is refused.
-            let mut docker_stopped = false;
+            // Virtual machines and Docker's containers hold files on the
+            // disks: stopped first, and started again if the stop is
+            // refused.
+            let mut guests_stopped = false;
             if busy.is_empty() {
-                match shared.options.docker.array_stopping() {
-                    Ok(()) => docker_stopped = true,
-                    Err(why) => busy.push(why),
+                guests_stopped = true;
+                for stopped in [
+                    shared.options.vms.array_stopping(),
+                    shared.options.docker.array_stopping(),
+                ] {
+                    busy.extend(stopped.err());
                 }
             }
             if busy.is_empty() {
@@ -4834,8 +4936,8 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                     Err(why) => busy.push(why),
                 }
             }
-            if docker_stopped {
-                shared.start_docker();
+            if guests_stopped {
+                shared.start_docker_and_vms();
             }
             let why = busy.join("; ");
             *shared.refused.lock().unwrap() = Some(format!("not stopping: {why}"));

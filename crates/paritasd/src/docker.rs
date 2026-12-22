@@ -287,6 +287,59 @@ pub trait Programs: Send + Sync {
     fn mounted(&self, point: &Path) -> bool;
     /// Bytes free on the filesystem holding the system's `path`.
     fn free(&self, path: &Path) -> Option<u64>;
+    /// Asks the QEMU monitor (`greets`) or guest agent on the system's
+    /// socket `path` for `command`, waiting up to `wait`.
+    fn ask(
+        &self,
+        path: &Path,
+        command: &str,
+        greets: bool,
+        wait: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(unix)]
+        return crate::vms::ask(&self.host(path), command, greets, wait);
+        #[cfg(not(unix))]
+        {
+            let _ = (path, command, greets, wait);
+            Err("Linux only".into())
+        }
+    }
+    /// How long to wait where a user would wait `usual`: tests are quicker.
+    fn patience(&self, usual: std::time::Duration) -> std::time::Duration {
+        usual
+    }
+}
+
+/// The system's own programs, for the server's other parts.
+pub(crate) fn system_programs() -> Box<dyn Programs> {
+    Box::new(System)
+}
+
+/// The mounted data disk under `mount_root` with the most free space.
+pub(crate) fn emptiest_disk(programs: &dyn Programs, mount_root: &Path) -> Result<usize, String> {
+    let mut best: Option<(u64, usize)> = None;
+    let entries = std::fs::read_dir(programs.host(mount_root))
+        .map_err(|e| format!("{}: {e}", mount_root.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(slot) = name
+            .strip_prefix("disk")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        else {
+            continue;
+        };
+        let point = crate::fs::mount_point(mount_root, slot);
+        if !programs.mounted(&point) {
+            continue;
+        }
+        let free = programs.free(&point).unwrap_or(0);
+        if best.is_none_or(|(f, s)| free > f || (free == f && slot < s)) {
+            best = Some((free, slot));
+        }
+    }
+    best.map(|(_, slot)| slot)
+        .ok_or_else(|| "no data disk with a filesystem is mounted".into())
 }
 
 /// The system's own programs.
@@ -774,31 +827,7 @@ impl Docker {
                 return Ok(slot);
             }
         }
-        let mut best: Option<(u64, usize)> = None;
-        let entries = std::fs::read_dir(self.programs.host(mount_root))
-            .map_err(|e| format!("{}: {e}", mount_root.display()))?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(n) = name
-                .strip_prefix("disk")
-                .and_then(|n| n.parse::<usize>().ok())
-            else {
-                continue;
-            };
-            let Some(slot) = n.checked_sub(1) else {
-                continue;
-            };
-            let point = crate::fs::mount_point(mount_root, slot);
-            if !self.programs.mounted(&point) {
-                continue;
-            }
-            let free = self.programs.free(&point).unwrap_or(0);
-            if best.is_none_or(|(f, s)| free > f || (free == f && slot < s)) {
-                best = Some((free, slot));
-            }
-        }
-        best.map(|(_, slot)| slot)
-            .ok_or_else(|| "no data disk with a filesystem is mounted for Docker's data".into())
+        emptiest_disk(&*self.programs, mount_root).map_err(|e| format!("{e} for Docker's data"))
     }
 
     /// Docker on the boot stick: its image, made the first time (as large

@@ -549,6 +549,58 @@ pub enum Request {
         /// Its height, in lines.
         rows: u16,
     },
+    /// The optional packages (see [`crate::packages`]).
+    Packages,
+    /// Install an optional package.
+    InstallPackage {
+        /// The package.
+        name: String,
+    },
+    /// Remove an optional package.
+    RemovePackage {
+        /// The package.
+        name: String,
+    },
+    /// The virtual machines (see [`crate::vms`]).
+    Vms,
+    /// Turn virtual machines on or off, or choose their disks' data disk.
+    SetVms {
+        /// On or off; unchanged if `None`.
+        #[serde(default)]
+        enabled: Option<bool>,
+        /// `auto` or a data disk, `disk2`; unchanged if `None`.
+        #[serde(default)]
+        location: Option<String>,
+    },
+    /// Make or change a virtual machine.
+    SaveVm {
+        /// What it is to be.
+        spec: crate::vms::VmSpec,
+        /// Whether it is a new one.
+        new: bool,
+    },
+    /// Remove a virtual machine.
+    RemoveVm {
+        /// The machine.
+        name: String,
+        /// Its disk too.
+        disk: bool,
+    },
+    /// Do one of [`crate::vms::ACTIONS`] to a virtual machine.
+    VmAction {
+        /// The machine.
+        name: String,
+        /// What to do.
+        action: String,
+    },
+    /// The disc images in the shares, for a machine's CD drive.
+    VmImages,
+    /// Open a running machine's screen: answered with
+    /// [`Response::Opened`] and a VNC connection.
+    OpenVmScreen {
+        /// The machine.
+        name: String,
+    },
     /// Every container, network and volume (see
     /// [`crate::docker_objects`]).
     DockerObjects,
@@ -619,6 +671,11 @@ impl Request {
                 | Request::SetCacheSettings { .. }
                 | Request::SaveProject { .. }
                 | Request::RemoveProject { .. }
+                | Request::InstallPackage { .. }
+                | Request::RemovePackage { .. }
+                | Request::SetVms { .. }
+                | Request::SaveVm { .. }
+                | Request::RemoveVm { .. }
         )
     }
 
@@ -650,6 +707,9 @@ impl Request {
                 | Request::DockerObjects
                 | Request::ContainerDetail { .. }
                 | Request::ContainerLogs { .. }
+                | Request::Packages
+                | Request::Vms
+                | Request::VmImages
         )
     }
 }
@@ -746,6 +806,12 @@ pub enum Response {
     Docker(crate::docker::DockerInfo),
     /// The answer to [`Request::DockerObjects`].
     DockerObjects(crate::docker_objects::DockerObjects),
+    /// The answer to [`Request::Packages`].
+    Packages(crate::packages::PackagesInfo),
+    /// The answer to [`Request::Vms`].
+    Vms(Box<crate::vms::VmsInfo>),
+    /// The answer to [`Request::VmImages`].
+    VmImages(Vec<String>),
     /// The answer to [`Request::ContainerDetail`].
     ContainerDetail(Box<crate::docker_objects::ContainerDetail>),
     /// Text: a Compose file, or logs.

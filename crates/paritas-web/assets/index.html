@@ -15,6 +15,7 @@
 <script src="/cache.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
+<script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
@@ -97,6 +98,13 @@
         <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location"><span class="side-text">Docker Settings</span></a></li>
       </ul>
     </li>
+    <li class="group" data-group="vms">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-vms" title="VMs"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 5h18v11H3zM8 20h8M12 16v4M10 8.5v4l3.5-2z"/></svg><span class="side-text">VMs</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-vms-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-vms">
+        <li><a href="#/vms" data-route="vms" data-keywords="vm virtual machine kvm qemu guest windows linux hypervisor screen vnc"><span class="side-text">Virtual Machines</span><span class="mark" id="mark-vms" hidden></span></a></li>
+        <li><a href="#/vms/settings" data-route="vms/settings" data-keywords="vm virtual machine enable disable disk location kvm virtualization"><span class="side-text">VM Settings</span></a></li>
+      </ul>
+    </li>
     <li class="group" data-group="hardware">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-hardware" title="Hardware"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg><span class="side-text">Hardware</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-hardware-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-hardware">
@@ -107,6 +115,7 @@
       </ul>
     </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
+    <li><a href="#/packages" data-route="packages" title="Packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h16v12H4zM4 8l2.5-4h11L20 8M12 4v4M9.5 12h5"/></svg><span class="side-text">Packages</span></a></li>
     <li><a href="#/console" data-route="console" title="Console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v14H4zM7.5 9.5l3 2.5-3 2.5M12.5 15h4"/></svg><span class="side-text">Console</span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
@@ -580,7 +589,7 @@
           </div>
           <p class="form-error" id="spin-error" hidden></p>
           <table class="table">
-            <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+            <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col" aria-label="Actions"></th></tr></thead>
             <tbody id="spin-disks"></tbody>
           </table>
         </div>
@@ -1135,6 +1144,32 @@
     </form>
   </div>
 
+  <!-- Packages: tools that stay installed -->
+  <div class="page" data-page="packages" hidden>
+    <div class="page-head">
+      <div>
+        <h1>Packages</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and install packages.</p>
+    </section>
+    <div class="stack" id="packages-page" hidden>
+      <p class="callout warn" id="packages-problem" hidden></p>
+      <p class="callout info" id="packages-missing" hidden></p>
+      <section class="panel">
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the packages</span>
+            <input type="search" id="packages-filter" placeholder="Filter the packages" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <p class="note">Tools tried with this version of Paritas. An installed one stays after a restart, and an
+          update of Paritas brings its new version along.</p>
+        <div class="packages" id="packages-list"></div>
+        <p class="note" id="packages-none" hidden>No package matches.</p>
+      </section>
+    </div>
+  </div>
+
   <!-- Console: root's shell -->
   <div class="page" data-page="console" hidden>
     <div class="page-head">
@@ -1162,6 +1197,116 @@
   </div>
 
   <!-- Settings -->
+  <!-- VMs › Virtual Machines -->
+  <div class="page" data-page="vms" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">VMs <span aria-hidden="true">›</span></p>
+        <h1>Virtual Machines</h1>
+      </div>
+      <button type="button" class="button primary" id="vm-add" hidden>Add VM…</button>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the virtual machines.</p>
+    </section>
+    <div class="stack" data-vm-view hidden>
+      <p class="callout info" data-vm-state hidden></p>
+      <p class="form-error" data-vm-error hidden></p>
+      <section class="panel" id="vm-table" hidden>
+        <p class="muted" id="vm-summary"></p>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">Processors</th><th scope="col">Memory</th><th scope="col">Disk</th><th scope="col">Addresses</th><th scope="col" aria-label="Actions"></th></tr></thead>
+            <tbody id="vm-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel" id="vm-none" hidden>
+        <h2>No virtual machines yet</h2>
+        <p class="muted">A virtual machine is a whole computer in software, with a system of its own:
+          Home Assistant, a Linux to try things on, Windows. Put its installer’s disc image (an
+          <code>.iso</code> file) in a share, then add a machine with it in its CD drive.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- VMs › Virtual Machines › <name> -->
+  <div class="page" data-page="vms/machine" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">VMs <span aria-hidden="true">›</span> <a href="#/vms">Virtual Machines</a> <span aria-hidden="true">›</span></p>
+        <h1 id="vm-title">Virtual machine</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the virtual machines.</p>
+    </section>
+    <div class="stack" data-vm-view hidden>
+      <p class="callout info" data-vm-state hidden></p>
+      <p class="form-error" data-vm-error hidden></p>
+      <section class="panel" id="vm-missing" hidden>
+        <p>There is no such virtual machine. <a href="#/vms">See them all</a>.</p>
+      </section>
+      <div class="stack" id="vm-panels" hidden>
+        <section class="panel">
+          <div class="panel-head"><h2>Status</h2><span id="vm-badge"></span></div>
+          <p class="callout crit" id="vm-failed" hidden></p>
+          <dl class="fb-dl docker-facts" id="vm-facts"></dl>
+          <div class="form-actions" id="vm-actions"></div>
+        </section>
+        <section class="panel" id="vm-screen-panel" hidden>
+          <div class="panel-head docker-tools">
+            <h2>Screen</h2>
+            <span class="spacer"></span>
+            <button type="button" class="button small secondary" id="vm-screen-keys">Ctrl+Alt+Del</button>
+            <button type="button" class="button small secondary" id="vm-screen-full">Full screen</button>
+          </div>
+          <div class="vm-screen" id="vm-screen">
+            <canvas id="vm-canvas" tabindex="0" width="640" height="400" role="application" aria-label="The machine’s screen, which takes the keyboard and pointer (F6 leaves it)"></canvas>
+            <div class="console-message" id="vm-screen-message" role="status" hidden></div>
+          </div>
+          <p class="note">Click it to type into it; <kbd>F6</kbd> leaves it with the keyboard.</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- VMs › VM Settings -->
+  <div class="page" data-page="vms/settings" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">VMs <span aria-hidden="true">›</span></p>
+        <h1>VM Settings</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change the virtual machines’ settings.</p>
+    </section>
+    <form id="vm-settings" class="stack settings-form" hidden novalidate>
+      <section class="panel">
+        <h2>Virtual machines</h2>
+        <div class="field-grid">
+          <span class="field-label">Run them</span>
+          <label class="confirm"><input type="checkbox" id="vm-enabled">
+            <span>While the array is started</span></label>
+          <label for="vm-disk">Disks on</label>
+          <div>
+            <select id="vm-disk"></select>
+            <p class="field-note" id="vm-disk-note"></p>
+          </div>
+          <span class="field-label">Virtualization</span>
+          <span id="vm-hardware"></span>
+          <span class="field-label">Now</span>
+          <span id="vm-now"></span>
+        </div>
+      </section>
+      <p class="form-error" id="vm-settings-error" role="alert" hidden></p>
+      <div class="form-actions">
+        <button type="submit" class="button primary" id="vm-settings-save">Save</button>
+      </div>
+    </form>
+  </div>
+
   <!-- Hardware › Overview -->
   <div class="page" data-page="hardware" hidden>
     <div class="page-head">
@@ -1343,7 +1488,7 @@
       </a>
       <a class="card" href="#/settings/network">
         <span class="card-title">Network</span>
-        <span class="card-text">How the server gets its address, and a diagram of its networks and containers</span>
+        <span class="card-text">How the server gets its address, and a diagram of its networks, containers and virtual machines</span>
       </a>
       <a class="card" href="#/settings/boot">
         <span class="card-title">Boot Disk</span>
@@ -1502,6 +1647,9 @@
         <h2>Releases</h2>
         <p class="note" id="update-releases-note">Reading the releases published…</p>
         <ul class="release-list" id="update-releases"></ul>
+        <label class="check-line"><input type="checkbox" id="update-development">
+          <span>Show development versions: test releases, for trying things out, not for a server you
+            rely on</span></label>
       </section>
       <section class="panel" id="update-file-panel">
         <h2>Install from a file</h2>
@@ -1859,6 +2007,92 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="replace-submit">Replace and rebuild</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vm-edit-dialog" class="wide" aria-labelledby="vm-edit-title">
+  <form id="vm-edit-form" novalidate>
+    <h2 id="vm-edit-title">Add a Virtual Machine</h2>
+    <div class="vm-fields">
+      <div>
+        <label for="vm-edit-name">Name</label>
+        <input type="text" id="vm-edit-name" autocomplete="off" spellcheck="false" maxlength="40" required>
+        <p class="dialog-note">Lowercase letters, digits, <code>-</code> and <code>_</code>.</p>
+      </div>
+      <div>
+        <label for="vm-edit-os">It runs</label>
+        <select id="vm-edit-os">
+          <option value="linux">Linux, or another system with virtio drivers</option>
+          <option value="windows">Windows</option>
+        </select>
+      </div>
+      <div>
+        <label for="vm-edit-cpus">Processors</label>
+        <input type="number" id="vm-edit-cpus" min="1" step="1" required>
+      </div>
+      <div>
+        <label for="vm-edit-memory">Memory</label>
+        <input type="number" id="vm-edit-memory" min="0.25" step="0.25" required>
+        <p class="dialog-note" id="vm-edit-memory-note">GiB</p>
+      </div>
+      <div>
+        <label for="vm-edit-disk">Disk</label>
+        <input type="number" id="vm-edit-disk" min="0" step="1" required>
+        <p class="dialog-note">GiB: it takes space as it is filled, and can be made larger later.</p>
+      </div>
+      <div>
+        <label for="vm-edit-firmware">Firmware</label>
+        <select id="vm-edit-firmware">
+          <option value="uefi">UEFI</option>
+          <option value="bios">BIOS, for older systems</option>
+        </select>
+      </div>
+      <div class="vm-wide">
+        <label for="vm-edit-iso">Disc image in its CD drive</label>
+        <input type="text" id="vm-edit-iso" list="vm-images" autocomplete="off" spellcheck="false" placeholder="/mnt/user/isos/debian.iso">
+        <datalist id="vm-images"></datalist>
+        <p class="dialog-note">An installer, such as an <code>.iso</code> file in a share. The machine starts from it
+          while there is nothing on its disk.</p>
+      </div>
+      <div class="vm-wide">
+        <label for="vm-edit-network">Network</label>
+        <select id="vm-edit-network">
+          <option value="lan">Local network</option>
+          <option value="private">Private network</option>
+          <option value="both">Both</option>
+          <option value="none">None</option>
+        </select>
+        <p class="dialog-note" id="vm-edit-network-note"></p>
+      </div>
+      <div id="vm-edit-interface-row">
+        <label for="vm-edit-interface">Through the server’s</label>
+        <select id="vm-edit-interface"></select>
+      </div>
+    </div>
+    <p class="callout info" id="vm-edit-windows" hidden>Windows 11’s installer asks for a TPM, which machines do not
+      have here yet: Windows 10 and Windows Server install as they are.</p>
+    <label class="confirm"><input type="checkbox" id="vm-edit-autostart">
+      <span>Start it with the array</span></label>
+    <p class="form-error" id="vm-edit-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="vm-edit-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vm-remove-dialog" aria-labelledby="vm-remove-title">
+  <form id="vm-remove-form">
+    <h2 id="vm-remove-title">Remove it?</h2>
+    <p>Its settings are removed. Its disk is kept in the <code>vms</code> folder of its data disk, unless you delete
+      it too.</p>
+    <label class="confirm" id="vm-remove-disk-row"><input type="checkbox" id="vm-remove-disk">
+      <span>Delete its disk, with everything on it</span></label>
+    <p class="form-error" id="vm-remove-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="vm-remove-submit">Remove</button>
     </div>
   </form>
 </dialog>

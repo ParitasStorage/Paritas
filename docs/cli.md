@@ -411,8 +411,8 @@ Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
 **Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Files**; **Users**;
 **Docker** (**Overview**, **Templates**, **Stacks**, **Containers**,
-**Networks**, **Volumes**, **Docker Settings**); **Hardware** (**Overview**,
-**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Console**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
+**Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **VM Settings**); **Hardware** (**Overview**,
+**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Packages**; **Console**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
 Delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
@@ -650,7 +650,10 @@ Logged in, it can also:
   ipvlan one (on the local network, from the interface it uses) and the
   server's own (`host`). Pointing at anything lights what it is connected
   through; containers and networks link to their pages. A container on
-  several networks is drawn on each. In a narrow window it is a tree.
+  several networks is drawn on each. So are the virtual machines that
+  run, marked *VM*: those on the local network from the interface they
+  use, those on the private one behind the server, with their addresses
+  where they are known. In a narrow window it is a tree.
 - **Use the command line** (logged in), on Console: root's shell, in the
   page. It is a terminal with colours, full-screen programs (`nano`,
   `less`, `top`), 3000 lines to scroll back, copying (select, then Ctrl-C;
@@ -1290,6 +1293,69 @@ On the web page, Docker's pages follow Portainer's (logged in):
   ticked ones are removed, with their files, if no container uses them,
   even a stopped one.
 
+### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | remove <NAME> [--delete-disk]`
+
+Virtual machines, on the Paritas OS. As with Docker, they run only while
+the array is started. A machine's settings are kept on the stick
+(`config/paritas/vms/<name>.json`), so they are in its backups; its disk
+is a file on one data disk (`vms/<name>/disk.qcow2`), protected by parity
+like the rest, which takes space as it is filled.
+
+- **`enable [--on auto | disk2]`** lets them run, with their disks on the
+  data disk with the most free space (chosen once, then kept) or the one
+  given; it cannot be changed while there are machines with disks.
+  **`disable`** shuts them down.
+- **`create <NAME>`** makes one, and **`set <NAME>`** changes one that is
+  off. The hardware: `--os linux | windows` (Windows gets a SATA disk and
+  an Intel network card, which it has drivers for), `--cpus` (2),
+  `--memory` in MiB (2048), `--disk` in GiB (32; it can be made larger
+  later, never smaller; 0 for none), `--iso` (a disc image in a share, by
+  full path; `none` takes it out), `--bios` (rather than UEFI),
+  `--network`, `--interface` and `--autostart` (start it with the array).
+  The disk is tried first, then the CD: a new machine starts its installer.
+- The networks: **`lan`** (the default) puts it on the local network
+  through one of the server's interfaces, with an address of its own from
+  the router; it and the server cannot reach each other that way.
+  **`private`** puts it behind the server, which gives it an address
+  (192.168.122.x, or another range if that one is in use) and a way to
+  the internet, and whose shares it can use; other computers cannot reach
+  it. **`both`** gives it a card on each.
+- **`start`** refuses if there is not enough free memory (the system runs
+  from memory, and keeps 512 MiB). **`shutdown`** presses its power
+  button and waits up to 3 minutes in the background; **`force-off`** cuts
+  its power, **`reset`** presses reset, **`pause`** and **`resume`** stop
+  it and go on.
+- When the array stops, every machine is asked to shut down; one still
+  running after 90 seconds is cut off, which is notified. A Linux without
+  a desktop may need `acpid` (or systemd) to mind its power button.
+- **`remove`** keeps its disk unless `--delete-disk`.
+- **`list`** shows each machine's state and addresses. On the private
+  network the server knows them; on the local one, only once the guest
+  runs `qemu-guest-agent`.
+
+The processor's virtualization (VT-x, AMD-V or SVM) must be on in the
+BIOS: without it machines are emulated, which is said, and very slow.
+
+Also on the web page: **VMs › Virtual Machines** lists them, with **Add
+VM…**; each has a page (**VMs › Virtual Machines › name**) with its state,
+the actions above, and its **screen**, with the keyboard (by key place, so
+the guest's layout is the one that counts) and pointer, *Ctrl+Alt+Del* and
+*Full screen*. **VMs › VM Settings** is `enable` and `disable`.
+
+### `paritas package list | install <NAME> | remove <NAME>`
+
+Optional tools, on the Paritas OS, which stay installed: the system runs
+from an image in memory, so what `apt` adds is gone at a restart. Each
+release brings a short list of tools tried with it, in the release itself,
+so installing one downloads nothing. What is installed is a setting on the
+stick; an update of Paritas brings its own version of each, and a rollback
+finds the older one. A version that no longer has an installed package
+says so, when it is installed and when it starts, and the package works
+again with one that does. Removing one leaves what it wrote elsewhere.
+
+There is one so far: **`iperf3`**, which measures the network between two
+computers. Also on the web page's **Packages** page.
+
 ### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
@@ -1481,8 +1547,9 @@ would drop what the newer version put in it.
   - **`update rollback`** makes the previous version the one that starts
     (and the one running the previous one), from the next restart.
 
-  The web page's **Settings › Update** shows the same, installs a release
-  from the list, or one uploaded (the upload is kept in memory until it
+  The web page's **Settings › Update** shows the same (test releases only
+  with *Show development versions* ticked), installs a release from the
+  list, or one uploaded (the upload is kept in memory until it
   is installed), and offers the restart. Its *Allow unsigned update files*
   box does what `--allow-unsigned` does, for the upload, after a warning.
 

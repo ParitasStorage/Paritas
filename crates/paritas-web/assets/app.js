@@ -443,6 +443,11 @@ const PAGES = {
   'docker/networks': { title: 'Docker › Networks' },
   'docker/volumes': { title: 'Docker › Volumes' },
   'docker/settings': { title: 'Docker › Docker Settings' },
+  vms: { title: 'VMs › Virtual Machines' },
+  // #/vms/machines/<name>
+  'vms/machine': { title: 'VMs › Virtual Machine', menu: 'vms' },
+  'vms/settings': { title: 'VMs › VM Settings' },
+  packages: { title: 'Packages' },
   console: { title: 'Console' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
@@ -805,7 +810,7 @@ function showRoute() {
     page = 'files';
     arg = wanted.slice(6);
   }
-  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container']]) {
+  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container'], ['vms/machines/', 'vms/machine']]) {
     if (wanted.startsWith(prefix)) {
       page = detail;
       arg = decodeURIComponent(wanted.slice(prefix.length));
@@ -844,6 +849,8 @@ function showRoute() {
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
+  if (window.paritasVms) window.paritasVms.show();
+  if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
@@ -881,6 +888,8 @@ function renderLocks() {
     setMark('users', '', '');
     window.paritasFiles?.clear();
     window.paritasDocker?.clear();
+    window.paritasVms?.clear();
+    window.paritasPackages?.clear();
     window.paritasNetwork?.clear();
     window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
@@ -1239,6 +1248,8 @@ async function loadSession() {
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
   if (route === 'disk') refreshDisk(true);
+  window.paritasVms?.show();
+  window.paritasPackages?.show();
   window.paritasNetwork?.show();
   window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();
@@ -3143,10 +3154,21 @@ async function loadReleases() {
     $('update-releases-note').textContent = `${capitalise(body.error || 'Cannot read the releases.')} You can still install a release downloaded by hand, below.`;
     return;
   }
-  const list = body.releases || [];
-  const newer = list.filter((r) => r.newer && !r.prerelease);
-  $('update-releases-note').textContent = !list.length
+  releases = body.releases || [];
+  drawReleases();
+}
+
+// The releases last read; development versions only when they are asked
+// for.
+let releases = [];
+
+function drawReleases() {
+  const list = releases.filter((r) => !r.prerelease || $('update-development').checked);
+  const newer = releases.filter((r) => r.newer && !r.prerelease);
+  $('update-releases-note').textContent = !releases.length
     ? 'No release is published yet.'
+    : !releases.some((r) => !r.prerelease)
+      ? 'No finished release is published yet, only development versions.'
     : newer.length
       ? `${newer[0].version} is newer than the version running.`
       : 'The version running is the newest.';
@@ -3157,7 +3179,7 @@ async function loadReleases() {
         { className: 'release-head' },
         el('strong', {}, r.name || r.version),
         r.published ? el('span', { className: 'muted' }, new Date(r.published).toLocaleDateString()) : null,
-        r.prerelease ? el('span', { className: 'badge warn' }, 'Test release') : null,
+        r.prerelease ? el('span', { className: 'badge warn' }, 'Development') : null,
         r.newer ? el('span', { className: 'badge ok' }, 'Newer') : null,
       );
       if (r.zip_url) {
@@ -3169,6 +3191,8 @@ async function loadReleases() {
     }),
   );
 }
+
+$('update-development').addEventListener('change', drawReleases);
 
 async function installRelease(r) {
   const what = r.newer ? `Install Paritas ${r.version}?` : `Install Paritas ${r.version}, which is not newer than the version running?`;

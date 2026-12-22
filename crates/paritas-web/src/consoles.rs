@@ -2,6 +2,10 @@
 //! (see [`paritasd::console`]), whose bytes are relayed to and from the
 //! browser. One lasts while the page is reloaded or left, and ends with
 //! the login that opened it.
+//!
+//! The screens of virtual machines ([`paritasd::vms`]) are relayed the same
+//! way: VNC connections, which nothing may be missing from, so what the
+//! browser has not read is never dropped, and one ends when it is left.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -33,6 +37,51 @@ impl Terminal for paritasd::console::Terminal {
         self.resize(cols, rows)
     }
 }
+
+/// A virtual machine's screen: a VNC connection.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct Screen(pub std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Terminal for Screen {
+    fn read(&self, buf: &mut [u8], wait: Duration) -> io::Result<Option<usize>> {
+        self.0.set_read_timeout(Some(wait))?;
+        match io::Read::read(&mut &self.0, buf) {
+            Ok(n) => Ok(Some(n)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn write_all(&self, data: &[u8], wait: Duration) -> io::Result<()> {
+        self.0.set_write_timeout(Some(wait))?;
+        io::Write::write_all(&mut &self.0, data)
+    }
+    fn resize(&self, _: u16, _: u16) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a relayed connection is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A shell, kept while the page is left.
+    Shell,
+    /// A machine's screen, which ends when it is.
+    Screen,
+}
+
+/// How long a screen waits for its first reader, or for one to come back.
+const UNWATCHED: Duration = Duration::from_secs(20);
 
 /// Output kept to draw a terminal again after a reload.
 const KEPT: usize = 256 << 10;
@@ -67,6 +116,9 @@ pub(crate) struct Console {
     /// The login that opened it, the only one that may use it.
     owner: String,
     opened: Instant,
+    kind: Kind,
+    /// When someone last read it.
+    watched: Mutex<Instant>,
     terminal: Box<dyn Terminal>,
     output: Mutex<Output>,
     /// Told of new output, and of its end.
@@ -108,9 +160,9 @@ impl Console {
                     self.more.notify_waiters();
                     let since = Instant::now();
                     while end.saturating_sub(self.sent.load(Ordering::SeqCst)) > AHEAD
-                        && self.attached.load(Ordering::SeqCst)
-                        && since.elapsed() < STALL
                         && !self.closed.load(Ordering::SeqCst)
+                        && (self.kind == Kind::Screen
+                            || self.attached.load(Ordering::SeqCst) && since.elapsed() < STALL)
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -158,6 +210,7 @@ impl Console {
             return Next::End;
         }
         self.sent.store(at, Ordering::SeqCst);
+        *self.watched.lock().unwrap() = Instant::now();
         let o = self.output.lock().unwrap();
         let skip = at.saturating_sub(o.start) as usize;
         if skip < o.data.len() {
@@ -187,6 +240,7 @@ impl Consoles {
     pub(crate) fn add(
         &self,
         owner: &str,
+        kind: Kind,
         open: impl FnOnce() -> Result<Box<dyn Terminal>, String>,
     ) -> Result<String, String> {
         let mut all = self.0.lock().unwrap();
@@ -200,6 +254,8 @@ impl Consoles {
         let console = Arc::new(Console {
             owner: owner.into(),
             opened: Instant::now(),
+            kind,
+            watched: Mutex::new(Instant::now()),
             terminal: open()?,
             output: Mutex::default(),
             more: Notify::new(),
@@ -224,12 +280,12 @@ impl Consoles {
             .ok_or_else(|| "that console is closed".into())
     }
 
-    /// The terminals `owner` has whose shells run, oldest first.
+    /// The shells `owner` has that run, oldest first.
     pub(crate) fn of(&self, owner: &str) -> Vec<String> {
         let all = self.0.lock().unwrap();
         let mut mine: Vec<(Instant, &String)> = all
             .iter()
-            .filter(|(_, c)| c.owner == owner && !c.ended())
+            .filter(|(_, c)| c.owner == owner && c.kind == Kind::Shell && !c.ended())
             .map(|(id, c)| (c.opened, id))
             .collect();
         mine.sort();
@@ -237,10 +293,10 @@ impl Consoles {
     }
 
     /// Types `data` into terminal `id`.
-    pub(crate) fn input(&self, owner: &str, id: &str, data: &str) -> Result<(), String> {
+    pub(crate) fn input(&self, owner: &str, id: &str, data: &[u8]) -> Result<(), String> {
         let c = self.get(owner, id)?;
         c.terminal
-            .write_all(data.as_bytes(), TYPE_WAIT)
+            .write_all(data, TYPE_WAIT)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::TimedOut => {
                     "the program running is not reading what is typed".into()
@@ -264,10 +320,13 @@ impl Consoles {
         Ok(())
     }
 
-    /// Closes those whose login has ended.
+    /// Closes those whose login has ended, and screens nobody watches.
     pub(crate) fn reap(&self, live: impl Fn(&str) -> bool) {
         self.0.lock().unwrap().retain(|_, c| {
-            let keep = live(&c.owner);
+            let left = c.kind == Kind::Screen
+                && !c.attached.load(Ordering::SeqCst)
+                && c.watched.lock().unwrap().elapsed() > UNWATCHED;
+            let keep = live(&c.owner) && !left;
             if !keep {
                 c.close();
             }

@@ -9,71 +9,80 @@ it is done (the commit that does it should say so).
 Ranked by what it costs a user who trusts Paritas with their files, and
 then by what cannot be put right once a release is out. Entries are named
 by their titles below; anything not listed here is later. First pass
-2026-12-14; reranked 2026-12-17, once the file browser was done and the
-first release came next. The OS image's entries are in
-[ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md),
-which follows the same order.
+2026-12-14; reranked 2026-12-21, after Docker's pages, the Console,
+virtual machines, packages and Paritas Installer. The OS image's entries
+are in [ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md),
+the installer's in [its own](https://github.com/ParitasStorage/Paritas-Installer/blob/main/docs/improvements.md);
+they follow the same order.
 
 **1. Data safety.** Nothing known to lose data: power cuts under load
 passed on the test board (seven, then 80 overnight, every file verified
 after each, and a full check at the end without a mismatch), as did the
-hub failure tests and checks while served. Parity left wrong in silence
-is now told: a disk rebuilt from parity in doubt, and a disk written to
-elsewhere (2026-12-17). Left:
+hub failure tests and checks while served. Left:
 
 1. *Power cuts were tried on one board only*: a SATA disk with its write
-   cache on, once one is on the board (see 2.1).
+   cache on, once one is on the board (see 2.3).
 2. What *A member written to elsewhere is noticed by its superblock only*
    and *Parity in doubt is recomputed only at a start* still leave out.
 
-**2. Before a first release.** The settings' format and network changes
-that undo themselves are done (2026-12-17).
+**2. Before a first release.** A server keeps the version it was given
+until its owner hears of another, so what tells them, and what guards the
+way in, comes first.
 
-1. *Spinning down has not been tried on a real hard disk*, with
-   *Detaching has not been tried on real hardware*. Power, heat and
-   noise: the main reason to choose an Unraid-style array over RAID. Needs
-   a SATA hard disk on the test board's SATA port.
-2. The OS image's: the release key off the dev VM, then publishing (the
-   watchdog for an update that hangs, and firmware for common NICs and
-   HBAs, are done).
+1. *Changing the web password ends no session*. A login is a root shell
+   since the Console: whoever took one must be shut out by a new password.
+2. *New releases are not announced*: a server on 0.1.0 would never hear of
+   a fix, and no later release can change that.
+3. *Spinning down has not been tried on a real hard disk*, with
+   *Detaching has not been tried on real hardware*: the main reason to
+   choose an Unraid-style array over RAID. Needs a SATA hard disk on the
+   test board.
+4. The OS image's and the installer's (their lists): publishing itself.
 
-**3. Soon after:** expected features, and polish.
+**3. Soon after.** In order:
 
-- Safety: *Partitions are writable for a moment when udev remakes
-  them*, *Block size can change*, *Corrections trust parity*, *Stop
-  checks only mounts, holders and exclusive opens*.
-- Disks: *A data disk cannot be emptied onto the others*, then *Disks
-  are added only with the array stopped, and none can be taken out*
-  (emptying a disk and folding it out together retire a disk), *Array
-  disks do not show their connection or serial*, *No schedule for SMART
-  self-tests*, *Disks outside the array are not watched*, *A replacement
-  disk's extra space is unused*, *Some missing disks are not tracked*.
-- Server: *A server that dies takes the shares with it* (it recovers by
-  itself within a minute, tested under load; ublk recovery would make it
-  invisible, but is a large change, so it comes after the release).
-- Updates: *New releases are not announced*, *A release is held in memory
-  while it is installed*.
-- Web: *The web interface's script has no automated tests* (the page has
-  grown most, and is checked by hand), *Whoever reaches the console first
-  chooses the root password*, *One web password, no users*, *The web
-  certificate is self-signed*, *The web interface polls*, *The chassis is
-  only a grid of bays*.
-- Shares and files: *A share's used space is not shown*, *A parity
-  check's findings name bytes, not files*, *No high-water allocation*,
-  *Keeping folders together is all or nothing*, *Shares cannot be
-  renamed*, *SMB permissions are share-wide*, *A download from a URL
-  cannot always be cancelled*, *A zip that fails part-way is cut short*.
-- Performance, after *Measuring on real disks*: no point tuning before
-  measuring on hard disks and SATA, not USB 2 sticks.
+1. *The web interface's script has no automated tests*: it is the part
+   that grew most, and every change to it is checked by hand.
+2. Disks that warn too late: *No schedule for SMART self-tests*, *Disks
+   outside the array are not watched*, *Array disks do not show their
+   connection or serial*.
+3. Taking a disk out: *A data disk cannot be emptied onto the others*, then
+   *Disks are added only with the array stopped, and none can be taken
+   out*.
+4. The first versions' gaps that people meet first. Docker: images that
+   are never pruned fill its disk, then a container's console (the
+   terminal is there). Virtual machines: an installed guest tried on
+   hardware, USB devices for Home Assistant, a TPM for Windows 11. Both:
+   their data on the cache.
+5. Who may do what: *One web password, no users*, *The Console is a first
+   version* (a way to turn it off), *Whoever reaches the console first
+   chooses the root password*, *SMB permissions are share-wide*, *The web
+   certificate is self-signed*.
+6. Safety's remainder: *Partitions are writable for a moment when udev
+   remakes them*, *Block size can change*, *Corrections trust parity*,
+   *Stop checks only mounts, holders and exclusive opens*, *Some missing
+   disks are not tracked*, *A replacement disk's extra space is unused*.
+7. *A server that dies takes the shares with it* (it recovers by itself
+   within a minute; ublk recovery would make it invisible, but is a large
+   change).
+8. Shares and files: *A share's used space is not shown*, *Shares cannot
+   be renamed*, *A parity check's findings name bytes, not files*, *No
+   high-water allocation*, *Keeping folders together is all or nothing*,
+   *A download from a URL cannot always be cancelled*, *A zip that fails
+   part-way is cut short*.
+9. Performance, after *Measuring on real disks*: no point tuning before
+   measuring on hard disks and SATA, not USB sticks.
+10. Polish: *A release is held in memory while it is installed*, *The web
+    interface polls*, *The chassis is only a grid of bays*, *The Dashboard
+    is fixed*.
 
-**4. Roadmap:** larger features, in rough order. *No array encryption*;
-*Points of failure are not shown*; *No backup of removable media*; *No
-recovery of deleted or formatted-over files*; *No
-SNMP monitoring*; *Only one array*; cache pools (one cache disk was
-begun 2026-12-18: see *The cache is a first version*); VMs (Docker with Compose was begun 2026-12-17: see *Docker is
-a first version*); *No replication to another server*; the OS
-image's (Wi-Fi, UGREEN's front panel, legacy BIOS and arm64) in
-ParitasOS's list; and last, *No scale-out*.
+**4. Roadmap:** larger features, in order. Files with no second copy come
+first: a second cache disk (*The cache is a first version*: files waiting
+for the mover are lost with it) and *No replication to another server* (an
+array is not a backup). Then *No array encryption*, *No backup of
+removable media*, *Points of failure are not shown*, *No recovery of
+deleted or formatted-over files*, *No SNMP monitoring*, *Only one array*;
+and last, *No scale-out*.
 
 ## Performance
 
@@ -737,14 +746,19 @@ ParitasOS's list; and last, *No scale-out*.
   again when opened: whoever holds a login's browser has a root shell
   (they could already run containers as root). There is no container
   console yet (see Docker), which could use the same terminal.
-- **The network diagram shows wired interfaces and Docker only** (added
-  2026-12-21): not bonds, VLANs, bridges made by hand or Tailscale and
-  WireGuard links, nor which shares and services listen where.
+- **The network diagram leaves some links out** (added 2026-12-21): it
+  shows wired interfaces, Docker and virtual machines, not bonds, VLANs,
+  bridges made by hand or Tailscale and WireGuard links, nor which shares
+  and services listen where.
 - **One web password, no users.** There is one administrator password, set
   from a shell. Several users, roles (a read-only user, who must not get
   the Console), or the system's
-  own accounts (PAM) may be wanted. Changing the password does not end the
-  sessions already logged in.
+  own accounts (PAM) may be wanted.
+- **Changing the web password ends no session.** Whoever is logged in stays
+  so (up to 12 hours, or for ever with *Never*), and since the Console a
+  login is a root shell. A new password should end every other session,
+  with their consoles; and the page should have a *Log out everywhere* and
+  a way to change the password, which only `paritas web-password` does now.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
 - **Spinning down has not been tried on a real hard disk.** The server
@@ -937,6 +951,31 @@ ParitasOS's list; and last, *No scale-out*.
   - Tried in the demo and with unit tests; the OS boot test should run a
     small project end to end (it needs an image on the test image, as the
     test has no internet).
+
+## Virtual machines
+
+- **Virtual machines are a first version** (added 2026-12-21). They run
+  while the array is started, from the web page or `paritas vm`. Not yet:
+  - Tried with one guest on hardware (2026-12-21, on the test board):
+    Alpine from its disc image with KVM and UEFI, on both networks, with
+    the guest agent. Not yet an installed system, Home Assistant or
+    Windows. Its disk was as fast as the data disk under it (USB sticks:
+    5 MB/s written), so a real disk is needed to measure the difference.
+  - No TPM (`swtpm`), which Windows 11's installer asks for, nor Secure
+    Boot.
+  - No devices passed through (USB sticks for Home Assistant, a graphics
+    card), and no graphics but a plain one.
+  - One disk each, on the data disk all share: not on the cache, no
+    second disk, no snapshots, no import of an existing image (a disk can
+    be put in place by hand), no backup.
+  - The disc in the CD drive is changed only while the machine is off.
+  - On the local network (macvtap) a machine and the server cannot reach
+    each other; a bridge on the interface would let them, but needs the
+    server's own address moved to it.
+  - On the local network an address is known only from the guest agent.
+  - No limit on a machine's processor or disk use, and no graphs.
+  - The screen is sent as drawn, not compressed as video: fine for
+    installing and administering, not for films. No clipboard, no sound.
 
 ## Cache
 
