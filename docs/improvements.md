@@ -43,33 +43,31 @@ web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. Disks that warn too late: *No schedule for SMART self-tests*, *Disks
-   outside the array are not watched*.
-2. Taking a disk out: *A data disk cannot be emptied onto the others*, then
+1. Taking a disk out: *A data disk cannot be emptied onto the others*, then
    *Disks are added only with the array stopped, and none can be taken
    out*.
-3. The first versions' gaps that people meet first. Docker: images that
+2. The first versions' gaps that people meet first. Docker: images that
    are never pruned fill its disk, then a container's console (the
    terminal is there). Virtual machines: USB devices for Home Assistant, a TPM for Windows 11. Both:
    their data on the cache.
-4. Who may do what: *One web password, no users*, *The Console is a first
+3. Who may do what: *One web password, no users*, *The Console is a first
    version* (a way to turn it off), *SMB permissions are share-wide*, *The web
    certificate is self-signed*.
-5. Safety's remainder: *Partitions are writable for a moment when udev
+4. Safety's remainder: *Partitions are writable for a moment when udev
    remakes them*, *Block size can change*, *Corrections trust parity*,
    *Stop checks only mounts, holders and exclusive opens*, *Some missing
    disks are not tracked*, *A replacement disk's extra space is unused*.
-6. *A server that dies takes the shares with it* (it recovers by itself
+5. *A server that dies takes the shares with it* (it recovers by itself
    within a minute; ublk recovery would make it invisible, but is a large
    change).
-7. Shares and files: *A share's used space is not shown*, *Shares cannot
+6. Shares and files: *A share's used space is not shown*, *Shares cannot
    be renamed*, *A parity check's findings name bytes, not files*, *No
    high-water allocation*, *Keeping folders together is all or nothing*,
    *A download from a URL cannot always be cancelled*, *A zip that fails
    part-way is cut short*.
-8. Performance, after *Measuring on real disks*: no point tuning before
+7. Performance, after *Measuring on real disks*: no point tuning before
    measuring on hard disks and SATA, not USB sticks.
-9. Polish: *A release is held in memory while it is installed*, *The web
+8. Polish: *A release is held in memory while it is installed*, *The web
     interface polls*, *The chassis is only a grid of bays*, *The Dashboard
     is fixed*.
 
@@ -407,10 +405,10 @@ and last, *No scale-out*.
   (some ITE and Nuvoton chips), none are shown. Disks' own temperatures
   are on their pages (SMART), not here.
 
-- **No schedule for SMART self-tests.** They are started by hand only;
-  Unraid users often run an extended test monthly. A schedule per disk (or
-  all disks, one at a time) would catch failing sectors before a rebuild
-  needs them.
+- **Scheduled self-tests are for the array's disks only** (added
+  2026-12-22): not the cache's, nor unassigned ones. All share one interval,
+  and only extended tests are scheduled. Not yet seen run on a real disk by
+  the schedule: the test board's disks report no self-tests.
 - **Temperatures between health readings are not kept.** The disk page
   charts temperature and the problem sector counts over time, but a
   reading is only kept when the state or a count changes, or once a day,
@@ -420,10 +418,9 @@ and last, *No scale-out*.
   unless asked (`paritas health`), so none are told then.
 - **Health limits are global.** Temperature limits are per kind of disk
   (hard disk, SSD), not per disk, and the attributes watched are fixed.
-- **Disks outside the array are not watched.** Unassigned disks' health
-  shows on their page, read when it lists them, but nothing reads them on
-  a schedule or notifies when one gets worse, and the boot drive is only
-  read by `paritas health <disk>`.
+- **Disks outside the array are watched while it runs only** (since
+  2026-12-22, with the array's own): not while it is stopped, and their
+  health has no history.
 - **No SNMP monitoring** (roadmap). Monitoring systems (LibreNMS,
   Zabbix, PRTG, Observium, Nagios) read servers over SNMP; Paritas offers nothing to them, only its own page and
   notifications. Wanted:

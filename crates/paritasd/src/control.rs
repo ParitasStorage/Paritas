@@ -541,6 +541,12 @@ pub enum Request {
         #[serde(default)]
         lines: Option<u32>,
     },
+    /// Set how often each disk of the array tests itself (see
+    /// [`crate::self_tests`]).
+    SetSelfTests {
+        /// The days between a disk's extended self-tests; 0 for none.
+        every_days: u32,
+    },
     /// Open a terminal running root's shell (see [`crate::console`]):
     /// answered with [`Response::Opened`] and its master side.
     OpenConsole {
@@ -674,6 +680,7 @@ impl Request {
                 | Request::InstallPackage { .. }
                 | Request::RemovePackage { .. }
                 | Request::SetVms { .. }
+                | Request::SetSelfTests { .. }
                 | Request::SaveVm { .. }
                 | Request::RemoveVm { .. }
         )
@@ -867,6 +874,9 @@ pub struct ArrayStatus {
     /// missing (see [`Array::parity_in_doubt`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub parity_in_doubt: u64,
+    /// The days between each disk's scheduled self-tests; 0 for none.
+    #[serde(default)]
+    pub self_test_days: u32,
     /// The array's health in words, as every client shows it (see
     /// [`HealthSummary::of`]).
     #[serde(default)]
@@ -1487,6 +1497,8 @@ impl ArrayStatus {
             rebuilding: health.rebuilding.into_iter().map(member_name).collect(),
             dirty_regions: array.dirty_regions(),
             parity_in_doubt: array.parity_in_doubt(),
+            // Filled in by the server, which keeps it.
+            self_test_days: 0,
             summary: HealthSummary::default(),
             catching_up: None,
             spin_down_minutes: 0,

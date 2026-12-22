@@ -971,6 +971,7 @@ as for `replace`: `disk2`, `P`, `parity Q`, ….
 | --- | --- |
 | `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), every SMART attribute the disk reports (as `smartctl -A`: for ATA disks the normalised value, worst and threshold besides the raw value, and which have failed), and its health history. |
 | `test <MEMBER>` | Start a short self-test (a couple of minutes). |
+| `schedule --every <DAYS>` | How often each disk of the array runs an extended self-test by itself: from 7 to 365 days, 90 at first, `0` for never. Disks take turns, one at a time, and never while the array checks or rebuilds; a disk seen for the first time waits a week. A disk under test is not spun down, which would end the test. A notification tells how each went. Also on the web page, on Storage › Parity Check. Needs `paritas serve`. |
 | `ack <MEMBER>` | Acknowledge the disk's warning counts as they are now (reallocated and pending sectors, link CRC errors): while they stay the same, they no longer warn, light the bell or the banner, and `show` lists them as acknowledged; one that grows warns and notifies again. Counts that mean failing (uncorrectable sectors, media errors) cannot be acknowledged. Kept by the disk's serial number in the state folder (`health-acks.json`), so they follow the disk. Needs `paritas serve`. |
 | `ack <MEMBER> --undo` | Forget that: the counts warn again. |
 | `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
@@ -980,6 +981,11 @@ The disk keeps working during a test, a little slower; a spun-down disk is
 woken for it. While `paritas serve` runs, it watches the test and notifies
 its result. Disks without SMART, such as virtual disks or USB enclosures
 that hide it, cannot run self-tests. Needs `smartctl` (`smartmontools`).
+
+While the array runs, `paritas serve` reads the health of the disks outside
+it too (the cache's, unassigned ones and the boot drive, where they report
+it), every 30 minutes with the array's own and without waking any, and
+notifies when one gets worse.
 
 The health history is kept per disk, by model and serial number, in
 `/var/lib/paritas/health/` (`serve --state-dir`): a reading is added when

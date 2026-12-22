@@ -78,7 +78,7 @@
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
         <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
         <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
-        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
         <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin Down</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
@@ -493,6 +493,22 @@
         </div>
         <p class="note" id="check-schedule"></p>
       </section>
+    <section class="panel" id="self-tests-panel" hidden>
+      <h2>Disk self-tests</h2>
+      <p class="note">An extended SMART self-test has a disk read its whole surface by itself, so failing
+        sectors are found before a rebuild needs them. Disks take turns, never during a parity check or a
+        rebuild; a notification tells how each went. Those that have no self-tests are left out.</p>
+      <div class="field-grid">
+        <label for="self-tests-every">Each disk tests itself</label>
+        <select id="self-tests-every">
+          <option value="30">Every 30 days</option>
+          <option value="60">Every 60 days</option>
+          <option value="90">Every 90 days</option>
+          <option value="180">Every 180 days</option>
+          <option value="0">Never</option>
+        </select>
+      </div>
+    </section>
   </div>
 
   <!-- Storage › Cache -->

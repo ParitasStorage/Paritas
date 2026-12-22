@@ -206,6 +206,22 @@ function diskCell(m) {
   return el('td', {}, el('span', { className: 'mono' }, m.disk), facts.childNodes.length ? facts : null);
 }
 
+// Storage › Parity Check: how often the disks test themselves.
+function renderSelfTests(s) {
+  $('self-tests-panel').hidden = !s || !session.logged_in;
+  const select = $('self-tests-every');
+  if (!s || document.activeElement === select) return;
+  const days = String(s.self_test_days ?? 0);
+  if (![...select.options].some((o) => o.value === days)) select.append(el('option', { value: days }, `Every ${days} days`));
+  select.value = days;
+}
+
+$('self-tests-every').addEventListener('change', async () => {
+  const [ok, body] = await post('/api/self-tests', { every_days: Number($('self-tests-every').value) });
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The change was not kept.'));
+  $('self-tests-every').blur();
+});
+
 // The array's disks on a USB 2 link or slower: said on the Dashboard and
 // on Storage, as they slow down every check and rebuild.
 function renderSlowLinks(s) {
@@ -1608,6 +1624,7 @@ function renderDashboard() {
     );
   }
   renderSlowLinks(s);
+  renderSelfTests(s);
   renderDiskView(s, s ? new Map(s.devices.map((d) => [d.name, d])) : new Map());
   renderChecklist(body);
 }

@@ -77,6 +77,8 @@ struct State {
     check: Option<DemoCheck>,
     /// The demo's check schedule, once changed (days).
     check_every: Option<u32>,
+    /// The days between self-tests, once set.
+    self_test_days: Option<u32>,
     /// Checks ended in the demo, newest last.
     checks_done: Vec<paritasd::check::Record>,
     /// The disk that replaced disk 3, and when.
@@ -1046,6 +1048,7 @@ impl Backend for Demo {
             rebuilding,
             dirty_regions: 2,
             parity_in_doubt: 0,
+            self_test_days: state.self_test_days.unwrap_or(90),
             parity_check: Demo::check_info(&state),
             catching_up: None,
             spin_down_minutes: self.spin.settings().minutes,
@@ -1672,6 +1675,13 @@ impl Backend for Demo {
 
     fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
         self.docker.logs(name, lines)
+    }
+
+    fn set_self_tests(&self, every_days: u32) -> Result<String, String> {
+        // The server's own rules and words.
+        let said = paritasd::self_tests::Schedule::default().set(every_days, 0)?;
+        self.state.lock().unwrap().self_test_days = Some(every_days);
+        Ok(said)
     }
 
     fn open_console(

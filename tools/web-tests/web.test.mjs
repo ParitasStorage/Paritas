@@ -87,6 +87,15 @@ test('a dark theme and a light one', async () => {
   await d.js('paritasTheme.set("light")');
 });
 
+test('the self-tests are scheduled, and that is kept', async () => {
+  await d.go('storage/check');
+  await d.until('!document.getElementById("self-tests-panel").hidden && document.getElementById("self-tests-every").value === "90"');
+  await d.set('self-tests-every', '30');
+  await d.until('/every 30 days/i.test(document.body.innerText)');
+  await d.load('storage/check');
+  await d.until('document.getElementById("self-tests-every").value === "30"', 'after a reload');
+});
+
 test('a network change waits to be kept', async () => {
   await d.go('settings/network');
   await d.until('document.querySelectorAll("#netmap [data-node]").length > 4', 'the diagram is drawn');

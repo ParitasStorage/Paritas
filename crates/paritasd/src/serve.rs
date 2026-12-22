@@ -104,6 +104,8 @@ pub struct ServeOptions {
     pub acks: Arc<crate::health::Acknowledgements>,
     /// The update being made (see [`crate::update`]).
     pub updater: Arc<crate::update::Updater>,
+    /// When each disk tests itself.
+    pub self_test_schedule: Arc<crate::self_tests::Schedule>,
     /// What is known of new releases (see [`crate::announce`]).
     pub announcer: Arc<crate::announce::Announcer>,
     /// Spins idle disks down (see [`crate::spindown`]).
@@ -153,6 +155,7 @@ impl Default for ServeOptions {
             prefs: Arc::default(),
             acks: Arc::default(),
             updater: Arc::default(),
+            self_test_schedule: Arc::default(),
             announcer: Arc::default(),
             spin_down: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
@@ -204,6 +207,54 @@ fn same_disk(old: Option<&str>, new: Option<&str>) -> bool {
         _ => true,
     }
 }
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// How the health of a disk outside the array is kept and told: by what is
+/// written on it, as its device's name changes.
+const OUTSIDE: &str = "unassigned disk ";
+
+/// Reads the health of the disks not in the array (`in_use` are its own,
+/// and the cache's), without waking any, and tells of one getting worse;
+/// also the boot drive's, if it reports any.
+#[cfg(target_os = "linux")]
+fn read_other_health(in_use: &[PathBuf], options: &ServeOptions) {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let in_use: Vec<PathBuf> = in_use.iter().map(|p| canonical(p)).collect();
+    let mut seen = Vec::new();
+    for disk in crate::scan::candidates().unwrap_or_default() {
+        if in_use.contains(&canonical(&disk)) {
+            continue;
+        }
+        let name = if crate::scan::is_boot_disk(&disk) {
+            "boot drive".to_string()
+        } else {
+            let about = crate::control::DiskAbout::of(&disk);
+            let words: Vec<String> = [about.model, about.serial].into_iter().flatten().collect();
+            let words = if words.is_empty() {
+                disk.display().to_string()
+            } else {
+                words.join(" ")
+            };
+            format!("{OUTSIDE}{words}")
+        };
+        seen.push(name.clone());
+        read_disk_health(name, &disk, options);
+    }
+    // One that is gone is forgotten.
+    options
+        .health
+        .lock()
+        .unwrap()
+        .retain(|name, _| !name.starts_with(OUTSIDE) || seen.contains(name));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_other_health(_: &[PathBuf], _: &ServeOptions) {}
 
 fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
     for (member, path) in disks {
@@ -692,6 +743,14 @@ fn answer_common(
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
+    if let Request::SetSelfTests { every_days } = req {
+        return Ok(
+            match options.self_test_schedule.set(every_days, now_secs()) {
+                Ok(m) => Response::Done(m),
+                Err(e) => Response::Error(e),
+            },
+        );
+    }
     if let Request::OpenConsole { cols, rows } = req {
         return Ok(match crate::console::open(cols, rows) {
             Ok(fd) => Response::Opened(crate::control::Opened {
@@ -1824,6 +1883,7 @@ impl Shared<'_> {
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
             | Request::OpenConsole { .. }
+            | Request::SetSelfTests { .. }
             | Request::Packages
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
@@ -1987,6 +2047,7 @@ impl Shared<'_> {
                 m.about = Some(crate::control::DiskAbout::of(disk));
             }
         }
+        status.self_test_days = self.options.self_test_schedule.every_days();
         status.spin_down_minutes = self.options.spin_down.settings().minutes;
         status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
@@ -2114,8 +2175,51 @@ impl Shared<'_> {
         );
     }
 
+    /// Starts the scheduled self-test of a disk that is due, one at a time,
+    /// while the array is not at work on its own.
+    fn test_when_due(&self, status: &ArrayStatus, disks: &[(String, PathBuf)]) {
+        let options = self.options;
+        let at_work = status.parity_check.running.is_some()
+            || !status.rebuilding.is_empty()
+            || status.members.iter().any(|m| m.checkpoint.is_some());
+        if at_work || !options.self_tests.lock().unwrap().is_empty() {
+            return;
+        }
+        let known: Vec<(String, &(String, PathBuf))> = disks
+            .iter()
+            .filter_map(|d| {
+                let m = status.members.iter().find(|m| m.name == d.0)?;
+                let of_health = m.health.as_ref().and_then(|h| h.serial.clone());
+                let serial = of_health.or_else(|| m.about.as_ref()?.serial.clone())?;
+                Some((serial, d))
+            })
+            .collect();
+        let serials: Vec<String> = known.iter().map(|(s, _)| s.clone()).collect();
+        let schedule = &options.self_test_schedule;
+        let now = now_secs();
+        let Some(due) = schedule.next(&serials, now) else {
+            return;
+        };
+        let Some((_, (name, disk))) = known.iter().find(|(s, _)| *s == due) else {
+            return;
+        };
+        schedule.tested(&due, now);
+        let tests = crate::health::self_tests(disk, true);
+        if !tests.supported || tests.running.is_some() {
+            return;
+        }
+        match crate::health::start_self_test(disk, crate::health::SelfTest::Long) {
+            Ok(()) => {
+                eprintln!("paritasd: {name}: its scheduled self-test started");
+                watch_self_test(options, name.clone(), disk.clone());
+            }
+            Err(e) => eprintln!("paritasd: {name}: its scheduled self-test did not start: {e}"),
+        }
+    }
+
     /// On a recovery drive's first start: restores the newest backup of
-    /// the settings from the array's disks onto it, and restarts.
+    /// the settings from the array's disks onto it, and restarts. Reached
+    /// when [`recover_before_start`] found none.
     fn recover_stick(&self) {
         use crate::notify::Level;
         use crate::stick::{Recovery, in_system};
@@ -3418,10 +3522,15 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || {
                     while !shared.finished.load(Ordering::SeqCst) {
-                        read_health(&shared.array.devices(), options);
+                        let devices = shared.array.devices();
+                        read_health(&devices, options);
+                        let mut in_use: Vec<PathBuf> =
+                            devices.into_iter().map(|(_, p)| p).collect();
                         if let Some(disk) = shared.cache_disk() {
                             read_disk_health("cache".into(), &disk, options);
+                            in_use.push(disk);
                         }
+                        read_other_health(&in_use, options);
                         let read = Instant::now();
                         while read.elapsed() < interval && !shared.finished.load(Ordering::SeqCst) {
                             thread::sleep(Duration::from_millis(500));
@@ -3878,6 +3987,7 @@ impl Idle<'_> {
             | Request::ProjectAction { .. }
             | Request::ProjectLogs { .. }
             | Request::OpenConsole { .. }
+            | Request::SetSelfTests { .. }
             | Request::Packages
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
@@ -4337,6 +4447,10 @@ pub fn daemon(
             idle.finished.store(true, Ordering::SeqCst);
             result
         });
+        // Asked to end meanwhile: not starting is no failure to tell of.
+        if result.is_err() && exit.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         *idle.starting.lock().unwrap() = None;
         idle.stopped.forget();
         idle.disks.forget();
@@ -4473,6 +4587,95 @@ fn update_status(options: &ServeOptions) -> Response {
         .newer(&status.running, development)
         .filter(|n| status.installed.as_ref() != Some(n));
     Response::Update(status)
+}
+
+/// On a recovery drive that has not restored its settings: looks for their
+/// backups on the array's data disks before the array is started, so that
+/// one held back for a missing disk does not keep them from it. The disks
+/// are mounted for reading only, nothing on them replayed or written.
+/// Restores the newest and has the system restart; says whether it does.
+#[cfg(target_os = "linux")]
+pub fn recover_before_start(find: &Find) -> bool {
+    use crate::fs::Contents;
+    use crate::stick::{RECOVER, Recovery, in_system};
+    use std::ffi::OsStr;
+    let config = in_system(Path::new(crate::system::STICK));
+    if !Path::new(crate::system::RELEASE).exists() || !config.join(RECOVER).is_file() {
+        return false;
+    }
+    let run = |program: &str, args: &[&OsStr]| crate::fs::host_run(program, args);
+    let mut mounted = Vec::new();
+    for (member, disk) in find.array_members() {
+        let Member::Data(slot) = member else {
+            continue;
+        };
+        // The data region: a member's second partition.
+        let Some(part) = crate::cache::partition(&disk, 2) else {
+            continue;
+        };
+        let Ok(Contents::Filesystem(kind)) = crate::fs::probe_filesystems(&part) else {
+            continue;
+        };
+        let options = match kind.as_str() {
+            "xfs" => "ro,norecovery,nouuid",
+            "ext4" => "ro,noload",
+            "btrfs" => "ro,rescue=nologreplay",
+            _ => continue,
+        };
+        let at = PathBuf::from(format!("/run/paritas/recover/{slot}"));
+        let made = run("mkdir", &["-p".as_ref(), at.as_os_str()]).and_then(|()| {
+            run(
+                "mount",
+                &[
+                    "-t".as_ref(),
+                    kind.as_ref(),
+                    "-o".as_ref(),
+                    options.as_ref(),
+                    part.as_os_str(),
+                    at.as_os_str(),
+                ],
+            )
+        });
+        match made {
+            Ok(()) => mounted.push(at),
+            Err(e) => eprintln!("paritasd: looking for backups on {}: {e}", part.display()),
+        }
+    }
+    let dirs: Vec<PathBuf> = mounted
+        .iter()
+        .map(|at| in_system(&at.join(crate::stick::BACKUP_DIR)))
+        .collect();
+    let mut restored = false;
+    if !crate::stick::backups_in(&dirs).is_empty() {
+        match crate::stick::recover(&config, &dirs) {
+            Recovery::Restored(from) => {
+                eprintln!(
+                    "paritasd: recovery drive: settings restored from {}, restarting to use them",
+                    from.display()
+                );
+                restored = true;
+            }
+            Recovery::Failed(why) => {
+                // Tried again once the array has started.
+                eprintln!("paritasd: recovery drive: {why}");
+                let _ = std::fs::write(config.join(RECOVER), "");
+            }
+            Recovery::None => {}
+        }
+    }
+    for at in &mounted {
+        if let Err(e) = run("umount", &[at.as_os_str()]) {
+            eprintln!("paritasd: {}: {e}", at.display());
+        }
+    }
+    restored
+        && match run("systemctl", &["--no-block".as_ref(), "reboot".as_ref()]) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("paritasd: restart the system to use the settings: {e}");
+                false
+            }
+        }
 }
 
 /// Looks for a new release now and then, for as long as the server runs,
@@ -4808,6 +5011,14 @@ fn watch(shared: &Shared<'_>) {
                 })
             })
             .map(|(m, p)| (member_name(m), p))
+            .collect();
+        shared.test_when_due(&status, &disks);
+        // A disk testing itself looks idle, and spinning it down would end
+        // its test.
+        let testing = shared.options.self_tests.lock().unwrap().clone();
+        let disks: Vec<(String, PathBuf)> = disks
+            .into_iter()
+            .filter(|(_, p)| !testing.contains(p))
             .collect();
         for event in shared.options.spin_down.look(&disks) {
             match event {

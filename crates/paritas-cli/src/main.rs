@@ -1771,6 +1771,9 @@ fn serve(
         acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
             state_dir.join("health-acks.json"),
         ))),
+        self_test_schedule: Arc::new(paritasd::self_tests::Schedule::new(Some(
+            state_dir.join("self-tests.json"),
+        ))),
         announcer: Arc::new(paritasd::announce::Announcer::new(Some(
             state_dir.join("releases.json"),
         ))),
@@ -1829,6 +1832,25 @@ fn serve(
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
         if first && !wait.is_zero() {
             wait_for_members(array, devices, wait).map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "linux")]
+        if first {
+            let find = Find {
+                array,
+                devices: devices.to_vec(),
+            };
+            if paritasd::serve::recover_before_start(&find) {
+                // The system restarts: nothing is started before it does.
+                let asked = std::time::Instant::now();
+                while !exit.load(std::sync::atomic::Ordering::SeqCst)
+                    && asked.elapsed() < Duration::from_secs(120)
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                return Err("the system restarts, to use the settings restored"
+                    .to_string()
+                    .into());
+            }
         }
         if first && hold {
             let (inspection, _) = inspect(

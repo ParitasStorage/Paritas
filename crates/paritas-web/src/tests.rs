@@ -2231,3 +2231,25 @@ fn everyone_logged_out() {
             .is_err()
     );
 }
+
+/// How often the disks test themselves is set, within limits.
+#[test]
+fn self_test_schedule() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let set = |body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/self-tests", body)
+        });
+        r.status
+    };
+    assert_eq!(app.respond(&post("/api/self-tests", "{}")).status, 401);
+    assert_eq!(set("{}"), 400);
+    assert_eq!(set(r#"{"every_days":3}"#), 409);
+    assert_eq!(set(r#"{"every_days":0}"#), 200);
+    let status = json(&get_in(&app, "/api/status"));
+    assert_eq!(status["status"]["self_test_days"], 0);
+}

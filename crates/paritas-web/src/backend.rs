@@ -293,6 +293,10 @@ pub trait Backend: Send + Sync {
     fn project_logs(&self, _name: &str, _lines: u32) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
+    /// Sets how often each disk tests itself, in days; 0 for never.
+    fn set_self_tests(&self, _every_days: u32) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Opens a terminal running root's shell.
     fn open_console(
         &self,
@@ -1034,6 +1038,10 @@ mod socket {
                 name: name.into(),
                 lines: Some(lines),
             })
+        }
+
+        fn set_self_tests(&self, every_days: u32) -> Result<String, String> {
+            self.done(&Request::SetSelfTests { every_days })
         }
 
         #[cfg(target_os = "linux")]

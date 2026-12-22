@@ -141,6 +141,13 @@ pub enum SmartCommand {
         #[arg(long, conflicts_with = "long")]
         abort: bool,
     },
+    /// Set how often each disk of the array runs an extended self-test by
+    /// itself, one disk at a time. Needs paritas serve.
+    Schedule {
+        /// The days between a disk's tests, from 7 to 365; 0 for never.
+        #[arg(long, value_name = "DAYS")]
+        every: u32,
+    },
     /// Acknowledge a member disk's warning counts (reallocated and pending
     /// sectors, link errors) as they are now: they warn no more until they
     /// grow. Needs paritas serve.
@@ -499,6 +506,14 @@ pub fn smart_cmd(action: SmartCommand) -> CmdResult {
             };
             print_detail(&detail);
             Ok(())
+        }
+        SmartCommand::Schedule { every } => {
+            match ask_server(&Request::SetSelfTests { every_days: every })? {
+                Some(r) => done(r),
+                None => {
+                    Err("paritas serve is not running: self-tests are scheduled through it".into())
+                }
+            }
         }
         SmartCommand::Ack { member, undo } => {
             match ask_server(&Request::AcknowledgeHealth { member, undo })? {

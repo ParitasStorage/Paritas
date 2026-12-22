@@ -43,6 +43,7 @@ pub mod prefs;
 pub mod record;
 pub mod runtime;
 pub mod scan;
+pub mod self_tests;
 #[cfg(target_os = "linux")]
 pub mod serve;
 pub mod settings_format;

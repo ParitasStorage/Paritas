@@ -872,7 +872,7 @@ mod sys {
     }
 
     /// The device of partition `number` of `disk`, as the kernel lists it.
-    fn partition(disk: &Path, number: u32) -> Option<PathBuf> {
+    pub fn partition(disk: &Path, number: u32) -> Option<PathBuf> {
         let disk = std::fs::canonicalize(disk).ok()?;
         let name = disk.file_name()?.to_str()?;
         let entries = std::fs::read_dir(Path::new("/sys/class/block").join(name)).ok()?;

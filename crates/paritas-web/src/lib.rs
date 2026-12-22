@@ -105,6 +105,7 @@
 //! | `POST /api/notify/test` | `{"settings":{…}}` (unsaved), or `{}` for those saved: sends a test notification to each destination. Logged in. |
 //! | `GET /api/disk/<member>` | `{"disk":{…}}` ([`DiskDetail`](paritasd::control::DiskDetail)): a member's disk with its health, history and self-tests; `<member>` as `disk2` or `P`. Logged in. |
 //! | `POST /api/disk/acknowledge` | `{"member":"disk4"}`, or with `"undo":true`: acknowledges the disk's warning counts as they are now (they warn again if they grow), or forgets that. Logged in. |
+//! | `POST /api/self-tests` | `{"every_days":90}` (7 to 365, or 0 for never): how often each disk of the array tests itself. Logged in. |
 //! | `POST /api/disk/self-test` | `{"member":"disk2","test":"short"}` (`long`, `abort`): starts a SMART self-test, or stops it. Logged in. |
 //! | `POST /api/format` | `{"member":"disk4","filesystem":"xfs"}`: makes a filesystem on a data disk that has none, and mounts it. Logged in. |
 //!
@@ -961,6 +962,7 @@ impl<'a> App<'a> {
             | "/api/docker/network/remove"
             | "/api/docker/volume"
             | "/api/docker/volume/remove"
+            | "/api/self-tests"
             | "/api/console/open"
             | "/api/console/input"
             | "/api/console/resize"
@@ -1387,6 +1389,7 @@ impl<'a> App<'a> {
                 | "/api/docker/network/remove"
                 | "/api/docker/volume"
                 | "/api/docker/volume/remove"
+                | "/api/self-tests"
                 | "/api/console/open"
                 | "/api/console/input"
                 | "/api/console/resize"
@@ -1433,6 +1436,16 @@ impl<'a> App<'a> {
                 self.reap_consoles();
                 Reply::json(200, json!({ "done": "logged out" }))
                     .with_cookie(cookie("", 0, self.tls))
+            }
+            "/api/self-tests" => {
+                let days = body["every_days"]
+                    .as_u64()
+                    .and_then(|d| u32::try_from(d).ok());
+                let Some(days) = days else {
+                    return Reply::error(400, "give every_days");
+                };
+                log(req, &format!("test the disks every {days} days"));
+                Reply::done(self.backend.set_self_tests(days))
             }
             "/api/logout/all" => {
                 let count = self.auth.logout_all();
