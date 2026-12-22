@@ -1017,7 +1017,13 @@ fn over_https() {
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
     let tls = crate::tls::load(&cert, &key, true).unwrap();
     // Listening on the network (not loopback) over HTTPS: logging in works.
-    let web = Web::bind("0.0.0.0:0".parse().unwrap(), Some(tls.config)).unwrap();
+    // Not on Windows, whose firewall asks about each new build of the tests.
+    let everywhere = if cfg!(windows) {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let web = Web::bind(everywhere.parse().unwrap(), Some(tls.config)).unwrap();
     let port = web.addr().port();
     with_server(web, static_app(false, true), |_| {
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -2296,4 +2302,30 @@ fn emptying_a_disk() {
     assert_eq!(r.status, 409, "one at a time");
     assert_eq!(send(r#"{"action":"stop"}"#).status, 200);
     assert!(now().is_null());
+}
+
+/// A disk is taken out only once it is empty, and then it is gone.
+#[test]
+fn taking_a_disk_out() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/take-out", body)
+        })
+    };
+    assert_eq!(
+        app.respond(&post("/api/take-out", r#"{"disk":"disk3"}"#))
+            .status,
+        401
+    );
+    assert_eq!(app.respond(&get("/api/take-out")).status, 405);
+    assert_eq!(send("{}").status, 400);
+    let error = |body: &str| json(&send(body))["error"].as_str().unwrap().to_string();
+    assert!(error(r#"{"disk":"disk3"}"#).contains("was not emptied"));
+    assert!(error(r#"{"disk":"disk1"}"#).contains("disk 3 is missing"));
+    assert!(error(r#"{"disk":"P"}"#).contains("not a data disk"));
 }

@@ -106,7 +106,7 @@ impl Shared<'_> {
         order: Option<&str>,
     ) -> std::result::Result<String, String> {
         let slot_of = |name: &str| match parse_member(name)? {
-            Member::Data(slot) if self.devices.iter().any(|(s, _)| *s == slot) => Ok(slot),
+            Member::Data(slot) if self.has_slot(slot) => Ok(slot),
             m => Err(format!(
                 "{} is not a data disk of the array",
                 member_name(m)
@@ -255,7 +255,9 @@ impl Shared<'_> {
         let mut stays = Vec::new();
         if let Some(point) = &from {
             let top = host_path(point);
-            self.plan_guests(&s, &top, &mut planner);
+            for problem in self.guests_on(&s.disk, &top) {
+                planner.problem(problem);
+            }
             for (share, _) in self.share_configs().unwrap_or_default() {
                 if self.emptying_stopped() {
                     return;
@@ -278,25 +280,27 @@ impl Shared<'_> {
         });
     }
 
-    /// Docker and the virtual machines hold their files open, and have ways
-    /// of their own to move them.
-    fn plan_guests(&self, s: &EmptyStatus, top: &Path, planner: &mut Planner) {
+    /// What of Docker and the virtual machines is on `disk`, mounted at
+    /// `top`: they hold their files open, and have ways of their own to
+    /// move them.
+    fn guests_on(&self, disk: &str, top: &Path) -> Vec<String> {
+        let mut found = Vec::new();
         let docker = self.options.docker.info();
         let has_docker = top.join(crate::docker::DATA_DIR).is_dir();
-        if docker.disk.as_deref() == Some(&s.disk) && (docker.enabled || has_docker) {
-            planner.problem(format!(
-                "Docker keeps its data on {}: move it to another disk first (Docker › Settings)",
-                s.disk
+        if docker.disk.as_deref() == Some(disk) && (docker.enabled || has_docker) {
+            found.push(format!(
+                "Docker keeps its data on {disk}: move it to another disk first (Docker › \
+                 Settings)"
             ));
         }
         let vms = self.options.vms.info();
-        if vms.disk.as_deref() == Some(&s.disk) && (vms.enabled || !vms.machines.is_empty()) {
-            planner.problem(format!(
-                "the virtual machines' disks are on {}: put them on another disk first (Virtual \
-                 Machines › Settings)",
-                s.disk
+        if vms.disk.as_deref() == Some(disk) && (vms.enabled || !vms.machines.is_empty()) {
+            found.push(format!(
+                "the virtual machines' disks are on {disk}: put them on another disk first \
+                 (Virtual Machines › Settings)"
             ));
         }
+        found
     }
 
     fn plan_share(
@@ -606,6 +610,117 @@ impl Shared<'_> {
                 s.left[..s.left.len().min(5)].join("; ")
             ),
         );
+    }
+}
+
+impl Shared<'_> {
+    /// Takes a data disk out of the array: out of the shares and unmounted
+    /// first, then out of parity, in the background. If it cannot be, all
+    /// is as it was.
+    pub(super) fn take_out(
+        &self,
+        disk: &str,
+        with_files: bool,
+    ) -> std::result::Result<String, String> {
+        let member = parse_member(disk)?;
+        let name = member_name(member);
+        let Member::Data(slot) = member else {
+            return Err("only data disks can be taken out".into());
+        };
+        if !self.has_slot(slot) {
+            return Err(format!("{name} is not a data disk of the array"));
+        }
+        if !self.ready.load(Ordering::SeqCst) {
+            return Err("the disks are still being mounted: try again in a moment".into());
+        }
+        if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            return Err("the array is stopping".into());
+        }
+        self.array.can_take_out(member).map_err(|e| e.to_string())?;
+        let emptying = self.emptying();
+        if let Some(s) = emptying.as_ref().filter(|s| s.phase == Phase::Moving) {
+            return Err(format!(
+                "{} is being emptied: that has to end first",
+                s.disk
+            ));
+        }
+        if self.options.mover.is_running() || self.mover_wanted.load(Ordering::SeqCst) {
+            return Err("the cache's mover is running: stop it, or wait for it, first".into());
+        }
+        if self.formatting.lock().unwrap().is_some() {
+            return Err("a disk is being formatted: that has to end first".into());
+        }
+        let mounted = self.mounted_disks().into_iter().find(|(s, _)| *s == slot);
+        if let Some((_, point)) = &mounted {
+            if let Some(why) = self.guests_on(&name, &host_path(point)).first() {
+                return Err(why.clone());
+            }
+            let empty = emptying
+                .as_ref()
+                .is_some_and(|s| s.slot == slot && s.phase == Phase::Empty);
+            if !empty && !with_files {
+                return Err(format!(
+                    "{name} was not emptied: empty it first, or its files leave the shares with \
+                     it (paritas remove --with-files)"
+                ));
+            }
+        }
+        let mut file = SharesFile::load(&self.shares_file)?;
+        for share in &mut file.shares {
+            let Some(disks) = &mut share.disks else {
+                continue;
+            };
+            disks.retain(|d| *d != slot + 1);
+            if disks.is_empty() {
+                return Err(format!(
+                    "the share {} may use {name} only: let it use another disk first",
+                    share.name
+                ));
+            }
+        }
+        // Out of the shares, then unmounted: from here on it is put back
+        // if anything fails.
+        if !self.leaving.lock().unwrap().insert(slot) {
+            return Err(format!("{name} is being taken out already"));
+        }
+        self.sync_shares_quietly();
+        let path = self.devices.iter().find(|(s, _)| *s == slot);
+        let path = path.map(|(_, p)| p.clone()).unwrap_or_default();
+        let gone = (|| {
+            for point in crate::fs::mount_points(&device_name(&path)) {
+                unmount_busy(&point)?;
+            }
+            if held_exclusively(&path) {
+                return Err(format!("{name} ({}) is held open", path.display()));
+            }
+            self.array.take_out(member).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = gone {
+            self.leaving.lock().unwrap().remove(&slot);
+            if mounted.is_some() {
+                if let Err(e) = self.probe_and_mount(slot, &path) {
+                    eprintln!("paritasd: {name} is not mounted again: {e}");
+                }
+            }
+            self.sync_shares_quietly();
+            return Err(e);
+        }
+        if let Some((_, point)) = &mounted {
+            let _ = std::fs::remove_dir(host_path(point));
+        }
+        // No share asks for it by number, nor for a later disk that gets
+        // the number.
+        if let Err(e) = file.save(&self.shares_file) {
+            eprintln!("paritasd: {e}");
+        }
+        if emptying.is_some_and(|s| s.slot == slot) {
+            self.options.emptying.set(None)?;
+        }
+        eprintln!("paritasd: {name} is being taken out of the array");
+        Ok(format!(
+            "{name} is being taken out of the array, in the background; a notification tells \
+             when it can be pulled out"
+        ))
     }
 }
 

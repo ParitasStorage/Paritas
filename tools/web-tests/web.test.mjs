@@ -256,3 +256,24 @@ test('logging out everywhere ends this login too', async () => {
   assert.match(d.asked, /every browser/);
   assert.equal(await d.js('fetch("/api/status").then((r) => r.status)'), 401);
 });
+
+// Last: the demo's array has a disk fewer from here on.
+test('an emptied disk is taken out of the array', async () => {
+  await d.load();
+  await d.login();
+  await d.go('disk/disk3');
+  await d.until('document.getElementById("empty-plan")');
+  await d.click('#empty-plan');
+  await d.until('document.getElementById("empty-start")');
+  await d.click('#empty-start');
+  await d.until('document.getElementById("take-out")', 'emptied', 40000);
+  await d.click('#take-out');
+  await d.until('document.getElementById("take-out-dialog").open');
+  assert.match(await d.text('#take-out-dialog'), /Disk 3 is missing/);
+  await d.click('#take-out-submit');
+  await d.until('!document.getElementById("take-out-dialog").open && location.hash === "#/storage"');
+  const page = 'document.querySelector(\'[data-page="storage"]\').innerText';
+  await d.until(`/being taken out/i.test(${page})`, 'told on the Array page');
+  await d.until(`!/Disk 3\\b/.test(${page})`, 'it is gone', 40000);
+  await d.until(`/Protected/.test(${page})`, 'whole again');
+});

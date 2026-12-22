@@ -71,6 +71,7 @@
 //! | `POST /api/cache/settings` | `{"min_free":2147483648,"mover_at":"03:40"}` (either; `mover_at` may be `off`): the cache's settings. Logged in. |
 //! | `POST /api/cache/mover` | `{"action":"start"}` (or `stop`): runs the mover now, or stops it after its file. Logged in. |
 //! | `POST /api/empty` | `{"action":"plan","disk":"disk3","to":["disk1"],"order":"most-free"}` (`to` and `order` may be left out), then `{"action":"start"}` or `{"action":"stop"}`: moves all the files off a data disk. How it stands is in `GET /api/status`'s `emptying`. Logged in. |
+//! | `POST /api/take-out` | `{"disk":"disk3"}`: takes a data disk that was emptied (or holds nothing) out of the array, in the background. Logged in. |
 //! | `GET /api/docker` | `{"docker":{…}}` ([`DockerInfo`](paritasd::docker::DockerInfo)): Docker, its disk, and each Compose project's containers. Logged in. |
 //! | `POST /api/docker` | `{"enabled":true,"location":"auto"}` (either; `location` is `auto`, `usb` or a data disk, `disk2`): turns Docker on or off, or moves its data. Logged in. |
 //! | `GET /api/docker/compose?name=<p>` | `{"name":…,"compose":"…"}`: a project's Compose file. Logged in. |
@@ -982,6 +983,7 @@ impl<'a> App<'a> {
             | "/api/cache/settings"
             | "/api/cache/mover"
             | "/api/empty"
+            | "/api/take-out"
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
@@ -1410,6 +1412,7 @@ impl<'a> App<'a> {
                 | "/api/cache/settings"
                 | "/api/cache/mover"
                 | "/api/empty"
+                | "/api/take-out"
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
@@ -1922,6 +1925,13 @@ impl<'a> App<'a> {
                     &format!("{action} emptying {}", disk.as_deref().unwrap_or("a disk")),
                 );
                 Reply::done(self.backend.empty_disk(action, disk, to, text("order")))
+            }
+            "/api/take-out" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                log(req, &format!("take {disk} out of the array"));
+                Reply::done(self.backend.take_out(disk))
             }
             "/api/cache/mover" => {
                 let Some(action) = body["action"].as_str() else {

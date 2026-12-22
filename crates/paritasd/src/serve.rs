@@ -35,6 +35,7 @@ use crate::control::{
     ARRAY_STOPPED, ArrayStatus, MemberStatus, Request, Response, Server, StoppedStatus,
 };
 use crate::device::BlockDevice;
+use crate::names::capitalise as capitalise_first;
 use crate::names::{member_name, parse_member};
 use crate::runtime::{Array, SlotInfo};
 use crate::shares::{Branch, ShareConfig, ShareStatus, SharesFile};
@@ -1060,6 +1061,9 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Set once the disks and shares are mounted.
     ready: AtomicBool,
+    /// Data disks taken out of the array since it started: their devices
+    /// are still there, and not to be used.
+    leaving: Mutex<std::collections::BTreeSet<usize>>,
 }
 
 /// What is known about the filesystem on a device.
@@ -1832,6 +1836,7 @@ impl Shared<'_> {
                 to,
                 order,
             } => self.empty(&action, disk.as_deref(), &to, order.as_deref()),
+            Request::TakeOut { disk, with_files } => self.take_out(&disk, with_files),
             Request::Users => {
                 return match crate::users::list() {
                     Ok(u) => Response::Users(u),
@@ -2356,7 +2361,8 @@ impl Shared<'_> {
             return Err("only data disks hold filesystems".into());
         };
         let name = member_name(Member::Data(slot));
-        let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
+        let served = self.devices.iter().find(|(s, _)| *s == slot);
+        let Some((_, path)) = served.filter(|_| self.has_slot(slot)) else {
             return Err(format!("{name} is not served"));
         };
         {
@@ -2418,6 +2424,13 @@ impl Shared<'_> {
         result
     }
 
+    /// Whether the array serves the data disk in `slot`, and it is not
+    /// being taken out.
+    fn has_slot(&self, slot: usize) -> bool {
+        self.devices.iter().any(|(s, _)| *s == slot)
+            && !self.leaving.lock().unwrap().contains(&slot)
+    }
+
     /// The data disks mounted at their mount points, with those points.
     fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
         let Some(root) = &self.mount_root else {
@@ -2425,6 +2438,7 @@ impl Shared<'_> {
         };
         self.devices
             .iter()
+            .filter(|(slot, _)| self.has_slot(*slot))
             .filter_map(|(slot, path)| {
                 let point = crate::fs::mount_point(root, *slot);
                 crate::fs::mount_points(&device_name(path))
@@ -2798,7 +2812,7 @@ impl Shared<'_> {
                 return Err("a share needs at least one disk".into());
             }
             for n in disks {
-                if !self.devices.iter().any(|(slot, _)| slot + 1 == *n) {
+                if *n == 0 || !self.has_slot(*n - 1) {
                     return Err(format!("there is no disk {n}"));
                 }
             }
@@ -3478,11 +3492,12 @@ pub fn serve(
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
     // A slot lost with more disks than parity covers gets no device: it
-    // cannot be read, and nothing is to be written to it.
+    // cannot be read, and nothing is to be written to it. Nor does one that
+    // is being taken out.
     let slots: Vec<SlotInfo> = array
         .data_slots()
         .into_iter()
-        .filter(|s| s.readable)
+        .filter(|s| s.readable && !s.leaving)
         .collect();
 
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -3551,6 +3566,7 @@ pub fn serve(
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            leaving: Mutex::default(),
         };
         thread::scope(|s| {
             if let Some(server) = server {
@@ -4088,7 +4104,8 @@ impl Idle<'_> {
             | Request::RemoveCache { .. }
             | Request::SetCacheSettings { .. }
             | Request::Mover { .. }
-            | Request::Empty { .. } => Err(ARRAY_STOPPED.into()),
+            | Request::Empty { .. }
+            | Request::TakeOut { .. } => Err(ARRAY_STOPPED.into()),
         };
         match result {
             Ok(message) => Response::Done(message),
@@ -5502,14 +5519,6 @@ fn take_back_found(
             ))),
         }
     }
-}
-
-/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
-fn capitalise_first(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
 }
 
 fn plural_disks(n: usize) -> String {

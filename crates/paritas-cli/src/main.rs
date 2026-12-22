@@ -542,6 +542,21 @@ enum Command {
         #[command(subcommand)]
         action: empty::EmptyCommand,
     },
+    /// Take a data disk out of the array: it leaves the shares, and parity
+    /// is changed to do without it, in the background. Empty it first
+    /// (`paritas empty`). A missing disk can be taken out too. Needs
+    /// paritas serve.
+    Remove {
+        /// The data disk, such as disk3.
+        disk: String,
+        /// Even though it was not emptied: its files leave the shares with
+        /// it, and stay on it. Those of a missing disk are lost.
+        #[arg(long)]
+        with_files: bool,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Docker: run while the array is started, with its data on a data
     /// disk. The Paritas OS only; needs paritas serve.
     Docker {
@@ -692,6 +707,11 @@ fn main() -> ExitCode {
         Command::Notify { action } => alerts::notify_cmd(action),
         Command::Cache { action } => cache::cache_cmd(action),
         Command::Empty { action } => empty::empty_cmd(action),
+        Command::Remove {
+            disk,
+            with_files,
+            yes,
+        } => empty::remove_cmd(disk, with_files, yes),
         Command::Docker { action } => containers::docker_cmd(action),
         Command::Compose { action } => containers::compose_cmd(action),
         Command::Vm { action } => machines::vm_cmd(action),

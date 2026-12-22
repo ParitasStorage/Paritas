@@ -28,6 +28,38 @@
     return b;
   }
 
+  // Out of the array for good, once it holds nothing.
+  let leaving = null;
+  function takeOut(name, missing) {
+    const b = el('button', { type: 'button', className: 'button danger-outline', id: 'take-out' }, 'Take It Out of the Array…');
+    b.addEventListener('click', () => {
+      leaving = name;
+      $('take-out-title').textContent = `Take ${capitalise(name)} Out`;
+      $('take-out-text').textContent = missing
+        ? `${capitalise(name)} is missing. The array goes on without it, whole again, and with the space it gave gone.`
+        : `${capitalise(name)} leaves the array, and the space it gave with it. Then it can be pulled out, or used for something else.`;
+      $('take-out-error').textContent = '';
+      $('take-out-submit').disabled = false;
+      $('take-out-dialog').showModal();
+    });
+    return b;
+  }
+
+  $('take-out-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    $('take-out-submit').disabled = true;
+    const [ok, said] = await post('/api/take-out', { disk: cliName(leaving) });
+    $('take-out-submit').disabled = false;
+    if (!ok) {
+      $('take-out-error').textContent = capitalise(said.error || 'The disk was not taken out.');
+      return;
+    }
+    $('take-out-dialog').close();
+    showNotice('ok', capitalise(said.done));
+    location.hash = '#/storage';
+    await refresh();
+  });
+
   function list(items, more) {
     const ul = el('ul', { className: 'plain-list' }, ...items.map((i) => el('li', {}, i)));
     if (more > 0) ul.append(el('li', { className: 'muted' }, `and ${more.toLocaleString()} more`));
@@ -159,11 +191,11 @@
     ];
   }
 
-  function empty(e) {
+  function empty(e, device) {
     return [
       el('p', {}, el('span', { className: 'badge ok' }, 'Empty'), ` ${files(e.files)} (${human(e.bytes)}) moved to the other disks. This disk gets no new files.`),
       e.plan.stays.length ? el('p', { className: 'note' }, 'Outside the shares, and still on it: ', e.plan.stays.join(', '), '.') : null,
-      el('div', { className: 'panel-actions' }, button('Use This Disk Again', 'secondary', { action: 'stop' })),
+      el('div', { className: 'panel-actions' }, takeOut(e.disk, device.emulated), button('Use This Disk Again', 'secondary', { action: 'stop' })),
     ];
   }
 
@@ -184,12 +216,13 @@
     if (key === lastKey && !force) return;
     lastKey = key;
     let parts;
-    if (!device.mount_point) parts = [el('p', { className: 'muted' }, 'This disk is not mounted, so there are no files to move.')];
+    if (!device.mount_point && !device.filesystem) parts = [el('p', {}, 'This disk has no filesystem, so there are no files to move.'), el('div', { className: 'panel-actions' }, takeOut(device.name, device.emulated))];
+    else if (!device.mount_point) parts = [el('p', { className: 'muted' }, 'This disk is not mounted, so its files cannot be moved.')];
     else if (here && e.phase === 'planning') parts = [el('p', {}, 'Counting the files on this disk…'), el('div', { className: 'panel-actions' }, button('Cancel', 'secondary', { action: 'stop' }))];
     else if (here && e.phase === 'planned') parts = planned(e);
     else if (here && e.phase === 'moving') parts = moving(e);
     else if (here && e.phase === 'left') parts = left(e);
-    else if (here) parts = empty(e);
+    else if (here) parts = empty(e, device);
     else if (e && e.phase !== 'planning' && e.phase !== 'planned') {
       const link = el('a', { href: diskHref(e.disk) }, capitalise(e.disk));
       parts = [el('p', {}, link, e.phase === 'moving' ? ' is being emptied: one disk at a time.' : ' was emptied and gets no new files. Use it again before emptying another.')];

@@ -3,6 +3,7 @@
 //! unclean stop. Shared by `paritas serve`, which does it in the
 //! background, and the commands that start the array themselves.
 
+use crate::names::capitalise as capitalise_first;
 use crate::names::{list, member_name};
 use crate::notify::{Level, human_bytes};
 use crate::runtime::{Array, BroughtBack, Resynced};
@@ -131,12 +132,4 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
         ));
     }
     notices
-}
-
-/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
-fn capitalise_first(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
 }

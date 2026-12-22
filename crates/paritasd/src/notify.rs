@@ -11,6 +11,7 @@
 //! regained, rebuilds starting and ending, read errors corrected from
 //! parity, a disk's health getting worse or better, and disks filling up.
 
+use crate::names::capitalise as capitalised;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1576,13 +1577,6 @@ impl Snapshot {
     }
 }
 
-fn capitalised(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
-}
-
 fn is_missing(state: &str) -> bool {
     state.starts_with("missing")
 }
@@ -1751,6 +1745,22 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                 Level::Info,
                 "The array is fully protected again".into(),
                 String::new(),
+            ));
+        }
+    }
+
+    for o in &old.members {
+        if o.state.ends_with("foldingout") && !new.members.iter().any(|m| m.name == o.name) {
+            out.push((
+                Level::Info,
+                format!("{} was taken out of the array", capitalised(&o.name)),
+                if is_missing(&o.state) {
+                    "Parity no longer counts on it: the array is whole again without it.".into()
+                } else {
+                    "Parity no longer counts on it. It can be pulled out, or used for something \
+                     else (Storage › Unassigned Disks)."
+                        .into()
+                },
             ));
         }
     }
@@ -2049,6 +2059,21 @@ mod tests {
             changes(Some(&s), &later, &Settings::default()),
         ] {
             assert!(!subjects(&c).iter().any(|s| s.contains("slowly")));
+        }
+    }
+
+    #[test]
+    fn a_disk_taken_out() {
+        for (state, more) in [
+            ("foldingout", "It can be pulled out"),
+            ("missingfoldingout", "whole again"),
+        ] {
+            let mut before = snap();
+            before.members.push(member("disk 3", state));
+            let done = snap();
+            let c = changes(Some(&before), &done, &Settings::default());
+            assert_eq!(subjects(&c), ["info: Disk 3 was taken out of the array"]);
+            assert!(c[0].2.contains(more), "{}", c[0].2);
         }
     }
 

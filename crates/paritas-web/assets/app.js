@@ -10,9 +10,9 @@ const STATES = {
   missing: { label: 'Missing', tone: 'crit' },
   rebuilding: { label: 'Rebuilding', tone: 'busy' },
   foldingin: { label: 'Folding in', tone: 'busy' },
-  foldingout: { label: 'Folding out', tone: 'busy' },
+  foldingout: { label: 'Being taken out', tone: 'busy' },
   missingfoldingin: { label: 'Missing (folding in)', tone: 'crit' },
-  missingfoldingout: { label: 'Missing (folding out)', tone: 'crit' },
+  missingfoldingout: { label: 'Missing, being taken out', tone: 'busy' },
 };
 
 const $ = (id) => document.getElementById(id);

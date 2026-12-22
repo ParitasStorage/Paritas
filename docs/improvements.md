@@ -43,30 +43,28 @@ web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. Taking a disk out: *Disks are added only with the array stopped, and
-   none can be taken out* (emptying one first is done, 2026-12-22).
-2. The first versions' gaps that people meet first. Docker: images that
+1. The first versions' gaps that people meet first. Docker: images that
    are never pruned fill its disk, then a container's console (the
    terminal is there). Virtual machines: USB devices for Home Assistant, a TPM for Windows 11. Both:
    their data on the cache.
-3. Who may do what: *One web password, no users*, *The Console is a first
+2. Who may do what: *One web password, no users*, *The Console is a first
    version* (a way to turn it off), *SMB permissions are share-wide*, *The web
    certificate is self-signed*.
-4. Safety's remainder: *Partitions are writable for a moment when udev
+3. Safety's remainder: *Partitions are writable for a moment when udev
    remakes them*, *Block size can change*, *Corrections trust parity*,
    *Stop checks only mounts, holders and exclusive opens*, *Some missing
    disks are not tracked*, *A replacement disk's extra space is unused*.
-5. *A server that dies takes the shares with it* (it recovers by itself
+4. *A server that dies takes the shares with it* (it recovers by itself
    within a minute; ublk recovery would make it invisible, but is a large
    change).
-6. Shares and files: *A share's used space is not shown*, *Shares cannot
+5. Shares and files: *A share's used space is not shown*, *Shares cannot
    be renamed*, *A parity check's findings name bytes, not files*, *No
    high-water allocation*, *Keeping folders together is all or nothing*,
    *A download from a URL cannot always be cancelled*, *A zip that fails
    part-way is cut short*.
-7. Performance, after *Measuring on real disks*: no point tuning before
+6. Performance, after *Measuring on real disks*: no point tuning before
    measuring on hard disks and SATA, not USB sticks.
-8. Polish: *A release is held in memory while it is installed*, *The web
+7. Polish: *A release is held in memory while it is installed*, *The web
     interface polls*, *The chassis is only a grid of bays*, *The Dashboard
     is fixed*.
 
@@ -263,11 +261,11 @@ and last, *No scale-out*.
   up to date", while its row still says `not present … missing` until the
   catch-up ends (seconds for a short absence, longer after many writes).
   The row should say what the health line says.
-- **Disks are added only with the array stopped, and none can be taken
-  out.** Adding a data disk stops the shares while the array restarts
-  (as in Unraid); serving a new slot while running would avoid that.
-  Removing a data disk (fold-out, design doc §7.3) and adding a parity
-  disk are not possible yet; a disk can be emptied first (`paritas empty`).
+- **Disks are added only with the array stopped.** Adding a data disk stops
+  the shares while the array restarts (as in Unraid); serving a new slot
+  while running would avoid that. Taking one out does not stop it (added
+  2026-12-22), but a parity disk cannot be taken out, and the device of a
+  disk that was stays until the array stops.
 - **Only one array** (roadmap, not the default). Paritas serves one array
   per machine; `create` is refused while one exists, and the server, the
   control socket, the web page, the ublk ids (slot numbers) and mount

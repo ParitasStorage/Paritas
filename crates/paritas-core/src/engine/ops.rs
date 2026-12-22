@@ -189,30 +189,38 @@ pub fn start_parity_add(
     Ok(())
 }
 
-/// Starts folding data slot `slot` out of the array. Its filesystem stays intact.
+/// Starts folding data slot `slot` out of the array. Its filesystem stays
+/// intact. A missing disk can be taken out too (see [`leave_step`]): what
+/// was on it, emulated until then, is given up.
 pub fn start_fold_out(sb: &mut Superblock, slot: usize) -> Result<(), OpError> {
     let member = Member::Data(slot);
     let e = entry_mut(sb, member)?;
-    if e.state != MemberState::Active {
-        return Err(OpError::WrongState {
-            member,
-            state: e.state,
-        });
-    }
-    e.state = MemberState::FoldingOut;
+    e.state = match e.state {
+        MemberState::Active => MemberState::FoldingOut,
+        MemberState::Missing => MemberState::MissingFoldingOut,
+        state => return Err(OpError::WrongState { member, state }),
+    };
     e.checkpoint = 0;
     Ok(())
 }
 
+/// Whether a member in this state has an operation that can go on.
+fn in_progress(state: MemberState) -> bool {
+    matches!(
+        state,
+        MemberState::Rebuilding
+            | MemberState::FoldingIn
+            | MemberState::FoldingOut
+            | MemberState::MissingFoldingOut
+    )
+}
+
 /// The next range to process for `member`'s operation: one region from its
-/// checkpoint, or `None` if it has no operation in progress or is missing.
+/// checkpoint, or `None` if it has no operation in progress or is missing
+/// (other than one being taken out: see [`leave_step`]).
 pub fn next_step(view: &ArrayView, member: Member, region_size: u64) -> Option<Range<u64>> {
     let e = view.entry(member)?;
-    let active = matches!(
-        e.state,
-        MemberState::Rebuilding | MemberState::FoldingIn | MemberState::FoldingOut
-    );
-    (active && e.checkpoint < e.data_region_bytes)
+    (in_progress(e.state) && e.checkpoint < e.data_region_bytes)
         .then(|| e.checkpoint..(e.checkpoint + region_size).min(e.data_region_bytes))
 }
 
@@ -230,10 +238,7 @@ pub enum Progress {
 pub fn advance(sb: &mut Superblock, member: Member, to: u64) -> Result<Progress, OpError> {
     let region_size = sb.region_size;
     let e = entry_mut(sb, member)?;
-    if !matches!(
-        e.state,
-        MemberState::Rebuilding | MemberState::FoldingIn | MemberState::FoldingOut
-    ) {
+    if !in_progress(e.state) {
         return Err(OpError::WrongState {
             member,
             state: e.state,
@@ -247,7 +252,10 @@ pub fn advance(sb: &mut Superblock, member: Member, to: u64) -> Result<Progress,
         e.checkpoint = to;
         return Ok(Progress::InProgress);
     }
-    if e.state == MemberState::FoldingOut {
+    if matches!(
+        e.state,
+        MemberState::FoldingOut | MemberState::MissingFoldingOut
+    ) {
         sb.members.retain(|e| e.member != member);
     } else {
         e.state = MemberState::Active;
@@ -356,6 +364,51 @@ pub fn fold_step<I: MemberIo>(
             let mut p = read_vec(io, Member::Parity(row), &seg)?;
             parity::apply_delta(&mut p, coefficient(row, slot), &data);
             io.write(Member::Parity(row), seg.start, &p)
+                .map_err(StepError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes `range` of a missing data disk out of parity: every valid parity
+/// row is computed anew from the other data disks. As it does not build on
+/// what parity holds, repeating it (after a crash part-way) does no harm,
+/// and it puts right parity that was in doubt there. Every other data disk
+/// in parity there must be readable.
+pub fn leave_step<I: MemberIo>(
+    io: &mut I,
+    view: &ArrayView,
+    slot: usize,
+    range: Range<u64>,
+) -> Result<(), StepError<I::Error>> {
+    let member = Member::Data(slot);
+    if view.entry(member).map(|e| e.state) != Some(MemberState::MissingFoldingOut) {
+        return Err(StepError::WrongState(member));
+    }
+    for seg in view.segments(range) {
+        let others: Vec<usize> = view
+            .data_slots()
+            .filter(|&s| s != slot && view.in_parity(s, seg.start))
+            .collect();
+        if others
+            .iter()
+            .any(|&s| !view.readable(Member::Data(s), seg.start))
+        {
+            return Err(StepError::Unrecoverable(seg));
+        }
+        let rows: Vec<usize> = view
+            .parity_rows()
+            .filter(|&r| view.readable(Member::Parity(r), seg.start))
+            .collect();
+        let mut parity = vec![vec![0u8; (seg.end - seg.start) as usize]; rows.len()];
+        for s in others {
+            let data = read_vec(io, Member::Data(s), &seg)?;
+            for (row, p) in rows.iter().zip(&mut parity) {
+                parity::apply_delta(p, coefficient(*row, s), &data);
+            }
+        }
+        for (row, p) in rows.iter().zip(&parity) {
+            io.write(Member::Parity(*row), seg.start, p)
                 .map_err(StepError::Io)?;
         }
     }
@@ -721,6 +774,8 @@ mod tests {
         Rebuild,
         FoldIn,
         FoldOut,
+        /// Taking a missing disk out.
+        Leave,
     }
 
     /// Starts an operation of `kind` if the array has a suitable member.
@@ -756,6 +811,26 @@ mod tests {
                 let slot =
                     (0..12).find(|s| sb.members.iter().all(|e| e.member != Member::Data(*s)))?;
                 Member::Data(slot)
+            }
+            Kind::Leave => {
+                // A missing disk; a healthy one fails if there is none.
+                let of = |state| {
+                    sb.members
+                        .iter()
+                        .filter(|e| e.state == state && matches!(e.member, Member::Data(_)))
+                        .map(|e| e.member)
+                        .collect::<Vec<_>>()
+                };
+                let missing = of(MemberState::Missing);
+                if missing.is_empty() {
+                    let m = pick(of(MemberState::Active))?;
+                    sb.members.iter_mut().find(|e| e.member == m).unwrap().state =
+                        MemberState::Missing;
+                    array.physical.remove(&m);
+                    m
+                } else {
+                    pick(missing)?
+                }
             }
             Kind::FoldOut => pick(
                 sb.members
@@ -802,7 +877,7 @@ mod tests {
                 array.physical.insert(member, content.clone());
                 array.logical.insert(slot, content);
             }
-            (Kind::FoldOut, Member::Data(slot)) => start_fold_out(sb, slot).unwrap(),
+            (Kind::FoldOut | Kind::Leave, Member::Data(slot)) => start_fold_out(sb, slot).unwrap(),
             _ => unreachable!(),
         }
         array.set_entries(sb.members.clone());
@@ -835,9 +910,13 @@ mod tests {
         #[test]
         fn operations_with_concurrent_writes(
             mut array in random_array(),
-            kind in prop_oneof![Just(Kind::Rebuild), Just(Kind::FoldIn), Just(Kind::FoldOut)],
+            kind in prop_oneof![
+                Just(Kind::Rebuild), Just(Kind::FoldIn), Just(Kind::FoldOut), Just(Kind::Leave)
+            ],
             region in prop_oneof![Just(1u64), Just(4), Just(16), Just(64)],
             seed: u64,
+            // The step after which the disk being folded out fails.
+            fails_at in 0usize..12,
             writes in proptest::collection::vec(
                 (any::<prop::sample::Index>(), 0u64..120, 1u64..40, any::<u8>(), any::<u8>(), any::<u64>()),
                 0..40,
@@ -847,12 +926,28 @@ mod tests {
             let Some(member) = start(&mut array, &mut sb, kind, seed) else { return Ok(()) };
             prop_assert_eq!(array.check(), Ok(()));
             let mut writes = writes.iter().cycle().take(writes.len().max(1) * 3);
-            loop {
+            let mut kind = kind;
+            for step in 0.. {
+                let under_way = sb.members.iter().any(|e| e.member == member);
+                if matches!(kind, Kind::FoldOut) && step == fails_at && under_way {
+                    let e = sb.members.iter_mut().find(|e| e.member == member).unwrap();
+                    e.state = e.state.on_failure();
+                    array.physical.remove(&member);
+                    array.set_entries(sb.members.clone());
+                    prop_assert_eq!(array.check(), Ok(()));
+                    kind = Kind::Leave;
+                }
                 if let Some(w) = writes.next() {
                     prop_assert_eq!(random_write(&mut array, w), Ok(()));
                 }
                 let Some(range) = next_step(&array.view, member, region) else { break };
                 let result = match member {
+                    Member::Data(slot) if matches!(kind, Kind::Leave) => {
+                        // Twice, as after a crash before its checkpoint.
+                        leave_step(&mut array.physical, &array.view, slot, range.clone()).and_then(
+                            |()| leave_step(&mut array.physical, &array.view, slot, range.clone()),
+                        )
+                    }
                     Member::Data(slot) if !matches!(kind, Kind::Rebuild) => {
                         fold_step(&mut array.physical, &array.view, slot, range.clone())
                     }
@@ -870,6 +965,9 @@ mod tests {
                         // The removed disk's filesystem is intact.
                         let disk = array.physical.remove(&member).unwrap();
                         prop_assert_eq!(&disk, &array.logical[&slot]);
+                        array.logical.remove(&slot);
+                    }
+                    if let (Kind::Leave, Member::Data(slot)) = (kind, member) {
                         array.logical.remove(&slot);
                     }
                 }

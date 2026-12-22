@@ -507,6 +507,15 @@ pub enum Request {
         #[serde(default)]
         order: Option<String>,
     },
+    /// Take a data disk out of the array (see
+    /// [`Array::take_out`](crate::runtime::Array::take_out)).
+    TakeOut {
+        /// The disk, such as `disk3`.
+        disk: String,
+        /// Even though it was not emptied: its files leave with it.
+        #[serde(default)]
+        with_files: bool,
+    },
     /// Docker and its Compose projects (see [`crate::docker`]).
     Docker,
     /// Change Docker's settings.
@@ -698,6 +707,7 @@ impl Request {
                 | Request::SetVms { .. }
                 | Request::SetSelfTests { .. }
                 | Request::Empty { .. }
+                | Request::TakeOut { .. }
                 | Request::SaveVm { .. }
                 | Request::RemoveVm { .. }
         )
@@ -948,7 +958,9 @@ pub struct HealthSummary {
 impl HealthSummary {
     /// The summary of `s`, its members' health readings included.
     pub fn of(s: &ArrayStatus) -> HealthSummary {
-        let mut sum = HealthSummary::from_parts(s.spare_redundancy, &s.members, &s.rebuilding);
+        let parts = (s.spare_redundancy, &s.members[..], &s.rebuilding[..]);
+        let mut sum = HealthSummary::leaving(parts.0, parts.1, parts.2)
+            .unwrap_or_else(|| HealthSummary::from_parts(parts.0, parts.1, parts.2));
         if let Some(c) = &s.catching_up {
             if sum.tone == "ok" {
                 sum.tone = "busy".into();
@@ -960,6 +972,37 @@ impl HealthSummary {
             };
         }
         sum
+    }
+
+    /// While a disk is taken out of the array: how far it is. One that is
+    /// missing is not to be replaced any more.
+    fn leaving(
+        spare_redundancy: Option<usize>,
+        members: &[MemberStatus],
+        rebuilding: &[String],
+    ) -> Option<HealthSummary> {
+        let m = members.iter().find(|m| m.state.ends_with("foldingout"))?;
+        let rest: Vec<MemberStatus> = members
+            .iter()
+            .filter(|o| o.name != m.name)
+            .cloned()
+            .collect();
+        let mut sum = HealthSummary::from_parts(spare_redundancy, &rest, rebuilding);
+        let done = match (m.checkpoint, m.bytes) {
+            (Some(c), b) if b > 0 => 100.0 * c as f64 / b as f64,
+            _ => 0.0,
+        };
+        if sum.tone == "ok" {
+            sum.tone = "busy".into();
+        }
+        sum.detail = format!(
+            "{} is being taken out of the array ({done:.1}%). {}",
+            crate::names::capitalise(&m.name),
+            sum.detail
+        )
+        .trim()
+        .to_string();
+        Some(sum)
     }
 
     fn from_parts(
@@ -1492,7 +1535,7 @@ impl ArrayStatus {
         let devices = devices
             .iter()
             .filter_map(|(slot, path)| {
-                let info = slots.iter().find(|i| i.slot == *slot)?;
+                let info = slots.iter().find(|i| i.slot == *slot && !i.leaving)?;
                 Some(DeviceStatus {
                     name: member_name(Member::Data(*slot)),
                     path: path.clone(),

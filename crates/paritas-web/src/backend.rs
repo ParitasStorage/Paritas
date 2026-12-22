@@ -270,6 +270,10 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Takes a data disk that was emptied out of the array.
+    fn take_out(&self, _disk: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Turns Docker on or off, or moves its data to another disk.
     fn set_docker(
         &self,
@@ -1027,6 +1031,13 @@ mod socket {
                 disk,
                 to,
                 order,
+            })
+        }
+
+        fn take_out(&self, disk: &str) -> Result<String, String> {
+            self.done(&Request::TakeOut {
+                disk: disk.into(),
+                with_files: false,
             })
         }
 

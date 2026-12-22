@@ -20,6 +20,14 @@ pub fn member_name(m: Member) -> String {
     }
 }
 
+/// `s` with its first letter in capitals ("disk 2" → "Disk 2").
+pub fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 /// Names in a sentence: "disk 2", "disk 1 and parity P", "disk 1, disk 2
 /// and parity P"; data disks alone as "disks 1, 2 and 4".
 pub fn list(names: &[String]) -> String {

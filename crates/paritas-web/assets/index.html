@@ -2182,6 +2182,21 @@
   </form>
 </dialog>
 
+<dialog id="take-out-dialog" aria-labelledby="take-out-title">
+  <form id="take-out-form" novalidate>
+    <h2 id="take-out-title">Take the Disk Out</h2>
+    <p id="take-out-text"></p>
+    <p class="dialog-note">Leave the disk plugged in until a notification tells that it is done: parity is
+      changed to do without it meanwhile, which takes about as long as a parity check. The
+      shares can be used, and the other disks stay protected.</p>
+    <p class="form-error" id="take-out-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="take-out-submit">Take It Out</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="docker-volume-dialog" aria-labelledby="docker-volume-title">
   <form id="docker-volume-form" novalidate>
     <h2 id="docker-volume-title">Add a Volume</h2>

@@ -219,6 +219,10 @@ Rebuilding a **parity** disk works the same way, recomputing parity from the dat
 ### 7.3 Remove a data disk (fold-out)
 The reverse of fold-in. The disk's contribution is XORed back out of P and Q region by region, in state `folding_out`. When complete, the slot is freed and the disk can be removed with its filesystem intact.
 
+**A missing disk** (`missing_folding_out`) cannot be XORed out. It is taken out by recomputing every parity row from the *other* data disks, region by region (`ops::leave_step`): below the checkpoint parity excludes it, above it the disk is still emulated. As a step does not build on what parity holds, repeating it after a crash does no harm, unlike a fold step. The same step finishes the work when the disk fails while it is folded out. What was on the disk is given up, so it is emptied first.
+
+**Taking a disk out** (`Array::take_out`; `paritas remove` in the CLI, `take_out` on the control socket, the disk's page on the web): only when every other member is active, and never the last data disk. While served, the server first takes the disk out of the shares and unmounts it, then commits the state, so nothing writes to it any more; its ublk device stays, unused, until the array stops, and is not made again. When the fold is complete, the entry is dropped from every member's superblock, and only then is the disk released (`MemberDisk::release`): its metadata partition is cleared and dropped from its partition table, which leaves an ordinary disk with its data region as its only partition. Cut short between the two, it is a disk that no array names.
+
 ### 7.4 Replace a data disk with a larger one
 1. Rebuild the old disk's contents onto the new disk (§7.1).
 2. Fold in the extra space beyond the old size. It is zero after partitioning, so this is just a checkpoint advance.

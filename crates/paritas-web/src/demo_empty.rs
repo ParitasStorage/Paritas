@@ -1,5 +1,5 @@
 //! Emptying a disk in the demo: planned from made-up shares, and moved in
-//! under a minute.
+//! under half a minute.
 
 use paritasd::empty::{EmptyStatus, Phase, Planner};
 use paritasd::shares::{Allocation, ShareConfig};
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long the files take to move.
-const TAKES: Duration = Duration::from_secs(40);
+const TAKES: Duration = Duration::from_secs(20);
 const FILES: u64 = 900;
 
 /// The emptying shown, and when it was accepted.

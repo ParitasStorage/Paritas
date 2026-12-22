@@ -1207,8 +1207,36 @@ How the files are moved:
   missing disk.
 - What lies outside the shares is not moved; the plan names it.
 
-An emptied disk stays in the array, without new files, until `stop`. The
-array cannot give a disk back yet.
+An emptied disk stays in the array, without new files, until `stop`, or
+until it is taken out with `paritas remove`.
+
+### `paritas remove <DISK> [--with-files] [--yes]`
+
+Takes a data disk out of the array, while the array is served. Also on the
+web page, on the page of a disk that was emptied or has no filesystem
+(*Take It Out of the Array…*). It asks for the disk's name first; `--yes`
+does not ask.
+
+- The disk has to be emptied first (`paritas empty`), or have no filesystem.
+  With `--with-files` it need not be: the files on it leave the shares with
+  it, and stay on it. Those of a missing disk are lost then, as only parity
+  still had them.
+- It leaves the shares and is unmounted; if something still uses it, that is
+  said, and nothing changes. Then parity is changed to do without it, in
+  the background, which takes about as long as a parity check. The other
+  disks stay protected and in use. It goes on after a restart.
+- **Leave the disk plugged in until a notification says that it was taken
+  out.** It is an ordinary disk then, with what it held as its only
+  partition. (Should it fail or be pulled out before, the rest of the work
+  is done without it.)
+- A missing disk can be taken out too: with no disk to replace it, the
+  array is whole again without it.
+- Every other disk has to be in use: rebuilds and other changes end first,
+  and other missing disks are replaced first. The last data disk stays.
+- Its number is free for the next disk added. Shares set to use certain
+  disks no longer name it.
+
+`paritas serve` has to run; parity disks cannot be taken out.
 
 ### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off]`
 

@@ -47,6 +47,8 @@ pub const PASSWORD: &str = "demo";
 
 /// How long the demo rebuild takes.
 pub const REBUILD: Duration = Duration::from_secs(90);
+/// How long taking a disk out does.
+const TAKING_OUT: Duration = Duration::from_secs(20);
 
 /// How long a demo short self-test takes.
 pub const SHORT_TEST: Duration = Duration::from_secs(60);
@@ -77,6 +79,9 @@ struct State {
     check: Option<DemoCheck>,
     /// The demo's check schedule, once changed (days).
     check_every: Option<u32>,
+    /// Data disks taken out of the array, and since when: it takes as long
+    /// as [`TAKING_OUT`].
+    taken: BTreeMap<String, Instant>,
     /// The days between self-tests, once set.
     self_test_days: Option<u32>,
     /// Checks ended in the demo, newest last.
@@ -1094,6 +1099,29 @@ impl Backend for Demo {
             },
         })
         .map(|mut s| {
+            for (name, since) in &state.taken {
+                s.devices.retain(|d| d.name != *name);
+                let part = since.elapsed().as_secs_f64() / TAKING_OUT.as_secs_f64();
+                if part >= 1.0 {
+                    s.members.retain(|m| m.name != *name);
+                    s.spare_redundancy = Some(
+                        2 - s
+                            .members
+                            .iter()
+                            .filter(|m| m.state.starts_with("missing"))
+                            .count(),
+                    );
+                } else if let Some(m) = s.members.iter_mut().find(|m| m.name == *name) {
+                    let missing = m.state.starts_with("missing");
+                    m.state = if missing {
+                        "missingfoldingout"
+                    } else {
+                        "foldingout"
+                    }
+                    .into();
+                    m.checkpoint = Some((m.bytes as f64 * part) as u64);
+                }
+            }
             s.summary = paritasd::control::HealthSummary::of(&s);
             s
         }))
@@ -1672,6 +1700,40 @@ impl Backend for Demo {
         self.cache.mover(action)
     }
 
+    fn take_out(&self, disk: &str) -> Result<String, String> {
+        let name = paritasd::names::member_name(paritasd::names::parse_member(disk)?);
+        let status = self.status()?.ok_or("the array is stopped")?;
+        let Some(device) = status.devices.iter().find(|d| d.name == name) else {
+            return Err(format!("{name} is not a data disk of the array"));
+        };
+        if let Some(m) = status
+            .members
+            .iter()
+            .find(|m| m.name != name && m.state != "active")
+        {
+            return Err(format!(
+                "{} is {}: a disk can be taken out only while every other one is in use",
+                m.name, m.state
+            ));
+        }
+        let emptied = status
+            .emptying
+            .is_some_and(|e| e.disk == name && e.phase == paritasd::empty::Phase::Empty);
+        if device.mount_point.is_some() && !emptied {
+            return Err(format!("{name} was not emptied: empty it first"));
+        }
+        if emptied {
+            self.emptying
+                .act(DEMO_UUID, &Vec::new(), "stop", None, &[], None)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.taken.insert(name.clone(), Instant::now());
+        Ok(format!(
+            "{name} is being taken out of the array, in the background; a notification tells \
+             when it can be pulled out"
+        ))
+    }
+
     fn empty_disk(
         &self,
         action: &str,
@@ -1683,8 +1745,8 @@ impl Backend for Demo {
         let disks = status
             .devices
             .iter()
-            .enumerate()
-            .filter_map(|(slot, d)| {
+            .filter_map(|d| {
+                let slot = d.name.strip_prefix("disk ")?.parse::<usize>().ok()? - 1;
                 d.space
                     .as_ref()
                     .map(|s| (slot, s.bytes, s.used, !d.emulated))

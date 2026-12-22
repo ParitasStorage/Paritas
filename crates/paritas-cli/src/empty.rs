@@ -75,6 +75,38 @@ pub fn empty_cmd(action: EmptyCommand) -> CmdResult {
     }
 }
 
+pub fn remove_cmd(disk: String, with_files: bool, yes: bool) -> CmdResult {
+    let member = paritasd::names::member_name(paritasd::names::parse_member(&disk)?);
+    if !yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return Err("not asking without a terminal: pass --yes to take it out".into());
+        }
+        let word = member.replace(' ', "");
+        println!(
+            "{} leaves the array, and the space it gave with it.",
+            capitalise_first(&member)
+        );
+        if with_files {
+            println!(
+                "Files still on it leave the shares too. If it is missing, they are lost: only \
+                 parity still has them."
+            );
+        }
+        print!("Type {word} to take it out: ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if answer.trim() != word {
+            return Err("not taken out".into());
+        }
+    }
+    match ask_server(&Request::TakeOut { disk, with_files })? {
+        Some(r) => done(r),
+        None => Err("taking a disk out needs the array served: start `paritas serve` first".into()),
+    }
+}
+
 const NOT_SERVED: &str = "emptying a disk needs the array served: start `paritas serve` first";
 
 fn state() -> Result<Option<EmptyStatus>, Box<dyn std::error::Error>> {
@@ -164,7 +196,11 @@ pub fn describe(s: &EmptyStatus) -> Vec<String> {
         }
         Phase::Empty => {
             out.push(format!("{disk} is empty: {moved}. It gets no new files"));
-            out.push("`paritas empty stop` uses it again".into());
+            out.push(format!(
+                "`paritas remove {}` takes it out of the array, `paritas empty stop` uses it \
+                 again",
+                s.disk.replace(' ', "")
+            ));
         }
     }
     out

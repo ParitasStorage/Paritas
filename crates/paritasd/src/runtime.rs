@@ -92,8 +92,9 @@ use paritas_core::engine::exec::{
 };
 use paritas_core::engine::locks::RangeLocks;
 use paritas_core::engine::ops::{
-    CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, next_step,
-    rebuild_step, reconstruct_range, start_fold_in, start_parity_add, start_rebuild,
+    CheckPolicy, CheckReport, Progress, StepError, advance, check_step, fold_step, leave_step,
+    next_step, rebuild_step, reconstruct_range, start_fold_in, start_fold_out, start_parity_add,
+    start_rebuild,
 };
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
@@ -305,6 +306,8 @@ pub struct SlotInfo {
     /// Whether it can be read: present, or emulated from parity. False
     /// when more disks are lost than parity covers.
     pub readable: bool,
+    /// Whether it is being taken out of the array: not to be used.
+    pub leaving: bool,
 }
 
 /// Superblock, view and open disks.
@@ -1621,6 +1624,10 @@ impl Array {
             .filter_map(|e| match e.member {
                 Member::Data(slot) => Some(SlotInfo {
                     slot,
+                    leaving: matches!(
+                        e.state,
+                        MemberState::FoldingOut | MemberState::MissingFoldingOut
+                    ),
                     bytes: e.data_region_bytes,
                     present: state.in_use(e.member),
                     readable: state.in_use(e.member)
@@ -2103,6 +2110,62 @@ impl Array {
             data_bytes: bytes,
             unused: layout.data_bytes - bytes,
         })
+    }
+
+    /// Whether [`take_out`](Self::take_out) would take `member` now, or why
+    /// not.
+    pub fn can_take_out(&self, member: Member) -> Result<()> {
+        Self::leavable(&self.state(), member).map(drop)
+    }
+
+    fn leavable(state: &State, member: Member) -> Result<usize> {
+        let Member::Data(slot) = member else {
+            return Err(Error::Invalid("only data disks can be taken out".into()));
+        };
+        let others = || state.sb.members.iter().filter(|e| e.member != member);
+        if let Some(e) = others().find(|e| e.state != MemberState::Active) {
+            return Err(Error::State(format!(
+                "{} is {}: a disk can be taken out only while every other one is in use",
+                crate::names::member_name(e.member),
+                crate::names::state_name(e.state)
+            )));
+        }
+        if !others().any(|e| matches!(e.member, Member::Data(_))) {
+            return Err(Error::State(
+                "it is the array's only data disk, which has to stay".into(),
+            ));
+        }
+        match state.sb.members.iter().find(|e| e.member == member) {
+            Some(e) if matches!(e.state, MemberState::Active | MemberState::Missing) => Ok(slot),
+            Some(e) => Err(Error::State(format!(
+                "{} is {}: that has to end first",
+                crate::names::member_name(member),
+                crate::names::state_name(e.state)
+            ))),
+            None => Err(Error::State(format!(
+                "the array has no {}",
+                crate::names::member_name(member)
+            ))),
+        }
+    }
+
+    /// Starts taking data disk `member` out of the array: its part of
+    /// parity is taken back in [`step`](Self::step) (design doc §7.3), and
+    /// then it is no member any more, and its disk an ordinary one with its
+    /// filesystem as it was. A missing disk can be taken out as well: what
+    /// parity still held of it is given up. Nothing may be written to it
+    /// from then on.
+    ///
+    /// Every other member must be active, and another data disk must stay.
+    pub fn take_out(&self, member: Member) -> Result<()> {
+        let mut t = self.tracker();
+        {
+            let mut state = self.state.write().unwrap();
+            let slot = Self::leavable(&state, member)?;
+            start_fold_out(&mut state.sb, slot).map_err(|e| Error::State(e.to_string()))?;
+            state.commit_dropping_failed()?;
+        }
+        self.tolerant(|state| self.persist(&mut t, state))
     }
 
     /// Refuses a disk that cannot be added now: while a member is not
@@ -2844,8 +2907,11 @@ impl Array {
             .sb
             .members
             .iter()
+            // A missing disk being taken out needs only the others.
+            .filter(|e| {
+                state.disks.contains_key(&e.member) || e.state == MemberState::MissingFoldingOut
+            })
             .map(|e| e.member)
-            .filter(|m| state.disks.contains_key(m))
             .filter_map(|m| Some((m, next_step(&state.view, m, state.sb.region_size)?)))
             .collect()
     }
@@ -2975,7 +3041,7 @@ impl Array {
             set_aside: None,
         };
         self.mark(&range)?;
-        if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
+        if state_kind.is_folding() {
             // Folding changes parity: a missing parity disk falls behind.
             self.tolerant(|state| state.mark_outdated(None, &range))?;
         }
@@ -3010,7 +3076,7 @@ impl Array {
                     }
                     (stuck, _) => stuck,
                 };
-                if matches!(state_kind, MemberState::FoldingIn | MemberState::FoldingOut) {
+                if state_kind.is_folding() {
                     // Part of the step may have been applied, and folding a
                     // range twice undoes it. Make parity match the old
                     // checkpoint again first, as after a crash; where that
@@ -3053,8 +3119,13 @@ impl Array {
             state.commit_dropping_failed()?;
             for &m in &members {
                 if !state.sb.members.iter().any(|e| e.member == m) {
-                    // Folded out: no longer a member.
-                    state.disks.remove(&m);
+                    // Folded out: no longer a member, which every other
+                    // disk says by now.
+                    if let Some(disk) = state.disks.remove(&m) {
+                        if let Err(e) = disk.release() {
+                            eprintln!("paritasd: {}: {e}", disk.path().display());
+                        }
+                    }
                 }
             }
             state.view = ArrayView::new(&state.sb);
@@ -3102,6 +3173,14 @@ impl Array {
                             .filter(|&m| view.readable(m, chunk.start));
                         io.prefetch(std::iter::once(members[0]).chain(parity), &chunk)?;
                         fold_step(&mut io, view, slot, chunk)
+                    }
+                    (MemberState::MissingFoldingOut, Member::Data(slot)) => {
+                        let others = view
+                            .data_slots()
+                            .map(Member::Data)
+                            .filter(|&m| view.readable(m, chunk.start));
+                        io.prefetch(others, &chunk)?;
+                        leave_step(&mut io, view, slot, chunk)
                     }
                     _ => Err(StepError::WrongState(members[0])),
                 }
@@ -4804,7 +4883,6 @@ mod tests {
     /// nothing can reconstruct) is set aside, and the others go on.
     #[test]
     fn stuck_operation_does_not_block_the_others() {
-        use paritas_core::engine::ops::start_fold_out;
         let rig = Rig::new();
         let (array, _) = rig.start(&[]);
         run_to_completion(&array);
@@ -4910,11 +4988,151 @@ mod tests {
         array.stop().unwrap();
     }
 
+    /// A data disk is taken out: parity no longer holds it, its files stay
+    /// on it, and it is no member of anything.
+    #[test]
+    fn take_out_a_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let was = rig.read(3);
+        assert!(array.take_out(Member::Parity(0)).is_err());
+        array.take_out(Member::Data(1)).unwrap();
+        // One at a time.
+        assert!(array.take_out(Member::Data(2)).is_err());
+        array.set_step_bytes(5 * MIB);
+        array.step().unwrap().unwrap();
+        // Writes to the others go on meanwhile, on both sides of it.
+        array.write(0, 0, &[1; 8192], false).unwrap();
+        array.write(0, 20 * MIB, &[2; 8192], false).unwrap();
+        // It goes on after a restart.
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let members: Vec<Member> = array
+            .superblock()
+            .members
+            .iter()
+            .map(|e| e.member)
+            .collect();
+        assert!(!members.contains(&Member::Data(1)) && members.len() == 4);
+        let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!((report.mismatched, report.skipped.len()), (0, 0));
+        array.stop().unwrap();
+        // The disk is an ordinary one, its data region as it was.
+        assert!(matches!(
+            crate::scan::probe(&rig.disks[3].path),
+            Probe::NotMember
+        ));
+        let dev = rig.disks[3].open(false);
+        let table = crate::gpt::read(&dev).unwrap().unwrap();
+        assert_eq!(table.partitions.len(), 1);
+        let mut now = vec![0u8; was.len()];
+        dev.read_at(&mut now, table.partitions[0].offset(512))
+            .unwrap();
+        assert!(now == was);
+        drop(dev);
+        // With it there or not, the array starts whole.
+        for skip in [&[][..], &[3]] {
+            let (array, report) = rig.start(skip);
+            assert!(report.stale.is_empty() && report.newly_missing.is_empty());
+            assert_eq!(report.health.spare_redundancy, Some(2));
+            array.stop().unwrap();
+        }
+        // Its slot is free for another.
+        let (array, _) = rig.start(&[3]);
+        let new = TempDisk::new(25 * MIB);
+        assert_eq!(
+            array.add_data_disk(new.open(true)).unwrap().member,
+            Member::Data(1)
+        );
+        run_to_completion(&array);
+        let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(report.mismatched, 0);
+        // The last data disk stays.
+        for slot in [1, 2] {
+            array.take_out(Member::Data(slot)).unwrap();
+            run_to_completion(&array);
+        }
+        let e = array.take_out(Member::Data(0)).unwrap_err().to_string();
+        assert!(e.contains("only data disk"), "{e}");
+        array.stop().unwrap();
+    }
+
+    /// A disk that is gone is taken out as well, and so is one that fails
+    /// while it is folded out: the array is whole again without it.
+    #[test]
+    fn take_out_a_missing_disk() {
+        for fails_part_way in [false, true] {
+            let rig = Rig::new();
+            let (array, _) = rig.start(&[]);
+            run_to_completion(&array);
+            array.set_step_bytes(5 * MIB);
+            let array = if fails_part_way {
+                array.take_out(Member::Data(1)).unwrap();
+                array.step().unwrap().unwrap();
+                array.stop().unwrap();
+                rig.start(&[3]).0
+            } else {
+                array.stop().unwrap();
+                let (array, _) = rig.start(&[3]);
+                assert_eq!(member_state(&array, Member::Data(1)), MemberState::Missing);
+                array.take_out(Member::Data(1)).unwrap();
+                array
+            };
+            assert_eq!(
+                member_state(&array, Member::Data(1)),
+                MemberState::MissingFoldingOut
+            );
+            array.set_step_bytes(5 * MIB);
+            array.step().unwrap().unwrap();
+            array.write(0, 0, &[1; 8192], false).unwrap();
+            array.write(0, 20 * MIB, &[2; 8192], false).unwrap();
+            run_to_completion(&array);
+            assert_eq!(array.superblock().members.len(), 4);
+            let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+            assert_eq!((report.mismatched, report.skipped.len()), (0, 0));
+            array.stop().unwrap();
+            // Its old disk, put back, is not taken for a member.
+            let (array, report) = rig.start(&[]);
+            assert!(report.stale.is_empty() && report.newly_missing.is_empty());
+            assert_eq!(array.superblock().members.len(), 4);
+            assert_eq!(report.health.spare_redundancy, Some(2));
+            array.stop().unwrap();
+        }
+    }
+
+    /// The power goes while a missing disk is taken out: once the array is
+    /// started again it goes on, and parity is right everywhere.
+    #[test]
+    fn crash_while_taking_out_a_missing_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.take_out(Member::Data(1)).unwrap();
+        array.set_step_bytes(4 * MIB);
+        array.step().unwrap().unwrap();
+        array.write(0, 6 * MIB, &[7; 65536], false).unwrap();
+        array.write(2, MIB, &[8; 65536], false).unwrap();
+        // Not stopped: as after a crash.
+        drop(array);
+        let (array, report) = rig.start(&[3]);
+        assert!(!report.was_clean);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        let report = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!((report.mismatched, report.skipped.len()), (0, 0));
+        assert_eq!(array.parity_in_doubt(), 0);
+        array.stop().unwrap();
+    }
+
     /// A fold step that fails part-way must not be applied twice: folding a
     /// range again would undo it.
     #[test]
     fn failed_fold_step_is_not_applied_twice() {
-        use paritas_core::engine::ops::start_fold_out;
         let rig = Rig::new();
         let (array, _) = rig.start(&[]);
         run_to_completion(&array);

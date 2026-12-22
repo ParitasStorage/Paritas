@@ -282,6 +282,25 @@ impl MemberDisk {
         Ok(())
     }
 
+    /// Makes a disk taken out of its array an ordinary one: the array's own
+    /// partition goes, with the superblock that says which member it was,
+    /// and its data region stays, with what is on it, as its only partition.
+    pub fn release(&self) -> Result<()> {
+        let data: Vec<gpt::Partition> = self
+            .table
+            .partitions
+            .iter()
+            .filter(|p| p.offset(self.dev.logical_block_size()) == self.layout.data_offset)
+            .cloned()
+            .collect();
+        // The superblocks first: cut short here, it is no member any more.
+        let metadata = self.layout.data_offset - self.layout.metadata_offset;
+        self.dev.zero(self.layout.metadata_offset, metadata)?;
+        self.dev.flush()?;
+        gpt::write(&self.dev, self.table.disk_guid, &data)?;
+        self.dev.flush()
+    }
+
     fn data_range(&self, offset: u64, len: usize) -> Result<u64> {
         if offset
             .checked_add(len as u64)
