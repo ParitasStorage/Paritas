@@ -1606,6 +1606,11 @@ impl Array {
             .collect()
     }
 
+    /// The array's UUID, in words.
+    pub fn uuid(&self) -> String {
+        self.state().sb.array_uuid.to_string()
+    }
+
     /// The data slots, with their sizes.
     pub fn data_slots(&self) -> Vec<SlotInfo> {
         let state = self.state();

@@ -13,6 +13,7 @@
 <script src="/docker-templates.js" defer></script>
 <script src="/docker.js" defer></script>
 <script src="/cache.js" defer></script>
+<script src="/empty.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
 <script src="/vms.js" defer></script>
@@ -493,7 +494,7 @@
         </div>
         <p class="note" id="check-schedule"></p>
       </section>
-    <section class="panel" id="self-tests-panel" hidden>
+    <section class="panel settings-form" id="self-tests-panel" hidden>
       <h2>Disk self-tests</h2>
       <p class="note">An extended SMART self-test has a disk read its whole surface by itself, so failing
         sectors are found before a rebuild needs them. Disks take turns, never during a parity check or a
@@ -863,6 +864,10 @@
         <p class="note">A short test takes minutes; an extended one reads the whole
           disk and takes hours. The disk keeps working meanwhile, a little slower.
           A notification tells how each ends.</p>
+      </section>
+      <section class="panel" id="empty-panel" hidden>
+        <h2>Empty This Disk</h2>
+        <div id="empty-body" class="settings-form"></div>
       </section>
       <section class="panel" id="disk-attributes-panel" hidden>
         <details class="attributes">

@@ -28,6 +28,8 @@
 //! the array is stopped, reporting the array as found on the disks, and
 //! starts it again when asked.
 
+mod emptying;
+
 use crate::array::check_replacement_disk;
 use crate::control::{
     ARRAY_STOPPED, ArrayStatus, MemberStatus, Request, Response, Server, StoppedStatus,
@@ -104,6 +106,8 @@ pub struct ServeOptions {
     pub acks: Arc<crate::health::Acknowledgements>,
     /// The update being made (see [`crate::update`]).
     pub updater: Arc<crate::update::Updater>,
+    /// The data disk being emptied, if one is.
+    pub emptying: Arc<crate::empty::Emptying>,
     /// When each disk tests itself.
     pub self_test_schedule: Arc<crate::self_tests::Schedule>,
     /// What is known of new releases (see [`crate::announce`]).
@@ -155,6 +159,7 @@ impl Default for ServeOptions {
             prefs: Arc::default(),
             acks: Arc::default(),
             updater: Arc::default(),
+            emptying: Arc::default(),
             self_test_schedule: Arc::default(),
             announcer: Arc::default(),
             spin_down: Arc::default(),
@@ -1048,6 +1053,13 @@ struct Shared<'a> {
     cache_unprotected: Mutex<Option<(Instant, u64)>>,
     /// Set to have the mover run now.
     mover_wanted: AtomicBool,
+    /// Held while files are moved between disks: by the mover for its whole
+    /// run, and by the emptying of a disk for each file.
+    moving: Mutex<()>,
+    /// Whether the thread emptying a disk is at work.
+    emptying_busy: AtomicBool,
+    /// Set once the disks and shares are mounted.
+    ready: AtomicBool,
 }
 
 /// What is known about the filesystem on a device.
@@ -1457,6 +1469,7 @@ impl Shared<'_> {
         if !mover.begin(why, crate::notify::now()) {
             return;
         }
+        let _turn = self.moving.lock().unwrap();
         eprintln!("paritasd: the mover started ({why})");
         let stop = || {
             mover.cancelled()
@@ -1539,7 +1552,7 @@ impl Shared<'_> {
         errors: &mut Vec<String>,
     ) -> bool {
         let mover = &self.options.mover;
-        match crate::cache::move_one(from, to, rel, link_to, stop) {
+        match crate::cache::move_one(from, to, rel, link_to, false, stop) {
             Ok(crate::cache::Moved::Done(bytes)) => {
                 mover.update(|r| {
                     r.files += 1;
@@ -1576,9 +1589,11 @@ impl Shared<'_> {
         if !from.is_dir() {
             return;
         }
+        let closed = self.closed_slot();
         let disks: Vec<(usize, PathBuf)> = self
             .mounted_disks()
             .into_iter()
+            .filter(|(slot, _)| closed != Some(*slot))
             .filter(|(slot, _)| share.disks.as_ref().is_none_or(|d| d.contains(&(slot + 1))))
             .collect();
         let choose = |rel: &Path, size: u64| {
@@ -1811,6 +1826,12 @@ impl Shared<'_> {
                 self.set_cache_settings(min_free, mover_at)
             }
             Request::Mover { action } => self.mover_action(&action),
+            Request::Empty {
+                action,
+                disk,
+                to,
+                order,
+            } => self.empty(&action, disk.as_deref(), &to, order.as_deref()),
             Request::Users => {
                 return match crate::users::list() {
                     Ok(u) => Response::Users(u),
@@ -2025,6 +2046,11 @@ impl Shared<'_> {
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
         status.cache = self.cache_status().map(Box::new);
+        status.emptying = self
+            .options
+            .emptying
+            .status(&status.array_uuid)
+            .map(Box::new);
         status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
         if status.parity_check.running.is_some() {
             status.parity_check.waiting_for = self.array.check_blocked();
@@ -2467,9 +2493,11 @@ impl Shared<'_> {
             }
         }
         let disks_writable = !to_cache || config.cache.writes_to_disks();
+        let closed = self.closed_slot();
         for (slot, point) in self.mounted_disks() {
             let dir = point.join(&config.name);
             let create = disks_writable
+                && closed != Some(slot)
                 && config
                     .disks
                     .as_ref()
@@ -2773,6 +2801,13 @@ impl Shared<'_> {
                 if !self.devices.iter().any(|(slot, _)| slot + 1 == *n) {
                     return Err(format!("there is no disk {n}"));
                 }
+            }
+            if self.closed_slot().is_some_and(|s| *disks == [s + 1]) {
+                return Err(format!(
+                    "disk {} is being emptied and takes no new files: let the share use another \
+                     disk too",
+                    disks[0]
+                ));
             }
         }
         if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
@@ -3513,6 +3548,9 @@ pub fn serve(
             cache_found: Mutex::new((None, None)),
             cache_unprotected: Mutex::new(None),
             mover_wanted: AtomicBool::new(false),
+            moving: Mutex::new(()),
+            emptying_busy: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
         };
         thread::scope(|s| {
             if let Some(server) = server {
@@ -3545,11 +3583,13 @@ pub fn serve(
             {
                 let shared = &shared;
                 s.spawn(move || run_mover_when_due(shared));
+                s.spawn(move || emptying::run(shared));
             }
             shared.written_elsewhere();
             shared.mount_all(&mut events);
             shared.recover_stick();
             shared.sync_shares(&mut events);
+            shared.ready.store(true, Ordering::SeqCst);
             shared.start_docker_and_vms();
             maintain(&shared, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
@@ -4047,7 +4087,8 @@ impl Idle<'_> {
             | Request::SetCache { .. }
             | Request::RemoveCache { .. }
             | Request::SetCacheSettings { .. }
-            | Request::Mover { .. } => Err(ARRAY_STOPPED.into()),
+            | Request::Mover { .. }
+            | Request::Empty { .. } => Err(ARRAY_STOPPED.into()),
         };
         match result {
             Ok(message) => Response::Done(message),

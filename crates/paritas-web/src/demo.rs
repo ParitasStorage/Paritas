@@ -521,6 +521,7 @@ pub struct Demo {
     vms: crate::demo_vms::DemoVms,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
+    emptying: crate::demo_empty::DemoEmpty,
 }
 
 /// The version the demo runs, and those it pretends are published.
@@ -1038,6 +1039,27 @@ impl Backend for Demo {
                 pending: false,
             });
         }
+        let emptying = self.emptying.status();
+        if let Some(e) = emptying.as_ref().filter(|e| e.closed()) {
+            // What was moved is on the other disks now.
+            let part = e.bytes as f64 / e.plan.bytes.max(1) as f64;
+            let mut moved = |name: &str, bytes: f64| {
+                if let Some(space) = devices
+                    .iter_mut()
+                    .find(|d| d.name == name)
+                    .and_then(|d| d.space.as_mut())
+                {
+                    space.used = (space.used as f64 + bytes * part) as u64;
+                    space.free = space.bytes - space.used;
+                }
+            };
+            for share in &e.plan.shares {
+                for (disk, bytes) in &share.to {
+                    moved(disk, *bytes as f64);
+                    moved(&e.disk, -(*bytes as f64));
+                }
+            }
+        }
         Ok(Some(ArrayStatus {
             pid: std::process::id(),
             array_uuid: DEMO_UUID.into(),
@@ -1054,6 +1076,7 @@ impl Backend for Demo {
             spin_down_minutes: self.spin.settings().minutes,
             summary: Default::default(),
             cache: self.cache.status().map(Box::new),
+            emptying: emptying.map(Box::new),
             members: {
                 let down = self.spun_down.lock().unwrap();
                 for m in &mut members {
@@ -1204,6 +1227,7 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             cache: Default::default(),
+            emptying: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -1646,6 +1670,34 @@ impl Backend for Demo {
 
     fn mover(&self, action: &str) -> Result<String, String> {
         self.cache.mover(action)
+    }
+
+    fn empty_disk(
+        &self,
+        action: &str,
+        disk: Option<String>,
+        to: Vec<String>,
+        order: Option<String>,
+    ) -> Result<String, String> {
+        let status = self.status()?.ok_or("the array is stopped")?;
+        let disks = status
+            .devices
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, d)| {
+                d.space
+                    .as_ref()
+                    .map(|s| (slot, s.bytes, s.used, !d.emulated))
+            })
+            .collect();
+        self.emptying.act(
+            DEMO_UUID,
+            &disks,
+            action,
+            disk.as_deref(),
+            &to,
+            order.as_deref(),
+        )
     }
 
     fn set_docker(&self, enabled: Option<bool>, disk: Option<String>) -> Result<String, String> {

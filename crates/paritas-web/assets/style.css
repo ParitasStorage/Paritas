@@ -1717,3 +1717,12 @@ pre.diag-text { max-height: 70vh; }
 
 /* A disk's connection and serial number, under its device */
 .disk-about { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.6rem; margin-top: 0.15rem; font-size: 0.8rem; color: var(--muted); }
+
+/* A data disk's page › Empty This Disk */
+#empty-body > * + * { margin-top: 0.7rem; }
+#empty-body .plain-list { margin: 0.4rem 0 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
+#empty-body .callout p { margin: 0; }
+#empty-body .note { overflow-wrap: anywhere; }
+#empty-to { display: flex; flex-direction: column; gap: 0.35rem; }
+.empty-form { align-items: start; }
+#empty-to .confirm { margin: 0; font-weight: 400; color: var(--text); }

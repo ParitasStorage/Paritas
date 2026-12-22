@@ -43,9 +43,8 @@ web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. Taking a disk out: *A data disk cannot be emptied onto the others*, then
-   *Disks are added only with the array stopped, and none can be taken
-   out*.
+1. Taking a disk out: *Disks are added only with the array stopped, and
+   none can be taken out* (emptying one first is done, 2026-12-22).
 2. The first versions' gaps that people meet first. Docker: images that
    are never pruned fill its disk, then a container's console (the
    terminal is there). Virtual machines: USB devices for Home Assistant, a TPM for Windows 11. Both:
@@ -268,8 +267,7 @@ and last, *No scale-out*.
   out.** Adding a data disk stops the shares while the array restarts
   (as in Unraid); serving a new slot while running would avoid that.
   Removing a data disk (fold-out, design doc §7.3) and adding a parity
-  disk are not possible yet; emptying a disk first is its own entry,
-  *A data disk cannot be emptied onto the others*.
+  disk are not possible yet; a disk can be emptied first (`paritas empty`).
 - **Only one array** (roadmap, not the default). Paritas serves one array
   per machine; `create` is refused while one exists, and the server, the
   control socket, the web page, the ublk ids (slot numbers) and mount
@@ -548,25 +546,13 @@ and last, *No scale-out*.
   before unmounting; a client in the middle of a copy sees it fail. Unraid
   behaves the same; a warning listing connected clients (`smbstatus`)
   before stopping would help.
-- **A data disk cannot be emptied onto the others** (roadmap). To retire
-  a disk, or free it for another use, the administrator must move its
-  files by hand over SSH, which is slow and easy to get wrong (Unraid
-  users reach for the *unBALANCE* plugin). Wanted: a consolidation that
-  migrates all the data off one data disk onto the other disks of the
-  array, from the web page (Array › *disk* › Empty this disk…) and
-  `paritas empty <disk>`. The destination is configurable: any of the
-  other data disks, or a chosen set of them, filled in order or by most
-  free space, and honouring each share's allowed disks (a file stays on a
-  disk its share may use, or the plan says why it cannot). Before
-  anything moves, a plan checks that the files fit (space contingent:
-  refused, naming the shortfall, if they do not), and shows what goes
-  where. It runs in the background, between disk-to-disk copies of whole
-  files that are verified before the source is deleted, preserving
-  ownership, permissions, times and hard links; it pauses, resumes across
-  restarts, skips files open for writing and retries them, and reports
-  what it could not move. Through parity both ends stay protected
-  throughout. Once the disk is empty, the user is offered to take it out
-  of the array (fold-out, below) or keep it as an empty disk.
+- **Emptying a disk is a first version** (added 2026-12-22). Docker's data
+  and the virtual machines' disks have to be moved by their own settings
+  first (it says so). Names of one file split into two files if a restart
+  comes between them. Docker's *auto* may choose an emptied disk when it is
+  turned on for the first time. Files moved by hand to the disk's own mount
+  point are not kept off it. The cache's mover does not read its copies
+  back, as emptying does.
 - **No backup of removable media** (roadmap). Getting a USB flash drive,
   external hard disk or CD/DVD onto the array means a client copying it
   over the network. Wanted: an integrated media backup: plug the medium

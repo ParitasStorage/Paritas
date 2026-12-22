@@ -96,6 +96,29 @@ test('the self-tests are scheduled, and that is kept', async () => {
   await d.until('document.getElementById("self-tests-every").value === "30"', 'after a reload');
 });
 
+test('a disk is emptied: the plan, then the progress, then stopped', async () => {
+  await d.go('disk/disk3');
+  await d.until('!document.getElementById("empty-panel").hidden && document.getElementById("empty-plan")');
+  // A choice made in the form outlives the page's own refreshing.
+  await d.js('document.querySelector("#empty-to input").click()');
+  await sleep(4500);
+  assert.equal(await d.js('document.querySelector("#empty-to input").checked'), false);
+  await d.click('#empty-plan');
+  await d.until('document.getElementById("empty-start")');
+  const plan = await d.js('document.getElementById("empty-body").innerText');
+  assert.match(plan, /media/);
+  assert.match(plan, /Disk 2 \(/);
+  assert.doesNotMatch(plan, /Disk 1 \(/);
+  await d.click('#empty-start');
+  await d.until('document.querySelector("#empty-body progress")');
+  await d.go('storage');
+  await d.until('/emptying/.test(document.querySelector(\'[data-page="storage"]\').innerText)', 'told on the Array page');
+  await d.go('disk/disk3');
+  await d.until('document.querySelector("#empty-body progress")');
+  await d.js('[...document.querySelectorAll("#empty-body button")].find((b) => b.innerText === "Stop").click()');
+  await d.until('document.getElementById("empty-plan")');
+});
+
 test('a network change waits to be kept', async () => {
   await d.go('settings/network');
   await d.until('document.querySelectorAll("#netmap [data-node]").length > 4', 'the diagram is drawn');

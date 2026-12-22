@@ -454,7 +454,11 @@ mod sys {
         Ok(st)
     }
 
-    fn open(path: &Path, flags: libc::c_int, mode: libc::mode_t) -> std::io::Result<OwnedFd> {
+    pub(super) fn open(
+        path: &Path,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> std::io::Result<OwnedFd> {
         let p = c(path)?;
         // SAFETY: a valid C string; the descriptor is owned from here.
         let fd = check(unsafe { libc::open(p.as_ptr(), flags | libc::O_CLOEXEC, mode) })?;
@@ -613,11 +617,14 @@ mod sys {
     /// filesystem), as described in the module's documentation. `stop`
     /// abandons a copy under way. `link_to`, for a file with several names,
     /// is the new place of a name already moved: this one is linked to it.
+    /// With `verify`, the copy is read back from its disk and compared
+    /// before the file it was made from is removed.
     pub fn move_one(
         from: &Path,
         to: &Path,
         rel: &Path,
         link_to: Option<&Path>,
+        verify: bool,
         stop: &dyn Fn() -> bool,
     ) -> std::io::Result<Moved> {
         let src = from.join(rel);
@@ -693,20 +700,33 @@ mod sys {
         }
         let target = open(
             &temp,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
             0o600,
         )?;
-        let copied = copy_data(&source, &target, &|| stop() || !lease_held(&source));
+        let abandon = || stop() || !lease_held(&source);
+        let copied = copy_data(&source, &target, before.st_size, &abandon);
         let moved = (|| {
-            match copied? {
-                false if stop() => {
-                    return Ok(Moved::Skipped(format!("{}: stopped", rel.display())));
-                }
-                false => return Ok(Moved::Skipped(format!("{}: in use", rel.display()))),
-                true => {}
+            let given_up = || {
+                let why = if stop() { "stopped" } else { "in use" };
+                Ok(Moved::Skipped(format!("{}: {why}", rel.display())))
+            };
+            if !copied? {
+                return given_up();
             }
             // SAFETY: fsync on an open descriptor.
             check(unsafe { libc::fsync(target.as_raw_fd()) })?;
+            if verify {
+                match same_data(&source, &target, before.st_size, &abandon)? {
+                    None => return given_up(),
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(std::io::Error::other(
+                            "the copy does not read back as it was written: the file stays \
+                             where it was",
+                        ));
+                    }
+                }
+            }
             copy_metadata(&src, &before, &temp, false)?;
             check(unsafe { libc::fsync(target.as_raw_fd()) })?;
             let after = fstat(&source)?;
@@ -746,50 +766,151 @@ mod sys {
         moved
     }
 
-    /// Copies all of `from` into `to`; `false` if `abandon` said to stop
-    /// first.
+    /// The next stretch of `file` holding data, from `at` on: where it
+    /// starts and ends. The rest are holes, which read as zeros. `None`
+    /// after the last.
+    fn next_data(file: &OwnedFd, at: i64, size: i64) -> std::io::Result<Option<(i64, i64)>> {
+        if at >= size {
+            return Ok(None);
+        }
+        // SAFETY: lseek on an open descriptor.
+        let seek = |at, how| unsafe { libc::lseek(file.as_raw_fd(), at, how) };
+        let start = seek(at, libc::SEEK_DATA);
+        if start < 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ENXIO) => Ok(None),
+                // A filesystem without holes.
+                Some(libc::EINVAL) => Ok(Some((at, size))),
+                _ => Err(e),
+            };
+        }
+        if start >= size {
+            return Ok(None);
+        }
+        let end = seek(start, libc::SEEK_HOLE);
+        if end < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Some((start, end.min(size))))
+    }
+
+    /// Reads `buf.len()` bytes at `at`, or fewer at the end of the file.
+    fn read_at(file: &OwnedFd, buf: &mut [u8], at: i64) -> std::io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: into the buffer's remaining part.
+            let n = unsafe {
+                libc::pread(
+                    file.as_raw_fd(),
+                    buf[done..].as_mut_ptr().cast(),
+                    buf.len() - done,
+                    at + done as i64,
+                )
+            };
+            match n {
+                0 => break,
+                n if n > 0 => done += n as usize,
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Copies all of `from`, of `size` bytes, into `to`, an empty file; its
+    /// holes stay holes (a virtual machine's disk takes no more room than
+    /// it did). `false` if `abandon` said to stop first.
     fn copy_data(
         from: &OwnedFd,
         to: &OwnedFd,
+        size: i64,
         abandon: &dyn Fn() -> bool,
     ) -> std::io::Result<bool> {
         let mut buf = vec![0u8; 4 << 20];
-        loop {
-            if abandon() {
-                return Ok(false);
-            }
-            // SAFETY: read into a buffer of its length.
-            let n = unsafe { libc::read(from.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+        // SAFETY: on an open descriptor.
+        check(unsafe { libc::ftruncate(to.as_raw_fd(), size) })?;
+        let mut at = 0;
+        while let Some((start, end)) = next_data(from, at, size)? {
+            at = start;
+            while at < end {
+                if abandon() {
+                    return Ok(false);
                 }
-                return Err(e);
-            }
-            if n == 0 {
-                return Ok(true);
-            }
-            let mut done = 0;
-            while done < n as usize {
-                // SAFETY: write from the buffer's filled part.
-                let w = unsafe {
-                    libc::write(
-                        to.as_raw_fd(),
-                        buf[done..n as usize].as_ptr().cast(),
-                        n as usize - done,
-                    )
-                };
-                if w < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+                let want = (end - at).min(buf.len() as i64) as usize;
+                let n = read_at(from, &mut buf[..want], at)?;
+                if n == 0 {
+                    // Cut short meanwhile: noticed by the caller.
+                    return Ok(true);
+                }
+                let mut done = 0;
+                while done < n {
+                    // SAFETY: from the buffer's filled part.
+                    let w = unsafe {
+                        libc::pwrite(
+                            to.as_raw_fd(),
+                            buf[done..n].as_ptr().cast(),
+                            n - done,
+                            at + done as i64,
+                        )
+                    };
+                    if w < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
+                    done += w as usize;
                 }
-                done += w as usize;
+                at += n as i64;
             }
         }
+        Ok(!abandon())
+    }
+
+    /// Whether the copy `b`, flushed, reads from its disk as `a` does.
+    /// `None` if `abandon` said to stop first.
+    pub(super) fn same_data(
+        a: &OwnedFd,
+        b: &OwnedFd,
+        size: i64,
+        abandon: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<bool>> {
+        // What was just written is still in memory: dropped, so that the
+        // disk is read.
+        // SAFETY: advice about an open descriptor.
+        unsafe { libc::posix_fadvise(b.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        if fstat(b)?.st_size != size {
+            return Ok(Some(false));
+        }
+        let (mut x, mut y) = (vec![0u8; 4 << 20], vec![0u8; 4 << 20]);
+        let mut at = 0;
+        while at < size {
+            // Where both have holes there is nothing to read.
+            let next = [next_data(a, at, size)?, next_data(b, at, size)?];
+            let Some(start) = next.iter().flatten().map(|(s, _)| *s).min() else {
+                break;
+            };
+            at = start;
+            if abandon() {
+                return Ok(None);
+            }
+            let want = (size - at).min(x.len() as i64) as usize;
+            let (n, m) = (
+                read_at(a, &mut x[..want], at)?,
+                read_at(b, &mut y[..want], at)?,
+            );
+            if n != want || m != want || x[..n] != y[..m] {
+                return Ok(Some(false));
+            }
+            at += want as i64;
+        }
+        Ok(Some(true))
     }
 
     /// Renames `from` to `to`, which must not exist.
@@ -992,7 +1113,9 @@ mod sys {
                     } else {
                         (0, 0)
                     };
-                    files.push((path, meta.len(), id));
+                    // What it takes on the disk: holes are kept.
+                    let size = meta.len().min(meta.blocks().saturating_mul(512));
+                    files.push((path, size, id));
                 }
             }
         }
@@ -1158,7 +1281,7 @@ mod linux_tests {
         .unwrap();
         std::os::unix::fs::symlink("f.txt", from.join("a/b/link")).unwrap();
         let never = || false;
-        let moved = move_one(&from, &to, Path::new("a/b/f.txt"), None, &never).unwrap();
+        let moved = move_one(&from, &to, Path::new("a/b/f.txt"), None, true, &never).unwrap();
         assert_eq!(moved, Moved::Done(5));
         assert_eq!(std::fs::read(to.join("a/b/f.txt")).unwrap(), b"hello");
         assert!(!from.join("a/b/f.txt").exists());
@@ -1166,7 +1289,7 @@ mod linux_tests {
         assert_eq!(mode(&to.join("a/b/f.txt")), 0o640);
         assert_eq!(mode(&to.join("a")), 0o750, "folders made as they were");
         assert_eq!(
-            move_one(&from, &to, Path::new("a/b/link"), None, &never).unwrap(),
+            move_one(&from, &to, Path::new("a/b/link"), None, true, &never).unwrap(),
             Moved::Done(0)
         );
         assert_eq!(
@@ -1177,7 +1300,7 @@ mod linux_tests {
         std::fs::write(from.join("a/b/g"), b"new").unwrap();
         std::fs::write(to.join("a/b/g"), b"old").unwrap();
         assert!(matches!(
-            move_one(&from, &to, Path::new("a/b/g"), None, &never).unwrap(),
+            move_one(&from, &to, Path::new("a/b/g"), None, true, &never).unwrap(),
             Moved::Skipped(_)
         ));
         assert_eq!(std::fs::read(to.join("a/b/g")).unwrap(), b"old");
@@ -1186,7 +1309,7 @@ mod linux_tests {
         std::fs::write(from.join("a/h"), b"x").unwrap();
         let stopped = || true;
         assert!(matches!(
-            move_one(&from, &to, Path::new("a/h"), None, &stopped).unwrap(),
+            move_one(&from, &to, Path::new("a/h"), None, true, &stopped).unwrap(),
             Moved::Skipped(_)
         ));
         assert!(from.join("a/h").exists() && !to.join("a/h").exists());
@@ -1214,12 +1337,72 @@ mod linux_tests {
     }
 
     #[test]
+    fn holes_stay_holes() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
+        let from = temp("holes-from").join("s");
+        let to = temp("holes-to").join("s");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        // 64 MiB, with data at 0 and 40 MiB only, and a hole at the end.
+        let mut f = std::fs::File::create(from.join("disk.img")).unwrap();
+        f.write_all(&[7; 5000]).unwrap();
+        f.seek(SeekFrom::Start(40 << 20)).unwrap();
+        f.write_all(&[9; 70_000]).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let before = std::fs::read(from.join("disk.img")).unwrap();
+        let size = tree(&from).0[0].1;
+        assert!(size < 1 << 20, "counted as {size}");
+        let moved = move_one(&from, &to, Path::new("disk.img"), None, true, &|| false).unwrap();
+        assert_eq!(moved, Moved::Done(64 << 20));
+        assert!(std::fs::read(to.join("disk.img")).unwrap() == before);
+        let blocks = std::fs::metadata(to.join("disk.img")).unwrap().blocks();
+        assert!(blocks * 512 < 1 << 20, "{blocks} blocks");
+        for dir in [&from, &to] {
+            std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
+        }
+    }
+
+    /// What `same_data` is for: a copy that is not what was written.
+    #[test]
+    fn a_bad_copy_is_noticed() {
+        let dir = temp("compare");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut data = vec![3u8; 9 << 20];
+        let file = |name: &str, data: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, data).unwrap();
+            open(&p, libc::O_RDONLY, 0).unwrap()
+        };
+        let a = file("a", &data);
+        let same = |b| same_data(&a, &b, 9 << 20, &|| false).unwrap();
+        assert_eq!(same(file("b", &data)), Some(true));
+        assert_eq!(same(file("short", &data[1..])), Some(false));
+        data[(8 << 20) + 5] ^= 1;
+        assert_eq!(same(file("c", &data)), Some(false));
+        // Zeros where there was data, as a hole reads.
+        let hole = file("hole", &[]);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("hole"))
+            .unwrap()
+            .set_len(9 << 20)
+            .unwrap();
+        assert_eq!(same(hole), Some(false));
+        let b = open(&dir.join("b"), libc::O_RDONLY, 0).unwrap();
+        assert_eq!(same_data(&a, &b, 9 << 20, &|| true).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_file_in_use_stays() {
         let from = temp("busy-from");
         let to = temp("busy-to");
         std::fs::write(from.join("open"), b"data").unwrap();
         let held = std::fs::File::open(from.join("open")).unwrap();
-        let moved = move_one(&from, &to, Path::new("open"), None, &|| false).unwrap();
+        let moved = move_one(&from, &to, Path::new("open"), None, true, &|| false).unwrap();
         assert!(
             matches!(&moved, Moved::Skipped(why) if why.contains("in use")),
             "{moved:?}"
@@ -1227,7 +1410,7 @@ mod linux_tests {
         assert!(from.join("open").exists() && !to.join("open").exists());
         drop(held);
         assert_eq!(
-            move_one(&from, &to, Path::new("open"), None, &|| false).unwrap(),
+            move_one(&from, &to, Path::new("open"), None, true, &|| false).unwrap(),
             Moved::Done(4)
         );
         std::fs::remove_dir_all(from.parent().unwrap()).unwrap();

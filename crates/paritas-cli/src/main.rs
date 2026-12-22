@@ -7,6 +7,7 @@
 mod alerts;
 mod cache;
 mod containers;
+mod empty;
 mod machines;
 
 use clap::{Parser, Subcommand};
@@ -535,6 +536,12 @@ enum Command {
         #[command(subcommand)]
         action: cache::CacheCommand,
     },
+    /// Empty a data disk: move its files to the other data disks, to take
+    /// it out of use. Needs paritas serve.
+    Empty {
+        #[command(subcommand)]
+        action: empty::EmptyCommand,
+    },
     /// Docker: run while the array is started, with its data on a data
     /// disk. The Paritas OS only; needs paritas serve.
     Docker {
@@ -684,6 +691,7 @@ fn main() -> ExitCode {
         Command::System { action } => system_cmd(action),
         Command::Notify { action } => alerts::notify_cmd(action),
         Command::Cache { action } => cache::cache_cmd(action),
+        Command::Empty { action } => empty::empty_cmd(action),
         Command::Docker { action } => containers::docker_cmd(action),
         Command::Compose { action } => containers::compose_cmd(action),
         Command::Vm { action } => machines::vm_cmd(action),
@@ -1770,6 +1778,9 @@ fn serve(
         ))),
         acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
             state_dir.join("health-acks.json"),
+        ))),
+        emptying: Arc::new(paritasd::empty::Emptying::new(Some(
+            state_dir.join("emptying.json"),
         ))),
         self_test_schedule: Arc::new(paritasd::self_tests::Schedule::new(Some(
             state_dir.join("self-tests.json"),

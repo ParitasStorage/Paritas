@@ -1,0 +1,632 @@
+//! Emptying a data disk while the array is served (see [`crate::empty`]):
+//! one thread plans it and moves the files, taking turns with the mover.
+
+use super::*;
+use crate::empty::{EmptyStatus, Phase, Planner, keep_free};
+use crate::shares::{Allocation, host_path};
+
+/// How long after a pass that left files in use the next one starts; after
+/// the last, what is left is told.
+const AGAIN: [Duration; 3] = [
+    Duration::from_secs(20),
+    Duration::from_secs(120),
+    Duration::from_secs(900),
+];
+/// How often the progress is written down.
+const KEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// How a pass over the disk's files ended.
+enum Pass {
+    /// Asked to stop.
+    Stopped,
+    /// Every file was looked at: whether some were in use, or changing.
+    Done { in_use: bool },
+}
+
+/// Plans and moves as asked, until the array stops.
+pub(super) fn run(shared: &Shared<'_>) {
+    let mut passes = 0;
+    let mut next: Option<Instant> = None;
+    let mut closed = false;
+    while !shared.finished.load(Ordering::SeqCst) {
+        shared.emptying_busy.store(true, Ordering::SeqCst);
+        match shared.emptying().map(|s| s.phase) {
+            Some(Phase::Planning) => {
+                (passes, next, closed) = (0, None, false);
+                if shared.ready.load(Ordering::SeqCst) {
+                    shared.plan_emptying();
+                }
+            }
+            Some(Phase::Moving) if next.is_some_and(|at| at > Instant::now()) => {}
+            Some(Phase::Moving) => {
+                if let Some(why) = shared.emptying_waits() {
+                    shared.emptying_waiting(Some(why));
+                } else {
+                    if !closed {
+                        shared.close_emptied();
+                        closed = true;
+                    }
+                    if let Pass::Done { in_use } = shared.empty_pass() {
+                        if in_use && passes < AGAIN.len() {
+                            next = Some(Instant::now() + AGAIN[passes]);
+                            passes += 1;
+                            shared.emptying_waiting(Some(
+                                "files in use are tried again in a while".into(),
+                            ));
+                        } else {
+                            shared.end_emptying();
+                        }
+                    }
+                }
+            }
+            _ => (passes, next, closed) = (0, None, false),
+        }
+        shared.emptying_busy.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+impl Shared<'_> {
+    /// The emptying of a disk of this array, if there is one.
+    pub(super) fn emptying(&self) -> Option<EmptyStatus> {
+        self.options.emptying.status(&self.array.uuid())
+    }
+
+    /// The slot of the disk that gets no new files, being emptied.
+    pub(super) fn closed_slot(&self) -> Option<usize> {
+        self.options.emptying.closed(&self.array.uuid())
+    }
+
+    fn emptying_waiting(&self, why: Option<String>) {
+        self.options.emptying.update(false, |s| s.waiting = why);
+    }
+
+    /// Plans the emptying of a disk, starts what was planned, or ends it.
+    pub(super) fn empty(
+        &self,
+        action: &str,
+        disk: Option<&str>,
+        to: &[String],
+        order: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        match action {
+            "plan" => self.empty_plan(disk.ok_or("name the disk to empty")?, to, order),
+            "start" => self.empty_start(),
+            "stop" => self.empty_stop(),
+            _ => Err(format!(
+                "unknown action {action:?}: use plan, start or stop"
+            )),
+        }
+    }
+
+    fn empty_plan(
+        &self,
+        disk: &str,
+        to: &[String],
+        order: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        let slot_of = |name: &str| match parse_member(name)? {
+            Member::Data(slot) if self.devices.iter().any(|(s, _)| *s == slot) => Ok(slot),
+            m => Err(format!(
+                "{} is not a data disk of the array",
+                member_name(m)
+            )),
+        };
+        let slot = slot_of(disk)?;
+        let to = to
+            .iter()
+            .map(|t| slot_of(t))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if to.contains(&slot) {
+            return Err("a disk cannot be emptied onto itself".into());
+        }
+        let order = order.map(Allocation::parse).transpose()?;
+        if let Some(s) = self.emptying().filter(|s| s.phase == Phase::Moving) {
+            return Err(format!("{} is being emptied: stop that first", s.disk));
+        }
+        if self.emptying_busy.load(Ordering::SeqCst) && self.options.emptying.cancelled() {
+            return Err("still ending the last one: try again in a moment".into());
+        }
+        let was_closed = self.closed_slot().is_some();
+        let new = EmptyStatus::new(self.array.uuid(), slot, to, order);
+        let said = format!("looking at the files on {}", new.disk);
+        self.options.emptying.set(Some(new))?;
+        if was_closed {
+            self.sync_shares_quietly();
+        }
+        Ok(said)
+    }
+
+    fn empty_start(&self) -> std::result::Result<String, String> {
+        let Some(mut s) = self.emptying() else {
+            return Err("plan it first (paritas empty plan DISK)".into());
+        };
+        match s.phase {
+            Phase::Planned if !s.plan.problems.is_empty() => {
+                return Err(format!(
+                    "{} cannot be emptied: {}",
+                    s.disk,
+                    s.plan.problems.join("; ")
+                ));
+            }
+            Phase::Planned | Phase::Left => {}
+            Phase::Planning => return Err("the plan is not ready yet".into()),
+            Phase::Moving => return Err(format!("{} is already being emptied", s.disk)),
+            Phase::Empty => return Err(format!("{} is empty", s.disk)),
+        }
+        let said = format!(
+            "{} is being emptied, in the background, and gets no new files",
+            s.disk
+        );
+        s.phase = Phase::Moving;
+        s.started.get_or_insert_with(crate::notify::now);
+        s.finished = None;
+        self.options.emptying.set(Some(s))?;
+        Ok(said)
+    }
+
+    fn empty_stop(&self) -> std::result::Result<String, String> {
+        let Some(s) = self.emptying() else {
+            return Err("no disk is being emptied".into());
+        };
+        self.options.emptying.set(None)?;
+        if s.closed() {
+            self.sync_shares_quietly();
+        }
+        Ok(match s.phase {
+            Phase::Planning | Phase::Planned => "the plan was dropped".into(),
+            Phase::Moving => format!(
+                "{} is no longer being emptied and takes new files again; the files moved stay \
+                 where they are now",
+                s.disk
+            ),
+            Phase::Left | Phase::Empty => format!("{} takes new files again", s.disk),
+        })
+    }
+
+    fn sync_shares_quietly(&self) {
+        self.sync_shares(&mut |e| {
+            if let Event::Error(e) = e {
+                eprintln!("paritasd: {e}");
+            }
+        });
+    }
+
+    fn emptying_stopped(&self) -> bool {
+        self.options.emptying.cancelled()
+            || self.stop.load(Ordering::SeqCst)
+            || self.finished.load(Ordering::SeqCst)
+    }
+
+    /// What has to be over before files are moved, if anything.
+    fn emptying_waits(&self) -> Option<String> {
+        if !self.ready.load(Ordering::SeqCst) {
+            return Some("the disks are being mounted".into());
+        }
+        if self.array.has_operations() {
+            return Some("a rebuild or fold is running".into());
+        }
+        (self.options.mover.is_running() || self.mover_wanted.load(Ordering::SeqCst))
+            .then(|| "the cache's mover is running".into())
+    }
+
+    /// Where the disk being emptied is mounted, and the disks its files may
+    /// go to, by slot and mount point. The disk may be missing, its files
+    /// made from parity: moving them brings them back to safety where there
+    /// is no disk to replace it with. A missing one gets none.
+    fn emptying_disks(&self, s: &EmptyStatus) -> (Option<PathBuf>, Vec<(usize, PathBuf)>) {
+        let mounted = self.mounted_disks();
+        let present: Vec<usize> = self
+            .array
+            .data_slots()
+            .iter()
+            .filter(|i| i.present)
+            .map(|i| i.slot)
+            .collect();
+        let slots: Vec<usize> = mounted
+            .iter()
+            .map(|(slot, _)| *slot)
+            .filter(|slot| present.contains(slot))
+            .collect();
+        let targets = s.targets(&slots);
+        let from = mounted
+            .iter()
+            .find(|(slot, _)| *slot == s.slot)
+            .map(|(_, p)| p.clone());
+        let to = mounted
+            .into_iter()
+            .filter(|(slot, _)| targets.contains(slot))
+            .collect();
+        (from, to)
+    }
+
+    /// Makes the plan asked for.
+    fn plan_emptying(&self) {
+        let Some(s) = self.emptying() else { return };
+        let (from, targets) = self.emptying_disks(&s);
+        let rooms: Vec<(usize, u64, u64)> = targets
+            .iter()
+            .filter_map(|(slot, p)| crate::fs::space(p).map(|sp| (*slot, sp.bytes, sp.free)))
+            .collect();
+        let mut planner = Planner::new(&rooms, s.order);
+        if rooms.is_empty() {
+            planner.problem("there is no other mounted data disk to move the files to".into());
+        }
+        let mut stays = Vec::new();
+        if let Some(point) = &from {
+            let top = host_path(point);
+            self.plan_guests(&s, &top, &mut planner);
+            for (share, _) in self.share_configs().unwrap_or_default() {
+                if self.emptying_stopped() {
+                    return;
+                }
+                self.plan_share(&s, &share, &top, &targets, &mut planner);
+            }
+            stays = outside_shares(&top);
+        } else {
+            planner.problem(format!("{} is not mounted", s.disk));
+        }
+        if self.emptying_stopped() {
+            return;
+        }
+        let plan = planner.finish(stays);
+        self.options.emptying.update(false, |s| {
+            if s.phase == Phase::Planning {
+                s.plan = plan;
+                s.phase = Phase::Planned;
+            }
+        });
+    }
+
+    /// Docker and the virtual machines hold their files open, and have ways
+    /// of their own to move them.
+    fn plan_guests(&self, s: &EmptyStatus, top: &Path, planner: &mut Planner) {
+        let docker = self.options.docker.info();
+        let has_docker = top.join(crate::docker::DATA_DIR).is_dir();
+        if docker.disk.as_deref() == Some(&s.disk) && (docker.enabled || has_docker) {
+            planner.problem(format!(
+                "Docker keeps its data on {}: move it to another disk first (Docker › Settings)",
+                s.disk
+            ));
+        }
+        let vms = self.options.vms.info();
+        if vms.disk.as_deref() == Some(&s.disk) && (vms.enabled || !vms.machines.is_empty()) {
+            planner.problem(format!(
+                "the virtual machines' disks are on {}: put them on another disk first (Virtual \
+                 Machines › Settings)",
+                s.disk
+            ));
+        }
+    }
+
+    fn plan_share(
+        &self,
+        s: &EmptyStatus,
+        share: &ShareConfig,
+        top: &Path,
+        targets: &[(usize, PathBuf)],
+        planner: &mut Planner,
+    ) {
+        let dir = top.join(&share.name);
+        let files = if dir.is_dir() {
+            crate::cache::tree(&dir).0
+        } else {
+            Vec::new()
+        };
+        // One with nowhere else to put new files, too, though it has none.
+        let only_here = share.disks.as_ref().is_some_and(|d| *d == [s.slot + 1]);
+        if !planner.share(share) && (only_here || !files.is_empty()) {
+            planner.problem(format!(
+                "the share {} may not use any of the disks its files would go to: change its \
+                 disks first",
+                share.name
+            ));
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (rel, size, id) in files {
+            // One file under several names is moved once.
+            let once = id == (0, 0) || seen.insert(id);
+            let folder = rel.parent().unwrap_or(Path::new(""));
+            planner.file(share, folder, if once { size } else { 0 }, &|slot| {
+                targets
+                    .iter()
+                    .find(|(t, _)| *t == slot)
+                    .map_or(0, |(_, p)| {
+                        crate::cache::folder_depth(&host_path(&p.join(&share.name)), folder)
+                    })
+            });
+        }
+    }
+
+    /// Has the shares put no new files on the disk. Where a share keeps
+    /// folders together, a folder that is on this disk alone is made on
+    /// another first: new files only go where their folder is.
+    fn close_emptied(&self) {
+        let Some(s) = self.emptying() else { return };
+        let (Some(from), targets) = self.emptying_disks(&s) else {
+            return;
+        };
+        for (share, _) in self.share_configs().unwrap_or_default() {
+            if !share.keep_together || self.emptying_stopped() {
+                continue;
+            }
+            let dir = host_path(&from.join(&share.name));
+            let (_, folders) = crate::cache::tree(&dir);
+            // From the top down.
+            for folder in folders.iter().rev() {
+                if let Err(e) = self.make_elsewhere(&s, &share, &dir, &targets, folder) {
+                    eprintln!("paritasd: {}/{}: {e}", share.name, folder.display());
+                }
+            }
+        }
+        self.sync_shares_quietly();
+    }
+
+    /// Makes the folder `rel` of a share on one of `targets`, if none has it.
+    fn make_elsewhere(
+        &self,
+        s: &EmptyStatus,
+        share: &ShareConfig,
+        from: &Path,
+        targets: &[(usize, PathBuf)],
+        rel: &Path,
+    ) -> std::result::Result<(), String> {
+        let has = |p: &Path| host_path(&p.join(&share.name)).join(rel).is_dir();
+        if targets.iter().any(|(_, p)| has(p)) {
+            return Ok(());
+        }
+        let to = self
+            .emptied_to(s, share, targets, rel, 0)
+            .ok_or("no disk has room for it")?;
+        crate::shares::make_share_dir(&to)?;
+        crate::cache::make_folders(from, &host_path(&to), rel).map_err(|e| e.to_string())
+    }
+
+    /// The share's folder on the disk that a file of `size` bytes goes to.
+    fn emptied_to(
+        &self,
+        s: &EmptyStatus,
+        share: &ShareConfig,
+        targets: &[(usize, PathBuf)],
+        folder: &Path,
+        size: u64,
+    ) -> Option<PathBuf> {
+        let may = |slot: usize| share.disks.as_ref().is_none_or(|d| d.contains(&(slot + 1)));
+        let candidates: Vec<crate::cache::Candidate> = targets
+            .iter()
+            .filter(|(slot, _)| may(*slot))
+            .filter_map(|(slot, point)| {
+                let space = crate::fs::space(point)?;
+                Some(crate::cache::Candidate {
+                    slot: *slot,
+                    bytes: space.bytes,
+                    free: space.free.saturating_sub(keep_free(share, space.bytes)),
+                    depth: crate::cache::folder_depth(&host_path(&point.join(&share.name)), folder),
+                })
+            })
+            .collect();
+        let order = s.order.unwrap_or(share.allocation);
+        let slot = crate::cache::choose_disk(&candidates, order, share.keep_together, 0, size)?;
+        targets
+            .iter()
+            .find(|(t, _)| *t == slot)
+            .map(|(_, p)| p.join(&share.name))
+    }
+
+    /// Waits while the mover runs or a disk is not in use. `false` when
+    /// asked to stop.
+    fn emptying_turn(&self) -> bool {
+        let mut said = None;
+        loop {
+            if self.emptying_stopped() {
+                return false;
+            }
+            let why = self.emptying_waits();
+            if why != said {
+                self.emptying_waiting(why.clone());
+                said = why;
+            }
+            if said.is_none() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Removes the folders for copies on `targets`: none is under way while
+    /// it is this one's turn.
+    fn clear_copies(&self, targets: &[(usize, PathBuf)]) {
+        let _turn = self.moving.lock().unwrap();
+        for (_, point) in targets {
+            if let Err(e) = crate::cache::clear_temp(&host_path(point)) {
+                eprintln!("paritasd: {}: {e}", point.display());
+            }
+        }
+    }
+
+    /// Goes once over the files on the disk, moving each that can be.
+    fn empty_pass(&self) -> Pass {
+        let emptying = &self.options.emptying;
+        let Some(s) = self.emptying() else {
+            return Pass::Stopped;
+        };
+        let (Some(from), targets) = self.emptying_disks(&s) else {
+            self.emptying_waiting(Some(format!("{} is not mounted", s.disk)));
+            return Pass::Stopped;
+        };
+        emptying.update(false, |s| {
+            s.waiting = None;
+            s.left.clear();
+            s.left_count = 0;
+        });
+        let stop = || self.emptying_stopped();
+        self.clear_copies(&targets);
+        let mut in_use = false;
+        let mut kept = Instant::now();
+        // The disk, and the place, the first name of a file went to.
+        let mut linked: BTreeMap<(u64, u64), (usize, PathBuf)> = BTreeMap::new();
+        for (share, _) in self.share_configs().unwrap_or_default() {
+            let dir = host_path(&from.join(&share.name));
+            if !dir.is_dir() {
+                continue;
+            }
+            let (files, folders) = crate::cache::tree(&dir);
+            for (rel, size, id) in files {
+                if !self.emptying_turn() {
+                    return Pass::Stopped;
+                }
+                let path = format!("{}/{}", share.name, rel.display());
+                emptying.update(false, |s| s.current = Some(path.clone()));
+                let first = linked.get(&id).filter(|_| id != (0, 0)).cloned();
+                let to = match &first {
+                    Some((slot, _)) => targets
+                        .iter()
+                        .find(|(t, _)| t == slot)
+                        .map(|(_, p)| p.join(&share.name)),
+                    None => {
+                        let folder = rel.parent().unwrap_or(Path::new(""));
+                        self.emptied_to(&s, &share, &targets, folder, size)
+                    }
+                };
+                let Some(to) = to else {
+                    emptying.update(false, |s| {
+                        s.leave(format!("{path}: no disk has room for it"))
+                    });
+                    continue;
+                };
+                if let Err(e) = crate::shares::make_share_dir(&to) {
+                    emptying.update(false, |s| s.leave(format!("{path}: {e}")));
+                    continue;
+                }
+                let moved = {
+                    let _turn = self.moving.lock().unwrap();
+                    let link_to = first.as_ref().map(|(_, p)| p.as_path());
+                    crate::cache::move_one(&dir, &host_path(&to), &rel, link_to, true, &stop)
+                };
+                let keep = kept.elapsed() > KEEP_EVERY;
+                if keep {
+                    kept = Instant::now();
+                }
+                match moved {
+                    Ok(crate::cache::Moved::Done(bytes)) => {
+                        emptying.update(keep, |s| {
+                            s.files += 1;
+                            // Holes are not counted, as in the plan.
+                            s.bytes += bytes.min(size);
+                        });
+                        if id != (0, 0) && first.is_none() {
+                            let at = targets.iter().find(|(_, p)| p.join(&share.name) == to);
+                            if let Some((slot, _)) = at {
+                                linked.insert(id, (*slot, host_path(&to).join(&rel)));
+                            }
+                        }
+                    }
+                    Ok(crate::cache::Moved::Skipped(why)) => {
+                        if stop() {
+                            return Pass::Stopped;
+                        }
+                        in_use |= why.ends_with("in use") || why.contains("changed while");
+                        emptying.update(keep, |s| s.leave(format!("{}/{why}", share.name)));
+                    }
+                    // Removed by someone since it was listed.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!("paritasd: emptying {}: {path}: {e}", s.disk);
+                        emptying.update(keep, |s| s.leave(format!("{path}: {e}")));
+                    }
+                }
+            }
+            // Folders left empty go too, once another disk has them, and
+            // the share's own last.
+            let own = PathBuf::new();
+            for folder in folders.iter().chain([&own]) {
+                if stop() {
+                    return Pass::Stopped;
+                }
+                let at = dir.join(folder);
+                if !std::fs::read_dir(&at).is_ok_and(|mut d| d.next().is_none()) {
+                    continue;
+                }
+                match self.make_elsewhere(&s, &share, &dir, &targets, folder) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_dir(&at);
+                    }
+                    Err(e) => emptying.update(false, |s| {
+                        s.leave(format!("{}/{}: {e}", share.name, folder.display()));
+                    }),
+                }
+            }
+        }
+        self.clear_copies(&targets);
+        emptying.update(true, |s| s.current = None);
+        Pass::Done { in_use }
+    }
+
+    /// Notes that no more can be moved, and tells of it.
+    fn end_emptying(&self) {
+        let mut ended = None;
+        self.options.emptying.update(true, |s| {
+            s.phase = if s.left_count == 0 {
+                Phase::Empty
+            } else {
+                Phase::Left
+            };
+            s.waiting = None;
+            s.current = None;
+            s.finished = Some(crate::notify::now());
+            ended = Some(s.clone());
+        });
+        // Its folders are gone from the shares.
+        self.sync_shares_quietly();
+        let Some(s) = ended else { return };
+        let disk = capitalise_first(&s.disk);
+        let moved = format!(
+            "{} file(s) ({}) were moved to the other disks",
+            s.files,
+            crate::notify::human_bytes(s.bytes)
+        );
+        eprintln!("paritasd: {}: {moved}, {} left", s.disk, s.left_count);
+        let notifier = &self.options.notifier;
+        if s.phase == Phase::Empty {
+            notifier.notify(
+                crate::notify::Level::Info,
+                format!("{disk} is empty"),
+                format!("{moved}. It gets no new files until you use it again."),
+            );
+            return;
+        }
+        notifier.notify(
+            crate::notify::Level::Warning,
+            format!("{disk} could not be emptied"),
+            format!(
+                "{moved}, and {} left on it: {}. It gets no new files: close what uses them and \
+                 try again, or use the disk again.",
+                s.left_count,
+                s.left[..s.left.len().min(5)].join("; ")
+            ),
+        );
+    }
+}
+
+/// What is at the top of a disk that is neither a share's nor Paritas's.
+fn outside_shares(top: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(top)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let folder = e.file_type().is_ok_and(|t| t.is_dir());
+            match name.as_str() {
+                "lost+found" | ".paritas" | crate::cache::TEMP_DIR => None,
+                crate::files::TRASH_DIR => Some("deleted files kept for Undo".into()),
+                _ if folder && crate::shares::is_share_folder(&name) => None,
+                _ => Some(name),
+            }
+        })
+        .collect();
+    found.sort();
+    found.truncate(crate::cache::MAX_LISTED);
+    found
+}

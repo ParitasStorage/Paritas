@@ -70,6 +70,7 @@
 //! | `POST /api/cache/remove` | `{"force":false}`: stops using the cache; refused while shares' files are on it unless `force`. Logged in. |
 //! | `POST /api/cache/settings` | `{"min_free":2147483648,"mover_at":"03:40"}` (either; `mover_at` may be `off`): the cache's settings. Logged in. |
 //! | `POST /api/cache/mover` | `{"action":"start"}` (or `stop`): runs the mover now, or stops it after its file. Logged in. |
+//! | `POST /api/empty` | `{"action":"plan","disk":"disk3","to":["disk1"],"order":"most-free"}` (`to` and `order` may be left out), then `{"action":"start"}` or `{"action":"stop"}`: moves all the files off a data disk. How it stands is in `GET /api/status`'s `emptying`. Logged in. |
 //! | `GET /api/docker` | `{"docker":{…}}` ([`DockerInfo`](paritasd::docker::DockerInfo)): Docker, its disk, and each Compose project's containers. Logged in. |
 //! | `POST /api/docker` | `{"enabled":true,"location":"auto"}` (either; `location` is `auto`, `usb` or a data disk, `disk2`): turns Docker on or off, or moves its data. Logged in. |
 //! | `GET /api/docker/compose?name=<p>` | `{"name":…,"compose":"…"}`: a project's Compose file. Logged in. |
@@ -127,6 +128,7 @@ pub mod demo;
 mod demo_cache;
 mod demo_console;
 mod demo_docker;
+mod demo_empty;
 mod demo_files;
 mod demo_hardware;
 mod demo_vms;
@@ -147,6 +149,7 @@ const CONSOLE_JS: &str = include_str!("../assets/console.js");
 const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
+const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
@@ -552,6 +555,7 @@ impl<'a> App<'a> {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
             }
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
+            "/empty.js" => Reply::new(200, "text/javascript; charset=utf-8", EMPTY_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
@@ -977,6 +981,7 @@ impl<'a> App<'a> {
             | "/api/cache/remove"
             | "/api/cache/settings"
             | "/api/cache/mover"
+            | "/api/empty"
             | "/api/notifications/read"
             | "/api/notifications/clear"
             | "/api/notify/test"
@@ -1404,6 +1409,7 @@ impl<'a> App<'a> {
                 | "/api/cache/remove"
                 | "/api/cache/settings"
                 | "/api/cache/mover"
+                | "/api/empty"
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
@@ -1898,6 +1904,24 @@ impl<'a> App<'a> {
                     &format!("change the cache: keep {min_free:?} free, mover at {mover_at:?}"),
                 );
                 Reply::done(self.backend.set_cache_settings(min_free, mover_at))
+            }
+            "/api/empty" => {
+                let Some(action) = body["action"].as_str() else {
+                    return Reply::error(400, "give action");
+                };
+                let text = |key: &str| body[key].as_str().map(str::to_string);
+                let to: Vec<String> = body["to"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect();
+                let disk = text("disk");
+                log(
+                    req,
+                    &format!("{action} emptying {}", disk.as_deref().unwrap_or("a disk")),
+                );
+                Reply::done(self.backend.empty_disk(action, disk, to, text("order")))
             }
             "/api/cache/mover" => {
                 let Some(action) = body["action"].as_str() else {

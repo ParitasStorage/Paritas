@@ -242,7 +242,7 @@ function diskHref(name) {
 function memberRow(m, device) {
   const link = el('a', { href: diskHref(m.name), className: 'disk-link' }, capitalise(m.name));
   link.title = `${capitalise(m.name)}: SMART values, self-tests and health history`;
-  const cells = [el('th', { scope: 'row' }, link), diskCell(m)];
+  const cells = [el('th', { scope: 'row' }, link, window.paritasEmpty ? window.paritasEmpty.tag(m.name) : null), diskCell(m)];
   if (device !== undefined) {
     cells.push(
       device
@@ -888,6 +888,7 @@ function showRoute() {
   if (route === 'files' && window.paritasFiles) window.paritasFiles.show(arg);
   if (isDockerPage() && window.paritasDocker) window.paritasDocker.show();
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
+  if (window.paritasEmpty) window.paritasEmpty.render(route === 'disk');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
   if (window.paritasVms) window.paritasVms.show();
@@ -1183,6 +1184,7 @@ function render(body) {
   renderAccount();
   renderSpin(false);
   if (window.paritasCache) window.paritasCache.render(false);
+  if (window.paritasEmpty) window.paritasEmpty.render(false);
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
@@ -4625,6 +4627,7 @@ async function refresh() {
       render(body);
       await refreshShares();
       if (window.paritasCache) window.paritasCache.render(false);
+      if (window.paritasEmpty) window.paritasEmpty.render(false);
       await refreshUsers();
       await refreshSystem(false);
       await refreshUpdate(false);

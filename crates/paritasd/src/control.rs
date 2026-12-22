@@ -491,6 +491,22 @@ pub enum Request {
         /// `start` or `stop`.
         action: String,
     },
+    /// Move all the files off a data disk (see [`crate::empty`]).
+    Empty {
+        /// `plan` (what would be done, in the status), `start` (what was
+        /// planned) or `stop` (the disk takes new files again).
+        action: String,
+        /// For `plan`: the disk, such as `disk3`.
+        #[serde(default)]
+        disk: Option<String>,
+        /// For `plan`: the disks its files may go to; any if none is named.
+        #[serde(default)]
+        to: Vec<String>,
+        /// For `plan`: how a disk is chosen for each file (`most-free`,
+        /// `fill-up`, `least-used`); as its share does if not given.
+        #[serde(default)]
+        order: Option<String>,
+    },
     /// Docker and its Compose projects (see [`crate::docker`]).
     Docker,
     /// Change Docker's settings.
@@ -681,6 +697,7 @@ impl Request {
                 | Request::RemovePackage { .. }
                 | Request::SetVms { .. }
                 | Request::SetSelfTests { .. }
+                | Request::Empty { .. }
                 | Request::SaveVm { .. }
                 | Request::RemoveVm { .. }
         )
@@ -896,6 +913,9 @@ pub struct ArrayStatus {
     /// The cache, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<Box<crate::cache::CacheStatus>>,
+    /// The data disk being emptied, planned to be, or emptied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emptying: Option<Box<crate::empty::EmptyStatus>>,
 }
 
 /// What the array catches up on in the background.
@@ -1504,6 +1524,7 @@ impl ArrayStatus {
             spin_down_minutes: 0,
             parity_check: CheckInfo::default(),
             cache: None,
+            emptying: None,
         };
         status.catching_up = array.catching_up().map(|(what, done, total)| {
             let pct = if total == 0 {

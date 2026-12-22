@@ -260,6 +260,16 @@ pub trait Backend: Send + Sync {
     fn mover(&self, _action: &str) -> Result<String, String> {
         Err(CACHE_HERE.into())
     }
+    /// Plans, starts or ends the emptying of a data disk.
+    fn empty_disk(
+        &self,
+        _action: &str,
+        _disk: Option<String>,
+        _to: Vec<String>,
+        _order: Option<String>,
+    ) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Turns Docker on or off, or moves its data to another disk.
     fn set_docker(
         &self,
@@ -1002,6 +1012,21 @@ mod socket {
         fn mover(&self, action: &str) -> Result<String, String> {
             self.done(&Request::Mover {
                 action: action.into(),
+            })
+        }
+
+        fn empty_disk(
+            &self,
+            action: &str,
+            disk: Option<String>,
+            to: Vec<String>,
+            order: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::Empty {
+                action: action.into(),
+                disk,
+                to,
+                order,
             })
         }
 

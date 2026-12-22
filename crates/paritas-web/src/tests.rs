@@ -2253,3 +2253,47 @@ fn self_test_schedule() {
     let status = json(&get_in(&app, "/api/status"));
     assert_eq!(status["status"]["self_test_days"], 0);
 }
+
+/// Emptying a disk: planned, refused where it does not fit, started and
+/// ended.
+#[test]
+fn emptying_a_disk() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/empty.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/empty")).status, 405);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/empty", body)
+        })
+    };
+    let now = || json(&get_in(&app, "/api/status"))["status"]["emptying"].clone();
+    assert_eq!(app.respond(&post("/api/empty", "{}")).status, 401);
+    assert_eq!(send("{}").status, 400);
+    assert!(now().is_null());
+    assert_eq!(send(r#"{"action":"start"}"#).status, 409, "not planned");
+    // Disk 1 holds more than the others have room for.
+    assert_eq!(send(r#"{"action":"plan","disk":"disk1"}"#).status, 200);
+    let s = now();
+    assert_eq!(s["phase"], "planned");
+    let why = s["plan"]["problems"][0].as_str().unwrap();
+    assert!(why.contains("do not fit"), "{why}");
+    assert_eq!(send(r#"{"action":"start"}"#).status, 409, "does not fit");
+    let onto_itself = r#"{"action":"plan","disk":"disk3","to":["disk3"]}"#;
+    assert_eq!(send(onto_itself).status, 409);
+    let r = send(r#"{"action":"plan","disk":"disk3","to":["disk2"]}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let s = now();
+    assert_eq!(s["plan"]["problems"].as_array().unwrap().len(), 0);
+    assert!(s["plan"]["shares"][0]["to"]["disk 2"].as_u64().unwrap() > 0);
+    assert!(s["plan"]["shares"][0]["to"]["disk 1"].is_null());
+    assert_eq!(send(r#"{"action":"start"}"#).status, 200);
+    assert_eq!(now()["phase"], "moving");
+    let r = send(r#"{"action":"plan","disk":"disk2"}"#);
+    assert_eq!(r.status, 409, "one at a time");
+    assert_eq!(send(r#"{"action":"stop"}"#).status, 200);
+    assert!(now().is_null());
+}

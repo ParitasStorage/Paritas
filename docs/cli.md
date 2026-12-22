@@ -1167,6 +1167,49 @@ shows its space, what waits for the mover and the mover's runs, has *Move
 now* and *Stop*, the settings, and *Stop using it…*. A share's settings
 have **Cache** once there is one.
 
+### `paritas empty plan <DISK> [--to <DISK>]... [--order most-free|fill-up|least-used] | start | show | stop`
+
+Empties a data disk: moves every share's files from it to the array's other
+data disks, to take the disk out of use or use it for something else. The
+same is on the web page, on the disk's own page (Storage › Array › the
+disk › Empty This Disk). Needs `paritas serve`; one disk at a time.
+
+| Command | What it does |
+|---|---|
+| `plan <DISK>` | Counts the files, and shows what would go where: files, size and destination for each share. Moves nothing. `--to` names the disks the files may go to (repeat it for more; any other data disk without it), and `--order` how one is chosen for each file (without it, as its share places new files). Ends with an error, naming what is in the way, if the disk cannot be emptied. |
+| `start` | Does what was planned, in the background. When files were left, tries them again. |
+| `show` | The plan, or how far it is: files and bytes moved, the file being moved, or what it waits for. |
+| `stop` | Stops, or drops the plan, or uses an emptied disk again: it takes new files as before. Files already moved stay where they are. |
+
+What is in the way, and has to be put right first:
+
+- The files do not fit on the other disks: the plan says how much more room
+  is needed. Each share's own minimum is kept free, and at least 1% of each
+  disk.
+- A share with files on the disk may use none of the others (`paritas share
+  set <NAME> --disks`).
+- Docker or the virtual machines keep their data there: move it with
+  `paritas docker enable --on` or `paritas vm enable --on`.
+
+How the files are moved:
+
+- One at a time. Each copy is flushed, read back from its disk and compared
+  with the original, and only then is the original deleted. Parity protects
+  both disks throughout. Owners, modes, times, attributes, links and holes
+  (a virtual machine's disk that is mostly empty) are kept.
+- From the start on, the disk gets no new files; the shares are used as
+  usual meanwhile. A file in use is not moved: it is tried again after 20
+  seconds, 2 minutes and 15 minutes, then listed as left.
+- It waits while a rebuild or the cache's mover runs, and goes on by itself
+  after a restart. A notification tells when it is done, or what was left.
+- The disk may be a missing one, its files made from parity: with no disk to
+  replace it, that brings them back to safety. Files are never moved *to* a
+  missing disk.
+- What lies outside the shares is not moved; the plan names it.
+
+An emptied disk stays in the array, without new files, until `stop`. The
+array cannot give a disk back yet.
+
 ### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off]`
 
 The users who may use the shares over SMB. Each is a system account
