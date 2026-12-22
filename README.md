@@ -1,4 +1,9 @@
-# Paritas
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img src="docs/brand/logo-light.svg" alt="Paritas" height="64">
+  </picture>
+</h1>
 
 A free, open source operating system for NAS devices, inspired by Unraid.
 
