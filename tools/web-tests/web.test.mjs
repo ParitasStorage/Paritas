@@ -58,6 +58,16 @@ test('every page of the menu opens, fits, and has its title', async () => {
   await d.size(1440, 950);
 });
 
+test('each disk of the array shows its connection and serial number', async () => {
+  await d.go('storage');
+  await d.until('/DEMO\\d{4}/.test(document.querySelector(\'[data-page="storage"]\').innerText)');
+  const page = await d.text('[data-page="storage"]');
+  assert.match(page, /SATA/);
+  assert.match(page, /Disk 4 is on a USB 2 link/);
+  await d.go('disk/disk4');
+  await d.until('/USB 2 \\(480 Mbit/.test(document.getElementById("disk-health").innerText)');
+});
+
 test('a dark theme and a light one', async () => {
   const shade = 'getComputedStyle(document.body).backgroundColor';
   await d.js('paritasTheme.set("light")');

@@ -121,6 +121,8 @@ pub struct ServeOptions {
     pub docker: Arc<crate::docker::Docker>,
     /// The virtual machines, run while the array is started.
     pub vms: Arc<crate::vms::Vms>,
+    /// Held while either is being started or stopped with the array.
+    pub guests: Arc<Mutex<()>>,
     /// The optional packages installed.
     pub packages: Arc<crate::packages::Packages>,
     /// The cache's mover (see [`crate::cache`]).
@@ -159,6 +161,7 @@ impl Default for ServeOptions {
             signatures: Arc::default(),
             docker: Arc::default(),
             vms: Arc::default(),
+            guests: Arc::default(),
             packages: Arc::default(),
             mover: Arc::default(),
         }
@@ -806,6 +809,7 @@ fn answer_common(
                 },
             };
             Response::DiskDetail(crate::control::DiskDetail {
+                about: disk.as_deref().map(crate::control::DiskAbout::of),
                 name,
                 disk,
                 health,
@@ -1978,8 +1982,9 @@ impl Shared<'_> {
                 attributes: Vec::new(),
                 ..h.clone()
             });
-            if m.disk.is_some() {
+            if let Some(disk) = &m.disk {
                 m.spin = Some(self.options.spin_down.state(&m.name));
+                m.about = Some(crate::control::DiskAbout::of(disk));
             }
         }
         status.spin_down_minutes = self.options.spin_down.settings().minutes;
@@ -2161,11 +2166,37 @@ impl Shared<'_> {
 
     /// Starts Docker and the virtual machines, those that are on, once the
     /// disks are mounted.
+    ///
+    /// In the background: the server can be asked to stop meanwhile (see
+    /// [`Shared::stop_docker_and_vms`]).
     fn start_docker_and_vms(&self) {
-        if let Some(root) = &self.mount_root {
-            self.options.docker.array_started(root);
-            self.options.vms.array_started(root);
-        }
+        let Some(root) = self.mount_root.clone() else {
+            return;
+        };
+        let (docker, vms) = (self.options.docker.clone(), self.options.vms.clone());
+        docker.allow_start();
+        vms.allow_start();
+        let turn = Arc::clone(&self.options.guests);
+        let _ = thread::Builder::new()
+            .name("paritas-guests".into())
+            .spawn(move || {
+                let _turn = turn.lock().unwrap();
+                docker.array_started(&root);
+                vms.array_started(&root);
+            });
+    }
+
+    /// Stops Docker and the virtual machines, which hold files on the
+    /// disks; what is only starting gives up first. Why it could not, if so.
+    fn stop_docker_and_vms(&self) -> Vec<String> {
+        let (docker, vms) = (&self.options.docker, &self.options.vms);
+        docker.cancel_start();
+        vms.cancel_start();
+        let _turn = self.options.guests.lock().unwrap();
+        [vms.array_stopping(), docker.array_stopping()]
+            .into_iter()
+            .filter_map(|r| r.err())
+            .collect()
     }
 
     /// Mounts every device holding a filesystem, then the cache.
@@ -3501,6 +3532,7 @@ impl Find {
                 failed: None,
                 health: None,
                 spin: None,
+                about: None,
             })
             .collect();
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
@@ -4169,6 +4201,7 @@ fn with_health(status: &mut StoppedStatus, cache: &HealthCache) {
     let health = cache.lock().unwrap().clone();
     for m in &mut status.members {
         m.health = health.get(&m.name).cloned();
+        m.about = m.disk.as_deref().map(crate::control::DiskAbout::of);
     }
 }
 
@@ -4963,12 +4996,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             let mut guests_stopped = false;
             if busy.is_empty() {
                 guests_stopped = true;
-                for stopped in [
-                    shared.options.vms.array_stopping(),
-                    shared.options.docker.array_stopping(),
-                ] {
-                    busy.extend(stopped.err());
-                }
+                busy.extend(shared.stop_docker_and_vms());
             }
             if busy.is_empty() {
                 busy = shared

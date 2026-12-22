@@ -34,9 +34,8 @@ change.
    choose an Unraid-style array over RAID. Needs a SATA hard disk on the
    test board.
 2. What people meet on their first day, and what a later version could not
-   change under them: *Whoever reaches the console first chooses the root
-   password*, *Array disks do not show their connection or serial*, and an
-   installed guest tried in a virtual machine.
+   change under them. Done on 2026-12-21: a new server has its password
+   from the start, and array disks show their connection and serial number.
 3. The OS image's and the installer's (their lists): publishing itself.
 
 A new password ending every login, announcing releases, and tests of the
@@ -821,11 +820,13 @@ and last, *No scale-out*.
   memory (`efi_pstore`), to be put on the stick at the next boot, but
   writing to the firmware during a panic is risky on some boards. Nor can
   logs be sent to a syslog server.
-- **Whoever reaches the console first chooses the root password.** A new
-  system asks for a root password at the first console login, before any
-  shell, as the web page does for its own at the first visit: either is
-  open to the first person there. A password printed on the stick, or set
-  when the stick is written, would close that.
+- **A stick made without Paritas Installer has no password at first.** The
+  installer asks for the server's password and puts its hashes on the drive
+  (2026-12-21), for the web page and root. A stick made with `paritas-usb`
+  or from the image file has none: the first visitor of the web page, and
+  whoever is first at the console, choose theirs. So does a recovery drive
+  until it has restored the settings. A code shown on the server's screen,
+  asked for by the page, would close that too.
 - **The kernel may wake a disk it detaches.** Detaching flushes and stops
   the disk, then the kernel's own removal flushes it again, which on some
   SATA disks spins them back up briefly before the kernel stops them again.
@@ -948,11 +949,12 @@ and last, *No scale-out*.
 
 - **Virtual machines are a first version** (added 2026-12-21). They run
   while the array is started, from the web page or `paritas vm`. Not yet:
-  - Tried with one guest on hardware (2026-12-21, on the test board):
-    Alpine from its disc image with KVM and UEFI, on both networks, with
-    the guest agent. Not yet an installed system, Home Assistant or
-    Windows. Its disk was as fast as the data disk under it (USB sticks:
-    5 MB/s written), so a real disk is needed to measure the difference.
+  - Tried on hardware with Linux only (2026-12-21, on the test board):
+    Alpine from its disc image, and Debian 13 installed from its own onto
+    its disk, started with the array and shut down with it. Not yet Home
+    Assistant or Windows. Their disks were as fast as the data disk under
+    them (USB sticks: 5 MB/s written, so Debian took an hour), so a real
+    disk is needed to measure the difference.
   - No TPM (`swtpm`), which Windows 11's installer asks for, nor Secure
     Boot.
   - No devices passed through (USB sticks for Home Assistant, a graphics
@@ -1016,12 +1018,6 @@ and last, *No scale-out*.
   the time lost while the server was off is not regained. Writing the RTC
   (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
   the LAN, or the browser at each visit), would keep it right.
-- **Array disks do not show their connection or serial.** The Unassigned
-  disks list shows each disk's serial number and connection, marking USB 2
-  links as slow; the array's own disks (Storage, and each disk's page) do
-  not yet, though a slow link matters most there: a parity check or
-  rebuild runs at the speed of the slowest disk. A warning on the
-  Dashboard when an array disk is on a USB 2 link would help.
 - **Finding a setting knows only labelled ones.** *Find a page* also
   lists the settings on the pages (each field's label and each panel's
   heading) and opens one, scrolled to and highlighted; a setting with no

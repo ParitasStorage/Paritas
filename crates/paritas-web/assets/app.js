@@ -179,7 +179,8 @@ function healthCell(m) {
   }
   if (errors) cell.append(errors);
   const details = [];
-  if (h.model) details.push(h.serial ? `${h.model}, serial ${h.serial}` : h.model);
+  const serial = serialOf(m);
+  if (h.model) details.push(serial ? `${h.model}, serial ${serial}` : h.model);
   if (h.power_on_hours != null) details.push(`${h.power_on_hours.toLocaleString()} hours powered on`);
   if (h.note) details.push(h.note);
   if (h.checked_at) details.push(`read ${new Date(h.checked_at * 1000).toLocaleString()}`);
@@ -187,10 +188,34 @@ function healthCell(m) {
   return cell;
 }
 
+// A member's serial number: from its health, or from the disk itself when
+// that cannot be read.
+function serialOf(m) {
+  return (m.health && m.health.serial) || (m.about && m.about.serial) || '';
+}
+
+// Its device, with what tells it from the others: its connection, and its
+// serial number to find it by.
 function diskCell(m) {
-  return m.disk
-    ? el('td', { className: 'mono' }, m.disk)
-    : el('td', { className: 'muted' }, 'not present');
+  if (!m.disk) return el('td', { className: 'muted' }, 'not present');
+  const [link, slow] = m.about ? connection(m.about) : ['', null];
+  const facts = el('div', { className: 'disk-about' });
+  if (link && link !== '—') facts.append(slow ? el('span', { className: 'badge warn', title: slow }, link) : el('span', {}, link));
+  const serial = serialOf(m);
+  if (serial) facts.append(el('span', { className: 'mono', title: 'Serial number' }, serial));
+  return el('td', {}, el('span', { className: 'mono' }, m.disk), facts.childNodes.length ? facts : null);
+}
+
+// The array's disks on a USB 2 link or slower: said on the Dashboard and
+// on Storage, as they slow down every check and rebuild.
+function renderSlowLinks(s) {
+  const slow = s ? s.members.filter((m) => m.disk && m.about && connection(m.about)[1]) : [];
+  for (const id of ['dash-slow', 'storage-slow']) {
+    $(id).hidden = !slow.length;
+    if (!slow.length) continue;
+    const names = slow.map((m) => capitalise(m.name)).join(', ');
+    $(id).textContent = `${names} ${slow.length > 1 ? 'are' : 'is'} on a USB 2 link: parity checks and rebuilds run at the speed of the slowest disk, about 35 MB/s at most there. Plug ${slow.length > 1 ? 'them (or their hub)' : 'it (or its hub)'} into a USB 3 port.`;
+  }
 }
 
 // The disk page's address for a member: #/disk/disk2, #/disk/parityP.
@@ -1582,6 +1607,7 @@ function renderDashboard() {
       }),
     );
   }
+  renderSlowLinks(s);
   renderDiskView(s, s ? new Map(s.devices.map((d) => [d.name, d])) : new Map());
   renderChecklist(body);
 }
@@ -1791,7 +1817,7 @@ function chassisView(s, devices) {
     } else {
       const d = m.name === 'cache' ? { space: s.cache.space } : devices.get(m.name);
       const [cond, tone] = diskCondition(m);
-      const serial = m.health && m.health.serial;
+      const serial = serialOf(m);
       const summary = `${where}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
       bay = el('a', {
         href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
@@ -4138,10 +4164,15 @@ function renderDisk(d) {
   const h = d.health;
   const row = (label, ...value) => el('tr', {}, el('th', { scope: 'row' }, label), el('td', { className: 'wrap' }, ...value));
   const rows = [row('Device', d.disk ? el('code', {}, d.disk) : el('span', { className: 'muted' }, 'not present'))];
+  if (d.about) {
+    const [link, slow] = connection(d.about);
+    if (link !== '—') rows.push(row('Connection', slow ? el('span', { className: 'badge warn' }, link) : link, slow ? el('div', { className: 'problem warn-text' }, slow) : null));
+  }
+  const model = (h && h.model) || (d.about && d.about.model);
+  if (model) rows.push(row('Model', model));
+  if (serialOf(d)) rows.push(row('Serial number', el('code', {}, serialOf(d))));
   if (h) {
     const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
-    if (h.model) rows.push(row('Model', h.model));
-    if (h.serial) rows.push(row('Serial number', el('code', {}, h.serial)));
     rows.push(
       row(
         'Health',

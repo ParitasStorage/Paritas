@@ -620,6 +620,10 @@ pub struct Vms {
     programs: Box<dyn Programs>,
     tell: Mutex<Option<Tell>>,
     state: Mutex<State>,
+    /// Set while the array is being stopped: what is starting gives up.
+    /// systemd starts nothing ordered after the server while that is being
+    /// stopped, so waiting for it would hold the stop up for ever.
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Vms {
@@ -688,6 +692,7 @@ impl Vms {
             programs,
             tell: Mutex::new(None),
             state: Mutex::default(),
+            cancelled: Default::default(),
         }
     }
 
@@ -977,6 +982,9 @@ impl Vms {
     /// The array is started, its disks mounted under `mount_root`: starts
     /// the machines set to.
     pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+        if self.cancelled() {
+            return;
+        }
         self.state.lock().unwrap().mount_root = Some(mount_root.to_path_buf());
         if self.config.is_none() || !self.settings().enabled {
             return;
@@ -990,7 +998,13 @@ impl Vms {
             if self.active(name) {
                 continue;
             }
+            if self.cancelled() {
+                return;
+            }
             if let Err(e) = self.start(name) {
+                if self.cancelled() {
+                    return;
+                }
                 self.state
                     .lock()
                     .unwrap()
@@ -999,6 +1013,23 @@ impl Vms {
                 self.tell(&format!("Virtual machine {name} did not start"), &e);
             }
         }
+    }
+
+    /// Has what is starting, or would start next, give up: the array is
+    /// about to stop.
+    pub fn cancel_start(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The array is started: starting is wanted again.
+    pub fn allow_start(&self) {
+        self.cancelled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The array is stopping: shuts the machines down, whose disks are on
@@ -1022,9 +1053,7 @@ impl Vms {
             .filter(|n| self.active(n))
             .collect();
         for name in &up {
-            // A paused one would not see its power button.
-            let _ = self.monitor(name, "cont");
-            let _ = self.monitor(name, "system_powerdown");
+            let _ = self.power_off(name);
         }
         let asked = Instant::now();
         while !up.is_empty() && asked.elapsed() < self.programs.patience(ARRAY_STOP) {
@@ -1271,8 +1300,7 @@ impl Vms {
                     s.busy.insert(name.into(), "shutting down".into());
                     s.failed.remove(name);
                 }
-                let asked = monitor("cont").and_then(|_| monitor("system_powerdown"));
-                if let Err(e) = asked {
+                if let Err(e) = self.power_off(name) {
                     self.state.lock().unwrap().busy.remove(name);
                     return Err(e);
                 }
@@ -1299,6 +1327,24 @@ impl Vms {
                 Ok(answer)
             }
         }
+    }
+
+    /// Asks a machine to shut down: through its guest agent if it runs one,
+    /// and by its power button, which a small system may not mind.
+    fn power_off(&self, name: &str) -> Result<(), String> {
+        // A paused one would see neither.
+        self.monitor(name, "cont")
+            .map_err(|e| format!("{name}: {e}"))?;
+        // It answers only if it will not.
+        let _ = self.programs.ask(
+            &socket(name, "agent"),
+            "guest-shutdown",
+            false,
+            Duration::from_millis(500),
+        );
+        self.monitor(name, "system_powerdown")
+            .map(drop)
+            .map_err(|e| format!("{name}: {e}"))
     }
 
     fn cut_off(&self, name: &str) -> Result<(), String> {
@@ -1422,6 +1468,8 @@ impl Vms {
             format!("--unit={}", unit(name)),
             format!("--description=Virtual machine {name}"),
             "--quiet".into(),
+            // Not waited for here: see `cancelled`.
+            "--no-block".into(),
             "--collect".into(),
             "--service-type=exec".into(),
         ];
@@ -1450,7 +1498,14 @@ impl Vms {
             loop {
                 match self.monitor(name, "query-status") {
                     Ok(_) => return Ok(()),
-                    Err(_) if !self.active(name) => {
+                    Err(_) if self.cancelled() => {
+                        return Err("the array is stopping".to_string());
+                    }
+                    // It may not have begun yet.
+                    Err(_)
+                        if asked.elapsed() > self.programs.patience(Duration::from_secs(4))
+                            && !self.active(name) =>
+                    {
                         return Err("it ended as it started".to_string());
                     }
                     Err(e) if asked.elapsed() > self.programs.patience(Duration::from_secs(20)) => {
@@ -1964,6 +2019,7 @@ mod tests {
 
         // Shut down when asked.
         vms.act("web", "shutdown").unwrap();
+        assert_eq!(fake.last("web: guest-s"), "web: guest-shutdown");
         let wait = Instant::now();
         while vms.info().machines[0].busy.is_some() && wait.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));

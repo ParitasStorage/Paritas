@@ -572,6 +572,7 @@ at boot because disks were missing (`serve --if-disks-missing hold`). While no s
 says so, and picks the array up once it starts. Needs root, to reach the control socket (see
 `--socket` under General).
 
+Paritas Installer sets a new server's password as it makes its drive.
 While no password is set, the first visit (over HTTPS, or on localhost)
 offers to choose it, as TrueNAS and others do, and logs in with it; once
 set, it is changed on Settings › System, given the current one, or with
@@ -707,6 +708,10 @@ Logged in, it can also:
   destination with the least level it gets and how its last sending went;
   *Send a test* tries the settings on the page before they are applied.
   Passwords and tokens are never shown, only that they are set.
+- **Tell the array's disks apart**: Storage shows each disk's connection
+  and serial number under its device, as `paritas health` does, whether or
+  not its health can be read. Disks on a USB 2 link are named there and on
+  the Dashboard, as they slow down every check and rebuild.
 - **See a disk's page** (logged in): its health in full, SMART self-tests
   (*Short test*, *Extended test*, *Stop test*, with the progress and the
   disk's own log of past tests), *Acknowledge* for its warning counts
@@ -1326,13 +1331,14 @@ like the rest, which takes space as it is filled.
   the internet, and whose shares it can use; other computers cannot reach
   it. **`both`** gives it a card on each.
 - **`start`** refuses if there is not enough free memory (the system runs
-  from memory, and keeps 512 MiB). **`shutdown`** presses its power
-  button and waits up to 3 minutes in the background; **`force-off`** cuts
+  from memory, and keeps 512 MiB). **`shutdown`** asks its
+  `qemu-guest-agent`, if it runs one, and presses its power button, then
+  waits up to 3 minutes in the background; **`force-off`** cuts
   its power, **`reset`** presses reset, **`pause`** and **`resume`** stop
   it and go on.
 - When the array stops, every machine is asked to shut down; one still
-  running after 90 seconds is cut off, which is notified. A Linux without
-  a desktop may need `acpid` (or systemd) to mind its power button.
+  running after 90 seconds is cut off, which is notified. A small
+  Linux may mind neither: give it `qemu-guest-agent`, or `acpid`.
 - **`remove`** keeps its disk unless `--delete-disk`.
 - **`list`** shows each machine's state and addresses. On the private
   network the server knows them; on the local one, only once the guest

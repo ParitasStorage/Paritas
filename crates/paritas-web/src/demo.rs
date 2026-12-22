@@ -859,6 +859,16 @@ impl Backend for Demo {
             name: name.into(),
             state: "active".into(),
             disk: Some(disk.into()),
+            // Made-up serial numbers; disk 4 is on a slow link.
+            about: Some(paritasd::control::DiskAbout {
+                model: None,
+                serial: Some(format!(
+                    "DEMO{:04}",
+                    name.bytes().map(u32::from).sum::<u32>()
+                )),
+                transport: Some(if name == "disk 4" { "usb" } else { "sata" }.into()),
+                link_mbps: (name == "disk 4").then_some(480),
+            }),
             bytes: tb * TB,
             checkpoint: None,
             read_errors: 0,
@@ -892,6 +902,7 @@ impl Backend for Demo {
                 MemberStatus {
                     state: "missing".into(),
                     disk: None,
+                    about: None,
                     ..member("disk 3", "", 4)
                 },
                 true,
@@ -2257,6 +2268,7 @@ impl Backend for Demo {
         Ok(DiskDetail {
             name,
             disk: m.disk,
+            about: m.about,
             health,
             history,
             self_tests,

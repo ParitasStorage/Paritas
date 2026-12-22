@@ -829,6 +829,9 @@ pub struct DiskDetail {
     pub name: String,
     /// Its disk, if present.
     pub disk: Option<PathBuf>,
+    /// What that disk is, and how it is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<DiskAbout>,
     /// Its health, as last read.
     pub health: Option<crate::health::DiskHealth>,
     /// Its health history, oldest first: kept per disk (by serial number),
@@ -1207,6 +1210,9 @@ pub struct MemberStatus {
     pub state: String,
     /// Its disk, if present.
     pub disk: Option<PathBuf>,
+    /// What that disk is, and how it is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<DiskAbout>,
     /// Size of its data region in bytes.
     pub bytes: u64,
     /// Progress of its operation in bytes, if it has one.
@@ -1243,6 +1249,52 @@ pub struct MemberStatus {
     /// Spinning down, for a member whose disk is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spin: Option<crate::spindown::DiskSpin>,
+}
+
+/// What a disk says of itself, whether or not its health can be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskAbout {
+    /// Its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Its serial number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// How it is attached, as in [`DiskInfo::transport`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// For a USB disk, its link's speed, as in [`DiskInfo::link_mbps`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_mbps: Option<u32>,
+}
+
+impl DiskAbout {
+    /// The disk at `path`.
+    pub fn of(path: &std::path::Path) -> DiskAbout {
+        let (model, serial, transport, link_mbps) = crate::scan::describe(path);
+        DiskAbout {
+            model,
+            serial,
+            transport,
+            link_mbps,
+        }
+    }
+
+    /// How it is attached, in words: `SATA`, `USB 2 (480 Mbit/s, slow)`.
+    pub fn connection(&self) -> Option<String> {
+        Some(match (self.transport.as_deref()?, self.link_mbps) {
+            ("usb", None) => "USB".into(),
+            ("usb", Some(m)) if m >= 5000 => format!("USB 3 ({} Gbit/s)", f64::from(m) / 1000.0),
+            ("usb", Some(m)) => {
+                format!("USB {} ({m} Mbit/s, slow)", if m >= 480 { 2 } else { 1 })
+            }
+            ("sata", _) => "SATA".into(),
+            ("sas", _) => "SAS".into(),
+            ("nvme", _) => "NVMe".into(),
+            ("mmc", _) => "eMMC or SD".into(),
+            (other, _) => other.into(),
+        })
+    }
 }
 
 /// A member's slow I/Os.
@@ -1403,6 +1455,7 @@ impl ArrayStatus {
                     .flatten(),
                 health: None,
                 spin: None,
+                about: None,
             })
             .collect();
         let slots = array.data_slots();
@@ -1891,6 +1944,7 @@ mod tests {
             failed: None,
             health: None,
             spin: None,
+            about: None,
         }
     }
 
@@ -1997,5 +2051,27 @@ mod tests {
             serde_json::to_string(&Response::Done("ok".into())).unwrap(),
             r#"{"done":"ok"}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod about_tests {
+    use super::DiskAbout;
+
+    #[test]
+    fn connections() {
+        let of = |transport: &str, link_mbps| {
+            DiskAbout {
+                transport: Some(transport.into()),
+                link_mbps,
+                ..DiskAbout::default()
+            }
+            .connection()
+            .unwrap()
+        };
+        assert_eq!(of("sata", None), "SATA");
+        assert_eq!(of("usb", Some(480)), "USB 2 (480 Mbit/s, slow)");
+        assert_eq!(of("usb", Some(5000)), "USB 3 (5 Gbit/s)");
+        assert_eq!(DiskAbout::default().connection(), None);
     }
 }

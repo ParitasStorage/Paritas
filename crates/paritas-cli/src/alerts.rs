@@ -553,6 +553,7 @@ fn local_detail(member: &str) -> Result<DiskDetail, Box<dyn std::error::Error>> 
     let h = health::read(&disk, &health::Limits::default());
     let log = health::HealthLog::new(Some(health::DEFAULT_HISTORY_DIR.into()));
     Ok(DiskDetail {
+        about: Some(paritasd::control::DiskAbout::of(&disk)),
         name,
         history: log.read(&h),
         self_tests: health::self_tests(&disk, false),

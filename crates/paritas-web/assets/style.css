@@ -1714,3 +1714,6 @@ pre.diag-text { max-height: 70vh; }
 .package h2 { margin: 0; font-size: 1.02rem; }
 .package p { margin: 0; }
 .package .form-actions { margin-top: auto; padding-top: 0.4rem; }
+
+/* A disk's connection and serial number, under its device */
+.disk-about { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.6rem; margin-top: 0.15rem; font-size: 0.8rem; color: var(--muted); }

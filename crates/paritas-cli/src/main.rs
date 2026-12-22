@@ -985,6 +985,16 @@ fn health_cmd(array: Option<String>, disks: Vec<PathBuf>) -> CmdResult {
                     Some(h) => print_disk_health(&m.name, m.disk.as_deref(), h),
                     None => println!("{}: not present", m.name),
                 }
+                let facts = m.about.iter().flat_map(|a| {
+                    [
+                        a.connection().map(|c| format!("connected by {c}")),
+                        a.serial.as_ref().map(|s| format!("serial {s}")),
+                    ]
+                });
+                let facts: Vec<String> = facts.flatten().collect();
+                if !facts.is_empty() {
+                    println!("  {}", facts.join(", "));
+                }
             }
             return Ok(());
         }

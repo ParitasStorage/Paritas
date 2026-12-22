@@ -426,6 +426,10 @@ pub struct Docker {
     /// start: (subject, body).
     tell: Mutex<Option<Tell>>,
     state: Mutex<State>,
+    /// Set while the array is being stopped: what is starting gives up.
+    /// systemd starts nothing ordered after the server while that is being
+    /// stopped, so waiting for it would hold the stop up for ever.
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Docker {
@@ -518,6 +522,7 @@ impl Docker {
             programs,
             tell: Mutex::new(None),
             state: Mutex::new(State::default()),
+            cancelled: Default::default(),
         }
     }
 
@@ -600,6 +605,34 @@ impl Docker {
         let state = self.state.lock().unwrap();
         let running = state.running.as_ref()?;
         Some(running.root.join(APPDATA).join(name))
+    }
+
+    /// Starts the engine and waits until it is up, unless the array is
+    /// stopped meanwhile.
+    fn engine_up(&self) -> Result<(), String> {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(180);
+        let run = |args: &[&str]| self.programs.run("systemctl", args);
+        run(&["reset-failed", "docker.service"]).ok();
+        run(&["start", "--no-block", "docker.service"])?;
+        let asked = std::time::Instant::now();
+        let why = loop {
+            if self.engine_active() {
+                return Ok(());
+            }
+            if self.cancelled() {
+                break "the array is stopping";
+            }
+            if run(&["is-failed", "--quiet", "docker.service"]).is_ok() {
+                break "it failed (journalctl -u docker says why)";
+            }
+            if asked.elapsed() > self.programs.patience(LONGEST) {
+                break "it took too long";
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        // Takes back a start still waiting, too.
+        let _ = run(&["stop", "docker.service"]);
+        Err(why.into())
     }
 
     fn engine_active(&self) -> bool {
@@ -720,12 +753,34 @@ impl Docker {
     /// The array is started, its disks mounted under `mount_root`: starts
     /// Docker if it is on.
     pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+        if self.cancelled() {
+            return;
+        }
         self.state.lock().unwrap().mount_root = Some(mount_root.to_path_buf());
         if self.config.is_some() && self.config().enabled {
             if let Err(e) = self.start_engine() {
-                self.tell("Docker did not start", &e);
+                if !self.cancelled() {
+                    self.tell("Docker did not start", &e);
+                }
             }
         }
+    }
+
+    /// Has what is starting, or would start next, give up: the array is
+    /// about to stop.
+    pub fn cancel_start(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The array is started: starting is wanted again.
+    pub fn allow_start(&self) {
+        self.cancelled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The array is stopping: stops Docker and its containers, which hold
@@ -767,8 +822,7 @@ impl Docker {
                 }
                 self.programs
                     .write(Path::new(DAEMON_JSON), &daemon_json(&data))?;
-                self.programs
-                    .run("systemctl", &["start", "docker.service"])
+                self.engine_up()
                     .map_err(|e| format!("the engine did not start: {e}"))
             })();
             if let Err(e) = started {
