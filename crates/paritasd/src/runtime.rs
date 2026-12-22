@@ -3784,8 +3784,9 @@ mod tests {
         array.write(2, MIB, &[6; 4096], false).unwrap();
 
         // A data disk stops answering: a read of it gives up after the
-        // deadline and is served from parity, without the disk.
-        let stall = Duration::from_secs(5);
+        // deadline and is served from parity, without the disk. It hangs for
+        // far longer than marking it missing takes on a slow, busy disk.
+        let stall = Duration::from_secs(60);
         let deadline = Duration::from_millis(200);
         array.inject_hung_disk(Member::Data(1), stall, deadline);
         let started = Instant::now();

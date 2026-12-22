@@ -117,6 +117,8 @@ pub(crate) struct Console {
     owner: String,
     opened: Instant,
     kind: Kind,
+    /// The Docker container its shell is in, and whether as root there.
+    container: Option<(String, bool)>,
     /// When someone last read it.
     watched: Mutex<Instant>,
     terminal: Box<dyn Terminal>,
@@ -241,6 +243,7 @@ impl Consoles {
         &self,
         owner: &str,
         kind: Kind,
+        container: Option<(String, bool)>,
         open: impl FnOnce() -> Result<Box<dyn Terminal>, String>,
     ) -> Result<String, String> {
         let mut all = self.0.lock().unwrap();
@@ -255,6 +258,7 @@ impl Consoles {
             owner: owner.into(),
             opened: Instant::now(),
             kind,
+            container,
             watched: Mutex::new(Instant::now()),
             terminal: open()?,
             output: Mutex::default(),
@@ -280,16 +284,20 @@ impl Consoles {
             .ok_or_else(|| "that console is closed".into())
     }
 
-    /// The shells `owner` has that run, oldest first.
-    pub(crate) fn of(&self, owner: &str) -> Vec<String> {
+    /// The shells `owner` has that run, oldest first: each one's ID, and
+    /// the container it is in, if it is.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn of(&self, owner: &str) -> Vec<(String, Option<(String, bool)>)> {
         let all = self.0.lock().unwrap();
-        let mut mine: Vec<(Instant, &String)> = all
+        let mut mine: Vec<_> = all
             .iter()
             .filter(|(_, c)| c.owner == owner && c.kind == Kind::Shell && !c.ended())
-            .map(|(id, c)| (c.opened, id))
+            .map(|(id, c)| (c.opened, id, &c.container))
             .collect();
         mine.sort();
-        mine.into_iter().map(|(_, id)| id.clone()).collect()
+        mine.into_iter()
+            .map(|(_, id, container)| (id.clone(), container.clone()))
+            .collect()
     }
 
     /// Types `data` into terminal `id`.

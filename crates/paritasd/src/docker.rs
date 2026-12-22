@@ -304,10 +304,42 @@ pub trait Programs: Send + Sync {
             Err("Linux only".into())
         }
     }
+    /// Asks the Docker engine for `path` of its API: the answer's body.
+    fn engine(&self, path: &str) -> Result<String, String> {
+        #[cfg(unix)]
+        return engine_get(&self.host(Path::new("/run/docker.sock")), path);
+        #[cfg(not(unix))]
+        Err(format!("{path}: Linux only"))
+    }
     /// How long to wait where a user would wait `usual`: tests are quicker.
     fn patience(&self, usual: std::time::Duration) -> std::time::Duration {
         usual
     }
+}
+
+/// `GET path` from the engine listening on `socket`. HTTP/1.0, so that the
+/// answer is sent whole and the connection closed after it.
+#[cfg(unix)]
+fn engine_get(socket: &Path, path: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let why = |e: std::io::Error| format!("Docker does not answer: {e}");
+    let mut s = std::os::unix::net::UnixStream::connect(socket).map_err(why)?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .map_err(why)?;
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").as_bytes())
+        .map_err(why)?;
+    let mut answer = Vec::new();
+    s.read_to_end(&mut answer).map_err(why)?;
+    let answer = String::from_utf8_lossy(&answer);
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or("Docker's answer was cut short")?;
+    if head.split_whitespace().nth(1) != Some("200") {
+        let said = serde_json::from_str::<serde_json::Value>(body).ok();
+        let said = said.as_ref().and_then(|v| v["message"].as_str());
+        return Err(said.unwrap_or("Docker refused").to_string());
+    }
+    Ok(body.to_string())
 }
 
 /// The system's own programs, for the server's other parts.
@@ -493,6 +525,12 @@ pub fn answer(
         }
         Request::CreateNetwork { network } => done(docker.create_network(&network)),
         Request::RemoveNetwork { name } => done(docker.remove_network(&name)),
+        Request::DockerImages => match docker.images() {
+            Ok(i) => Response::DockerImages(i),
+            Err(e) => Response::Error(e),
+        },
+        Request::RemoveImage { id } => done(docker.remove_image(&id)),
+        Request::PruneImages { all } => done(docker.prune_images(all)),
         Request::CreateVolume { name } => done(docker.create_volume(&name)),
         Request::RemoveVolume { name } => done(docker.remove_volume(&name)),
         other => return Err(Box::new(other)),
@@ -584,6 +622,11 @@ impl Docker {
 
     pub(crate) fn docker(&self, args: &[&str]) -> Result<String, String> {
         self.programs.run("docker", args)
+    }
+
+    /// Asks the engine for `path` of its API.
+    pub(crate) fn engine(&self, path: &str) -> Result<String, String> {
+        self.programs.engine(path)
     }
 
     /// `docker compose` for project `name`, with its folder if Docker runs.
@@ -1108,7 +1151,8 @@ impl Docker {
             "pull" => self.compose(name, &["pull"]),
             _ => self
                 .compose(name, &["pull"])
-                .and_then(|_| self.compose(name, &up)),
+                .and_then(|_| self.compose(name, &up))
+                .inspect(|_| self.clear_replaced()),
         }
         .map(drop)
     }
@@ -1190,6 +1234,38 @@ mod tests {
         fn free(&self, path: &Path) -> Option<u64> {
             self.mounts.lock().unwrap().get(path).copied()
         }
+    }
+
+    /// An update removes the images it replaced; nothing else does.
+    #[test]
+    fn an_update_clears_what_it_replaced() {
+        let dir = std::env::temp_dir().join(format!("paritas-update-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let ran = Arc::clone(&fake.ran);
+        let docker = Docker::with_programs(None, dir.clone(), Box::new(fake));
+        let pruned = |action: &str| {
+            ran.lock().unwrap().clear();
+            docker.run_action("web", action).unwrap();
+            // Only those without a name.
+            ran.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "docker image prune --force")
+        };
+        docker.state.lock().unwrap().running = Some(Running {
+            root: dir.clone(),
+            slot: None,
+            stick: false,
+        });
+        assert!(pruned("update"));
+        for action in ["up", "down", "restart", "pull"] {
+            assert!(!pruned(action), "{action}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

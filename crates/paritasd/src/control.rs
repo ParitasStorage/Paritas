@@ -676,6 +676,33 @@ pub enum Request {
         /// The volume.
         name: String,
     },
+    /// Every Docker image, and what they take.
+    DockerImages,
+    /// Remove a Docker image no container was made from.
+    RemoveImage {
+        /// Its ID.
+        id: String,
+    },
+    /// Remove the Docker images no container uses.
+    PruneImages {
+        /// Those that still have a name too, not only those left by
+        /// updates.
+        #[serde(default)]
+        all: bool,
+    },
+    /// Open a terminal running a shell in a container (see
+    /// [`crate::console`]).
+    OpenContainerConsole {
+        /// The container.
+        name: String,
+        /// As the container's root, not its own user.
+        #[serde(default)]
+        root: bool,
+        /// The terminal's width, in characters.
+        cols: u16,
+        /// Its height, in lines.
+        rows: u16,
+    },
 }
 
 impl Request {
@@ -739,6 +766,7 @@ impl Request {
                 | Request::ComposeFile { .. }
                 | Request::ProjectLogs { .. }
                 | Request::DockerObjects
+                | Request::DockerImages
                 | Request::ContainerDetail { .. }
                 | Request::ContainerLogs { .. }
                 | Request::Packages
@@ -840,6 +868,8 @@ pub enum Response {
     Docker(crate::docker::DockerInfo),
     /// The answer to [`Request::DockerObjects`].
     DockerObjects(crate::docker_objects::DockerObjects),
+    /// Answers [`Request::DockerImages`].
+    DockerImages(crate::docker_images::DockerImages),
     /// The answer to [`Request::Packages`].
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Vms`].

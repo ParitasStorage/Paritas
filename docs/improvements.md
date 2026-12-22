@@ -43,10 +43,10 @@ web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. The first versions' gaps that people meet first. Docker: images that
-   are never pruned fill its disk, then a container's console (the
-   terminal is there). Virtual machines: USB devices for Home Assistant, a TPM for Windows 11. Both:
-   their data on the cache.
+1. The first versions' gaps that people meet first. Virtual machines: USB
+   devices for Home Assistant, then a TPM for Windows 11. Docker and
+   virtual machines: their data on the cache. (Docker's images and a
+   container's console are done, 2026-12-22.)
 2. Who may do what: *One web password, no users*, *The Console is a first
    version* (a way to turn it off), *SMB permissions are share-wide*, *The web
    certificate is self-signed*.
@@ -722,8 +722,7 @@ and last, *No scale-out*.
   long lines when the window changes size, no links or images, and
   one session a page. It cannot be turned off, nor asks for the password
   again when opened: whoever holds a login's browser has a root shell
-  (they could already run containers as root). There is no container
-  console yet (see Docker), which could use the same terminal.
+  (they could already run containers as root).
 - **The network diagram leaves some links out** (added 2026-12-21): it
   shows wired interfaces, Docker and virtual machines, not bonds, VLANs,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
@@ -898,11 +897,8 @@ and last, *No scale-out*.
     limit, though a 16 GB stick has room for more) and cannot be grown; and Docker still runs only while the
     array is started, though its data does not need it.
   - The web pages follow Portainer's (Templates, Stacks, Containers,
-    Networks, Volumes, added 2026-12-21), but there is no Images page yet:
-    no list of images, and no pruning of unused ones (they fill Docker's
-    disk over time). Nor is there a container console (Portainer's
-    *Console*: `docker exec` on the terminal the Console page has), live resource
-    use (*Stats*), a way to make a single container outside a stack
+    Networks, Volumes, added 2026-12-21; Images and a container's console,
+    2026-12-22), but there is no live resource use (*Stats*), a way to make a single container outside a stack
     (Portainer's *Add container*), or bulk actions on stacks.
   - Containers, networks and volumes have no `paritas` commands: only the
     web pages and the control socket reach them.
@@ -915,6 +911,9 @@ and last, *No scale-out*.
   - Logs are followed by reading them again every 3 seconds, not
     streamed; a project's `pull` or `update` shows no progress, only
     when it ends.
+  - Images that still have their name are never removed by themselves,
+    however long unused; the build cache is not shown or cleared; and an
+    image has no page of its own (its layers, what it runs).
   - The engine's version is Debian's (26.x, Compose 2.26), updated with
     the OS only.
   - Containers are not stopped before a disk spins down or is formatted,

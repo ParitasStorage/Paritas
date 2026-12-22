@@ -394,6 +394,28 @@ pub trait Backend: Send + Sync {
     fn remove_volume(&self, _name: &str) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
+    /// Every Docker image, and what they take.
+    fn docker_images(&self) -> Result<paritasd::docker_images::DockerImages, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Removes a Docker image no container was made from.
+    fn remove_image(&self, _id: &str) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Removes the Docker images updates left, or every unused one.
+    fn prune_images(&self, _all: bool) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Opens a terminal running a shell in a container.
+    fn open_container_console(
+        &self,
+        _name: &str,
+        _root: bool,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        Err(DOCKER_HERE.into())
+    }
     /// Sets root's password.
     /// Sets the system clock, in seconds since 1970.
     fn set_clock(&self, _time: u64) -> Result<String, String> {
@@ -550,6 +572,16 @@ mod socket {
     const NOT_RUNNING: &str = "the array is not running";
 
     impl SocketBackend {
+        /// The terminal a request opens.
+        #[cfg(target_os = "linux")]
+        fn terminal(&self, req: &Request) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+            let o = self.opened(req)?;
+            let fd = o.file.take().ok_or("the server passed no terminal")?;
+            paritasd::console::Terminal::new(fd)
+                .map(|t| Box::new(t) as Box<dyn crate::consoles::Terminal>)
+                .map_err(|e| format!("cannot use the terminal: {e}"))
+        }
+
         /// Asks for a file: the answer, with the file.
         fn opened(&self, req: &Request) -> Result<paritasd::control::Opened, String> {
             match request_with_file(&self.path, req) {
@@ -1086,11 +1118,7 @@ mod socket {
             cols: u16,
             rows: u16,
         ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
-            let o = self.opened(&Request::OpenConsole { cols, rows })?;
-            let fd = o.file.take().ok_or("the server passed no terminal")?;
-            paritasd::console::Terminal::new(fd)
-                .map(|t| Box::new(t) as Box<dyn crate::consoles::Terminal>)
-                .map_err(|e| format!("cannot use the terminal: {e}"))
+            self.terminal(&Request::OpenConsole { cols, rows })
         }
 
         fn packages(&self) -> Result<paritasd::packages::PackagesInfo, String> {
@@ -1216,6 +1244,39 @@ mod socket {
 
         fn remove_volume(&self, name: &str) -> Result<String, String> {
             self.done(&Request::RemoveVolume { name: name.into() })
+        }
+
+        fn docker_images(&self) -> Result<paritasd::docker_images::DockerImages, String> {
+            match self.ask(&Request::DockerImages)? {
+                Some(Response::DockerImages(i)) => Ok(i),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn remove_image(&self, id: &str) -> Result<String, String> {
+            self.done(&Request::RemoveImage { id: id.into() })
+        }
+
+        fn prune_images(&self, all: bool) -> Result<String, String> {
+            self.done(&Request::PruneImages { all })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn open_container_console(
+            &self,
+            name: &str,
+            root: bool,
+            cols: u16,
+            rows: u16,
+        ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+            self.terminal(&Request::OpenContainerConsole {
+                name: name.into(),
+                root,
+                cols,
+                rows,
+            })
         }
 
         fn set_clock(&self, time: u64) -> Result<String, String> {

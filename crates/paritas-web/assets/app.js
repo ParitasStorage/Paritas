@@ -481,6 +481,7 @@ const PAGES = {
   'docker/containers': { title: 'Docker › Containers' },
   // #/docker/containers/<name>
   'docker/container': { title: 'Docker › Container', menu: 'docker/containers' },
+  'docker/images': { title: 'Docker › Images' },
   'docker/networks': { title: 'Docker › Networks' },
   'docker/volumes': { title: 'Docker › Volumes' },
   'docker/settings': { title: 'Docker › Docker Settings' },
@@ -851,7 +852,7 @@ function showRoute() {
     page = 'files';
     arg = wanted.slice(6);
   }
-  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container'], ['vms/machines/', 'vms/machine']]) {
+  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container'], ['vms/machines/', 'vms/machine'], ['console/', 'console']]) {
     if (wanted.startsWith(prefix)) {
       page = detail;
       arg = decodeURIComponent(wanted.slice(prefix.length));

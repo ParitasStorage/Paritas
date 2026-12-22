@@ -1,9 +1,11 @@
-// The Console page: root's shell in the browser. `Screen` is a terminal
+// The Console page: root's shell in the browser, or (#/console/<name>) a
+// shell in a Docker container. `Screen` is a terminal
 // (xterm's escape codes, as far as shells and full-screen programs such as
 // nano, less, top and htop use them); below it, the shell's output is
 // streamed from the server and what is typed sent to it. The shell goes on
 // while the page is left or reloaded, and ends with the login. Loaded after
-// app.js, whose helpers ($, el, capitalise, post, session, route) it uses.
+// app.js, whose helpers ($, el, capitalise, post, session, route, pageArg) it
+// uses.
 // What the shell writes is only ever inserted as text.
 'use strict';
 
@@ -649,6 +651,8 @@
   const box = $('console-screen');
   const input = $('console-input');
   let screen = null;
+  // The container the shell is in; none for the server's own.
+  let target = null;
   // The shell shown, how much of its output was read, and the request
   // reading it.
   let id = null;
@@ -749,20 +753,24 @@
     box.append(input);
   }
 
-  // The shells this login has open.
+  // The shells this login has open: the server's, or those in the container.
   async function openShells() {
+    const of = target;
     const response = await fetch('/api/console', { cache: 'no-store', headers: { 'X-Paritas-Background': '1' } });
     if (!response.ok) throw new Error('refused');
-    return (await response.json()).consoles;
+    const body = await response.json();
+    return of === null ? body.consoles : (body.containers || []).filter((c) => c.name === of).map((c) => c.id);
   }
 
   // Shows the shell left open, or starts one.
   async function start(fresh) {
     if (starting) return;
     starting = true;
+    const of = target;
     say('');
     try {
       const open = fresh ? [] : await openShells();
+      if (of !== target) return;
       if (id && open.includes(id) && screen) {
         read();
         input.focus({ preventScroll: true });
@@ -775,7 +783,14 @@
         id = open[open.length - 1];
         replaying = true;
       } else {
-        const [ok, body] = await post('/api/console/open', { cols: screen.cols, rows: screen.rows });
+        const asked = { cols: screen.cols, rows: screen.rows };
+        if (of !== null) Object.assign(asked, { container: of, root: $('console-root').checked });
+        const [ok, body] = await post('/api/console/open', asked);
+        if (of !== target) {
+          // Another console was gone to meanwhile.
+          if (ok) post('/api/console/close', { id: body.id });
+          return;
+        }
         if (!ok) {
           say(capitalise(body.error || 'The console did not open.'), 'Try again', () => start(true));
           return;
@@ -789,6 +804,7 @@
       say('Cannot reach the server.', 'Try again', () => start(false));
     } finally {
       starting = false;
+      if (of !== target && route === 'console' && session.logged_in) start(false);
     }
   }
 
@@ -860,6 +876,21 @@
       }
       return;
     }
+    if (target !== (pageArg || null)) {
+      stop();
+      screen = null;
+      target = pageArg || null;
+      box.replaceChildren(input);
+      $('console-root').checked = false;
+    }
+    const inside = target !== null;
+    $('console-crumbs').hidden = !inside;
+    $('console-container').textContent = target || '';
+    $('console-container').href = `#/docker/containers/${encodeURIComponent(target || '')}`;
+    $('console-root-label').hidden = !inside;
+    $('console-container-note').hidden = !inside;
+    $('console-server-note').hidden = inside;
+    if (inside) document.title = `${target} · Console · Paritas`;
     $('console-panel').hidden = !session.logged_in;
     $('console-tools').hidden = !session.logged_in;
     if (!session.logged_in || reading) return;
@@ -953,12 +984,14 @@
     else $('console-panel').requestFullscreen().catch(() => {});
     input.focus({ preventScroll: true });
   });
-  $('console-new').addEventListener('click', async () => {
+  async function anew() {
     const old = id;
     stop();
     if (old) await post('/api/console/close', { id: old });
     start(true);
-  });
+  }
+  $('console-new').addEventListener('click', anew);
+  $('console-root').addEventListener('change', anew);
   new ResizeObserver(() => {
     clearTimeout(sizeTimer);
     sizeTimer = setTimeout(fit, 80);

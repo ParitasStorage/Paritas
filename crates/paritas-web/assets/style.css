@@ -1718,6 +1718,13 @@ pre.diag-text { max-height: 70vh; }
 /* A disk's connection and serial number, under its device */
 .disk-about { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.6rem; margin-top: 0.15rem; font-size: 0.8rem; color: var(--muted); }
 
+/* Docker › Images, and a container's console */
+.docker-names { display: flex; flex-direction: column; gap: 0.1rem; overflow-wrap: anywhere; }
+#docker-clean-dialog .confirm { margin: 0.7rem 0; }
+#docker-images-sum { margin: 0 0 0.6rem; }
+.console-tools .confirm { margin: 0 0.4rem 0 0; align-items: center; }
+.console-tools .confirm input { margin-top: 0; }
+
 /* A data disk's page › Empty This Disk */
 #empty-body > * + * { margin-top: 0.7rem; }
 #empty-body .plain-list { margin: 0.4rem 0 0; padding-left: 1.2rem; overflow-wrap: anywhere; }

@@ -1885,6 +1885,40 @@ impl Backend for Demo {
         self.docker.remove_volume(name)
     }
 
+    fn docker_images(&self) -> Result<paritasd::docker_images::DockerImages, String> {
+        self.docker.images()
+    }
+
+    fn remove_image(&self, id: &str) -> Result<String, String> {
+        self.docker.remove_image(id)
+    }
+
+    fn prune_images(&self, all: bool) -> Result<String, String> {
+        self.docker.prune_images(all)
+    }
+
+    fn open_container_console(
+        &self,
+        name: &str,
+        root: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
+        let c = self.docker.detail(name)?;
+        if c.state != "running" {
+            return Err(format!(
+                "{name} is not running ({}): start it first",
+                c.state
+            ));
+        }
+        let (cols, rows) = paritasd::console::size(cols, rows);
+        let user = if root { "root" } else { "app" };
+        let prompt = format!("{user}@{}:/$ ", &c.id[..12.min(c.id.len())]);
+        Ok(Box::new(crate::demo_console::DemoTerminal::in_container(
+            prompt, cols, rows,
+        )))
+    }
+
     fn confirm_network(&self) -> Result<String, String> {
         self.system()?;
         self.state

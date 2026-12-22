@@ -87,8 +87,11 @@
 //! | `POST /api/docker/network/remove` | `{"name":"lan"}`: removes a network no container is on. Logged in. |
 //! | `POST /api/docker/volume` | `{"name":"data"}`: makes a volume. Logged in. |
 //! | `POST /api/docker/volume/remove` | `{"name":"data"}`: removes a volume no container uses, with its files. Logged in. |
-//! | `GET /api/console` | `{"consoles":["3f…"]}`: this login's open consoles. Logged in. |
-//! | `POST /api/console/open` | `{"cols":120,"rows":40}`: opens a terminal running root's shell; answers `{"id":"3f…"}`. It ends with the login. Logged in. |
+//! | `GET /api/docker/images` | `{"images":{"images":[…],"bytes":…,"unused_bytes":…}}` ([`DockerImages`](paritasd::docker_images::DockerImages)): every image, and what they take. Logged in. |
+//! | `POST /api/docker/image/remove` | `{"id":"0123456789ab"}`: removes an image no container was made from. Logged in. |
+//! | `POST /api/docker/images/prune` | `{"all":false}`: removes the images updates left behind, or with `all` every one no container uses. Logged in. |
+//! | `GET /api/console` | `{"consoles":["3f…"],"containers":[{"id":"4a…","name":"web-app-1","root":false}]}`: this login's open consoles, and those in containers. Logged in. |
+//! | `POST /api/console/open` | `{"cols":120,"rows":40}`: opens a terminal running root's shell, or with `"container":"web-app-1"` (and `"root":true`) a shell in that container; answers `{"id":"3f…"}`. It ends with the login. Logged in. |
 //! | `GET /api/console/output?id=<c>&from=<n>` | Its output as it comes, from byte `n` on (or the oldest kept; `X-Paritas-At` gives that place, and where the output so far ends), until the shell ends or another request asks. Logged in. |
 //! | `POST /api/console/input` | `{"id":"3f…","data":"ls\r"}`: types into it (`"hex":"6c73"` for bytes). Logged in. |
 //! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
@@ -818,7 +821,20 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => {
                     let owner = req.cookie.and_then(session_cookie).unwrap_or("");
-                    Reply::json(200, json!({ "consoles": self.consoles.of(owner) }))
+                    let open = self.consoles.of(owner);
+                    let shells: Vec<&String> = open
+                        .iter()
+                        .filter(|(_, c)| c.is_none())
+                        .map(|(id, _)| id)
+                        .collect();
+                    let containers: Vec<Value> = open
+                        .iter()
+                        .filter_map(|(id, c)| {
+                            let (name, root) = c.as_ref()?;
+                            Some(json!({ "id": id, "name": name, "root": root }))
+                        })
+                        .collect();
+                    Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
             "/api/packages" | "/api/vms" | "/api/vms/images" => {
@@ -839,6 +855,13 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.docker_objects() {
                     Ok(o) => Reply::json(200, json!({ "objects": o })),
+                    Err(why) => Reply::error(409, &why),
+                },
+            },
+            "/api/docker/images" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.docker_images() {
+                    Ok(i) => Reply::json(200, json!({ "images": i })),
                     Err(why) => Reply::error(409, &why),
                 },
             },
@@ -967,6 +990,8 @@ impl<'a> App<'a> {
             | "/api/docker/network/remove"
             | "/api/docker/volume"
             | "/api/docker/volume/remove"
+            | "/api/docker/image/remove"
+            | "/api/docker/images/prune"
             | "/api/self-tests"
             | "/api/console/open"
             | "/api/console/input"
@@ -1041,7 +1066,7 @@ impl<'a> App<'a> {
             }
             _ => {
                 let owner = req.cookie.and_then(session_cookie).unwrap_or("");
-                let opened = self.consoles.add(owner, consoles::Kind::Screen, || {
+                let opened = self.consoles.add(owner, consoles::Kind::Screen, None, || {
                     self.backend.open_vm_screen(name)
                 });
                 match opened {
@@ -1063,12 +1088,29 @@ impl<'a> App<'a> {
             let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
                 return Reply::error(400, "give cols and rows");
             };
-            let opened = self.consoles.add(owner, consoles::Kind::Shell, || {
-                self.backend.open_console(cols, rows)
+            let container = body["container"].as_str().map(|name| {
+                let root = body["root"].as_bool() == Some(true);
+                (name.to_string(), root)
             });
+            let opened = self
+                .consoles
+                .add(
+                    owner,
+                    consoles::Kind::Shell,
+                    container.clone(),
+                    || match &container {
+                        Some((name, root)) => {
+                            self.backend.open_container_console(name, *root, cols, rows)
+                        }
+                        None => self.backend.open_console(cols, rows),
+                    },
+                );
             return match opened {
                 Ok(id) => {
-                    log(req, "open a console");
+                    match &container {
+                        Some((name, _)) => log(req, &format!("open a console in {name}")),
+                        None => log(req, "open a console"),
+                    }
                     Reply::json(200, json!({ "id": id }))
                 }
                 Err(why) => Reply::error(409, &why),
@@ -1396,6 +1438,8 @@ impl<'a> App<'a> {
                 | "/api/docker/network/remove"
                 | "/api/docker/volume"
                 | "/api/docker/volume/remove"
+                | "/api/docker/image/remove"
+                | "/api/docker/images/prune"
                 | "/api/self-tests"
                 | "/api/console/open"
                 | "/api/console/input"
@@ -1997,6 +2041,25 @@ impl<'a> App<'a> {
                     };
                 log(req, &format!("make the Docker network {}", network.name));
                 Reply::done(self.backend.create_network(&network))
+            }
+            "/api/docker/image/remove" => {
+                let Some(id) = body["id"].as_str() else {
+                    return Reply::error(400, "give id");
+                };
+                log(req, &format!("remove the Docker image {id}"));
+                Reply::done(self.backend.remove_image(id))
+            }
+            "/api/docker/images/prune" => {
+                let all = body["all"].as_bool() == Some(true);
+                log(
+                    req,
+                    if all {
+                        "remove every unused Docker image"
+                    } else {
+                        "remove the Docker images updates left"
+                    },
+                );
+                Reply::done(self.backend.prune_images(all))
             }
             "/api/docker/network/remove" | "/api/docker/volume" | "/api/docker/volume/remove" => {
                 let Some(name) = body["name"].as_str() else {

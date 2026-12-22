@@ -1,10 +1,12 @@
 //! `paritas docker` and `paritas compose`: Docker, run while the array is
 //! started, and its Compose projects.
 
+use crate::human;
 use crate::{CmdResult, ask_server, done};
 use clap::Subcommand;
 use paritasd::control::{Request, Response};
 use paritasd::docker::DockerInfo;
+use paritasd::docker_images::DockerImages;
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
@@ -23,6 +25,20 @@ pub enum DockerCommand {
     },
     /// Stop Docker and its containers, and no longer start it.
     Disable,
+    /// List the images: what each takes, and the containers using it.
+    Images,
+    /// Remove the images updates left behind, which have no name any more
+    /// (Paritas does so after each update it makes), or with --all every
+    /// image no container uses.
+    Prune {
+        /// Those that still have their name too: a stack that is stopped
+        /// downloads its images again when it is started.
+        #[arg(long)]
+        all: bool,
+        /// Do not ask first (with --all).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,7 +148,72 @@ pub fn docker_cmd(action: DockerCommand) -> CmdResult {
             enabled: Some(false),
             location: None,
         })?),
+        DockerCommand::Images => {
+            for line in image_lines(&images()?) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        DockerCommand::Prune { all, yes } => {
+            if all && !yes {
+                use std::io::{BufRead, IsTerminal, Write};
+                let found = images()?;
+                let unused = found.images.iter().filter(|i| i.containers.is_empty());
+                print!(
+                    "{} image(s) that no container uses, {}. Remove them? [y/N] ",
+                    unused.count(),
+                    human(found.unused_bytes)
+                );
+                if !std::io::stdin().is_terminal() {
+                    println!();
+                    return Err("not asking without a terminal: pass --yes".into());
+                }
+                std::io::stdout().flush()?;
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                if !matches!(line.trim(), "y" | "Y" | "yes") {
+                    return Err("nothing was removed".into());
+                }
+            }
+            done(ask(Request::PruneImages { all })?)
+        }
     }
+}
+
+fn images() -> Result<DockerImages, Box<dyn std::error::Error>> {
+    match ask(Request::DockerImages)? {
+        Response::DockerImages(i) => Ok(i),
+        Response::Error(e) => Err(e.into()),
+        _ => Err("unexpected answer from paritas serve".into()),
+    }
+}
+
+/// The images, a line each, then what they take.
+fn image_lines(d: &DockerImages) -> Vec<String> {
+    let mut out: Vec<String> = d
+        .images
+        .iter()
+        .map(|i| {
+            let name = if i.tags.is_empty() {
+                format!("(replaced) {}", i.was.as_deref().unwrap_or(&i.id))
+            } else {
+                i.tags.join(", ")
+            };
+            let used = if i.containers.is_empty() {
+                format!("unused, {} its own", human(i.own_bytes))
+            } else {
+                format!("used by {}", i.containers.join(", "))
+            };
+            format!("{name}: {}, {used}", human(i.bytes))
+        })
+        .collect();
+    out.push(format!(
+        "{} image(s) take {}; {} of it is of images no container uses",
+        d.images.len(),
+        human(d.bytes),
+        human(d.unused_bytes)
+    ));
+    out
 }
 
 /// `paritas compose`.

@@ -1,6 +1,6 @@
 // The Docker pages, after Portainer's: an Overview, Templates (apps
 // deployed as stacks), Stacks (Compose projects: their containers, brought
-// up or down, edited, their logs), Containers, Networks and Volumes, each
+// up or down, edited, their logs), Containers, Images, Networks and Volumes, each
 // container and stack on its own page, and Docker's settings (on or off,
 // its disk). Loaded after app.js and docker-templates.js, whose helpers
 // ($, el, human, capitalise, post, session, route, pageArg, lastStatus,
@@ -12,12 +12,14 @@
   const TEMPLATES = window.paritasTemplates || [];
   let info = null;
   let objects = null;
+  let images = null;
+  let imagesAt = 0;
   let detail = null;
   let detailOf = null;
   let timer = null;
   // What each page was last drawn from, so it is redrawn only on change.
   const drawn = {};
-  const selected = { containers: new Set(), networks: new Set(), volumes: new Set() };
+  const selected = { containers: new Set(), images: new Set(), networks: new Set(), volumes: new Set() };
   let editing = null;
   let logsOf = null;
   let confirming = null;
@@ -67,7 +69,7 @@
     }
   }
 
-  async function load() {
+  async function load(force) {
     const [ok, body] = await getJson('/api/docker');
     info = ok ? body.docker : null;
     let error = ok ? '' : body.error;
@@ -76,6 +78,16 @@
       const [okO, bodyO] = await getJson('/api/docker/objects');
       if (okO) objects = bodyO.objects;
       else error = bodyO.error;
+    }
+    if (!info || !info.running) images = null;
+    else if (route === 'docker/images' || route === 'docker') {
+      // The engine adds these up: not asked for each time.
+      if (force || !images || Date.now() - imagesAt > 15000) {
+        const [okI, bodyI] = await getJson('/api/docker/images');
+        images = okI ? bodyI.images : null;
+        imagesAt = Date.now();
+        if (!okI && route === 'docker/images') error = bodyI.error;
+      }
     }
     if (route === 'docker/container' && info && info.running) {
       const [okD, bodyD] = await getJson(`/api/docker/container?name=${encodeURIComponent(pageArg || '')}`);
@@ -172,7 +184,7 @@
   // ----- Overview -----
 
   function drawOverview() {
-    const key = JSON.stringify([info, objects]);
+    const key = JSON.stringify([info, objects, images]);
     if (drawn.overview === key) return;
     drawn.overview = key;
     const tiles = $('docker-tiles');
@@ -195,6 +207,7 @@
       if (healthy) words.push(`${healthy} healthy`);
       if (unhealthy) words.push(`${unhealthy} unhealthy`);
       list.push(tile('#/docker/containers', 'Containers', String(cs.length), words.join(', ')));
+      if (images) list.push(tile('#/docker/images', 'Images', String(images.images.length), `${human(images.bytes)}, ${images.unused_bytes ? `${human(images.unused_bytes)} of it unused` : 'all in use'}`));
       const own = objects.networks.filter((n) => !n.builtin).length;
       list.push(tile('#/docker/networks', 'Networks', String(objects.networks.length), `${own} made by stacks or by hand, ${objects.networks.length - own} Docker’s own`));
       const unused = objects.volumes.filter((v) => !v.containers.length).length;
@@ -609,6 +622,7 @@
     }
     const toolbar = el('div', { className: 'docker-actions', role: 'toolbar' }, ...containerButtons([{ name: d.name, state: d.state, stack: d.stack }]));
     toolbar.setAttribute('aria-label', `For ${d.name}`);
+    if (d.state === 'running') toolbar.prepend(el('a', { className: 'button small secondary', id: 'docker-container-console', href: `#/console/${encodeURIComponent(d.name)}` }, 'Console'));
     const status = el(
       'section',
       { className: 'panel' },
@@ -648,6 +662,71 @@
     parts.push(logsBox());
     box.replaceChildren(...parts);
     if (arrived) loadContainerLogs();
+  }
+
+  // ----- Images -----
+
+  const unusedImages = () => (images ? images.images.filter((i) => !i.containers.length) : []);
+  const imageName = (i) => i.tags[0] || i.was || i.id;
+  const alone = (list) => list.reduce((sum, i) => sum + i.own_bytes, 0);
+
+  function drawImages() {
+    const filter = filterText('docker-images-filter');
+    const only = $('docker-images-unused').checked;
+    const all = images ? images.images : [];
+    const list = all.filter((i) => (!only || !i.containers.length) && matches([...i.tags, i.was, i.id, ...i.containers], filter));
+    // Those in use cannot be removed, so they are not chosen either.
+    if (images) keepKnown(selected.images, unusedImages().map((i) => i.id));
+    const key = JSON.stringify([list, [...selected.images], images && images.bytes, info && info.running]);
+    if (drawn.images === key) return;
+    drawn.images = key;
+    $('docker-images').replaceChildren(
+      ...list.map((i) => {
+        const name = i.tags.length ? i.tags.map((t) => el('span', { className: 'mono' }, t)) : [el('span', { className: 'mono' }, i.was || i.id), el('span', { className: 'muted' }, 'Replaced by an update')];
+        const users = i.containers.length ? joinNodes(i.containers.map(containerLink)) : [el('span', { className: 'badge warn' }, 'Unused')];
+        return el('tr', {}, checkCell(selected.images, i.id, i.containers.length > 0), el('td', {}, el('div', { className: 'docker-names' }, ...name)), el('td', {}, ...users), el('td', { className: 'num' }, human(i.bytes)), el('td', { className: 'num' }, human(i.own_bytes)), el('td', {}, i.created > 0 ? when(i.created) : '—'));
+      }),
+    );
+    selectAll('docker-images', selected.images, list.filter((i) => !i.containers.length).map((i) => i.id));
+    $('docker-images-none').hidden = list.length > 0 || !images;
+    $('docker-images-none').textContent = all.length ? 'No image matches.' : 'No images yet: starting a stack downloads its images.';
+    const unused = unusedImages();
+    $('docker-images-sum').hidden = !images || !all.length;
+    if (images) $('docker-images-sum').textContent = `${all.length} ${all.length === 1 ? 'image takes' : 'images take'} ${human(images.bytes)}. ${unused.length ? `No container uses ${unused.length} of them: ${human(images.unused_bytes)} can be given back.` : 'All are in use.'}`;
+    $('docker-images-remove').disabled = selected.images.size === 0;
+    $('docker-images-clean').disabled = unused.length === 0;
+  }
+
+  function removeImages() {
+    const chosen = unusedImages().filter((i) => selected.images.has(i.id));
+    openConfirm(chosen.length === 1 ? `Remove ${imageName(chosen[0])}?` : `Remove ${chosen.length} images?`, `${chosen.map(imageName).join(', ')}: ${human(alone(chosen))} given back. A stack using one downloads it again when it starts.`, () => removeEach(chosen.map((i) => i.id), '/api/docker/image/remove', selected.images, 'id'));
+  }
+
+  function openClean() {
+    const unused = unusedImages();
+    const old = unused.filter((i) => !i.tags.length);
+    const words = (list) => `(${list.length}, ${human(alone(list))})`;
+    $('docker-clean-old-size').textContent = words(old);
+    $('docker-clean-all-size').textContent = words(unused);
+    $('docker-clean-old').disabled = !old.length;
+    $('docker-clean-old').checked = old.length > 0;
+    $('docker-clean-all').checked = !old.length;
+    $('docker-clean-error').textContent = '';
+    $('docker-clean-dialog').showModal();
+  }
+
+  async function submitClean(event) {
+    event.preventDefault();
+    $('docker-clean-submit').disabled = true;
+    const [ok, res] = await post('/api/docker/images/prune', { all: $('docker-clean-all').checked });
+    $('docker-clean-submit').disabled = false;
+    if (!ok) {
+      $('docker-clean-error').textContent = capitalise(res.error || 'Not removed.');
+      return;
+    }
+    $('docker-clean-dialog').close();
+    showNotice('ok', capitalise(res.done));
+    await refresh(true);
   }
 
   // ----- Networks -----
@@ -717,11 +796,11 @@
     openConfirm(names.length === 1 ? `Remove the network ${names[0]}?` : `Remove ${names.length} networks?`, `${names.join(', ')}: a network with containers on it is kept.`, () => removeEach(names, '/api/docker/network/remove', selected.networks));
   }
 
-  async function removeEach(names, path, set) {
+  async function removeEach(names, path, set, key = 'name') {
     const done = [];
     const failed = [];
     for (const name of names) {
-      const [ok, res] = await post(path, { name });
+      const [ok, res] = await post(path, { [key]: name });
       if (ok) {
         done.push(res.done);
         set.delete(name);
@@ -850,13 +929,14 @@
     if (route === 'docker/stack') drawStack();
     if (route === 'docker/containers') drawContainers();
     if (route === 'docker/container') drawContainer();
+    if (route === 'docker/images') drawImages();
     if (route === 'docker/networks') drawNetworks();
     if (route === 'docker/volumes') drawVolumes();
   }
 
   async function refresh(force) {
     if (!session.logged_in || !isDockerPage()) return;
-    await load();
+    await load(force);
     for (const view of document.querySelectorAll('[data-docker-view]')) view.hidden = false;
     if (force) {
       const of = drawn.containerOf;
@@ -893,6 +973,7 @@
   function clear() {
     info = null;
     objects = null;
+    images = null;
     detail = null;
     for (const k of Object.keys(drawn)) delete drawn[k];
     for (const view of document.querySelectorAll('[data-docker-view]')) view.hidden = true;
@@ -923,10 +1004,13 @@
   $('docker-network-driver').addEventListener('change', networkDriverChanged);
   $('docker-network-form').addEventListener('submit', submitNetwork);
   $('docker-networks-remove').addEventListener('click', removeNetworks);
+  $('docker-images-remove').addEventListener('click', removeImages);
+  $('docker-images-clean').addEventListener('click', openClean);
+  $('docker-clean-form').addEventListener('submit', submitClean);
   $('docker-volume-add').addEventListener('click', openVolume);
   $('docker-volume-form').addEventListener('submit', submitVolume);
   $('docker-volumes-remove').addEventListener('click', removeVolumes);
-  for (const id of ['docker-templates-filter', 'docker-templates-category', 'docker-stacks-filter', 'docker-containers-filter', 'docker-networks-filter', 'docker-volumes-filter', 'docker-volumes-unused']) {
+  for (const id of ['docker-templates-filter', 'docker-templates-category', 'docker-stacks-filter', 'docker-containers-filter', 'docker-images-filter', 'docker-images-unused', 'docker-networks-filter', 'docker-volumes-filter', 'docker-volumes-unused']) {
     $(id).addEventListener('input', draw);
     $(id).addEventListener('change', draw);
   }

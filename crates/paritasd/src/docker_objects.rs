@@ -599,6 +599,15 @@ impl Docker {
         parse_detail(&self.docker(&["container", "inspect", name])?)
     }
 
+    /// Whether container `name` runs, so that a shell can be started in it.
+    pub fn need_running(&self, name: &str) -> Result<(), String> {
+        let detail = self.container_detail(name)?;
+        match detail.state.as_str() {
+            "running" => Ok(()),
+            state => Err(format!("{name} is not running ({state}): start it first")),
+        }
+    }
+
     /// Does `action` ([`CONTAINER_ACTIONS`]) to container `name`; `remove`
     /// stops it first, and keeps its volumes.
     pub fn container_action(&self, name: &str, action: &str) -> Result<String, String> {

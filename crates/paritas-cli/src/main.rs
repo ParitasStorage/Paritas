@@ -898,6 +898,7 @@ fn done(response: Response) -> CmdResult {
         | Response::DiskDetail(_)
         | Response::Docker(_)
         | Response::DockerObjects(_)
+        | Response::DockerImages(_)
         | Response::Packages(_)
         | Response::Vms(_)
         | Response::VmImages(_)

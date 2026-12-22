@@ -119,6 +119,46 @@ test('a disk is emptied: the plan, then the progress, then stopped', async () =>
   await d.until('document.getElementById("empty-plan")');
 });
 
+test('unused images are cleaned up', async () => {
+  await d.go('docker/images');
+  await d.until('document.querySelectorAll("#docker-images tr").length > 3');
+  // One in use cannot be chosen.
+  const used = '[...document.querySelectorAll("#docker-images tr")].filter((r) => !/Unused/.test(r.innerText))';
+  assert.equal(await d.js(`${used}.every((r) => r.querySelector("input").disabled)`), true);
+  const old = '/Replaced by an update/.test(document.getElementById("docker-images").innerText)';
+  assert.equal(await d.js(old), true);
+  await d.click('#docker-images-clean');
+  assert.equal(await d.js('document.getElementById("docker-clean-old").checked'), true, 'the safe choice first');
+  await d.click('#docker-clean-submit');
+  await d.until(`!document.getElementById("docker-clean-dialog").open && !(${old})`);
+  await d.js('document.getElementById("docker-images-unused").click()');
+  await d.until('document.querySelectorAll("#docker-images tr").length > 0');
+  await d.js('document.querySelector("#docker-images input").click()');
+  await d.click('#docker-images-remove');
+  await d.until('document.getElementById("docker-remove-dialog").open');
+  await d.js('document.getElementById("docker-remove-form").requestSubmit()');
+  await d.until('!document.getElementById("docker-remove-dialog").open');
+});
+
+test('a container has a console of its own', async () => {
+  await d.go('docker/containers/media-jellyfin-1');
+  await d.until('document.getElementById("docker-container-console")');
+  await d.click('#docker-container-console');
+  const shown = 'document.getElementById("console-screen").innerText';
+  await d.until(`/app@[0-9a-f]+:/.test(${shown})`, 'its prompt');
+  await d.js('document.getElementById("console-input").focus()');
+  await d.type('echo inside');
+  await d.key('Enter', 'Enter', 13);
+  await d.until(`/\\ninside/.test(${shown})`);
+  // As root is another session; the server's own shell is apart from both.
+  await d.click('#console-root');
+  await d.until(`/root@[0-9a-f]+:/.test(${shown}) && !/inside/.test(${shown})`, 'as root');
+  await d.go('console');
+  await d.until(`/root@paritas/.test(${shown}) && !/root@[0-9a-f]{8}/.test(${shown})`, 'the server');
+  await d.go('console/media-jellyfin-1');
+  await d.until(`/root@[0-9a-f]+:/.test(${shown})`, 'still there');
+});
+
 test('a network change waits to be kept', async () => {
   await d.go('settings/network');
   await d.until('document.querySelectorAll("#netmap [data-node]").length > 4', 'the diagram is drawn');

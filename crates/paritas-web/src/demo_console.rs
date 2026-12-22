@@ -30,6 +30,7 @@ const STATUS: &str = "Array 3f6c2a1e: \x1b[33mdegraded\x1b[0m, can survive 1 mor
 
 #[derive(Default)]
 struct State {
+    prompt: String,
     out: VecDeque<u8>,
     line: String,
     /// A full-screen program is shown.
@@ -45,13 +46,24 @@ pub struct DemoTerminal(Mutex<State>, Condvar);
 impl DemoTerminal {
     /// A pretend shell, `cols` by `rows`.
     pub fn new(cols: u16, rows: u16) -> DemoTerminal {
+        let hello = "Welcome to the Paritas demo's console. Type \x1b[1mhelp\x1b[0m.\n\n";
+        DemoTerminal::with(PROMPT.into(), hello, cols, rows)
+    }
+
+    /// One in a container, with its own prompt.
+    pub fn in_container(prompt: String, cols: u16, rows: u16) -> DemoTerminal {
+        DemoTerminal::with(prompt, "", cols, rows)
+    }
+
+    fn with(prompt: String, hello: &str, cols: u16, rows: u16) -> DemoTerminal {
         let mut s = State {
+            prompt,
             cols,
             rows,
             ..State::default()
         };
-        s.say("Welcome to the Paritas demo's console. Type \x1b[1mhelp\x1b[0m.\n\n");
-        s.say(PROMPT);
+        s.say(hello);
+        s.ask();
         DemoTerminal(Mutex::new(s), Condvar::new())
     }
 }
@@ -59,6 +71,11 @@ impl DemoTerminal {
 impl State {
     fn say(&mut self, text: &str) {
         self.out.extend(text.replace('\n', "\r\n").into_bytes());
+    }
+
+    fn ask(&mut self) {
+        let prompt = self.prompt.clone();
+        self.say(&prompt);
     }
 
     fn full_screen(&mut self) {
@@ -107,7 +124,7 @@ impl State {
             ["echo", rest @ ..] => self.say(&format!("{}\n", rest.join(" "))),
             [other, ..] => self.say(&format!("demo: command not found: {other}\n")),
         }
-        self.say(PROMPT);
+        self.ask();
     }
 
     fn typed(&mut self, c: char) {
@@ -115,7 +132,7 @@ impl State {
             if c == 'q' || c == '\x03' {
                 self.full = false;
                 self.say("\x1b[?1049l");
-                self.say(PROMPT);
+                self.ask();
             }
             return;
         }
@@ -133,7 +150,7 @@ impl State {
             '\x03' => {
                 self.line.clear();
                 self.say("^C\n");
-                self.say(PROMPT);
+                self.ask();
             }
             '\x04' if self.line.is_empty() => self.ended = true,
             c if !c.is_control() && self.line.len() < 1000 => {

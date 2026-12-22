@@ -1264,7 +1264,7 @@ running, and otherwise changes the system directly.
   first: users see only the shares they are given. Also on the web page's
   **Users**.
 
-### `paritas docker show | enable [--on auto|usb|<DISK>] | disable`
+### `paritas docker show | enable [--on auto|usb|<DISK>] | disable | images | prune [--all] [--yes]`
 
 Docker, on the Paritas OS (elsewhere, use the system's own Docker: these
 commands then say so). Docker runs while the array is started. Its
@@ -1305,6 +1305,13 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   started again where it was, and the setting is not changed. Also on the web
   page, as **Data on**: *Auto*, *Boot USB* or a disk.
 - **`disable`** stops it and its containers, and no longer starts it.
+- **`images`** lists the images: the size of each, the containers using it,
+  or what it takes alone if none does, and what they take together.
+- **`prune`** removes the images that lost their name to a newer one, which
+  updates by hand leave (Paritas removes those its own updates replace).
+  With **`--all`**, every image no container uses, after asking (`--yes`
+  does not ask): a stack that is stopped downloads its images again when it
+  is started.
 
 Also on the web page's **Docker › Docker Settings**.
 
@@ -1331,7 +1338,8 @@ digits, `-` and `_`. Needs `paritas serve`.
   `docker compose up -d` (create and start its containers), `down` (stop
   and remove its containers and networks; volumes are kept), `restart`,
   `pull` (download its images' newer versions), or `pull` then `up -d`
-  (recreating the containers whose image changed). Each runs in the
+  (recreating the containers whose image changed), after which the images
+  it replaced, which have no name any more, are removed. Each runs in the
   background, one at a time for a project: `list` shows it under way, and
   why it failed, which is also notified.
 - **`logs <NAME> [--lines <N>]`** prints its containers' logs, the last
@@ -1374,6 +1382,17 @@ On the web page, Docker's pages follow Portainer's (logged in):
   needed; an address range for the containers, and a gateway, optional);
   any can be internal (no traffic outside it). Ticked ones are removed if
   no container is on them; Docker's own (`bridge`, `host`, `none`) stay.
+- **Docker › Images**: every image with its names, the containers using
+  it (or *Unused*), its size, what it takes alone (images share parts, so
+  this is what removing it gives back) and when it was made; *Unused only*
+  lists the others. Ticked ones are removed. **Clean Up…** removes those
+  updates left behind, or every one no container uses, as `paritas docker
+  prune` does.
+- **A container's console** (*Console* on a running container's page):
+  a shell in it (`bash` if it has it, or `sh`), as its own user or *As
+  root*, on the terminal the Console page has. It goes on while other
+  pages are visited, and ends, with what runs in it, when it is closed or
+  the login ends. A container without a shell says so.
 - **Docker › Volumes**: every volume with its stack, the containers using
   it (or *Unused*), where its files are and when it was made; *Unused
   only* lists the others. **Add Volume…** makes one (local driver);

@@ -5,6 +5,10 @@
 //! open files; the web server only relays bytes. The shell runs in a
 //! systemd scope of its own, so that it neither ends with nor holds up
 //! `paritas.service`, and gets a hangup once the master side is closed.
+//!
+//! A shell in a Docker container ([`open_in_container`]) is started by the
+//! engine, not by the `docker exec` on the terminal, and would go on when
+//! that ends: it is known by a mark in its environment, and hung up on.
 
 /// A terminal's size, kept to what programs cope with.
 pub fn size(cols: u16, rows: u16) -> (u16, u16) {
@@ -30,8 +34,31 @@ pub fn root_shell(passwd: &str) -> (String, String) {
     )
 }
 
+/// The best shell a container has: `bash`, or else `sh`.
+const ANY_SHELL: &str = "command -v bash > /dev/null 2>&1 && exec bash; exec sh";
+
+/// The arguments of `docker` that start a shell in container `name`, its
+/// environment marked with `mark`.
+pub fn exec_args(name: &str, root: bool, mark: &str) -> Vec<String> {
+    let mark = format!("{MARK}={mark}");
+    let mut args = vec![
+        "exec",
+        "--interactive",
+        "--tty",
+        "--env",
+        "TERM=xterm-256color",
+        "--env",
+        &mark,
+    ];
+    if root {
+        args.extend(["--user", "0"]);
+    }
+    args.extend([name, "sh", "-c", ANY_SHELL]);
+    args.into_iter().map(str::to_string).collect()
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::{Terminal, open};
+pub use linux::{Terminal, open, open_in_container};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -58,6 +85,14 @@ mod linux {
         let passwd = std::fs::read_to_string(crate::shares::host_path(Path::new("/etc/passwd")))
             .unwrap_or_default();
         let (shell, home) = root_shell(&passwd);
+        let mut cmd = scope()?;
+        cmd.args([&shell, "-l"]);
+        cmd.env("HOME", &home).env("SHELL", &shell).current_dir("/");
+        start(cmd, cols, rows, || {})
+    }
+
+    /// `systemd-run`, for a program in a scope of its own.
+    fn scope() -> Result<Command, String> {
         let mut cmd = crate::fs::host_command("systemd-run")?;
         // An interactive shell ignores SIGTERM: at shutdown it gets a
         // hangup too, and is not waited for long.
@@ -69,15 +104,58 @@ mod linux {
             "--property=SendSIGHUP=yes",
             "--property=TimeoutStopSec=5s",
             "--",
-            &shell,
-            "-l",
         ]);
-        cmd.env("HOME", &home).env("SHELL", &shell).current_dir("/");
-        start(cmd, cols, rows)
+        Ok(cmd)
+    }
+
+    /// Opens a terminal running a shell in Docker container `name`, as its
+    /// root or as its own user: the terminal's master side.
+    pub fn open_in_container(
+        name: &str,
+        root: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<OwnedFd, String> {
+        let mark = crate::random::uuid_v4().to_string();
+        let mut cmd = scope()?;
+        cmd.arg("docker").args(exec_args(name, root, &mark));
+        cmd.env("HOME", "/root").current_dir("/");
+        start(cmd, cols, rows, move || hang_up(&mark))
+    }
+
+    /// Hangs up on every program with `mark` in its environment, as a
+    /// terminal that goes away does; what was started to outlive its shell
+    /// (`nohup`) goes on.
+    pub(super) fn hang_up(mark: &str) {
+        let wanted = format!("{MARK}={mark}").into_bytes();
+        let Ok(all) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for p in all.flatten() {
+            let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            let marked = std::fs::read(p.path().join("environ"))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == wanted));
+            if marked {
+                // SAFETY: a signal to one process; a stopped one is woken
+                // to take it.
+                unsafe {
+                    libc::kill(pid, libc::SIGHUP);
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
+        }
     }
 
     /// Runs `cmd` on a new terminal, which it controls: the master side.
-    pub(super) fn start(mut cmd: Command, cols: u16, rows: u16) -> Result<OwnedFd, String> {
+    /// `after` is done once it has ended.
+    pub(super) fn start(
+        mut cmd: Command,
+        cols: u16,
+        rows: u16,
+        after: impl FnOnce() + Send + 'static,
+    ) -> Result<OwnedFd, String> {
         let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
         let size = winsize(cols, rows);
         // SAFETY: both descriptors are valid places to write to, and the
@@ -142,7 +220,10 @@ mod linux {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start the shell: {e}"))?;
-        std::thread::spawn(move || child.wait());
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            after();
+        });
         Ok(master)
     }
 
@@ -256,6 +337,38 @@ mod tests {
         assert_eq!(size(0, 9999), (2, 300));
     }
 
+    #[test]
+    fn a_shell_in_a_container() {
+        let a = exec_args("web-1", false, "m").join(" ");
+        assert!(a.starts_with("exec --interactive --tty "), "{a}");
+        assert!(a.contains(" --env PARITAS_CONSOLE=m web-1 sh -c "), "{a}");
+        let a = exec_args("web-1", true, "m").join(" ");
+        assert!(a.contains(" --user 0 web-1 sh "), "{a}");
+    }
+
+    /// Only what carries the mark is hung up on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_up() {
+        let sleep = |mark: &str| {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .env(MARK, mark)
+                .spawn()
+                .unwrap()
+        };
+        let own = format!("test-{}", std::process::id());
+        let (mut one, mut other) = (sleep(&own), sleep(&format!("{own}-other")));
+        // Its environment is its own once it has started.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        linux::hang_up(&own);
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(one.wait().unwrap().signal(), Some(libc::SIGHUP));
+        assert!(other.try_wait().unwrap().is_none(), "the other goes on");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
     /// A shell on a terminal: it controls it, sees its size, takes what is
     /// typed, and its end is seen.
     #[cfg(target_os = "linux")]
@@ -264,7 +377,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let mut cmd = std::process::Command::new("sh");
         cmd.env("PS1", "");
-        let t = Terminal::new(linux::start(cmd, 100, 30).unwrap()).unwrap();
+        let t = Terminal::new(linux::start(cmd, 100, 30, || {}).unwrap()).unwrap();
         let wait = Duration::from_secs(5);
         let until = |what: &str| {
             let (start, mut seen, mut buf) = (Instant::now(), String::new(), [0u8; 4096]);

@@ -2329,3 +2329,92 @@ fn taking_a_disk_out() {
     assert!(error(r#"{"disk":"disk1"}"#).contains("disk 3 is missing"));
     assert!(error(r#"{"disk":"P"}"#).contains("not a data disk"));
 }
+
+/// Docker's images: listed with who uses them, removed when nobody does.
+#[test]
+fn docker_images() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/docker/images")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |url: &'static str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(url, body)
+        })
+    };
+    let list = || json(&get_in(&app, "/api/docker/images"))["images"].clone();
+    let before = list();
+    let images = before["images"].as_array().unwrap().clone();
+    let of = |used: bool| {
+        images
+            .iter()
+            .find(|i| i["containers"].as_array().unwrap().is_empty() != used)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let remove = |id: &str| send("/api/docker/image/remove", &format!(r#"{{"id":"{id}"}}"#));
+    let r = remove(&of(true));
+    assert_eq!(r.status, 409);
+    assert!(json(&r)["error"].as_str().unwrap().contains("is used by"));
+    assert_eq!(remove(&of(false)).status, 200);
+    assert_eq!(send("/api/docker/image/remove", "{}").status, 400);
+    // Those updates left first, then all without a container.
+    let nameless = |l: &Value| {
+        let all = l["images"].as_array().unwrap();
+        all.iter()
+            .filter(|i| i["tags"].as_array().unwrap().is_empty())
+            .count()
+    };
+    assert_eq!(nameless(&list()), 2);
+    assert_eq!(send("/api/docker/images/prune", "{}").status, 200);
+    assert_eq!(nameless(&list()), 0);
+    assert!(list()["unused_bytes"].as_u64().unwrap() > 0);
+    let r = send("/api/docker/images/prune", r#"{"all":true}"#);
+    assert!(json(&r)["done"].as_str().unwrap().contains("given back"));
+    assert_eq!(list()["unused_bytes"], 0);
+}
+
+/// A console in a container is this login's, and apart from the server's.
+#[test]
+fn container_console() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let open = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/console/open", body)
+        })
+    };
+    let r = open(r#"{"cols":80,"rows":24,"container":"hello"}"#);
+    assert_eq!(r.status, 409);
+    assert!(
+        json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not running")
+    );
+    assert_eq!(
+        open(r#"{"cols":80,"rows":24,"container":"--privileged"}"#).status,
+        409
+    );
+    let r = open(r#"{"cols":80,"rows":24,"container":"media-jellyfin-1","root":true}"#);
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    let id = json(&r)["id"].as_str().unwrap().to_string();
+    let all = json(&app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        ..get("/api/console")
+    }));
+    assert_eq!(all["consoles"].as_array().unwrap().len(), 0);
+    assert_eq!(all["containers"][0]["id"], id.as_str());
+    assert_eq!(all["containers"][0]["name"], "media-jellyfin-1");
+    assert_eq!(all["containers"][0]["root"], true);
+    // Another login sees none of it.
+    let others = json(&get_in(&app, "/api/console"));
+    assert_eq!(others["containers"].as_array().unwrap().len(), 0);
+}

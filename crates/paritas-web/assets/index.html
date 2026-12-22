@@ -93,7 +93,8 @@
         <li><a href="#/docker" data-route="docker" data-keywords="docker dashboard engine containers running stopped summary"><span class="side-text">Overview</span></a></li>
         <li><a href="#/docker/templates" data-route="docker/templates" data-keywords="apps applications app store install deploy catalog jellyfin nextcloud"><span class="side-text">Templates</span></a></li>
         <li><a href="#/docker/stacks" data-route="docker/stacks" data-keywords="compose projects yaml apps applications services up down"><span class="side-text">Stacks</span><span class="mark" id="mark-docker" hidden></span></a></li>
-        <li><a href="#/docker/containers" data-route="docker/containers" data-keywords="container start stop restart kill pause logs inspect"><span class="side-text">Containers</span></a></li>
+        <li><a href="#/docker/containers" data-route="docker/containers" data-keywords="container start stop restart kill pause logs inspect console shell exec"><span class="side-text">Containers</span></a></li>
+        <li><a href="#/docker/images" data-route="docker/images" data-keywords="image space size clean up cleanup prune unused old remove"><span class="side-text">Images</span></a></li>
         <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
         <li><a href="#/docker/volumes" data-route="docker/volumes" data-keywords="volume data storage persistent unused"><span class="side-text">Volumes</span></a></li>
         <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location"><span class="side-text">Docker Settings</span></a></li>
@@ -1061,6 +1062,43 @@
     </div>
   </div>
 
+  <!-- Docker › Images -->
+  <div class="page" data-page="docker/images" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/docker">Docker</a> <span aria-hidden="true">›</span></p>
+        <h1>Images</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and run the Docker containers.</p>
+    </section>
+    <div class="stack docker-view" data-docker-view hidden>
+      <p class="callout info" data-docker-state hidden></p>
+      <p class="form-error" data-docker-error hidden></p>
+      <section class="panel">
+        <p id="docker-images-sum"></p>
+        <div class="panel-head docker-tools">
+          <label class="hw-filter"><span class="visually-hidden">Filter the images</span>
+            <input type="search" id="docker-images-filter" placeholder="Filter the images" autocomplete="off" spellcheck="false"></label>
+          <label class="confirm docker-unused"><input type="checkbox" id="docker-images-unused"><span>Unused only</span></label>
+          <button type="button" class="button small danger-outline" id="docker-images-remove" disabled>Remove</button>
+          <span class="spacer"></span>
+          <button type="button" class="button primary small" id="docker-images-clean" disabled>Clean Up…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="docker-table">
+            <thead><tr><th scope="col" class="check-col"><input type="checkbox" id="docker-images-all" aria-label="Select all"></th><th scope="col">Name</th><th scope="col">Used by</th><th scope="col" class="num">Size</th><th scope="col" class="num">Takes alone</th><th scope="col">Made</th></tr></thead>
+            <tbody id="docker-images"></tbody>
+          </table>
+        </div>
+        <p class="note" id="docker-images-none" hidden></p>
+        <p class="note">Images share parts: what one <em>takes alone</em> is what removing it gives back. The
+          image an update replaces is removed after it by itself.</p>
+      </section>
+    </div>
+  </div>
+
   <!-- Docker › Networks -->
   <div class="page" data-page="docker/networks" hidden>
     <div class="page-head">
@@ -1196,8 +1234,12 @@
   <!-- Console: root's shell -->
   <div class="page" data-page="console" hidden>
     <div class="page-head">
-      <h1>Console</h1>
+      <div>
+        <p class="crumbs" id="console-crumbs" hidden><a href="#/docker">Docker</a> <span aria-hidden="true">›</span> <a href="#/docker/containers">Containers</a> <span aria-hidden="true">›</span> <a id="console-container"></a> <span aria-hidden="true">›</span></p>
+        <h1>Console</h1>
+      </div>
       <div class="console-tools" id="console-tools" hidden>
+        <label class="confirm" id="console-root-label" hidden><input type="checkbox" id="console-root"><span>As root</span></label>
         <span class="muted console-size" id="console-size"></span>
         <button type="button" class="button small secondary" id="console-smaller" aria-label="Smaller text">A−</button>
         <button type="button" class="button small secondary" id="console-larger" aria-label="Larger text">A+</button>
@@ -1214,7 +1256,11 @@
       </div>
       <div class="console-message" id="console-message" role="status" hidden></div>
     </div>
-    <p class="note console-note">You are <code>root</code> here: commands run at once, with nothing to undo them.
+    <p class="note console-note" id="console-container-note" hidden>A shell in the container, as its own user or as
+      its root: commands run at once, with nothing to undo them. What is changed outside its volumes and
+      folders is gone when it is made anew, as an update does. The session goes on while you visit other
+      pages, and ends when you log out. <kbd>F6</kbd> leaves the console with the keyboard.</p>
+    <p class="note console-note" id="console-server-note">You are <code>root</code> here: commands run at once, with nothing to undo them.
       The session goes on while you visit other pages, and ends when you log out. <kbd>F6</kbd> leaves
       the console with the keyboard.</p>
   </div>
@@ -2193,6 +2239,23 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="take-out-submit">Take It Out</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="docker-clean-dialog" aria-labelledby="docker-clean-title">
+  <form id="docker-clean-form" novalidate>
+    <h2 id="docker-clean-title">Clean Up Images</h2>
+    <label class="confirm"><input type="radio" name="docker-clean" value="old" id="docker-clean-old">
+      <span><strong>Only those updates left behind</strong> <span id="docker-clean-old-size"></span><br>
+        They have no name any more, and nothing uses them.</span></label>
+    <label class="confirm"><input type="radio" name="docker-clean" value="all" id="docker-clean-all">
+      <span><strong>Every image no container uses</strong> <span id="docker-clean-all-size"></span><br>
+        Also those of stacks that are stopped, which download them again when they start.</span></label>
+    <p class="form-error" id="docker-clean-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="docker-clean-submit">Clean Up</button>
     </div>
   </form>
 </dialog>

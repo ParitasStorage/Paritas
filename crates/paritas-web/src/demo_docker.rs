@@ -2,6 +2,7 @@
 //! is done to them, without an engine.
 
 use paritasd::docker::{ACTIONS, Container, DockerInfo, Location, ProjectInfo, check_name};
+use paritasd::docker_images::{DockerImages, ImageInfo};
 use paritasd::docker_objects::{
     Attached, BUILTIN_NETWORKS, CONTAINER_ACTIONS, ContainerDetail, ContainerInfo, DockerObjects,
     MountInfo, NETWORK_DRIVERS, NetworkInfo, NetworkLink, NewNetwork, PortLink, VolumeInfo,
@@ -59,6 +60,8 @@ struct State {
     networks: BTreeMap<String, NewNetwork>,
     /// Volumes of no project.
     volumes: BTreeSet<String>,
+    /// Images removed in the demo, by ID.
+    no_images: BTreeSet<String>,
     enabled: bool,
     location: Location,
     /// Whether the array is started: Docker runs with it.
@@ -91,6 +94,7 @@ impl Default for DemoDocker {
             )]),
             networks: BTreeMap::new(),
             volumes: BTreeSet::from(["old_data".into()]),
+            no_images: BTreeSet::new(),
             enabled: true,
             location: Location::Auto,
             array: true,
@@ -742,6 +746,98 @@ impl DemoDocker {
         Self::need_running(&self.0.lock().unwrap())?;
         self.0.lock().unwrap().volumes.insert(name.into());
         Ok(format!("volume {name} made"))
+    }
+
+    /// The images: those of every stack, of the containers by themselves,
+    /// and what updates and trials left.
+    pub fn images(&self) -> Result<DockerImages, String> {
+        let s = self.0.lock().unwrap();
+        Self::need_running(&s)?;
+        const MB: u64 = 1_000_000;
+        let containers = Self::listed(&s);
+        let mut names: BTreeSet<String> = s
+            .projects
+            .values()
+            .flat_map(|p| services(&p.compose))
+            .map(|(_, image, _)| image)
+            .collect();
+        names.extend(containers.iter().map(|c| c.image.clone()));
+        names.insert("postgres:16".into());
+        let mut images: Vec<ImageInfo> = names
+            .into_iter()
+            .map(|name| {
+                let used = containers.iter().filter(|c| c.image == name);
+                let bytes = if name.starts_with("hello") {
+                    13_000
+                } else {
+                    (120 + name.len() as u64 * 37) * MB
+                };
+                ImageInfo {
+                    id: demo_id(&format!("image {name}")),
+                    containers: used.map(|c| c.name.clone()).collect(),
+                    bytes,
+                    own_bytes: bytes - bytes / 5,
+                    created: 1_796_000_000,
+                    tags: vec![name],
+                    was: None,
+                }
+            })
+            .collect();
+        for (n, was) in [(1, "jellyfin/jellyfin"), (2, "jellyfin/jellyfin")] {
+            images.push(ImageInfo {
+                id: demo_id(&format!("old {n} {was}")),
+                was: Some(was.into()),
+                bytes: 1_240 * MB,
+                own_bytes: 1_010 * MB,
+                created: 1_796_000_000 - n * 30 * 86_400,
+                ..ImageInfo::default()
+            });
+        }
+        images.retain(|i| !i.containers.is_empty() || !s.no_images.contains(&i.id));
+        let unused = images.iter().filter(|i| i.containers.is_empty());
+        Ok(DockerImages {
+            unused_bytes: unused.map(|i| i.own_bytes).sum(),
+            bytes: images.iter().map(|i| i.own_bytes).sum::<u64>() + 230 * MB,
+            images,
+        })
+    }
+
+    /// Removes an image no container was made from.
+    pub fn remove_image(&self, id: &str) -> Result<String, String> {
+        let all = self.images()?.images;
+        let i = all
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("there is no image {id}"))?;
+        let name = i.tags.first().unwrap_or(&i.id);
+        if !i.containers.is_empty() {
+            return Err(format!(
+                "{name} is used by {}: remove that first",
+                paritasd::names::list(&i.containers)
+            ));
+        }
+        self.0.lock().unwrap().no_images.insert(id.into());
+        Ok(format!("{name} removed"))
+    }
+
+    /// Removes those no container uses: without a name, or `all`.
+    pub fn prune_images(&self, all: bool) -> Result<String, String> {
+        let unused: Vec<ImageInfo> = self
+            .images()?
+            .images
+            .into_iter()
+            .filter(|i| i.containers.is_empty() && (all || i.tags.is_empty()))
+            .collect();
+        if unused.is_empty() {
+            return Ok("there was nothing to remove".into());
+        }
+        let bytes = unused.iter().map(|i| i.own_bytes).sum();
+        let mut s = self.0.lock().unwrap();
+        s.no_images.extend(unused.into_iter().map(|i| i.id));
+        Ok(format!(
+            "unused images removed: {} given back",
+            paritasd::notify::human_bytes(bytes)
+        ))
     }
 
     /// Removes a volume no container uses.

@@ -757,8 +757,23 @@ fn answer_common(
             },
         );
     }
-    if let Request::OpenConsole { cols, rows } = req {
-        return Ok(match crate::console::open(cols, rows) {
+    let terminal = match &req {
+        Request::OpenConsole { cols, rows } => Some(crate::console::open(*cols, *rows)),
+        Request::OpenContainerConsole {
+            name,
+            root,
+            cols,
+            rows,
+        } => Some(
+            options
+                .docker
+                .need_running(name)
+                .and_then(|()| crate::console::open_in_container(name, *root, *cols, *rows)),
+        ),
+        _ => None,
+    };
+    if let Some(terminal) = terminal {
+        return Ok(match terminal {
             Ok(fd) => Response::Opened(crate::control::Opened {
                 name: "console".into(),
                 bytes: 0,
@@ -1928,6 +1943,10 @@ impl Shared<'_> {
             | Request::RemoveNetwork { .. }
             | Request::CreateVolume { .. }
             | Request::RemoveVolume { .. }
+            | Request::DockerImages
+            | Request::RemoveImage { .. }
+            | Request::PruneImages { .. }
+            | Request::OpenContainerConsole { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
@@ -4062,6 +4081,10 @@ impl Idle<'_> {
             | Request::RemoveNetwork { .. }
             | Request::CreateVolume { .. }
             | Request::RemoveVolume { .. }
+            | Request::DockerImages
+            | Request::RemoveImage { .. }
+            | Request::PruneImages { .. }
+            | Request::OpenContainerConsole { .. }
             | Request::WebPrefs
             | Request::Stick
             | Request::BackupStick
