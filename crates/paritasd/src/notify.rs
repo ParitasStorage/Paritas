@@ -1750,7 +1750,9 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
     }
 
     for o in &old.members {
-        if o.state.ends_with("foldingout") && !new.members.iter().any(|m| m.name == o.name) {
+        // Only a disk taken out leaves the array: on a small one that may
+        // begin and end between two looks.
+        if !new.members.iter().any(|m| m.name == o.name) {
             out.push((
                 Level::Info,
                 format!("{} was taken out of the array", capitalised(&o.name)),
@@ -2067,6 +2069,8 @@ mod tests {
         for (state, more) in [
             ("foldingout", "It can be pulled out"),
             ("missingfoldingout", "whole again"),
+            ("active", "It can be pulled out"),
+            ("missing", "whole again"),
         ] {
             let mut before = snap();
             before.members.push(member("disk 3", state));

@@ -4,6 +4,7 @@
 use crate::{CmdResult, ask_server, done};
 use clap::{Args, Subcommand, ValueEnum};
 use paritasd::control::{Request, Response};
+use paritasd::vm_usb::{UsbChoice, UsbPick};
 use paritasd::vms::{GuestOs, VmNetwork, VmSpec, VmsInfo};
 
 #[derive(Subcommand)]
@@ -64,6 +65,8 @@ pub enum VmCommand {
         /// The machine.
         name: String,
     },
+    /// List the USB devices machines can be given.
+    Usb,
     /// Remove it; its disk is kept.
     Remove {
         /// The machine.
@@ -118,14 +121,25 @@ pub struct Hardware {
     /// link (the default).
     #[arg(long)]
     interface: Option<String>,
+    /// Give it a USB device of the server's while it runs, by what `paritas
+    /// vm usb` lists: vendor:product, serial number or port. Repeat for
+    /// more: those given replace the ones it had. "none" takes them away.
+    #[arg(long, value_name = "DEVICE")]
+    usb: Vec<String>,
     /// Start it with the array (false).
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     autostart: Option<bool>,
 }
 
 impl Hardware {
-    /// `spec` with what was given changed.
-    fn over(self, mut spec: VmSpec) -> VmSpec {
+    /// `spec` with what was given changed; `usb` are the devices there are.
+    fn over(self, mut spec: VmSpec, usb: &[UsbChoice]) -> Result<VmSpec, String> {
+        if !self.usb.is_empty() {
+            let given = self.usb.iter().filter(|w| *w != "none");
+            spec.usb = given
+                .map(|words| pick(words, usb))
+                .collect::<Result<_, _>>()?;
+        }
         if let Some(os) = self.os {
             spec.os = match os {
                 Os::Linux => GuestOs::Linux,
@@ -151,7 +165,28 @@ impl Hardware {
         if let Some(i) = self.interface {
             spec.interface = Some(i).filter(|i| i != "auto");
         }
-        spec
+        Ok(spec)
+    }
+}
+
+/// The device `words` means: by its ID, serial number or port.
+fn pick(words: &str, usb: &[UsbChoice]) -> Result<UsbPick, String> {
+    let found: Vec<&UsbChoice> = usb
+        .iter()
+        .filter(|c| {
+            c.pick.id.eq_ignore_ascii_case(words)
+                || c.pick.serial.as_deref() == Some(words)
+                || c.at == words
+        })
+        .collect();
+    match found[..] {
+        [one] => Ok(one.pick.clone()),
+        [] => Err(format!(
+            "there is no USB device {words} that a machine can have: `paritas vm usb` lists them"
+        )),
+        _ => Err(format!(
+            "{words} is more than one device: give its serial number or port"
+        )),
     }
 }
 
@@ -191,24 +226,40 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
             location: None,
         })?),
         VmCommand::Create { name, with } => {
-            let spec = with.over(VmSpec {
+            let new = VmSpec {
                 name,
                 cpus: 2,
                 memory_mib: 2048,
                 disk_gib: 32,
                 uefi: true,
                 ..VmSpec::default()
-            });
+            };
+            let spec = with.over(new, &vms()?.usb)?;
             done(ask(Request::SaveVm { spec, new: true })?)
         }
         VmCommand::Set { name, with } => {
-            let now = vms()?
+            let all = vms()?;
+            let now = all
                 .machines
                 .into_iter()
                 .find(|m| m.config.spec.name == name)
                 .ok_or_else(|| format!("there is no virtual machine {name}"))?;
-            let spec = with.over(now.config.spec);
+            let spec = with.over(now.config.spec, &all.usb)?;
             done(ask(Request::SaveVm { spec, new: false })?)
+        }
+        VmCommand::Usb => {
+            let usb = vms()?.usb;
+            if usb.is_empty() {
+                println!("no USB device that a machine can have (hubs and storage never are)");
+            }
+            for c in usb {
+                let serial = c
+                    .pick
+                    .serial
+                    .map_or(String::new(), |s| format!(", serial {s}"));
+                println!("{}  {} at {}{serial}", c.pick.id, c.pick.name, c.at);
+            }
+            Ok(())
         }
         VmCommand::Start { name } => act(name, "start"),
         VmCommand::Shutdown { name } => act(name, "shutdown"),
@@ -354,4 +405,28 @@ pub fn serve_vms() -> paritasd::vms::Vms {
 pub fn serve_packages() -> paritasd::packages::Packages {
     use paritasd::packages::{DEFAULT_CONFIG, Packages};
     Packages::new(managed().then(|| DEFAULT_CONFIG.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_devices_by_their_words() {
+        let choice = |serial: Option<&str>, at: &str| UsbChoice {
+            pick: UsbPick {
+                id: "10c4:ea60".into(),
+                serial: serial.map(str::to_string),
+                ..UsbPick::default()
+            },
+            at: at.into(),
+            drivers: Vec::new(),
+        };
+        let all = [choice(Some("A1"), "1-1"), choice(None, "1-2")];
+        assert_eq!(pick("A1", &all).unwrap(), all[0].pick);
+        assert_eq!(pick("1-2", &all).unwrap(), all[1].pick);
+        assert_eq!(pick("10C4:EA60", &all[1..]).unwrap(), all[1].pick);
+        assert!(pick("10c4:ea60", &all).unwrap_err().contains("more than"));
+        assert!(pick("1-9", &all).is_err());
+    }
 }

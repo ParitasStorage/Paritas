@@ -1379,6 +1379,7 @@ mod tests {
             port: "2-1".into(),
             id: "152d:0578".into(),
             product: Some("JMS578".into()),
+            serial: Some("USBSECRET42".into()),
             drivers: vec!["uas".into()],
             ..Default::default()
         });
@@ -1436,6 +1437,7 @@ mod tests {
             text.starts_with("# Paritas system diagnostics\n\nMade 2026-12-"),
             "{text}"
         );
+        assert!(!text.contains("USBSECRET42"), "a USB serial number");
     }
 
     #[test]

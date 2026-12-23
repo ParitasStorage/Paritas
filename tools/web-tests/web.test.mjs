@@ -159,6 +159,23 @@ test('a container has a console of its own', async () => {
   await d.until(`/root@[0-9a-f]+:/.test(${shown})`, 'still there');
 });
 
+test('a machine is given a USB device', async () => {
+  await d.go('vms/machines/homeassistant');
+  await d.until('/CP2102N/.test(document.getElementById("vm-facts").innerText)');
+  await d.go('vms/machines/windows');
+  await d.until('document.getElementById("vm-title").innerText === "windows" && !document.getElementById("vm-panels").hidden');
+  assert.equal(await d.js('/USB devices/.test(document.getElementById("vm-facts").innerText)'), false);
+  await d.js('[...document.querySelectorAll("#vm-actions button")].find((b) => b.innerText === "Edit…").click()');
+  await d.until('document.getElementById("vm-edit-dialog").open');
+  const list = await d.js('document.getElementById("vm-edit-usb").innerText');
+  assert.match(list, /CP2102N.*homeassistant is given it too/s);
+  assert.doesNotMatch(list, /hub|storage|SATA/i, 'no disks or hubs');
+  await d.js('[...document.querySelectorAll("#vm-edit-usb label")].find((l) => /CP2102N/.test(l.innerText)).click()');
+  await d.js('document.getElementById("vm-edit-form").requestSubmit()');
+  await d.until('!document.getElementById("vm-edit-dialog").open');
+  await d.until('/CP2102N/.test(document.getElementById("vm-facts").innerText)');
+});
+
 test('a network change waits to be kept', async () => {
   await d.go('settings/network');
   await d.until('document.querySelectorAll("#netmap [data-node]").length > 4', 'the diagram is drawn');

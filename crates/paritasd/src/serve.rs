@@ -3619,6 +3619,18 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || run_mover_when_due(shared));
                 s.spawn(move || emptying::run(shared));
+                s.spawn(move || {
+                    // Soon after a device is plugged in, a machine has it.
+                    while !shared.finished.load(Ordering::SeqCst) {
+                        shared.options.vms.watch_usb();
+                        for _ in 0..8 {
+                            if shared.finished.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                });
             }
             shared.written_elsewhere();
             shared.mount_all(&mut events);

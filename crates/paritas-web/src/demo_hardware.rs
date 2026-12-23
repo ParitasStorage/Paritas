@@ -58,7 +58,27 @@ fn usb(
         speed: Some(speed),
         version: Some(if speed >= 5000.0 { "3.20" } else { "2.00" }.into()),
         class: Some(class.into()),
+        storage: class == "Mass storage",
+        serial: None,
         drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
+    }
+}
+
+/// The demo's Zigbee stick, which its Home Assistant has.
+fn zigbee() -> UsbDevice {
+    UsbDevice {
+        serial: Some("0001".into()),
+        ..usb(
+            "1-6",
+            1,
+            6,
+            "10c4:ea60",
+            Some("Silicon Labs"),
+            "CP2102N USB to UART Bridge Controller",
+            12.0,
+            "Vendor specific",
+            &["cp210x"],
+        )
     }
 }
 
@@ -232,6 +252,7 @@ pub fn hardware() -> Hardware {
             ),
         ],
         usb: vec![
+            zigbee(),
             usb(
                 "usb1",
                 1,

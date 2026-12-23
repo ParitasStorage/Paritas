@@ -1399,7 +1399,7 @@ On the web page, Docker's pages follow Portainer's (logged in):
   ticked ones are removed, with their files, if no container uses them,
   even a stopped one.
 
-### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | remove <NAME> [--delete-disk]`
+### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | remove <NAME> [--delete-disk] | usb`
 
 Virtual machines, on the Paritas OS. As with Docker, they run only while
 the array is started. A machine's settings are kept on the stick
@@ -1417,7 +1417,8 @@ like the rest, which takes space as it is filled.
   `--memory` in MiB (2048), `--disk` in GiB (32; it can be made larger
   later, never smaller; 0 for none), `--iso` (a disc image in a share, by
   full path; `none` takes it out), `--bios` (rather than UEFI),
-  `--network`, `--interface` and `--autostart` (start it with the array).
+  `--network`, `--interface`, `--usb` (below) and `--autostart` (start it
+  with the array).
   The disk is tried first, then the CD: a new machine starts its installer.
 - The networks: **`lan`** (the default) puts it on the local network
   through one of the server's interfaces, with an address of its own from
@@ -1426,6 +1427,18 @@ like the rest, which takes space as it is filled.
   (192.168.122.x, or another range if that one is in use) and a way to
   the internet, and whose shares it can use; other computers cannot reach
   it. **`both`** gives it a card on each.
+- **`--usb <DEVICE>`** gives it a USB device of the server's, such as a
+  Zigbee stick for Home Assistant; repeat it for more, up to 8. `DEVICE` is
+  what **`paritas vm usb`** lists: its `vendor:product`, its serial number,
+  or the port it is in. Those given replace the ones it had; `none` takes
+  them away. The machine has it while it runs, and the server's own driver
+  has it back afterwards. It is known by its serial number, wherever it is
+  plugged in, or without one by its port. It need not be there when the
+  machine starts: one plugged in later, or again, is handed over within a
+  few seconds. If two machines are given the same one, the first started
+  has it. The machine's sandbox can open that device and no other. Hubs and
+  storage (disks, sticks, card readers) are never listed nor given, as the
+  array's disks and the boot stick are among them.
 - **`start`** refuses if there is not enough free memory (the system runs
   from memory, and keeps 512 MiB). **`shutdown`** asks its
   `qemu-guest-agent`, if it runs one, and presses its power button, then

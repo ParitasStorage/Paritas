@@ -149,6 +149,7 @@
       ['Hardware for', m.os === 'windows' ? 'Windows' : 'Linux'],
       ['Networks', NETWORKS[m.network] + (m.on_interface ? ` (through ${m.on_interface})` : '')],
       ['Addresses', m.addresses.length ? el('span', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ')) : m.state === 'stopped' || m.network === 'none' ? null : 'Not known: on the local network, they show once the guest runs qemu-guest-agent'],
+      ['USB devices', (m.usb || []).length ? el('span', {}, ...m.usb.flatMap((u, i) => [i ? el('br') : null, usbName(u), m.usb_there && m.usb_there.length ? (m.usb_there[i] ? null : ' (not plugged in)') : null]).filter(Boolean)) : null],
       ['Starts with the array', m.autostart ? 'Yes' : 'No'],
     ];
     $('vm-facts').replaceChildren(...facts.filter(([, v]) => v !== null).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]));
@@ -160,6 +161,32 @@
   }
 
   // ----- Making and changing one -----
+
+  const usbName = (u) => u.name || `USB device ${u.id}`;
+  const usbKey = (u) => JSON.stringify([u.id, u.serial || '', u.port || '']);
+
+  // The devices to choose from: those there are, and those it was given
+  // that are not plugged in now.
+  function drawUsb(m) {
+    const given = (m && m.usb) || [];
+    const there = info.usb || [];
+    const has = new Set(given.map(usbKey));
+    const others = new Map();
+    for (const o of info.machines) if (!m || o.name !== m.name) for (const u of o.usb || []) others.set(usbKey(u), o.name);
+    const row = (u, words) => {
+      const box = el('input', { type: 'checkbox', checked: has.has(usbKey(u)) });
+      const { id, serial, port, name } = u;
+      box.pick = { id, name, ...(serial ? { serial } : {}), ...(port ? { port } : {}) };
+      return el('label', { className: 'confirm' }, box, el('span', {}, usbName(u), ' ', el('span', { className: 'muted' }, words)));
+    };
+    const rows = there.map((u) => {
+      const other = others.get(usbKey(u));
+      return row(u, `${u.id}, port ${u.at}${other ? `; ${other} is given it too: the first started has it` : ''}`);
+    });
+    const now = new Set(there.map(usbKey));
+    for (const u of given) if (!now.has(usbKey(u))) rows.push(row(u, `${u.id}, not plugged in now`));
+    $('vm-edit-usb').replaceChildren(...(rows.length ? rows : [el('p', { className: 'muted' }, 'None is plugged in that a machine can have.')]));
+  }
 
   async function openEdit(m) {
     editing = m ? m.name : null;
@@ -181,6 +208,7 @@
     $('vm-edit-interface').replaceChildren(el('option', { value: '' }, 'Automatic: one with a link'), ...(m && m.interface ? [el('option', { value: m.interface }, m.interface)] : []));
     $('vm-edit-interface').value = (m && m.interface) || '';
     $('vm-edit-submit').textContent = m ? 'Save' : 'Add';
+    drawUsb(m);
     syncEdit();
     $('vm-edit-dialog').showModal();
     $(m ? 'vm-edit-cpus' : 'vm-edit-name').focus();
@@ -225,6 +253,7 @@
       uefi: $('vm-edit-firmware').value === 'uefi',
       network: $('vm-edit-network').value,
       autostart: $('vm-edit-autostart').checked,
+      usb: [...$('vm-edit-usb').querySelectorAll('input:checked')].map((b) => b.pick),
     };
     const iso = $('vm-edit-iso').value.trim();
     if (iso) spec.iso = iso;

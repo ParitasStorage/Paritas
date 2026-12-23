@@ -56,6 +56,7 @@ pub mod suspect;
 pub mod system;
 pub mod update;
 pub mod users;
+pub mod vm_usb;
 pub mod vms;
 
 mod aligned;

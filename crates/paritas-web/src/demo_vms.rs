@@ -71,6 +71,11 @@ impl Default for DemoVms {
                         uefi: true,
                         network: VmNetwork::Lan,
                         autostart: true,
+                        usb: choices()
+                            .into_iter()
+                            .filter(|c| c.pick.id == "10c4:ea60")
+                            .map(|c| c.pick)
+                            .collect(),
                         ..VmSpec::default()
                     },
                 ),
@@ -105,6 +110,11 @@ impl Default for DemoVms {
             ]),
         }))
     }
+}
+
+/// The demo's USB devices machines can be given.
+fn choices() -> Vec<paritasd::vm_usb::UsbChoice> {
+    paritasd::vm_usb::choices(&crate::demo_hardware::hardware().usb)
 }
 
 impl DemoVms {
@@ -184,12 +194,14 @@ impl DemoVms {
                             format!("/mnt/disk{}/vms/{}/disk.qcow2", slot + 1, c.spec.name)
                         }),
                         disk_used: disk.then_some((c.spec.disk_gib << 30) / 6),
+                        usb_there: vec![true; if up { c.spec.usb.len() } else { 0 }],
                         busy: None,
                         error: None,
                         config: c.clone(),
                     }
                 })
                 .collect(),
+            usb: choices(),
         }
     }
 

@@ -20,6 +20,7 @@
 //! which it reaches the server), or both.
 
 use crate::docker::{Location, Member, Programs};
+use crate::vm_usb::{UsbChoice, UsbPick};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -118,6 +119,9 @@ pub struct VmSpec {
     /// Whether it starts with the array.
     #[serde(default)]
     pub autostart: bool,
+    /// The server's USB devices it is given while it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<UsbPick>,
 }
 
 /// A machine's settings, as kept.
@@ -179,6 +183,9 @@ pub struct VmInfo {
     /// The space its disk takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_used: Option<u64>,
+    /// While running: for each of its USB devices, whether it has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb_there: Vec<bool>,
     /// What is being done to it, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
@@ -233,6 +240,9 @@ pub struct VmsInfo {
     pub error: Option<String>,
     /// The machines, by name.
     pub machines: Vec<VmInfo>,
+    /// The USB devices they can be given.
+    #[serde(default)]
+    pub usb: Vec<UsbChoice>,
 }
 
 /// What can be done to a machine.
@@ -288,6 +298,19 @@ impl VmSpec {
                 ));
             }
         }
+        if self.usb.len() > crate::vm_usb::MOST {
+            return Err(format!(
+                "give it at most {} USB devices",
+                crate::vm_usb::MOST
+            ));
+        }
+        for (n, u) in self.usb.iter().enumerate() {
+            u.check()?;
+            let same = |o: &UsbPick| (&o.id, &o.serial, &o.port) == (&u.id, &u.serial, &u.port);
+            if self.usb[..n].iter().any(same) {
+                return Err(format!("{} is given twice", u.name));
+            }
+        }
         if let Some(i) = &self.interface {
             let ok = !i.is_empty()
                 && i.len() < 16
@@ -335,7 +358,14 @@ fn value(v: &str) -> String {
 /// QEMU's arguments for a machine whose disk's folder is `dir`. `lan` says
 /// it has the local network, on descriptor 3; `tap` is its link on the
 /// private one.
-fn qemu_args(c: &VmConfig, dir: &Path, kvm: bool, vhost: bool) -> Vec<String> {
+/// `usb` are the nodes of its USB devices that are there.
+fn qemu_args(
+    c: &VmConfig,
+    dir: &Path,
+    kvm: bool,
+    vhost: bool,
+    usb: &[Option<String>],
+) -> Vec<String> {
     let s = &c.spec;
     let windows = s.os == GuestOs::Windows;
     let cpu = match (kvm, windows) {
@@ -371,6 +401,17 @@ fn qemu_args(c: &VmConfig, dir: &Path, kvm: bool, vhost: bool) -> Vec<String> {
     add("-device", "qemu-xhci".into());
     // The pointer where the browser's is, rather than moved by steps.
     add("-device", "usb-tablet".into());
+    for (n, node) in usb.iter().enumerate() {
+        if let Some(node) = node {
+            add(
+                "-device",
+                format!(
+                    "usb-host,id={},hostdevice={node}",
+                    crate::vm_usb::qemu_id(n)
+                ),
+            );
+        }
+    }
     add("-device", "virtio-rng-pci".into());
     add("-vnc", format!("unix:{}", at("vnc")));
     add("-qmp", format!("unix:{},server=on,wait=off", at("qmp")));
@@ -583,7 +624,12 @@ pub(crate) fn ask(
         send(r#"{"execute":"qmp_capabilities"}"#)?;
         next()?;
     }
-    send(&serde_json::json!({ "execute": command }).to_string())?;
+    // One with arguments is given whole.
+    if command.starts_with('{') {
+        send(command)?;
+    } else {
+        send(&serde_json::json!({ "execute": command }).to_string())?;
+    }
     next().map(|v| v["return"].clone())
 }
 
@@ -597,6 +643,9 @@ struct Ready {
 
 #[derive(Default)]
 struct State {
+    /// The USB devices running machines have: by machine, the node each
+    /// was given by.
+    usb: BTreeMap<String, Vec<Option<String>>>,
     mount_root: Option<PathBuf>,
     ready: Option<Ready>,
     error: Option<String>,
@@ -772,6 +821,125 @@ impl Vms {
         self.programs.host(Path::new("/dev/kvm")).exists()
     }
 
+    /// The USB devices there are.
+    fn usb_devices(&self) -> Vec<crate::hardware::UsbDevice> {
+        crate::hardware::usb_at(&self.programs.host(Path::new("/sys/bus/usb/devices")))
+    }
+
+    /// The nodes of a machine's devices that are there, and that no other
+    /// running machine has.
+    fn usb_nodes(&self, name: &str, spec: &VmSpec) -> Vec<Option<String>> {
+        if spec.usb.is_empty() {
+            return Vec::new();
+        }
+        let devices = self.usb_devices();
+        let taken: Vec<String> = {
+            let s = self.state.lock().unwrap();
+            let others = s.usb.iter().filter(|(n, _)| *n != name);
+            others.flat_map(|(_, n)| n).flatten().cloned().collect()
+        };
+        let mut out: Vec<Option<String>> = Vec::new();
+        for pick in &spec.usb {
+            let node = pick.find(&devices).map(crate::vm_usb::node);
+            let free = |n: &String| !taken.contains(n) && !out.contains(&Some(n.clone()));
+            out.push(node.filter(free));
+        }
+        out
+    }
+
+    /// Hands running machines their USB devices that were plugged in since,
+    /// and takes back those pulled out. Called every few seconds.
+    pub fn watch_usb(&self) {
+        for config in self.all() {
+            let name = config.spec.name.clone();
+            let busy = self.state.lock().unwrap().busy.contains_key(&name);
+            if config.spec.usb.is_empty() || busy {
+                continue;
+            }
+            if !self.active(&name) {
+                self.state.lock().unwrap().usb.remove(&name);
+                continue;
+            }
+            let known = self.state.lock().unwrap().usb.get(&name).cloned();
+            let mut has = match known {
+                Some(has) => has,
+                // The server was restarted while it ran: it says itself.
+                None => (0..config.spec.usb.len())
+                    .map(|n| self.usb_in(&name, n))
+                    .collect(),
+            };
+            has.resize(config.spec.usb.len(), None);
+            let want = self.usb_nodes(&name, &config.spec);
+            for (n, (has, want)) in has.iter_mut().zip(want).enumerate() {
+                if *has == want {
+                    continue;
+                }
+                let what = &config.spec.usb[n].name;
+                match self.change_usb(&name, n, has.is_some(), want.as_deref()) {
+                    Ok(()) => {
+                        let how = if want.is_some() { "has" } else { "lost" };
+                        eprintln!("paritasd: {name} {how} its USB device {what}");
+                        *has = want;
+                    }
+                    // Tried again the next time.
+                    Err(e) => {
+                        eprintln!("paritasd: {name}: USB device {what}: {e}");
+                        *has = None;
+                    }
+                }
+            }
+            self.state.lock().unwrap().usb.insert(name, has);
+        }
+    }
+
+    /// The node of a running machine's `n`th device, if it has it.
+    fn usb_in(&self, name: &str, n: usize) -> Option<String> {
+        let path = format!("/machine/peripheral/{}", crate::vm_usb::qemu_id(n));
+        let ask = serde_json::json!({
+            "execute": "qom-get",
+            "arguments": { "path": path, "property": "hostdevice" },
+        });
+        let answer = self.monitor(name, &ask.to_string()).ok()?;
+        answer
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Takes a running machine's `n`th device away, if it `had` it, and
+    /// gives it the one at `node`.
+    fn change_usb(
+        &self,
+        name: &str,
+        n: usize,
+        had: bool,
+        node: Option<&str>,
+    ) -> Result<(), String> {
+        let id = crate::vm_usb::qemu_id(n);
+        if had {
+            let ask = serde_json::json!({ "execute": "device_del", "arguments": { "id": id } });
+            self.monitor(name, &ask.to_string())?;
+        }
+        let Some(node) = node else {
+            return Ok(());
+        };
+        // Its sandbox lets it open that one too.
+        self.programs.run(
+            "systemctl",
+            &[
+                "set-property",
+                "--runtime",
+                &unit(name),
+                &format!("DeviceAllow={node} rw"),
+            ],
+        )?;
+        let ask = serde_json::json!({
+            "execute": "device_add",
+            "arguments": { "driver": "usb-host", "id": id, "hostdevice": node },
+        });
+        self.monitor(name, &ask.to_string()).map(drop)
+    }
+
     fn monitor(&self, name: &str, command: &str) -> Result<Value, String> {
         self.programs
             .ask(&socket(name, "qmp"), command, true, Duration::from_secs(5))
@@ -793,7 +961,7 @@ impl Vms {
     /// The machines.
     pub fn info(&self) -> VmsInfo {
         let settings = self.settings();
-        let (ready, error, busy, failed, private, on) = {
+        let (ready, error, busy, failed, private, on, given) = {
             let s = self.state.lock().unwrap();
             (
                 s.ready.clone(),
@@ -802,6 +970,7 @@ impl Vms {
                 s.failed.clone(),
                 s.private.clone(),
                 s.on.clone(),
+                s.usb.clone(),
             )
         };
         let (total, free) = self.memory();
@@ -838,6 +1007,13 @@ impl Vms {
                     on_interface: on.get(&name).filter(|_| running).cloned(),
                     disk_used: disk.as_ref().and_then(|d| used(&self.programs.host(d))),
                     disk_path: disk.map(|d| d.display().to_string()),
+                    usb_there: (0..config.spec.usb.len())
+                        .filter(|_| running)
+                        .map(|n| {
+                            let has = given.get(&name).and_then(|g| g.get(n));
+                            has.is_some_and(Option::is_some)
+                        })
+                        .collect(),
                     busy: busy.get(&name).cloned(),
                     error: failed.get(&name).cloned(),
                     config,
@@ -865,6 +1041,11 @@ impl Vms {
             private,
             error,
             machines,
+            usb: if self.config.is_some() {
+                crate::vm_usb::choices(&self.usb_devices())
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1390,6 +1571,8 @@ impl Vms {
             ));
         }
         let run = |program: &str, args: &[&str]| self.programs.run(program, args);
+        // One that is not there is handed over when it comes.
+        let usb = self.usb_nodes(name, spec);
         run("mkdir", &["-p", "-m", "0700", RUN])?;
         // Left by a run that was cut short.
         let (tap, lan) = (link(&config, 't'), link(&config, 'l'));
@@ -1423,6 +1606,9 @@ impl Vms {
         .map(String::from)
         .to_vec();
         properties.push(format!("ReadWritePaths={} {RUN}", dir.display()));
+        for node in usb.iter().flatten() {
+            properties.push(format!("DeviceAllow={node} rw"));
+        }
         let mut open = String::new();
         let mut on = None;
         if spec.network.private() {
@@ -1489,7 +1675,7 @@ impl Vms {
             );
         }
         args.push("/usr/bin/qemu-system-x86_64".into());
-        args.extend(qemu_args(&config, &dir, kvm, vhost));
+        args.extend(qemu_args(&config, &dir, kvm, vhost, &usb));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let since = run("date", &["+%s"]).unwrap_or_default();
         let result = run("systemd-run", &args).map(drop).and_then(|()| {
@@ -1542,6 +1728,7 @@ impl Vms {
         }
         let mut s = self.state.lock().unwrap();
         s.asked.remove(name);
+        s.usb.insert(name.into(), usb);
         match on {
             Some(i) => s.on.insert(name.into(), i),
             None => s.on.remove(name),
@@ -1745,6 +1932,8 @@ mod tests {
         ran: Arc<Mutex<Vec<String>>>,
         units: Arc<Mutex<BTreeSet<String>>>,
         obeys: Arc<Mutex<bool>>,
+        /// The USB device QEMU says a machine has.
+        has: Arc<Mutex<String>>,
     }
 
     impl Fake {
@@ -1818,6 +2007,9 @@ mod tests {
             if command == "guest-network-get-interfaces" {
                 return Err("no agent".into());
             }
+            if command.contains("qom-get") {
+                return Ok(json!(*self.has.lock().unwrap()));
+            }
             Ok(json!({"status": "running"}))
         }
         fn patience(&self, _: Duration) -> Duration {
@@ -1874,8 +2066,9 @@ mod tests {
             mac_lan: "52:54:00:00:00:01".into(),
             mac_private: "52:54:00:00:00:02".into(),
         };
-        let line =
-            |c: &VmConfig, kvm| qemu_args(c, Path::new("/mnt/disk1/vms/web"), kvm, true).join(" ");
+        let line = |c: &VmConfig, kvm| {
+            qemu_args(c, Path::new("/mnt/disk1/vms/web"), kvm, true, &[]).join(" ")
+        };
         let l = line(&c, true);
         for part in [
             "-machine pc-q35-10.0,accel=kvm",
@@ -1963,6 +2156,7 @@ mod tests {
             ran: Arc::default(),
             units: Arc::default(),
             obeys: Arc::new(Mutex::new(true)),
+            has: Arc::default(),
         };
         let vms = Arc::new(Vms::with_programs(
             Some(root.join("vms.json")),
@@ -2070,6 +2264,129 @@ mod tests {
         vms.remove("other", true).unwrap();
         assert!(!mount.join("disk1/vms/other").exists());
         assert!(vms.info().machines.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A USB device is given at the start, taken back when it is pulled
+    /// out, and given again as what it has become when it is back.
+    #[cfg(unix)]
+    #[test]
+    fn usb_devices() {
+        let root = std::env::temp_dir().join(format!("paritas-vm-usb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join("mnt");
+        std::fs::create_dir_all(mount.join("disk1")).unwrap();
+        let port = root.join("sys/bus/usb/devices/1-4");
+        let plug = |number: &str| {
+            std::fs::create_dir_all(&port).unwrap();
+            for (f, v) in [
+                ("idVendor", "10c4"),
+                ("idProduct", "ea60"),
+                ("busnum", "1"),
+                ("devnum", number),
+                ("serial", "A1"),
+                ("product", "Zigbee"),
+                ("bDeviceClass", "00"),
+            ] {
+                std::fs::write(port.join(f), v).unwrap();
+            }
+        };
+        for (f, v) in [
+            (
+                "proc/meminfo",
+                "MemTotal: 8000000 kB\nMemAvailable: 7000000 kB\n",
+            ),
+            ("usr/share/OVMF/OVMF_CODE_4M.fd", "x"),
+            ("dev/kvm", ""),
+        ] {
+            let f = root.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, v).unwrap();
+        }
+        let fake = Fake {
+            root: root.clone(),
+            ran: Arc::default(),
+            units: Arc::default(),
+            obeys: Arc::new(Mutex::new(true)),
+            has: Arc::default(),
+        };
+        let new = || {
+            Arc::new(Vms::with_programs(
+                Some(root.join("vms.json")),
+                root.join("machines"),
+                Box::new(fake.clone()),
+            ))
+        };
+        let vms = new();
+        vms.set(Some(true), None).unwrap();
+        vms.array_started(&mount);
+        plug("5");
+        let choice = vms.info().usb[0].clone();
+        assert_eq!(choice.pick.serial.as_deref(), Some("A1"));
+        for name in ["home", "other"] {
+            let mut s = spec(name);
+            s.network = VmNetwork::None;
+            s.usb = vec![choice.pick.clone()];
+            vms.save(s, true).unwrap();
+        }
+        let mut twice = spec("twice");
+        twice.usb = vec![choice.pick.clone(), choice.pick.clone()];
+        assert!(vms.save(twice, true).unwrap_err().contains("twice"));
+
+        // Given at the start, and to one machine only.
+        vms.act("home", "start").unwrap();
+        let line = fake.last("systemd-run");
+        assert!(
+            line.contains("--property=DeviceAllow=/dev/bus/usb/001/005 rw"),
+            "{line}"
+        );
+        assert!(
+            line.contains("usb-host,id=usb-given0,hostdevice=/dev/bus/usb/001/005"),
+            "{line}"
+        );
+        vms.act("other", "start").unwrap();
+        assert!(!fake.last("systemd-run").contains("usb-host"));
+        let there = |vms: &Vms| {
+            let all = vms.info().machines;
+            all.into_iter().map(|m| m.usb_there).collect::<Vec<_>>()
+        };
+        assert_eq!(there(&vms), [[true], [false]]);
+        vms.act("other", "force-off").unwrap();
+        let count = || fake.ran.lock().unwrap().len();
+        let asked = |start: &str| fake.last(start);
+
+        // Nothing changed: nothing is done.
+        vms.watch_usb();
+        assert!(!asked("home: {").contains("device_"));
+
+        // Pulled out, and back as another number.
+        std::fs::remove_dir_all(&port).unwrap();
+        vms.watch_usb();
+        assert!(asked("home: {").contains("device_del"));
+        assert_eq!(there(&vms)[0], [false]);
+        plug("9");
+        vms.watch_usb();
+        assert_eq!(
+            asked("systemctl set-property"),
+            "systemctl set-property --runtime paritas-vm-home.service \
+             DeviceAllow=/dev/bus/usb/001/009 rw"
+        );
+        let add = asked("home: {");
+        assert!(
+            add.contains("device_add") && add.contains("001/009"),
+            "{add}"
+        );
+        assert_eq!(there(&vms)[0], [true]);
+
+        // A server started anew asks QEMU what the machine has.
+        *fake.has.lock().unwrap() = "/dev/bus/usb/001/009".into();
+        let vms = new();
+        vms.array_started(&mount);
+        let before = count();
+        vms.watch_usb();
+        assert_eq!(there(&vms)[0], [true]);
+        let since = fake.ran.lock().unwrap()[before..].join("\n");
+        assert!(!since.contains("device_"), "{since}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

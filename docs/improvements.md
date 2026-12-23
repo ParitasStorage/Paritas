@@ -43,10 +43,10 @@ web page in a browser are done (2026-12-21).
 
 **3. Soon after.** In order:
 
-1. The first versions' gaps that people meet first. Virtual machines: USB
-   devices for Home Assistant, then a TPM for Windows 11. Docker and
-   virtual machines: their data on the cache. (Docker's images and a
-   container's console are done, 2026-12-22.)
+1. The first versions' gaps that people meet first. Virtual machines: a TPM
+   for Windows 11. Docker and virtual machines: their data on the cache.
+   (Docker's images, a container's console and USB devices for virtual
+   machines are done, 2026-12-22.)
 2. Who may do what: *One web password, no users*, *The Console is a first
    version* (a way to turn it off), *SMB permissions are share-wide*, *The web
    certificate is self-signed*.
@@ -937,8 +937,12 @@ and last, *No scale-out*.
     disk is needed to measure the difference.
   - No TPM (`swtpm`), which Windows 11's installer asks for, nor Secure
     Boot.
-  - No devices passed through (USB sticks for Home Assistant, a graphics
-    card), and no graphics but a plain one.
+  - USB devices can be given to a machine (added 2026-12-22), but only
+    while it is off is the choice made; they were tried with an emulated
+    serial adapter, not yet a real Zigbee stick; one at USB 3 speed or that
+    streams (a camera, a tuner) was not tried; and storage never can, so a
+    USB disk cannot be used in a machine. No PCI devices (a graphics card),
+    and no graphics but a plain one.
   - One disk each, on the data disk all share: not on the cache, no
     second disk, no snapshots, no import of an existing image (a disk can
     be put in place by hand), no backup.

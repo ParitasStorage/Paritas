@@ -101,6 +101,13 @@ pub struct UsbDevice {
     pub class: Option<String>,
     /// The drivers bound to its interfaces (`uas`, `usb-storage`, `hub`).
     pub drivers: Vec<String>,
+    /// Its serial number, if it has one: for telling devices apart in the
+    /// server ([`crate::vm_usb`]), and never sent with the hardware.
+    #[serde(skip)]
+    pub serial: Option<String>,
+    /// Whether any of its interfaces is one of storage.
+    #[serde(default)]
+    pub storage: bool,
 }
 
 /// Everything on the Hardware pages but the kernel's messages.
@@ -461,17 +468,21 @@ pub fn usb_at(dir: &Path) -> Vec<UsbDevice> {
             product: read("product"),
             speed: read("speed").and_then(|s| s.parse().ok()),
             version: read("version"),
+            serial: read("serial").filter(|s| !s.is_empty()),
             ..UsbDevice::default()
         };
         let mut class = hex_u8(read("bDeviceClass")).filter(|&c| c != 0);
+        d.storage = class == Some(MASS_STORAGE);
         let prefix = format!("{name}:");
         let mut interfaces: Vec<&String> =
             names.iter().filter(|n| n.starts_with(&prefix)).collect();
         interfaces.sort();
         for interface in interfaces {
             let ipath = dir.join(interface);
+            let kind = hex_u8(read_trim(&ipath.join("bInterfaceClass")));
+            d.storage |= kind == Some(MASS_STORAGE);
             if class.is_none() {
-                class = hex_u8(read_trim(&ipath.join("bInterfaceClass")));
+                class = kind;
             }
             if let Ok(driver) = std::fs::read_link(ipath.join("driver"))
                 && let Some(driver) = driver.file_name()
@@ -488,6 +499,9 @@ pub fn usb_at(dir: &Path) -> Vec<UsbDevice> {
     out.sort_by_key(|a| usb_port_key(&a.port));
     out
 }
+
+/// The USB class of disks, sticks and card readers.
+const MASS_STORAGE: u8 = 0x08;
 
 /// Sorts ports as the tree they form: `usb1`, `1-1`, `1-1.2`, `1-2`,
 /// `usb2`.
@@ -1005,9 +1019,13 @@ mod tests {
         );
         assert_eq!(bridge.drivers, ["uas"]);
         assert_eq!(bridge.version.as_deref(), Some("3.20"));
+        assert_eq!(bridge.serial.as_deref(), Some("0123456789ABCDEF"));
         assert!(
-            !format!("{usb:?}").contains("0123456789ABCDEF"),
-            "no serial"
+            !serde_json::to_string(&usb)
+                .unwrap()
+                .contains("0123456789ABCDEF")
+                && usb.iter().all(|d| !format_usb(d).contains("01234567")),
+            "not shown with the hardware"
         );
         assert_eq!(
             format_usb(bridge),
