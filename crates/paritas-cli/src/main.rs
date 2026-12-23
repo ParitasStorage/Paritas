@@ -10,6 +10,9 @@ mod containers;
 mod empty;
 mod machines;
 mod remote;
+mod sas;
+mod sums;
+mod ups;
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
@@ -584,6 +587,27 @@ enum Command {
         #[command(subcommand)]
         action: remote::TailscaleCommand,
     },
+    /// Checksums of the files on the data disks, to find silent damage:
+    /// files whose contents changed though nobody wrote to them. Needs
+    /// paritas serve.
+    Checksums {
+        #[command(subcommand)]
+        action: sums::SumsCommand,
+    },
+    /// SAS cards (HBAs) with an LSI/Broadcom chip: what they are, and
+    /// updating their firmware with Broadcom's own files. The Paritas OS
+    /// only; needs paritas serve.
+    Sas {
+        #[command(subcommand)]
+        action: sas::SasCommand,
+    },
+    /// A UPS (a battery the server is plugged into): how it is, and when the
+    /// server shuts down in a power cut. The Paritas OS only; needs paritas
+    /// serve.
+    Ups {
+        #[command(subcommand)]
+        action: ups::UpsCommand,
+    },
     /// Optional packages: tools that stay installed across restarts and
     /// updates. The Paritas OS only; needs paritas serve.
     Package {
@@ -732,6 +756,9 @@ fn main() -> ExitCode {
         Command::Vm { action } => machines::vm_cmd(action),
         Command::Package { action } => machines::package_cmd(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
+        Command::Ups { action } => ups::ups_cmd(action),
+        Command::Sas { action } => sas::sas_cmd(action),
+        Command::Checksums { action } => sums::sums_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -900,6 +927,9 @@ fn done(response: Response) -> CmdResult {
         | Response::Shares(_)
         | Response::Users(_)
         | Response::Tailscale(_)
+        | Response::Ups(_)
+        | Response::Sas(_)
+        | Response::Checksums(_)
         | Response::Transfers(_)
         | Response::HostKeys(_)
         | Response::RemoteFiles(_)
@@ -1848,6 +1878,9 @@ fn serve(
         files: Arc::new(paritasd::files::FileJobs::new(Some(
             state_dir.join("file-browser.json"),
         ))),
+        sums: Arc::new(paritasd::sums::Sums::new(Some(
+            state_dir.join("checksums.json"),
+        ))),
         suspects: Arc::new(paritasd::suspect::Suspects::new(Some(
             state_dir.join("suspect.json"),
         ))),
@@ -1858,6 +1891,8 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        ups: Arc::new(ups::serve_ups()),
+        sas: Arc::new(sas::serve_sas()),
         transfers: Arc::new(remote::serve_transfers()),
         ..ServeOptions::default()
     };
@@ -1885,6 +1920,19 @@ fn serve(
     // well: before that too.
     if let Some(why) = options.tailscale.start() {
         warn()("Tailscale did not start", &why);
+    }
+    if let Some(why) = options.ups.start() {
+        warn()("The UPS is not watched", &why);
+    }
+    {
+        // From now on, also while the array waits for its disks. For as long
+        // as the program runs: also while it stops.
+        let (ups, notifier) = (Arc::clone(&options.ups), Arc::clone(&options.notifier));
+        std::thread::spawn(move || {
+            ups.watch(&|| true, &mut |level, subject: &str, body: &str| {
+                notifier.notify(level, subject.to_string(), body.to_string());
+            });
+        });
     }
     if let Some(q) = queues {
         options.queues = q;
@@ -2639,7 +2687,7 @@ fn lost_cmd() -> CmdResult {
             }
             let device = status.devices.iter().find(|d| d.name == m.name);
             match device.and_then(|d| d.mount_point.clone()) {
-                Some(mount) => match files_using(&mount, &m.suspect) {
+                Some(mount) => match paritasd::damage::files_using(&mount, &m.suspect) {
                     Ok(files) if files.is_empty() => {
                         println!("  no file uses them (free space, or filesystem metadata)")
                     }
@@ -2671,7 +2719,7 @@ fn lost_cmd() -> CmdResult {
         }
         let device = status.devices.iter().find(|d| d.name == m.name);
         match device.and_then(|d| d.mount_point.clone()) {
-            Some(mount) => match files_using(&mount, &m.lost) {
+            Some(mount) => match paritasd::damage::files_using(&mount, &m.lost) {
                 Ok(files) if files.is_empty() => {
                     println!("  no file uses them (free space, or filesystem metadata)")
                 }
@@ -2690,65 +2738,6 @@ fn lost_cmd() -> CmdResult {
         println!("nothing is lost");
     }
     Ok(())
-}
-
-/// The files of the XFS filesystem mounted at `mount` using any of
-/// `ranges` (bytes of its device), found with `xfs_io`'s fsmap (which
-/// needs the reverse-mapping btree, on by default since xfsprogs 6.x).
-#[cfg(target_os = "linux")]
-fn files_using(mount: &Path, ranges: &[[u64; 2]]) -> Result<Vec<PathBuf>, String> {
-    use std::process::Command;
-    let mut inodes = std::collections::BTreeSet::new();
-    for [a, b] in ranges {
-        let out = Command::new("xfs_io")
-            // In 512-byte units, both ends included.
-            .args([
-                "-r",
-                "-c",
-                &format!("fsmap -d {} {}", a / 512, (b - 1) / 512),
-            ])
-            .arg(mount)
-            .output()
-            .map_err(|e| format!("xfs_io: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "xfs_io fsmap: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        inodes.extend(fsmap_inodes(&String::from_utf8_lossy(&out.stdout)));
-    }
-    let mut files = Vec::new();
-    for ino in inodes {
-        let out = Command::new("find")
-            .arg(mount)
-            .args(["-xdev", "-inum", &ino.to_string(), "-print"])
-            .output()
-            .map_err(|e| format!("find: {e}"))?;
-        files.extend(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(PathBuf::from),
-        );
-    }
-    Ok(files)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn files_using(_mount: &Path, _ranges: &[[u64; 2]]) -> Result<Vec<PathBuf>, String> {
-    Err("needs Linux".into())
-}
-
-/// The inode numbers in `xfs_io`'s fsmap output ("… inode 131 data …").
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn fsmap_inodes(text: &str) -> Vec<u64> {
-    text.lines()
-        .filter_map(|l| {
-            let mut words = l.split_whitespace();
-            words.by_ref().find(|w| *w == "inode")?;
-            words.next()?.parse().ok()
-        })
-        .collect()
 }
 
 fn print_stick(s: &paritasd::stick::StickStatus) {
@@ -3659,6 +3648,20 @@ fn print_check(c: &paritasd::control::CheckInfo) {
             last.found.mismatched,
             next_check(c)
         );
+        if last.found.mismatched > 0 {
+            match &last.files {
+                None => println!("           looking up the files there"),
+                Some(files) => {
+                    for f in &files.files {
+                        let sure = if f.sure { "damaged" } else { "may be damaged" };
+                        println!("           {sure}: {}", f.path);
+                    }
+                    if files.files.is_empty() || files.more || !files.unknown.is_empty() {
+                        println!("           {}", files.told());
+                    }
+                }
+            }
+        }
     } else {
         println!("check      never run{}", next_check(c));
     }
@@ -3928,14 +3931,6 @@ fn parse_uuid(s: &str) -> Option<paritas_core::format::Uuid> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fsmap_output() {
-        let out = " EXT: DEV    BLOCK-RANGE      OWNER            FILE-OFFSET      AG AG-OFFSET        TOTAL\n\
-                   0: 259:1 [2048..2055]: inode 131 data 0..7 0 (2048..2055) 8\n\
-                   1: 259:1 [2056..2063]: free space 0 (2056..2063) 8\n\
-                   2: 259:1 [2064..2071]: inode 4242 data 64..71 0 (2064..2071) 8\n";
-        assert_eq!(fsmap_inodes(out), [131, 4242]);
-    }
     use paritas_core::format::DEFAULT_REGION_SIZE;
 
     #[test]

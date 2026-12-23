@@ -19,6 +19,9 @@
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
 <script src="/remote.js" defer></script>
+<script src="/ups.js" defer></script>
+<script src="/sas.js" defer></script>
+<script src="/sums.js" defer></script>
 <script src="/transfer.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
@@ -81,7 +84,7 @@
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
         <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
         <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
-        <li><a href="#/storage/check" data-route="storage/check" data-keywords="scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/check" data-route="storage/check" data-keywords="checksums silent damage bit rot bitrot corruption hash sha-256 scrub scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
         <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin Down</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
@@ -116,6 +119,7 @@
         <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel"><span class="side-text">Overview</span></a></li>
         <li><a href="#/hardware/pci" data-route="hardware/pci" data-keywords="lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module"><span class="side-text">PCI Devices</span></a></li>
         <li><a href="#/hardware/usb" data-route="hardware/usb" data-keywords="lsusb usb devices hub external drive enclosure stick ups speed uas driver"><span class="side-text">USB Devices</span></a></li>
+        <li><a href="#/hardware/sas" data-route="hardware/sas" data-keywords="sas hba lsi broadcom avago firmware flash sas2flash sas3flash it mode ir 9211 9207 9300 controller card"><span class="side-text">SAS Cards</span></a></li>
         <li><a href="#/hardware/kernel" data-route="hardware/kernel" data-keywords="dmesg kernel log messages driver errors warnings boot ring buffer"><span class="side-text">Kernel Log</span></a></li>
       </ul>
     </li>
@@ -128,6 +132,7 @@
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
+        <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
@@ -499,6 +504,33 @@
         </div>
         <p class="note" id="check-schedule"></p>
       </section>
+    <section class="panel settings-form" id="sums-panel" hidden>
+      <div class="panel-head">
+        <h2>File Checksums</h2>
+        <div class="actions" id="sums-actions"></div>
+      </div>
+      <p class="note">Finds silent damage: a file whose contents changed though nobody wrote to it, by a disk, a
+        cable or bad memory. Each file is read and compared with its checksum of the time before, one disk at a time,
+        giving way to all else. The first time takes the checksums. Files on the cache are left out.</p>
+      <div id="sums-progress" hidden></div>
+      <div class="callout crit" id="sums-damaged" hidden>
+        <p><strong>Damaged files.</strong> Put them back from a backup. Then look for the cause: the disk’s health, its
+          cable, and the server’s memory.</p>
+        <ul id="sums-files"></ul>
+      </div>
+      <p id="sums-last"></p>
+      <div class="field-grid">
+        <label for="sums-every">Compare all files</label>
+        <select id="sums-every">
+          <option value="30">Every 30 days</option>
+          <option value="60">Every 60 days</option>
+          <option value="90">Every 90 days</option>
+          <option value="180">Every 180 days</option>
+          <option value="365">Once a year</option>
+          <option value="0">Only when asked</option>
+        </select>
+      </div>
+    </section>
     <section class="panel settings-form" id="self-tests-panel" hidden>
       <h2>Disk self-tests</h2>
       <p class="note">An extended SMART self-test has a disk read its whole surface by itself, so failing
@@ -1610,6 +1642,87 @@
     </div>
   </div>
 
+  <!-- Hardware › SAS Cards: what they are, and their firmware -->
+  <div class="page" data-page="hardware/sas" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
+        <h1>SAS Cards</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the cards.</p>
+    </section>
+    <div class="stack" id="sas-page" hidden>
+      <section class="panel" id="sas-none" hidden>
+        <p class="note">No SAS card with an LSI or Broadcom chip was found. Others are among the
+          <a href="#/hardware/pci">PCI Devices</a>.</p>
+      </section>
+      <div class="stack" id="sas-cards"></div>
+      <section class="panel" id="sas-update" hidden>
+        <h2>Update a Card’s Firmware</h2>
+        <p class="callout info" id="sas-unavailable" hidden></p>
+        <div id="sas-can">
+          <p class="note">A card that works well needs no update. If one does, Broadcom’s own program does it. Paritas may
+            not include that, so you bring it:</p>
+          <ol class="note">
+            <li>Find your card on <a href="https://www.broadcom.com/support/download-search" target="_blank" rel="noopener noreferrer">Broadcom’s
+              download page</a>, and download its firmware and the program for Linux: <span class="mono">sas2flash</span>
+              for cards with a SAS2 chip, <span class="mono">sas3flash</span> for SAS3.</li>
+            <li>Unpack them, and put the program and the <span class="mono">.bin</span> file into one folder of a share.</li>
+            <li>Give that folder here. Each file is known by what is in it, checked, and kept on the USB stick.</li>
+          </ol>
+          <form id="sas-take-form" class="inline-form settings-form" novalidate>
+            <label class="visually-hidden" for="sas-folder">Folder</label>
+            <input type="text" id="sas-folder" autocomplete="off" spellcheck="false" placeholder="/mnt/user/media/sas">
+            <button type="submit" class="button small secondary" id="sas-take">Take the Files</button>
+          </form>
+          <p class="form-error" id="sas-take-error" role="alert"></p>
+          <div class="table-wrap" id="sas-files-wrap" hidden>
+            <table>
+              <thead><tr><th scope="col">File</th><th scope="col">What it is</th><th scope="col">Size</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+              <tbody id="sas-files"></tbody>
+            </table>
+          </div>
+          <form id="sas-form" class="settings-form" novalidate hidden>
+            <div class="field-grid">
+              <label for="sas-card">Card</label>
+              <select id="sas-card"></select>
+              <label for="sas-firmware">Firmware</label>
+              <div>
+                <select id="sas-firmware"></select>
+                <p class="field-note">IT firmware hands the disks over as they are, which is what an array wants. IR firmware
+                  (RAID) cannot be changed to IT from here: Broadcom’s program does that only when started without an
+                  operating system.</p>
+              </div>
+              <label for="sas-bios">Boot BIOS</label>
+              <div>
+                <select id="sas-bios"></select>
+                <p class="field-note">Only needed to start the server from a disk behind the card.</p>
+              </div>
+            </div>
+            <p class="callout warn" id="sas-stop-first" hidden>The array has to be stopped first, on
+              <a href="#/storage">Storage › Array</a>: every disk behind the card is away for a moment.</p>
+            <p class="note">What the card has now is saved on the stick first. The new firmware is written beside the old, read
+              back, and used only if it is right. Do not turn the server off meanwhile.</p>
+            <p class="form-error" id="sas-error" role="alert"></p>
+            <div class="form-actions">
+              <button type="submit" class="button small primary" id="sas-submit">Update the Card…</button>
+            </div>
+          </form>
+        </div>
+      </section>
+      <section class="panel" id="sas-job" hidden>
+        <div class="panel-head"><h2>The Update</h2><span id="sas-job-badge"></span></div>
+        <p id="sas-job-text"></p>
+        <details id="sas-log-row" hidden>
+          <summary>What Broadcom’s program says</summary>
+          <pre class="sas-log" id="sas-log"></pre>
+        </details>
+      </section>
+    </div>
+  </div>
+
   <!-- Hardware › Kernel Log -->
   <div class="page" data-page="hardware/kernel" hidden>
     <div class="page-head">
@@ -2115,6 +2228,82 @@
           </table>
         </div>
       </section>
+    </div>
+  </div>
+
+  <!-- Settings › UPS: the battery the server is plugged into -->
+  <div class="page" data-page="settings/ups" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>UPS</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the UPS, and when the server shuts down.</p>
+    </section>
+    <div class="stack" id="ups-page" hidden>
+      <p class="callout info" id="ups-unavailable" hidden></p>
+      <p class="callout" id="ups-error" hidden></p>
+      <section class="panel">
+        <div class="panel-head"><h2>UPS</h2><span id="ups-badge"></span></div>
+        <p class="note">A battery the server is plugged into keeps it running through a short power cut. In a longer
+          one, Paritas shuts the server down cleanly before the battery is empty, so that nothing being written is
+          lost.</p>
+        <dl class="fb-dl docker-facts" id="ups-facts"></dl>
+        <div class="form-actions" id="ups-off-row" hidden>
+          <button type="button" class="button small secondary" id="ups-off">Turn Off</button>
+        </div>
+      </section>
+      <form id="ups-form" class="stack settings-form" novalidate>
+        <section class="panel">
+          <h2>Where It Is</h2>
+          <div class="field-grid">
+            <label for="ups-source">Connected</label>
+            <div>
+              <select id="ups-source">
+                <option value="usb">To this server, by USB</option>
+                <option value="network">To another computer</option>
+              </select>
+              <p class="field-note" id="ups-source-note"></p>
+            </div>
+            <label for="ups-host" class="ups-network">Computer</label>
+            <input type="text" id="ups-host" class="ups-network" autocomplete="off" spellcheck="false" placeholder="nas.lan or 192.168.1.20">
+            <label for="ups-name" class="ups-network">Name there</label>
+            <input type="text" id="ups-name" class="ups-network" autocomplete="off" spellcheck="false" placeholder="ups">
+            <label for="ups-port" class="ups-network">Port</label>
+            <input type="number" id="ups-port" class="ups-network" min="1" max="65535" placeholder="3493">
+          </div>
+        </section>
+        <section class="panel">
+          <h2>When to Shut Down</h2>
+          <p class="note">In a power cut, at whichever comes first. The server also shuts down at once if the UPS says
+            that its battery is nearly empty, or stops answering while the power is out.</p>
+          <div class="field-grid">
+            <label for="ups-below">Battery at or below</label>
+            <span class="with-unit"><input type="number" id="ups-below" min="5" max="95" required> %</span>
+            <label for="ups-left">Time left at or below</label>
+            <div>
+              <span class="with-unit"><input type="number" id="ups-left" min="0" max="240" required> minutes</span>
+              <p class="field-note">As the UPS reckons it. 0 for not. Stopping containers, machines and the array takes a
+                few minutes.</p>
+            </div>
+            <label for="ups-after">Without power for</label>
+            <div>
+              <span class="with-unit"><input type="number" id="ups-after" min="0" max="1440" required> minutes</span>
+              <p class="field-note">0 for not.</p>
+            </div>
+          </div>
+          <p class="note">For the server to turn on by itself again, set its BIOS to start when the power comes back.
+            That works only if the UPS ran empty or was turned off meanwhile: otherwise press its power button.</p>
+        </section>
+        <div class="apply-bar" id="ups-actions">
+          <p class="form-error" id="ups-form-error" role="alert"></p>
+          <span class="apply-state muted" id="ups-state">No changes</span>
+          <button type="button" class="button secondary" id="ups-reset" disabled>Reset</button>
+          <button type="submit" class="button primary" id="ups-submit">Turn On</button>
+        </div>
+      </form>
     </div>
   </div>
 

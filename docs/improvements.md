@@ -6,75 +6,12 @@ it is done (the commit that does it should say so).
 
 ## Priorities
 
-Ranked by what it costs a user who trusts Paritas with their files, and
-then by what cannot be put right once a release is out. Entries are named
-by their titles below; anything not listed here is later. First pass
-2026-12-14; reranked 2026-12-21, after Docker's pages, the Console,
-virtual machines, packages and Paritas Installer. The OS image's entries
-are in [ParitasOS's list](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/improvements.md),
-the installer's in [its own](https://github.com/ParitasStorage/Paritas-Installer/blob/main/docs/improvements.md);
-they follow the same order.
-
-**1. Data safety.** Nothing known to lose data: power cuts under load
-passed on the test board (seven, then 80 overnight, every file verified
-after each, and a full check at the end without a mismatch), as did the
-hub failure tests and checks while served. Left:
-
-1. *Power cuts were tried on one board only*: a SATA disk with its write
-   cache on, once one is on the board (see 2.1).
-2. What *A member written to elsewhere is noticed by its superblock only*
-   and *Parity in doubt is recomputed only at a start* still leave out.
-
-**2. Before 1.0.0**, the first version others run: the repositories become
-public with it, and until then formats, names and defaults can still
-change.
-
-1. *Spinning down has not been tried on a real hard disk*, with
-   *Detaching has not been tried on real hardware*: the main reason to
-   choose an Unraid-style array over RAID. Needs a SATA hard disk on the
-   test board.
-2. What people meet on their first day, and what a later version could not
-   change under them. Done on 2026-12-21: a new server has its password
-   from the start, and array disks show their connection and serial number.
-3. The OS image's and the installer's (their lists): publishing itself.
-
-A new password ending every login, announcing releases, and tests of the
-web page in a browser are done (2026-12-21).
-
-**3. Soon after.** In order:
-
-1. The first versions' gaps that people meet first. Virtual machines: a TPM
-   for Windows 11. Docker and virtual machines: their data on the cache.
-   (Docker's images, a container's console and USB devices for virtual
-   machines are done, 2026-12-22.)
-2. Who may do what: *One web password, no users*, *The Console is a first
-   version* (a way to turn it off), *SMB permissions are share-wide*, *The web
-   certificate is self-signed*.
-3. Safety's remainder: *Partitions are writable for a moment when udev
-   remakes them*, *Block size can change*, *Corrections trust parity*,
-   *Stop checks only mounts, holders and exclusive opens*, *Some missing
-   disks are not tracked*, *A replacement disk's extra space is unused*.
-4. *A server that dies takes the shares with it* (it recovers by itself
-   within a minute; ublk recovery would make it invisible, but is a large
-   change).
-5. Shares and files: *A share's used space is not shown*, *Shares cannot
-   be renamed*, *A parity check's findings name bytes, not files*, *No
-   high-water allocation*, *Keeping folders together is all or nothing*,
-   *A download from a URL cannot always be cancelled*, *A zip that fails
-   part-way is cut short*.
-6. Performance, after *Measuring on real disks*: no point tuning before
-   measuring on hard disks and SATA, not USB sticks.
-7. Polish: *A release is held in memory while it is installed*, *The web
-    interface polls*, *The chassis is only a grid of bays*, *The Dashboard
-    is fixed*.
-
-**4. Roadmap:** larger features, in order. Files with no second copy come
-first: a second cache disk (*The cache is a first version*: files waiting
-for the mover are lost with it) and *No replication to another server* (an
-array is not a backup). Then *No array encryption*, *No backup of
-removable media*, *Points of failure are not shown*, *No recovery of
-deleted or formatted-over files*, *No SNMP monitoring*, *Only one array*;
-and last, *No scale-out*.
+The order in which these are worked through, for all three repositories, is in
+[the roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md),
+which names entries by their titles below. It ranks what can cost someone their
+files first, then what cannot be changed once 1.0.0 is out, then what people
+meet in their first week. An entry not named there comes later. A new entry that
+can lose files goes to the next milestone, whatever else is in it.
 
 ## Performance
 
@@ -287,19 +224,38 @@ and last, *No scale-out*.
     without touching the first.
   - Background work (parity builds, checks) spread across arrays without
     starving each other, and alerts that name the array.
-- **No replication to another server** (roadmap). A parity array survives
-  a failed disk, not a lost server (fire, theft, a power surge, a mistake
-  deleting files), and nothing copies a Paritas server's data to another.
-  Wanted: a share, or a folder of it, replicated to another Paritas
-  server on a schedule:
+- **No Mirror Backup** (roadmap; called "No replication to another server"
+  until 2026-12-23). A parity array survives a failed disk, not a lost
+  server (fire, theft, a power surge, a mistake deleting files), and nothing
+  copies a Paritas server's data to another by itself. Wanted: a share, or a
+  folder of it, kept on another Paritas server on a schedule: one's own at
+  another place, or a friend's, each keeping the other's (HexOS has this as
+  *Buddy Backup*).
+
+  What is there already, and is not it: *File Transfer* copies what is
+  ticked once, by hand, to any computer with SSH, FTP or SMB, and keeps no
+  versions; *Remote Access* (Tailscale) lets two servers in different homes
+  reach each other without opening a router. Mirror Backup would use both:
+  the copying of the first, over the network of the second. New is all that
+  follows:
   - The two servers paired once, from the web page, by exchanging keys
     over HTTPS (not the web password); the copy runs over SSH with that
-    key, limited to receiving replicas.
-  - Each replication: which share or folder, to which server and share,
+    key, limited to receiving replicas. A code one person reads to the
+    other, and nothing to know of keys or addresses.
+  - **Encrypted before it leaves**, always to a server of someone else's,
+    and by choice to one's own: contents and names. The friend sees how much
+    room it takes and when it last came, and cannot open it. The key is made
+    here, never sent there, and has to be kept somewhere else than this
+    server (printed, or in a password manager): the page insists on it, as a
+    copy without its key is worth nothing once this server is gone.
+  - The friend chooses how much room to give, and may pause or end it.
+  - Each mirror: which share or folder, to which server and share,
     how often (hourly, nightly, weekly, or a time window so it runs at
     night), and how much bandwidth it may use.
-  - Incremental: only what changed is sent (rsync today; snapshots sent
-    once the disks' filesystems offer them, as btrfs and ZFS do), with
+  - The first copy, which can take weeks over a home's upload, made with the
+    two side by side or on a disk carried there.
+  - Incremental: only what changed is sent, taken from a share's snapshot
+    so that files in use are whole (*No Share Snapshots*), with
     deletions either copied or kept on the other side for a chosen time,
     so a file deleted by mistake, or encrypted by ransomware, is not lost
     on both at once. Versions kept on the receiving side for a chosen
@@ -308,9 +264,10 @@ and last, *No scale-out*.
     when one fails or has not run for too long; status in `paritas
     status`, the web page and SNMP.
   - Restoring: a folder, a file or the whole share, from any kept version,
-    back to the first server or to a new one.
-  - Either direction, and one server receiving from several (a
-    friend's box as each other's off-site copy).
+    back to the first server or to a new one (with the key).
+  - Checking now and then that what is there can be read back, without
+    fetching all of it.
+  - Either direction, and one server receiving from several.
 
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby
@@ -491,9 +448,6 @@ and last, *No scale-out*.
   check sends when it starts cannot say yet, and none follows once it is
   known; the history could also compare a check's duration with the
   last ones.
-- **A parity check's findings name bytes, not files.** A mismatch is
-  reported by count and disk; mapping its offsets to the files there
-  (as the design doc says for resync) would tell the user what to check.
 - **Nothing but replacing needs the array stopped yet.** A stopped server
   could take requests that need the array offline (replacing a disk
   before the start so that the rebuild starts at once, changing the
@@ -577,6 +531,26 @@ and last, *No scale-out*.
   page. Later: remembering a medium and backing it up again when plugged
   in, copying only what changed, and restoring an archive to a medium.
   The medium is never written to, and the boot stick is never offered.
+- **No Share Snapshots** (roadmap, added 2026-12-23). A file deleted,
+  overwritten or encrypted by ransomware is gone at once, on the array and in
+  parity alike. Wanted: a share as it was at earlier times, kept by itself:
+  - For each share, **how often** (every 15 minutes, hourly, daily, weekly,
+    monthly, or several of these together) and **how many of each** are kept,
+    such as 24 hourly, 7 daily and 4 weekly. The oldest goes when a new one
+    is made. One made by hand, with a name, stays until it is deleted.
+  - Getting back: on the Files page, and in Windows as *Previous Versions*
+    (Samba's `shadow_copy2`), each person for the files they may read; or a
+    whole folder put back as it was.
+  - They cannot be changed through a share, so ransomware on a computer does
+    not reach them.
+  - They take only the room of what changed since; the page says how much,
+    and the oldest go first when a disk runs low, never silently.
+  - How: a share lies on several disks, each with its own filesystem, so a
+    snapshot is one on each of them, made together. Btrfs has them; XFS, the
+    default here, can keep files that share their data (reflinks), made file
+    by file, which takes longer with very many files; ext4 has neither, and
+    would say so. Writing must pause a moment for all the disks to agree.
+  - A snapshot is on the same disks: it undoes a mistake, and is no backup.
 - **No recovery of deleted or formatted-over files** (roadmap, added
   2026-12-20). Parity does not help here: deleting a file updates parity
   with it, so the file is gone from the array as from a single disk.
@@ -680,7 +654,26 @@ and last, *No scale-out*.
 - **Fixed mount points and options.** Disks are mounted at
   `<root>/disk<N>` with `noatime` only. Per-disk options are not
   supported; for encrypted disks, see the next entry.
-- **No array encryption** (roadmap). A disk pulled out, sent back under
+- **No encrypted shares** (roadmap, added 2026-12-23). With an encrypted
+  array everything is open once the server has started; and an array that is
+  not encrypted cannot have one private corner. Wanted: *Encrypted* as a
+  choice when making a share, with a passphrase of its own:
+  - Its files and their names are encrypted one by one on the disks they lie
+    on, so it spans disks, moves through the cache and is protected by parity
+    like any other share, and a disk read elsewhere shows only that something
+    is there and how large.
+  - Locked after each start: it is not shared, and its folder is empty, until
+    someone unlocks it on the Shares page with the passphrase. It can be
+    locked again at any time, or after a while unused.
+  - Mirrored as it is, still encrypted (*No Mirror Backup*).
+  - How: the kernel's own file encryption (fscrypt) exists for ext4 and not
+    for XFS, the default here, so either a layer above the filesystem
+    (gocryptfs, tried and slower) or ext4 for the disks such a share uses.
+    To be measured before it is chosen.
+  - A recovery key at the making, and words that say it: without the
+    passphrase or that key the files are gone.
+- **No encrypted array** (roadmap; called "No array encryption" until
+  2026-12-23). A disk pulled out, sent back under
   warranty or stolen gives up its files. Wanted: encryption of the data
   disks with LUKS2, as Unraid offers, chosen when formatting a disk (or
   for every disk when creating the array):
@@ -733,6 +726,39 @@ and last, *No scale-out*.
   shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
   and services listen where.
+- **Silent damage is found, not mended** (added 2026-12-23: file checksums, and
+  the files at a parity check's mismatches). Next:
+  - **Mend it from parity.** With one parity disk a check cannot tell which disk is
+    wrong; a file's checksum can: make the damaged place anew from parity and the
+    other disks, and if the file then has its old checksum, that was it. The user
+    is asked, and nothing else is written.
+  - Files on the cache are not compared, and one that is moved (by hand, the mover,
+    or the emptying of a disk) loses its checksum. Both could carry it over: they
+    read the file anyway.
+  - Btrfs has checksums of its own, which `btrfs scrub` would check.
+  - It gives way by watching the disk's traffic, not by a priority: Linux's idle
+    I/O class does nothing for these devices.
+- **Updating SAS cards has not been tried on a real card** (added
+  2026-12-23): there is none here, and Broadcom's programs are not ours to
+  download. Their commands are from the *SAS2Flash Utility Quick Reference
+  Guide* (2011), and the firmware's header from the kernel; `sas3flash` is
+  taken to know the same ones, as its users show. To be tried, with a card
+  that may be lost: that both find the card inside the sandbox, what
+  `-listall` prints (the card is found in it by its PCI address), saving, an
+  update, and one that is refused. Not there: changing IR firmware to IT
+  (Broadcom's UEFI program could be offered in the boot menu), and the newer
+  chips (SAS34xx and up), whose program is `storcli`.
+- **The UPS support is a first version** (added 2026-12-23). Tried with NUT's
+  simulated UPS in the boot test, up to the server turning itself off; not
+  yet with a real one. Not there:
+  - Telling the UPS to cut its power once the server is off. Without that, if
+    the power comes back before its battery is empty, the server stays off
+    until someone presses its button: the BIOS sees no power loss.
+  - One on a serial cable, over SNMP, or a second one (servers with two power
+    supplies).
+  - Being the NUT server for other computers (a UPS shared with a desktop).
+  - A self-test of the battery, and its age. The settings of the UPS itself.
+  - Stopping some containers or machines first, to make the battery last.
 - **File transfers are a first version** (added 2026-12-23). Tried with SSH
   and Samba servers in the boot test, and its settings for FTP by hand with
   an FTP server; not with a real NAS of another make. Not there: from the command line; on a schedule,

@@ -608,6 +608,48 @@ pub enum Request {
     },
     /// Take the server out of its Tailscale network.
     TailscaleLogout,
+    /// The checksums of the files on the data disks (see [`crate::sums`]).
+    Checksums,
+    /// Have them compared, or change when they are.
+    ChecksumsAct {
+        /// `start`, `pause`, `resume`, `cancel`, `schedule` or `accept`.
+        action: String,
+        /// The days between, for `schedule`; 0 for never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_days: Option<u32>,
+        /// The file, for `accept`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// The SAS cards (see [`crate::sas`]).
+    Sas,
+    /// Take the files of Broadcom's that are in a folder.
+    TakeSasFiles {
+        /// The folder: `/mnt/user/media/sas`.
+        folder: String,
+    },
+    /// Forget one of them.
+    RemoveSasFile {
+        /// Its name.
+        name: String,
+    },
+    /// Update a SAS card's firmware, with the array stopped.
+    UpdateSasCard {
+        /// Its PCI address.
+        slot: String,
+        /// The firmware, a file taken.
+        firmware: String,
+        /// Its boot BIOS too, another.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios: Option<String>,
+    },
+    /// The UPS (see [`crate::ups`]).
+    Ups,
+    /// Watch a UPS, or not, or change when the server shuts down.
+    SetUps {
+        /// All its settings.
+        settings: crate::ups::UpsSettings,
+    },
     /// The connections to other computers (see [`crate::transfers`]).
     Transfers,
     /// Keep a connection.
@@ -937,6 +979,12 @@ pub enum Response {
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::Checksums`].
+    Checksums(Box<crate::sums::SumsInfo>),
+    /// The answer to [`Request::Sas`].
+    Sas(Box<crate::sas::SasInfo>),
+    /// The answer to [`Request::Ups`].
+    Ups(Box<crate::ups::UpsInfo>),
     /// The answer to [`Request::Transfers`].
     Transfers(crate::transfers::TransfersInfo),
     /// The answer to [`Request::IdentifyHost`].

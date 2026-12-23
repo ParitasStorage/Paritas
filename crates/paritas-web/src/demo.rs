@@ -527,6 +527,9 @@ pub struct Demo {
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
+    ups: crate::demo_ups::DemoUps,
+    sas: crate::demo_sas::DemoSas,
+    sums: crate::demo_sums::DemoSums,
     transfers: crate::demo_transfers::DemoTransfers,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
@@ -677,6 +680,38 @@ impl Demo {
                 checked: DEMO_CHECK_TOTAL,
                 ..Default::default()
             },
+            files: None,
+        });
+        // One that found something: with two parity disks, the disk too.
+        let file = |path: &str, disk: &str, sure| paritasd::damage::FileAt {
+            path: path.into(),
+            disk: disk.into(),
+            sure,
+        };
+        history.push(paritasd::check::Record {
+            array_uuid: DEMO_UUID.into(),
+            started: now - 42 * 86400 - 11 * 3600,
+            ended: now - 42 * 86400,
+            scheduled: true,
+            policy: paritasd::check::Policy::Report,
+            outcome: paritasd::check::Outcome::Finished,
+            error: None,
+            seconds: 11 * 3600 + 21 * 60,
+            found: paritasd::check::Found {
+                checked: DEMO_CHECK_TOTAL,
+                mismatched: 5120,
+                attributed: [("disk 2".to_string(), 4096)].into(),
+                unattributed: 1024,
+                ..Default::default()
+            },
+            files: Some(paritasd::damage::Files {
+                files: vec![
+                    file("/mnt/disk2/photos/2019/lake.jpg", "disk 2", true),
+                    file("/mnt/disk1/media/films/harbour.mkv", "disk 1", false),
+                    file("/mnt/disk3/backup/laptop.tar", "disk 3", false),
+                ],
+                ..Default::default()
+            }),
         });
         let every = state
             .check_every
@@ -846,6 +881,7 @@ impl Backend for Demo {
                         checked: r.position,
                         ..Default::default()
                     },
+                    files: None,
                 });
                 Ok("parity check cancelled".into())
             }
@@ -1259,6 +1295,9 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
+            ups: Default::default(),
+            sas: Default::default(),
+            sums: Default::default(),
             transfers: Default::default(),
             cache: Default::default(),
             emptying: Default::default(),
@@ -1872,6 +1911,49 @@ impl Backend for Demo {
 
     fn start_transfer(&self, t: paritasd::transfers::Transfer) -> Result<String, String> {
         self.transfers.start(&self.files.jobs, t)
+    }
+
+    fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {
+        Ok(self.sums.info())
+    }
+
+    fn checksums_act(
+        &self,
+        action: &str,
+        every_days: Option<u32>,
+        path: Option<String>,
+    ) -> Result<String, String> {
+        self.sums.act(action, every_days, path)
+    }
+
+    fn sas(&self) -> Result<paritasd::sas::SasInfo, String> {
+        Ok(self.sas.info(!self.state.lock().unwrap().stopped))
+    }
+
+    fn take_sas_files(&self, folder: &str) -> Result<String, String> {
+        self.sas.take(folder)
+    }
+
+    fn remove_sas_file(&self, name: &str) -> Result<String, String> {
+        self.sas.remove(name)
+    }
+
+    fn update_sas_card(
+        &self,
+        slot: &str,
+        firmware: &str,
+        _bios: Option<String>,
+    ) -> Result<String, String> {
+        self.sas
+            .update(!self.state.lock().unwrap().stopped, slot, firmware)
+    }
+
+    fn ups(&self) -> Result<paritasd::ups::UpsInfo, String> {
+        Ok(self.ups.info())
+    }
+
+    fn set_ups(&self, settings: paritasd::ups::UpsSettings) -> Result<String, String> {
+        self.ups.set(settings)
     }
 
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

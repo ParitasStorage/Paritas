@@ -640,7 +640,12 @@ impl Tailscale {
         let _ = self.programs.run("systemctl", &["stop", LOGIN_UNIT]);
         // In a file only root reads, not among the arguments all see.
         self.programs.write(Path::new(KEY_FILE), key)?;
-        let result = self.up(&settings, Some(key));
+        let mut result = self.up(&settings, Some(key));
+        // The daemon may still be telling of a wrong key tried just before.
+        if result.as_ref().is_err_and(|e| e.contains("invalid")) {
+            std::thread::sleep(self.programs.patience(Duration::from_secs(3)));
+            result = self.up(&settings, Some(key));
+        }
         let file = self.programs.host(Path::new(KEY_FILE));
         let _ = std::fs::remove_file(crate::record::tmp_of(&file));
         let _ = std::fs::remove_file(&file);

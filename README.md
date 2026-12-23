@@ -7,6 +7,11 @@
 
 A free, open source operating system for NAS devices, inspired by Unraid.
 
+> **Want to use Paritas?** Start at
+> **[ParitasOS](https://github.com/ParitasStorage/ParitasOS#getting-started)**,
+> the main project: how to install it, its releases, and where to ask. This
+> repository is for those who work on what runs inside it.
+
 This repository is the Paritas runtime: the `paritas` program (the parity
 engine, the server, the command line and the web interface), its systemd
 units and its tests. The operating system image built around it, the USB

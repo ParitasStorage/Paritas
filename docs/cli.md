@@ -1561,6 +1561,89 @@ the web page, shares, SSH and containers' ports. The settings are in
 are sent to Tailscale. The web page has the same on **Settings › Remote
 Access**.
 
+### `paritas checksums show | start | pause | resume | cancel | every <DAYS> | accept <FILE>`
+
+Finds *silent damage*: files whose contents changed though nobody wrote to them,
+by a disk, a cable or bad memory. A disk tells of what it cannot read, and
+parity gives that back; what is wrong without a word is only found by looking.
+Needs `paritas serve`.
+
+- **`start`** reads every file on the data disks and compares it with its
+  SHA-256 of the time before. The first time takes the checksums. It goes one disk
+  at a time, slows down while others use that disk, waits while parity is checked
+  or a disk rebuilt, and goes on after a restart where it was.
+- **`every <DAYS>`** has it done by itself, every 7 to 365 days; 0 for only when
+  asked, as at first. Every 90 days is a good choice: it wakes the disks and takes
+  as long as reading them.
+- A file is *damaged* if its contents changed and its size, date and change time did
+  not. The system sets the change time at every write, also by programs that put the
+  date back, so none is reported because of them.
+- A damaged file is told in a notification, and listed by `show` until it is put back
+  from a backup. If it is right as it is (you opened it, and it is), `accept` takes
+  it so.
+- *Reads differently each time* points at the cable, the controller or the memory
+  more than at the disk.
+- Not compared: files on the cache, those written to in the last two minutes, and
+  those of a missing disk.
+
+Each disk has its list on itself, in `.paritas/checksums`. A file that is moved to
+another disk or folder counts as new. The web page has the same on **Storage ›
+Parity Check**.
+
+### `paritas sas show | take <FOLDER> | update <CARD> <FIRMWARE> [--bios <FILE>] [--yes] | remove <FILE>`
+
+SAS cards (HBAs) with an LSI, Avago or Broadcom chip: `show` gives each one's
+model, chip, firmware, SAS address and disks, as its driver tells. The web page
+has the same on **Hardware › SAS Cards**.
+
+Their firmware is updated with Broadcom's own programs, `sas2flash` (SAS2
+chips) and `sas3flash` (SAS3, up to the SAS33xx). Broadcom's terms do not let
+Paritas include them or the firmware, so:
+
+1. Download the firmware for your card and the program for Linux from
+   Broadcom, unpack them, and put both files into one folder of a share.
+2. **`take <FOLDER>`** knows each file by what is in it, checks that firmware is
+   whole, and keeps them on the USB stick (`sas/`, beside the settings and not in
+   their backups).
+3. Stop the array, and **`update 0000:01:00.0 2118it.bin`**. Restart the server
+   afterwards, before the array is started.
+
+- Refused: firmware for another chip; while the array is started, or a disk
+  behind the card is mounted. Until it is done, the array cannot be started and
+  the system does not restart.
+- What the card has is saved first, in `sas/saved/`, with its SAS address. If
+  that does not work, nothing is changed.
+- Broadcom's program makes its own checks, writes the new firmware beside the old,
+  reads it back, and only then has the card use it. Paritas never overrides a
+  check, and never erases a card.
+- IR firmware (RAID) cannot be changed to IT, or back: on Linux the program
+  refuses. That takes its UEFI version, started from a UEFI shell.
+- `--bios` updates the card's boot BIOS too: only needed to start from a disk
+  behind it.
+
+### `paritas ups show | on [--from <WHERE>] [--below <PERCENT>] [--minutes-left <MINUTES>] [--after <MINUTES>] | off`
+
+A UPS: a battery the server is plugged into. While it is watched, a power cut
+is told like any other notification, and the server shuts down cleanly before
+the battery is empty: containers, machines and the array are stopped first.
+On the Paritas OS only; its programs (NUT) are an optional package of the
+release, installed the first time.
+
+- `--from usb` (the default) finds the one whose data cable is in a USB port
+  here; `--from [NAME@]HOST[:PORT]` reads one on another computer that runs a
+  NUT server, as many NAS systems do once their UPS is shared.
+- The server shuts down at whichever comes first: the battery holds
+  `--below` percent or less (40), it lasts `--minutes-left` or less as the UPS
+  reckons (5; 0 for not), or the power has been out for `--after` minutes (0,
+  for not). None of them in the first 30 seconds of a power cut.
+- It also shuts down at once if the UPS says that its battery is nearly
+  empty, or if it stops answering for 30 seconds while the power is out. One
+  that stops answering while the power is on is only told about.
+- A worn battery, and more load than the UPS can carry, are told about too.
+
+The settings are in `config/paritas/ups.json`. The web page has the same on
+**Settings › UPS**.
+
 ### `paritas package list | install <NAME> | remove <NAME>`
 
 Optional tools, on the Paritas OS, which stay installed: the system runs
@@ -1572,8 +1655,21 @@ finds the older one. A version that no longer has an installed package
 says so, when it is installed and when it starts, and the package works
 again with one that does. Removing one leaves what it wrote elsewhere.
 
-There is one so far: **`iperf3`**, which measures the network between two
-computers. Also on the web page's **Packages** page.
+There are:
+
+- **`iperf3`** measures the network between two computers.
+- **`ncdu`** shows which folders take up the space, largest first.
+- **`tmux`** keeps a command running after you disconnect.
+- **`ddrescue`** copies what can be read from a failing disk.
+- **`testdisk`** finds lost partitions, and with it **PhotoRec** brings back
+  deleted files.
+- **`fio`** measures disks and shares.
+- **`nvme-cli`** shows an NVMe drive's health in full, and updates its
+  firmware.
+- **`tailscale`**, **`rclone`** and **`nut`** are installed by the pages that
+  use them: Remote Access, File Transfer and UPS.
+
+Also on the web page's **Packages** page.
 
 ### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
@@ -1827,3 +1923,9 @@ foreground, and stops it cleanly; `--pause`, `--resume`, `--cancel` and
 
 Regions where no parity is complete yet cannot be checked, and are reported
 as such rather than as matching.
+
+Where parity disagreed, the check names the files there (the first 100), in its
+notification, in `paritas status` and on the web page. With two parity disks it can
+tell which disk is wrong, and names the damaged files of that one. With one, it can
+only say that one of the disks, or parity itself, is wrong at that place, and names
+the files there on each: `paritas checksums` tells which of them it is.

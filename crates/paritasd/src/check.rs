@@ -90,7 +90,29 @@ pub struct Found {
     pub unattributed: u64,
     /// Bytes that could not be checked (data disks there unavailable).
     pub skipped: u64,
+    /// Where the mismatches are: the first of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Place>,
+    /// Whether there are more places.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_places: bool,
 }
+
+/// A place where parity disagreed with the data: bytes of the data disks,
+/// at the same position on each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The disk found wrong there, by name, if that could be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    /// The first byte.
+    pub from: u64,
+    /// The byte after the last.
+    pub to: u64,
+}
+
+/// The most places kept of a check: they are on the USB stick.
+const MOST_PLACES: usize = 100;
 
 impl Found {
     /// Adds a region's report.
@@ -105,6 +127,26 @@ impl Found {
                 .or_default() += n;
         }
         self.skipped += r.skipped.iter().map(|s| s.end - s.start).sum::<u64>();
+        for (range, who) in &r.places {
+            let disk = who.map(crate::names::member_name);
+            // Going on from the step before.
+            if let Some(last) = self
+                .places
+                .last_mut()
+                .filter(|p| p.disk == disk && p.to + 4096 >= range.start)
+            {
+                last.to = last.to.max(range.end);
+            } else if self.places.len() < MOST_PLACES {
+                self.places.push(Place {
+                    disk,
+                    from: range.start,
+                    to: range.end,
+                });
+            } else {
+                self.more_places = true;
+            }
+        }
+        self.more_places |= r.more_places;
     }
 }
 
@@ -142,6 +184,9 @@ pub struct Record {
     pub seconds: u64,
     /// What it found.
     pub found: Found,
+    /// The files where it found mismatches, once they were looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<crate::damage::Files>,
 }
 
 /// Everything kept in the file.
@@ -447,6 +492,7 @@ impl Checks {
                 error,
                 seconds: r.millis / 1000,
                 found: r.found,
+                files: None,
             };
             b.history.push(record.clone());
             if b.history.len() > HISTORY {
@@ -457,6 +503,16 @@ impl Checks {
             }
             Some(record)
         })
+    }
+
+    /// Adds to the record `of` the files where it found mismatches.
+    pub fn set_files(&self, of: &Record, files: crate::damage::Files) {
+        self.change(|b| {
+            let same = |r: &&mut Record| r.array_uuid == of.array_uuid && r.started == of.started;
+            if let Some(r) = b.history.iter_mut().rev().find(same) {
+                r.files = Some(files);
+            }
+        });
     }
 
     /// Sets the days between scheduled checks (0 for none); the next is

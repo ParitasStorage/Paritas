@@ -496,6 +496,7 @@ const PAGES = {
   'settings/system': { title: 'Settings › System' },
   'settings/network': { title: 'Settings › Network' },
   'settings/remote': { title: 'Settings › Remote Access' },
+  'settings/ups': { title: 'Settings › UPS' },
   'settings/boot': { title: 'Settings › Boot Disk' },
   'settings/notifications': { title: 'Settings › Notification Delivery' },
   'settings/update': { title: 'Settings › Update' },
@@ -504,6 +505,7 @@ const PAGES = {
   hardware: { title: 'Hardware › Overview' },
   'hardware/pci': { title: 'Hardware › PCI Devices' },
   'hardware/usb': { title: 'Hardware › USB Devices' },
+  'hardware/sas': { title: 'Hardware › SAS Cards' },
   'hardware/kernel': { title: 'Hardware › Kernel Log' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
@@ -715,7 +717,7 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/remote', 'settings/boot'];
+const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/remote', 'settings/ups', 'settings/boot'];
 
 function settingsIndex() {
   const found = [];
@@ -898,6 +900,9 @@ function showRoute() {
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasRemote) window.paritasRemote.show();
+  if (window.paritasUps) window.paritasUps.show();
+  if (window.paritasSas) window.paritasSas.show();
+  if (window.paritasSums) window.paritasSums.show();
   if (window.paritasTransfer) window.paritasTransfer.show();
   if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
@@ -939,6 +944,9 @@ function renderLocks() {
     window.paritasPackages?.clear();
     window.paritasNetwork?.clear();
     window.paritasRemote?.clear();
+    window.paritasUps?.clear();
+    window.paritasSas?.clear();
+    window.paritasSums?.clear();
     window.paritasTransfer?.clear();
     window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
@@ -1100,7 +1108,7 @@ function renderCheck(c) {
   const history = c.history || [];
   $('check-history-wrap').hidden = !history.length;
   $('check-history').replaceChildren(
-    ...history.map((r) =>
+    ...history.flatMap((r) => [
       el(
         'tr',
         { className: r.found.mismatched || r.outcome === 'failed' ? 'row-crit' : '' },
@@ -1110,7 +1118,8 @@ function renderCheck(c) {
         el('td', { className: 'num' }, String(r.found.mismatched)),
         el('td', { className: 'num' }, took(r.seconds)),
       ),
-    ),
+      ...(r.found.mismatched ? [el('tr', { className: 'check-files' }, el('td', { colSpan: 5 }, filesAt(r)))] : []),
+    ]),
   );
 
   const schedule = c.every_days
@@ -1118,6 +1127,25 @@ function renderCheck(c) {
     : 'No checks are scheduled.';
   const change = session.logged_in ? el('button', { type: 'button', className: 'button small', id: 'check-every' }, 'Change…') : null;
   $('check-schedule').replaceChildren(schedule, change || '');
+}
+
+// The files where a check found mismatches.
+function filesAt(r) {
+  const f = r.files;
+  if (!f) return el('p', { className: 'muted' }, r.found.places ? 'Looking up the files there…' : 'Which files lie there was not kept.');
+  const list = (sure, words) => {
+    const of = f.files.filter((x) => x.sure === sure);
+    return of.length ? [el('p', {}, words), el('ul', {}, ...of.map((x) => el('li', { className: 'mono' }, x.path)))] : [];
+  };
+  return el(
+    'div',
+    {},
+    ...list(true, 'Damaged:'),
+    ...list(false, 'One of these may be damaged, or parity alone is wrong:'),
+    f.files.length ? el('p', { className: 'muted' }, `Compare them with a backup.${f.more ? ' There are more places than were kept.' : ''}`) : null,
+    !f.files.length && !(f.unknown || []).length ? el('p', { className: 'muted' }, 'No file uses those places: free space, the filesystem’s own, or parity alone.') : null,
+    ...(f.unknown || []).map((u) => el('p', { className: 'muted' }, `Not known on ${u}.`)),
+  );
 }
 
 async function checkAction(action) {
@@ -1302,6 +1330,9 @@ async function loadSession() {
   window.paritasPackages?.show();
   window.paritasNetwork?.show();
   window.paritasRemote?.show();
+  window.paritasUps?.show();
+  window.paritasSas?.show();
+  window.paritasSums?.show();
   window.paritasTransfer?.show();
   window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();

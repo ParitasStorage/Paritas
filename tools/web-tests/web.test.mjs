@@ -339,6 +339,50 @@ test('remote access: on, logged in, and a network shared', async () => {
   await d.until('!document.getElementById("ts-on").hidden');
 });
 
+test('silent damage: files a parity check names, and checksums', async () => {
+  await d.go('storage/check');
+  await d.until('/Damaged:[\\s\\S]*lake\\.jpg[\\s\\S]*may be damaged[\\s\\S]*harbour/.test(document.getElementById("check-history").innerText)');
+  await d.until('!document.getElementById("sums-panel").hidden && /lake\\.jpg/.test(document.getElementById("sums-files").innerText)');
+  await d.click('#sums-files button');
+  await d.until('document.getElementById("sums-damaged").hidden');
+  await d.press('#sums-actions', 'Compare Now');
+  await d.until('/Reading disk 1/.test(document.getElementById("sums-progress").innerText)');
+  await d.press('#sums-actions', 'Cancel');
+  await d.until('document.getElementById("sums-progress").hidden');
+});
+
+test('a SAS card: its files are taken, and the array has to be stopped', async () => {
+  await d.go('hardware/sas');
+  await d.until('/SAS9211-8i[\\s\\S]*19\\.00\\.00\\.00/.test(document.getElementById("sas-cards").innerText)');
+  assert.equal(await d.js('document.getElementById("sas-form").hidden'), true);
+  await d.set('sas-folder', '/etc');
+  await d.click('#sas-take');
+  await d.until('/folder in a share/.test(document.getElementById("sas-take-error").textContent)');
+  await d.set('sas-folder', '/mnt/user/media/sas');
+  await d.click('#sas-take');
+  await d.until('/IT firmware 20/.test(document.getElementById("sas-files").innerText)');
+  await d.until('document.getElementById("sas-submit").disabled && !document.getElementById("sas-stop-first").hidden');
+});
+
+test('a UPS: on another computer, then by USB, and when to shut down', async () => {
+  await d.go('settings/ups');
+  await d.until('!document.getElementById("ups-page").hidden && document.getElementById("ups-submit").textContent === "Turn On"');
+  await d.js('{ const s = document.getElementById("ups-source"); s.value = "network"; s.dispatchEvent(new Event("change", { bubbles: true })); }');
+  await d.until('!document.getElementById("ups-host").hidden');
+  await d.set('ups-host', 'nowhere.lan');
+  await d.press('#ups-actions', 'Turn On');
+  await d.until('/no computer named/.test(document.getElementById("ups-form-error").textContent)');
+  await d.js('{ const s = document.getElementById("ups-source"); s.value = "usb"; s.dispatchEvent(new Event("change", { bubbles: true })); }');
+  await d.until('document.getElementById("ups-host").hidden');
+  await d.set('ups-below', '50');
+  await d.press('#ups-actions', 'Turn On');
+  await d.until('/Power is on/.test(document.getElementById("ups-badge").innerText)');
+  assert.match(await d.text('#ups-facts'), /Back-UPS 900[\s\S]*100%[\s\S]*27 minutes[\s\S]*113 W/);
+  await d.until('document.getElementById("ups-submit").disabled && document.getElementById("ups-below").value === "50"');
+  await d.click('#ups-off');
+  await d.until('/Off/.test(document.getElementById("ups-badge").innerText)');
+});
+
 test('the console: a shell, a full-screen program, and a reload', async () => {
   await d.go('console');
   await d.until('/type help/i.test(document.querySelector(".term").innerText)');

@@ -342,6 +342,48 @@ pub trait Backend: Send + Sync {
     fn tailscale_login(&self, _login: bool, _key: Option<String>) -> Result<String, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
     }
+    /// The checksums of the files on the data disks.
+    fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {
+        Err("the array's server has no checksums".into())
+    }
+    /// Has them compared, or changes when they are.
+    fn checksums_act(
+        &self,
+        _action: &str,
+        _every_days: Option<u32>,
+        _path: Option<String>,
+    ) -> Result<String, String> {
+        Err("the array's server has no checksums".into())
+    }
+    /// The SAS cards, and what is there to update them.
+    fn sas(&self) -> Result<paritasd::sas::SasInfo, String> {
+        Err(paritasd::sas::NOT_MANAGED.into())
+    }
+    /// Takes Broadcom's files from a folder.
+    fn take_sas_files(&self, _folder: &str) -> Result<String, String> {
+        Err(paritasd::sas::NOT_MANAGED.into())
+    }
+    /// Forgets one of them.
+    fn remove_sas_file(&self, _name: &str) -> Result<String, String> {
+        Err(paritasd::sas::NOT_MANAGED.into())
+    }
+    /// Updates a card's firmware.
+    fn update_sas_card(
+        &self,
+        _slot: &str,
+        _firmware: &str,
+        _bios: Option<String>,
+    ) -> Result<String, String> {
+        Err(paritasd::sas::NOT_MANAGED.into())
+    }
+    /// The UPS, as it is.
+    fn ups(&self) -> Result<paritasd::ups::UpsInfo, String> {
+        Err(paritasd::ups::NOT_MANAGED.into())
+    }
+    /// Watches a UPS, or not, or changes when the server shuts down.
+    fn set_ups(&self, _settings: paritasd::ups::UpsSettings) -> Result<String, String> {
+        Err(paritasd::ups::NOT_MANAGED.into())
+    }
     /// The connections to other computers.
     fn transfers(&self) -> Result<paritasd::transfers::TransfersInfo, String> {
         Err(paritasd::transfers::NOT_MANAGED.into())
@@ -1189,6 +1231,73 @@ mod socket {
             } else {
                 Request::RemovePackage { name }
             })
+        }
+
+        fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {
+            match self.ask(&Request::Checksums)? {
+                Some(Response::Checksums(s)) => Ok(*s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn checksums_act(
+            &self,
+            action: &str,
+            every_days: Option<u32>,
+            path: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::ChecksumsAct {
+                action: action.into(),
+                every_days,
+                path,
+            })
+        }
+
+        fn sas(&self) -> Result<paritasd::sas::SasInfo, String> {
+            match self.ask(&Request::Sas)? {
+                Some(Response::Sas(s)) => Ok(*s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn take_sas_files(&self, folder: &str) -> Result<String, String> {
+            self.done(&Request::TakeSasFiles {
+                folder: folder.into(),
+            })
+        }
+
+        fn remove_sas_file(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RemoveSasFile { name: name.into() })
+        }
+
+        fn update_sas_card(
+            &self,
+            slot: &str,
+            firmware: &str,
+            bios: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::UpdateSasCard {
+                slot: slot.into(),
+                firmware: firmware.into(),
+                bios,
+            })
+        }
+
+        fn ups(&self) -> Result<paritasd::ups::UpsInfo, String> {
+            match self.ask(&Request::Ups)? {
+                Some(Response::Ups(u)) => Ok(*u),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_ups(&self, settings: paritasd::ups::UpsSettings) -> Result<String, String> {
+            self.done(&Request::SetUps { settings })
         }
 
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

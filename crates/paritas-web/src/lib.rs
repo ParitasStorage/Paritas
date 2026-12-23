@@ -99,6 +99,13 @@
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
+//! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
+//! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` with `"path"`. Logged in. |
+//! | `GET /api/sas` | `{"sas":{…}}` ([`SasInfo`](paritasd::sas::SasInfo)). Logged in. |
+//! | `POST /api/sas/take`, `/api/sas/remove` | `{"folder":"/mnt/user/…"}`; `{"name":"2118it.bin"}`. Logged in. |
+//! | `POST /api/sas/update` | `{"slot":"0000:01:00.0","firmware":"2118it.bin"}`, with `"bios"` too if wanted. Logged in. |
+//! | `GET /api/ups` | `{"ups":{…}}` ([`UpsInfo`](paritasd::ups::UpsInfo)). Logged in. |
+//! | `POST /api/ups` | A [`UpsSettings`](paritasd::ups::UpsSettings), all of it. Logged in. |
 //! | `POST /api/tailscale/login`, `/api/tailscale/logout` | `{}`, or `{"key":"tskey-…"}` to log in with a key. Logged in. |
 //! | `GET /api/transfers` | `{"transfers":{…}}` ([`TransfersInfo`](paritasd::transfers::TransfersInfo)): the connections to other computers. Logged in. |
 //! | `POST /api/transfers/save`, `/forget`, `/key` | A [`Connection`](paritasd::transfers::Connection); `{"name":"…"}`; `{}`: makes this server an SSH key. Logged in. |
@@ -143,8 +150,11 @@ mod demo_docker;
 mod demo_empty;
 mod demo_files;
 mod demo_hardware;
+mod demo_sas;
+mod demo_sums;
 mod demo_tailscale;
 mod demo_transfers;
+mod demo_ups;
 mod demo_vms;
 pub mod diagnostics;
 mod server;
@@ -163,6 +173,9 @@ const CONSOLE_JS: &str = include_str!("../assets/console.js");
 const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
 const REMOTE_JS: &str = include_str!("../assets/remote.js");
+const UPS_JS: &str = include_str!("../assets/ups.js");
+const SAS_JS: &str = include_str!("../assets/sas.js");
+const SUMS_JS: &str = include_str!("../assets/sums.js");
 const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
@@ -568,6 +581,9 @@ impl<'a> App<'a> {
             "/vms.js" => Reply::new(200, "text/javascript; charset=utf-8", VMS_JS),
             "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
             "/remote.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTE_JS),
+            "/ups.js" => Reply::new(200, "text/javascript; charset=utf-8", UPS_JS),
+            "/sas.js" => Reply::new(200, "text/javascript; charset=utf-8", SAS_JS),
+            "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
@@ -851,14 +867,17 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
-            "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/vms"
-            | "/api/vms/images" => {
+            "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/checksums"
+            | "/api/sas" | "/api/ups" | "/api/vms" | "/api/vms/images" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/checksums" => self.backend.checksums().map(|c| json!({ "checksums": c })),
+                    "/api/sas" => self.backend.sas().map(|s| json!({ "sas": s })),
+                    "/api/ups" => self.backend.ups().map(|u| json!({ "ups": u })),
                     "/api/transfers" => self.backend.transfers().map(|t| json!({ "transfers": t })),
                     "/api/vms" => self.backend.vms().map(|v| json!({ "vms": v })),
                     _ => self.backend.vm_images().map(|i| json!({ "images": i })),
@@ -1536,6 +1555,11 @@ impl<'a> App<'a> {
                 | "/api/packages/install"
                 | "/api/packages/remove"
                 | "/api/tailscale"
+                | "/api/ups"
+                | "/api/checksums"
+                | "/api/sas/take"
+                | "/api/sas/remove"
+                | "/api/sas/update"
                 | "/api/tailscale/login"
                 | "/api/tailscale/logout"
                 | "/api/transfers/save"
@@ -2111,6 +2135,38 @@ impl<'a> App<'a> {
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close" => self.console_post(path, req, body),
+            "/api/checksums" => {
+                let action = body["action"].as_str().unwrap_or_default();
+                let days = body["every_days"]
+                    .as_u64()
+                    .and_then(|d| u32::try_from(d).ok());
+                let path = body["path"].as_str().map(str::to_string);
+                log(req, &format!("checksums: {action}"));
+                Reply::done(self.backend.checksums_act(action, days, path))
+            }
+            "/api/sas/take" | "/api/sas/remove" | "/api/sas/update" => {
+                let text = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+                match path {
+                    "/api/sas/take" => Reply::done(self.backend.take_sas_files(&text("folder"))),
+                    "/api/sas/remove" => Reply::done(self.backend.remove_sas_file(&text("name"))),
+                    _ => {
+                        let (slot, firmware) = (text("slot"), text("firmware"));
+                        log(req, &format!("update the SAS card {slot} with {firmware}"));
+                        let bios = Some(text("bios")).filter(|b| !b.is_empty());
+                        Reply::done(self.backend.update_sas_card(&slot, &firmware, bios))
+                    }
+                }
+            }
+            "/api/ups" => {
+                match serde_json::from_value::<paritasd::ups::UpsSettings>(body.clone()) {
+                    Ok(s) => {
+                        let on = if s.enabled { "on" } else { "off" };
+                        log(req, &format!("change the UPS: {on}"));
+                        Reply::done(self.backend.set_ups(s))
+                    }
+                    Err(e) => Reply::error(400, &format!("settings: {e}")),
+                }
+            }
             "/api/tailscale" => {
                 match serde_json::from_value::<paritasd::tailscale::TailscaleSettings>(body.clone())
                 {

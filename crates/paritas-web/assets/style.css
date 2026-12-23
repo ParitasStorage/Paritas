@@ -1790,3 +1790,24 @@ pre.diag-text { max-height: 70vh; }
 /* Secrets that are not this page's login: hidden as one, but browsers do not
    offer to save them in its place. */
 .secret:not(:placeholder-shown) { -webkit-text-security: disc; }
+
+/* Settings › UPS */
+.with-unit { display: inline-flex; align-items: center; gap: 8px; }
+.with-unit input[type="number"] { width: 6.5em; }
+
+/* Hardware › SAS Cards */
+.sas-log { max-height: 24em; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#sas-form { margin-top: 16px; }
+#sas-update ol { margin: 8px 0 12px; padding-left: 20px; }
+#sas-files-wrap { margin-top: 12px; }
+
+/* Storage › Parity Check: the files at mismatches */
+.check-files td { padding-top: 0; }
+.check-files p { margin: 2px 0; }
+.check-files ul { margin: 2px 0 6px; padding-left: 20px; overflow-wrap: anywhere; }
+
+/* Storage › Parity Check: file checksums */
+#sums-files { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+#sums-files li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+#sums-files .mono { overflow-wrap: anywhere; }
+#sums-panel .field-grid { margin-top: 12px; }

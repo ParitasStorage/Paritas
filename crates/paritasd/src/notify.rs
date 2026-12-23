@@ -1663,9 +1663,10 @@ pub fn check_finished(r: &crate::check::Record) -> (Level, String, String) {
         Level::Alert,
         format!("Parity check found {} mismatched byte(s)", f.mismatched),
         format!(
-            "Parity disagreed with the data in {} byte(s) ({took}): {}. {done}{skipped}",
+            "Parity disagreed with the data in {} byte(s) ({took}): {}. {}{done}{skipped}",
             f.mismatched,
-            whose.join(", ")
+            whose.join(", "),
+            r.files.as_ref().map(|f| f.told() + " ").unwrap_or_default()
         ),
     )
 }

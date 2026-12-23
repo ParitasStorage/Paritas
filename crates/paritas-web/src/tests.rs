@@ -2471,6 +2471,111 @@ fn remote_access() {
     assert_eq!(state(), "login");
 }
 
+/// Checksums: seen and compared by whoever is logged in only.
+#[test]
+fn checksums() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/checksums")).status, 401);
+    assert_eq!(app.respond(&post("/api/checksums", "{}")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/checksums", body)
+        })
+        .status
+    };
+    let sums = || json(&get_in(&app, "/api/checksums"))["checksums"].clone();
+    assert_eq!(sums()["every_days"], 90);
+    assert_eq!(sums()["damaged"][0]["wrong"], "changed");
+    assert_eq!(send(r#"{"action":"pause"}"#), 409);
+    assert_eq!(send(r#"{"action":"start"}"#), 200);
+    assert_eq!(sums()["running"]["disk"], 0);
+    assert_eq!(send(r#"{"action":"cancel"}"#), 200);
+    assert_eq!(send(r#"{"action":"schedule","every_days":30}"#), 200);
+    assert_eq!(sums()["every_days"], 30);
+    let accept = r#"{"action":"accept","path":"/mnt/disk2/photos/2019/lake.jpg"}"#;
+    assert_eq!(send(accept), 200);
+    assert_eq!(send(accept), 409);
+    assert!(sums()["damaged"].is_null());
+    // A parity check that found something names the files.
+    let status = json(&get_in(&app, "/api/status"));
+    let history = &status["status"]["parity_check"]["history"];
+    assert_eq!(history[1]["files"]["files"][0]["sure"], true);
+}
+
+/// SAS cards: seen and updated by whoever is logged in only, with the array
+/// stopped.
+#[test]
+fn sas_cards() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/sas")).status, 401);
+    for path in ["/api/sas/take", "/api/sas/remove", "/api/sas/update"] {
+        assert_eq!(app.respond(&post(path, "{}")).status, 401, "{path}");
+    }
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    let sas = || json(&get_in(&app, "/api/sas"))["sas"].clone();
+    assert_eq!(sas()["cards"][0]["chip"], "SAS2008");
+    assert_eq!(send("/api/sas/take", r#"{"folder":"/etc"}"#).0, 409);
+    assert_eq!(
+        send("/api/sas/take", r#"{"folder":"/mnt/user/media/sas"}"#).0,
+        200
+    );
+    assert_eq!(sas()["files"][0]["mode"], "IT");
+    let update = r#"{"slot":"0000:01:00.0","firmware":"2118it.bin"}"#;
+    let (status, body) = send("/api/sas/update", update);
+    assert_eq!(status, 409);
+    assert!(body["error"].as_str().unwrap().contains("array is started"));
+    assert_eq!(send("/api/stop", "{}").0, 200);
+    assert_eq!(send("/api/sas/update", update).0, 200);
+    assert_eq!(sas()["update"]["running"], true);
+    assert_eq!(send("/api/sas/remove", r#"{"name":"sas2flash"}"#).0, 200);
+    assert_eq!(sas()["files"].as_array().unwrap().len(), 2);
+}
+
+/// A UPS: seen and changed by whoever is logged in only.
+#[test]
+fn a_ups() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/ups")).status, 401);
+    assert_eq!(app.respond(&post("/api/ups", "{}")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/ups", body)
+        });
+        (r.status, json(&r))
+    };
+    let ups = || json(&get_in(&app, "/api/ups"))["ups"].clone();
+    assert_eq!(ups()["state"], "off");
+    assert_eq!(send(r#"{"enabled":7}"#).0, 400);
+    assert_eq!(send(r#"{"enabled":true,"below_percent":1}"#).0, 409);
+    assert_eq!(
+        send(r#"{"enabled":true,"source":"network","host":"x y"}"#).0,
+        409
+    );
+    assert_eq!(send(r#"{"enabled":true,"below_percent":50}"#).0, 200);
+    assert_eq!(ups()["state"], "mains");
+    assert_eq!(ups()["settings"]["below_percent"], 50);
+    assert_eq!(ups()["settings"]["below_minutes"], 5);
+    assert_eq!(send(r#"{"enabled":false}"#).0, 200);
+    assert_eq!(ups()["state"], "off");
+}
+
 /// File transfers: for whoever is logged in only, checked, and never with a
 /// password in a connection that is kept.
 #[test]

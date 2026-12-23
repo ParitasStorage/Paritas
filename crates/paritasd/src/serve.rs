@@ -28,6 +28,7 @@
 //! the array is stopped, reporting the array as found on the disks, and
 //! starts it again when asked.
 
+mod checksums;
 mod emptying;
 
 use crate::array::check_replacement_disk;
@@ -134,6 +135,12 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// The checksums of the files on the data disks.
+    pub sums: Arc<crate::sums::Sums>,
+    /// The SAS cards.
+    pub sas: Arc<crate::sas::Sas>,
+    /// The UPS the server is plugged into.
+    pub ups: Arc<crate::ups::Ups>,
     /// Copying files from and to other computers.
     pub transfers: Arc<crate::transfers::Transfers>,
     /// The cache's mover (see [`crate::cache`]).
@@ -177,6 +184,9 @@ impl Default for ServeOptions {
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            ups: Arc::default(),
+            sas: Arc::default(),
+            sums: Arc::default(),
             transfers: Arc::default(),
             mover: Arc::default(),
         }
@@ -807,8 +817,16 @@ fn answer_common(
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
-    // Before the packages, one of which is its.
+    // These two before the packages, some of which are theirs.
     let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::sas::answer(&options.sas, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::ups::answer(&options.ups, &options.packages, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -1099,6 +1117,8 @@ struct Shared<'a> {
     moving: Mutex<()>,
     /// Whether the thread emptying a disk is at work.
     emptying_busy: AtomicBool,
+    /// Whether the files of a disk are being compared with their checksums.
+    sums_busy: AtomicBool,
     /// Set once the disks and shares are mounted.
     ready: AtomicBool,
     /// Data disks taken out of the array since it started: their devices
@@ -1840,6 +1860,10 @@ impl Shared<'_> {
     }
 
     fn handle(&self, req: Request) -> Response {
+        let req = match crate::sums::answer(&self.options.sums, true, req) {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let req = match answer_common(self.options, &|| self.array.devices(), req) {
             Ok(answer) => return answer,
             Err(req) => *req,
@@ -1957,6 +1981,14 @@ impl Shared<'_> {
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::Ups
+            | Request::SetUps { .. }
+            | Request::Checksums
+            | Request::ChecksumsAct { .. }
+            | Request::Sas
+            | Request::TakeSasFiles { .. }
+            | Request::RemoveSasFile { .. }
+            | Request::UpdateSasCard { .. }
             | Request::Transfers
             | Request::SaveConnection { .. }
             | Request::ForgetConnection { .. }
@@ -3621,6 +3653,7 @@ pub fn serve(
             mover_wanted: AtomicBool::new(false),
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
+            sums_busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             leaving: Mutex::default(),
         };
@@ -3656,6 +3689,7 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || run_mover_when_due(shared));
                 s.spawn(move || emptying::run(shared));
+                s.spawn(move || checksums::run(shared));
                 s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
                     while !shared.finished.load(Ordering::SeqCst) {
@@ -3927,6 +3961,10 @@ struct Idle<'a> {
 impl Idle<'_> {
     fn handle(&self, req: Request) -> Response {
         let members = || self.find.lock().unwrap().clone().array_members();
+        let req = match crate::sums::answer(&self.options.sums, false, req) {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let req = match answer_common(self.options, &members, req) {
             Ok(answer) => return answer,
             Err(req) => *req,
@@ -4121,6 +4159,14 @@ impl Idle<'_> {
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::Ups
+            | Request::SetUps { .. }
+            | Request::Checksums
+            | Request::ChecksumsAct { .. }
+            | Request::Sas
+            | Request::TakeSasFiles { .. }
+            | Request::RemoveSasFile { .. }
+            | Request::UpdateSasCard { .. }
             | Request::Transfers
             | Request::SaveConnection { .. }
             | Request::ForgetConnection { .. }
@@ -5310,11 +5356,48 @@ fn check_step(shared: &Shared<'_>) -> bool {
     let done = checks.book().running.is_some_and(|r| r.position >= r.total);
     if done {
         if let Some(record) = checks.end(Outcome::Finished, None) {
-            let (level, subject, body) = crate::notify::check_finished(&record);
-            notifier.notify(level, subject, body);
+            tell_check(shared, record);
         }
     }
     true
+}
+
+/// Tells how a check ended: with the files at the places where parity
+/// disagreed, which takes a walk of the disks, so on a thread of its own.
+fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
+    let notifier = Arc::clone(&shared.options.notifier);
+    if record.found.places.is_empty() {
+        let (level, subject, body) = crate::notify::check_finished(&record);
+        notifier.notify(level, subject, body);
+        return;
+    }
+    // A disk that has no filesystem has no files there either.
+    let mounted = shared.mounted_disks();
+    let mounts: Vec<(String, Option<PathBuf>)> = shared
+        .devices
+        .iter()
+        .filter_map(|(slot, _)| {
+            let at = mounted.iter().find(|(s, _)| s == slot);
+            let formatted = shared
+                .filesystems
+                .lock()
+                .unwrap()
+                .get(slot)
+                .is_some_and(|f| f.contents.is_some());
+            (at.is_some() || formatted).then(|| {
+                let name = member_name(Member::Data(*slot));
+                (name, at.map(|(_, at)| at.clone()))
+            })
+        })
+        .collect();
+    let checks = Arc::clone(&shared.options.checks);
+    thread::spawn(move || {
+        let files = crate::damage::files_at(&record.found, &mounts);
+        checks.set_files(&record, files.clone());
+        record.files = Some(files);
+        let (level, subject, body) = crate::notify::check_finished(&record);
+        notifier.notify(level, subject, body);
+    });
 }
 
 /// Runs operations and cleaning until a stop is asked for and allowed.
@@ -5343,6 +5426,16 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 if shared.options.mover.is_running() {
                     busy.push("the mover is finishing a file".into());
                 }
+            }
+            // So does the comparing of files, soon: it sees the stop asked
+            // for between two pieces.
+            let asked = Instant::now();
+            while shared.sums_busy.load(Ordering::SeqCst) {
+                if asked.elapsed() > Duration::from_secs(60) {
+                    busy.push("a file is being compared with its checksum".into());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
             // Virtual machines and Docker's containers hold files on the
             // disks: stopped first, and started again if the stop is

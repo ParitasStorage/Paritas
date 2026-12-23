@@ -441,9 +441,35 @@ pub struct CheckReport {
     /// Ranges that could not be checked because data disks in parity there
     /// are unreadable.
     pub skipped: Vec<Range<u64>>,
+    /// Where the mismatches are, the first [`MOST_PLACES`] places, and the
+    /// member each points to. Those close together are one.
+    pub places: Vec<(Range<u64>, Option<Member>)>,
+    /// Whether there are more places than those.
+    pub more_places: bool,
 }
 
+/// The most places of mismatches a report names.
+pub const MOST_PLACES: usize = 128;
+/// Mismatches no further apart than this (a filesystem's block) are at one
+/// place.
+const SAME_PLACE: u64 = 4096;
+
 impl CheckReport {
+    /// Notes that `range` does not match, and which member that points to.
+    fn note(&mut self, range: Range<u64>, who: Option<Member>) {
+        // Members alternate where several are wrong at once.
+        let near = self.places.iter_mut().rev().take(4).find(|(r, w)| {
+            *w == who && range.start >= r.start && range.start <= r.end + SAME_PLACE
+        });
+        if let Some((r, _)) = near {
+            r.end = r.end.max(range.end);
+        } else if self.places.len() < MOST_PLACES {
+            self.places.push((range, who));
+        } else {
+            self.more_places = true;
+        }
+    }
+
     /// Adds another report's counts to this one.
     pub fn merge(&mut self, other: CheckReport) {
         self.checked += other.checked;
@@ -453,6 +479,10 @@ impl CheckReport {
             *self.attributed.entry(m).or_default() += n;
         }
         self.skipped.extend(other.skipped);
+        for (range, who) in other.places {
+            self.note(range, who);
+        }
+        self.more_places |= other.more_places;
     }
 }
 
@@ -561,7 +591,15 @@ pub fn check_step<I: MemberIo>(
                 continue;
             }
             report.mismatched += 1;
-            match diagnose(&rows, &syndromes, &slots) {
+            let found = diagnose(&rows, &syndromes, &slots);
+            let here = at + i as u64;
+            let who = match found {
+                Diagnosis::Parity(r) => Some(Member::Parity(r)),
+                Diagnosis::Data(j, _) => Some(Member::Data(j)),
+                Diagnosis::Unknown => None,
+            };
+            report.note(here..here + 1, who);
+            match found {
                 Diagnosis::Parity(r) => {
                     *report.attributed.entry(Member::Parity(r)).or_default() += 1
                 }
@@ -619,6 +657,36 @@ mod tests {
 
     fn uuid(n: u8) -> Uuid {
         Uuid([0xF0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7])
+    }
+
+    #[test]
+    fn places_of_mismatches() {
+        let (d1, p) = (Some(Member::Data(1)), Some(Member::Parity(0)));
+        let mut r = CheckReport::default();
+        // Close together they are one place, each member its own.
+        for at in [100, 101, 3000, 9000] {
+            r.note(at..at + 1, d1);
+            r.note(at..at + 1, p);
+        }
+        let places = [
+            (100..3001, d1),
+            (100..3001, p),
+            (9000..9001, d1),
+            (9000..9001, p),
+        ];
+        assert_eq!(r.places, places);
+        // Another report going on at the end of this one.
+        let mut next = CheckReport::default();
+        next.note(9500..9501, p);
+        next.note(50_000..50_001, None);
+        r.merge(next);
+        assert_eq!(r.places[3], (9000..9501, p));
+        assert_eq!(r.places.len(), 5);
+        // Only so many are named.
+        for n in 0..200 {
+            r.note(n * 100_000 + 1_000_000..n * 100_000 + 1_000_001, None);
+        }
+        assert!(r.places.len() == MOST_PLACES && r.more_places);
     }
 
     #[test]
