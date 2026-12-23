@@ -494,6 +494,7 @@ const PAGES = {
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
   'settings/network': { title: 'Settings › Network' },
+  'settings/remote': { title: 'Settings › Remote Access' },
   'settings/boot': { title: 'Settings › Boot Disk' },
   'settings/notifications': { title: 'Settings › Notification Delivery' },
   'settings/update': { title: 'Settings › Update' },
@@ -713,7 +714,7 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/boot'];
+const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/remote', 'settings/boot'];
 
 function settingsIndex() {
   const found = [];
@@ -895,6 +896,7 @@ function showRoute() {
   if (window.paritasVms) window.paritasVms.show();
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
+  if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
     if (changedDisk) {
@@ -934,6 +936,7 @@ function renderLocks() {
     window.paritasVms?.clear();
     window.paritasPackages?.clear();
     window.paritasNetwork?.clear();
+    window.paritasRemote?.clear();
     window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
@@ -1295,6 +1298,7 @@ async function loadSession() {
   window.paritasVms?.show();
   window.paritasPackages?.show();
   window.paritasNetwork?.show();
+  window.paritasRemote?.show();
   window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();
   else window.paritasDocker?.load();

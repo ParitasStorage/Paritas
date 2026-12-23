@@ -583,6 +583,55 @@ pub fn mount_of(mounts: &str, mount_point: &str) -> Option<(String, bool)> {
 #[cfg(target_os = "linux")]
 const IO_ERRORS_BASE: &str = "/run/paritas/stick-io-errors";
 
+/// The kernel's count of the commands disk `name` (`sda`) failed.
+#[cfg(target_os = "linux")]
+fn failed_commands(name: &str) -> Option<u64> {
+    let t = fs::read_to_string(format!("/sys/block/{name}/device/ioerr_cnt")).ok()?;
+    u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// The disk the stick is: `sda`.
+#[cfg(target_os = "linux")]
+fn stick_disk() -> Option<String> {
+    let mounts = fs::read_to_string(SYSTEM_MOUNTS).ok()?;
+    let (device, _) = mount_of(&mounts, "/boot")?;
+    let sys = Path::new("/sys/class/block").join(device.rsplit('/').next()?);
+    let parent = fs::canonicalize(sys).ok()?.parent()?.to_path_buf();
+    Some(parent.file_name()?.to_str()?.to_string())
+}
+
+/// Held while the stick is asked for what it may refuse, and while its
+/// errors are counted: in between, a refusal would look like an error.
+#[cfg(target_os = "linux")]
+static COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `ask`, which asks `disk` for what it may not have (its health):
+/// what the stick refuses meanwhile is no I/O error of its (see
+/// [`status`]).
+#[cfg(target_os = "linux")]
+pub fn asking<T>(disk: &Path, ask: impl FnOnce() -> T) -> T {
+    let name = fs::canonicalize(disk)
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_str()?.to_string()))
+        .filter(|n| stick_disk().as_ref() == Some(n));
+    if name.is_none() {
+        return ask();
+    }
+    let _one = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+    let before = name.as_deref().and_then(failed_commands);
+    let answer = ask();
+    let after = name.as_deref().and_then(failed_commands);
+    let base = fs::read_to_string(IO_ERRORS_BASE)
+        .ok()
+        .and_then(|b| b.trim().parse::<u64>().ok());
+    if let (Some(before), Some(after), Some(base)) = (before, after, base)
+        && after > before
+    {
+        let _ = fs::write(IO_ERRORS_BASE, format!("{}\n", base + after - before));
+    }
+    answer
+}
+
 /// The system's mounts. `paritas serve` runs in a mount namespace of its
 /// own: what it mounts for everyone, and the stick, are seen as the first
 /// process sees them.
@@ -663,10 +712,10 @@ pub fn status(mount_root: Option<&Path>) -> StickStatus {
     // The kernel's count includes commands a stick fails while it is first
     // probed (asking for pages it does not have), which are no sign of
     // trouble: errors are counted from the first look of this boot, kept in
-    // /run (emptied at every boot).
+    // /run (emptied at every boot), and [`asking`] moves that on.
+    let _one = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
     s.io_errors = disk.and_then(|d| {
-        let t = fs::read_to_string(format!("/sys/block/{d}/device/ioerr_cnt")).ok()?;
-        let now = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()?;
+        let now = failed_commands(&d)?;
         let base_file = Path::new(IO_ERRORS_BASE);
         let base = match fs::read_to_string(base_file) {
             Ok(b) => b.trim().parse().unwrap_or(now),

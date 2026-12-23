@@ -97,6 +97,9 @@
 //! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
 //! | `POST /api/console/close` | `{"id":"3f…"}`: hangs up on its shell. Logged in. |
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
+//! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
+//! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
+//! | `POST /api/tailscale/login`, `/api/tailscale/logout` | `{}`, or `{"key":"tskey-…"}` to log in with a key. Logged in. |
 //! | `POST /api/packages/install`, `/api/packages/remove` | `{"name":"iperf3"}`. Logged in. |
 //! | `GET /api/vms` | `{"vms":{…}}` ([`VmsInfo`](paritasd::vms::VmsInfo)): the virtual machines. Logged in. |
 //! | `POST /api/vms` | `{"enabled":true,"location":"disk2"}` (either): turns them on or off, or chooses their data disk. Logged in. |
@@ -135,6 +138,7 @@ mod demo_docker;
 mod demo_empty;
 mod demo_files;
 mod demo_hardware;
+mod demo_tailscale;
 mod demo_vms;
 pub mod diagnostics;
 mod server;
@@ -152,6 +156,7 @@ const DOCKER_TEMPLATES_JS: &str = include_str!("../assets/docker-templates.js");
 const CONSOLE_JS: &str = include_str!("../assets/console.js");
 const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
+const REMOTE_JS: &str = include_str!("../assets/remote.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
@@ -555,6 +560,7 @@ impl<'a> App<'a> {
             "/console.js" => Reply::new(200, "text/javascript; charset=utf-8", CONSOLE_JS),
             "/vms.js" => Reply::new(200, "text/javascript; charset=utf-8", VMS_JS),
             "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
+            "/remote.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTE_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
             }
@@ -837,12 +843,13 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
-            "/api/packages" | "/api/vms" | "/api/vms/images" => {
+            "/api/packages" | "/api/tailscale" | "/api/vms" | "/api/vms/images" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
+                    "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
                     "/api/vms" => self.backend.vms().map(|v| json!({ "vms": v })),
                     _ => self.backend.vm_images().map(|i| json!({ "images": i })),
                 };
@@ -999,6 +1006,8 @@ impl<'a> App<'a> {
             | "/api/console/close"
             | "/api/packages/install"
             | "/api/packages/remove"
+            | "/api/tailscale/login"
+            | "/api/tailscale/logout"
             | "/api/vms/save"
             | "/api/vms/remove"
             | "/api/vms/action"
@@ -1447,6 +1456,9 @@ impl<'a> App<'a> {
                 | "/api/console/close"
                 | "/api/packages/install"
                 | "/api/packages/remove"
+                | "/api/tailscale"
+                | "/api/tailscale/login"
+                | "/api/tailscale/logout"
                 | "/api/vms/save"
                 | "/api/vms/remove"
                 | "/api/vms/action"
@@ -2014,6 +2026,24 @@ impl<'a> App<'a> {
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close" => self.console_post(path, req, body),
+            "/api/tailscale" => {
+                match serde_json::from_value::<paritasd::tailscale::TailscaleSettings>(body.clone())
+                {
+                    Ok(s) => {
+                        let on = if s.enabled { "on" } else { "off" };
+                        log(req, &format!("change Tailscale: {on}"));
+                        Reply::done(self.backend.set_tailscale(s))
+                    }
+                    Err(e) => Reply::error(400, &format!("settings: {e}")),
+                }
+            }
+            "/api/tailscale/login" | "/api/tailscale/logout" => {
+                let login = path.ends_with("login");
+                let key = body["key"].as_str().map(str::to_string);
+                let what = if login { "log in to" } else { "log out of" };
+                log(req, &format!("{what} Tailscale"));
+                Reply::done(self.backend.tailscale_login(login, key))
+            }
             "/api/packages/install" | "/api/packages/remove" => {
                 let Some(name) = body["name"].as_str() else {
                     return Reply::error(400, "give name");

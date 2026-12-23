@@ -2438,3 +2438,35 @@ fn fahrenheit() {
     assert_eq!(r.status, 200, "{:?}", json(&r));
     assert_eq!(prefs()["fahrenheit"], true);
 }
+
+/// Tailscale: seen and changed by whoever is logged in only.
+#[test]
+fn remote_access() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/tailscale")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    let state = || json(&get_in(&app, "/api/tailscale"))["tailscale"]["state"].clone();
+    assert_eq!(state(), "off");
+    assert_eq!(send("/api/tailscale/login", "{}").0, 409);
+    assert_eq!(
+        send("/api/tailscale", r#"{"enabled":true,"routes":["x"]}"#).0,
+        409
+    );
+    assert_eq!(send("/api/tailscale", r#"{"enabled":7}"#).0, 400);
+    let on = r#"{"enabled":true,"routes":["192.168.1.0/24"]}"#;
+    assert_eq!(send("/api/tailscale", on).0, 200);
+    assert_eq!(state(), "login");
+    assert_eq!(send("/api/tailscale/login", r#"{"key":"tskey-x"}"#).0, 200);
+    assert_eq!(state(), "on");
+    assert_eq!(send("/api/tailscale/logout", "{}").0, 200);
+    assert_eq!(state(), "login");
+}

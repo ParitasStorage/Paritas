@@ -280,6 +280,45 @@ fn in_folder(stick: &Path) -> PathBuf {
         .map_or_else(|_| stick.to_path_buf(), Path::to_path_buf)
 }
 
+/// What to tell the user if the system that runs is not the one on the
+/// stick, from the kernel's command line, the running version, and the
+/// version in a folder of the stick: another drive had Paritas on it too,
+/// and it was started from there.
+pub fn another_system(
+    cmdline: &str,
+    running: &str,
+    on_stick: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let folder = cmdline
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("live-media-path=/"))?;
+    let there = on_stick(folder)?.trim().to_string();
+    (!there.is_empty() && !running.is_empty() && there != running).then(|| {
+        format!(
+            "Paritas {running} is running, but the boot drive has {there}: another drive with \
+             Paritas on it is plugged in, and the system was started from that one. Take the other \
+             drive out, and restart."
+        )
+    })
+}
+
+/// [`another_system`] of the system this runs on.
+pub fn started_from_another() -> Option<String> {
+    let read = |p: &str| {
+        std::fs::read_to_string(crate::shares::host_path(Path::new(p))).unwrap_or_default()
+    };
+    let release = read(crate::system::RELEASE);
+    let running = release
+        .lines()
+        .find_map(|l| l.strip_prefix("PARITAS_VERSION="))?;
+    another_system(&read("/proc/cmdline"), running.trim(), |folder| {
+        std::fs::read_to_string(crate::shares::host_path(
+            &Path::new(STICK_ROOT).join(folder).join("version"),
+        ))
+        .ok()
+    })
+}
+
 /// A file's SHA-256 in hex.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
@@ -1166,6 +1205,23 @@ mod stick_ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_from_another_drive() {
+        let line = "BOOT_IMAGE=/paritas/vmlinuz boot=live live-media-path=/paritas quiet";
+        let stick =
+            |v: &'static str| move |folder: &str| (folder == "paritas").then(|| format!("{v}\n"));
+        assert_eq!(another_system(line, "0.2.0", stick("0.2.0")), None);
+        let told = another_system(line, "0.1.0", stick("0.2.0")).unwrap();
+        assert!(
+            told.contains("0.1.0 is running") && told.contains("has 0.2.0"),
+            "{told}"
+        );
+        // Not the Paritas OS, or no stick.
+        assert_eq!(another_system("quiet", "0.1.0", stick("0.2.0")), None);
+        assert_eq!(another_system(line, "0.1.0", |_| None), None);
+        assert_eq!(another_system(line, "", stick("0.2.0")), None);
+    }
 
     #[test]
     fn versions() {

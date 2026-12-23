@@ -526,6 +526,7 @@ pub struct Demo {
     /// The demo's Docker.
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
+    tailscale: crate::demo_tailscale::DemoTailscale,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
     emptying: crate::demo_empty::DemoEmpty,
@@ -1256,6 +1257,7 @@ impl Backend for Demo {
             files: Default::default(),
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
+            tailscale: Default::default(),
             cache: Default::default(),
             emptying: Default::default(),
         };
@@ -1831,6 +1833,21 @@ impl Backend for Demo {
     ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
         let (cols, rows) = paritasd::console::size(cols, rows);
         Ok(Box::new(crate::demo_console::DemoTerminal::new(cols, rows)))
+    }
+
+    fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
+        Ok(self.tailscale.info())
+    }
+
+    fn set_tailscale(
+        &self,
+        settings: paritasd::tailscale::TailscaleSettings,
+    ) -> Result<String, String> {
+        self.tailscale.set(settings)
+    }
+
+    fn tailscale_login(&self, login: bool, key: Option<String>) -> Result<String, String> {
+        self.tailscale.login(login, key)
     }
 
     fn packages(&self) -> Result<paritasd::packages::PackagesInfo, String> {

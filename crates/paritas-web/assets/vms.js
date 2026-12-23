@@ -919,7 +919,7 @@
           el('p', { className: 'muted' }, `${p.category} · ${p.version} · ${human(p.bytes)}`),
           el('p', {}, p.summary),
           p.installed && p.usage ? el('p', { className: 'note' }, 'On the ', el('a', { href: '#/console' }, 'Console'), ': ', el('code', {}, p.usage)) : null,
-          el('div', { className: 'form-actions' }, b, p.homepage ? el('a', { href: p.homepage, target: '_blank', rel: 'noopener noreferrer' }, 'Its web page') : null),
+          el('div', { className: 'form-actions' }, b, p.page ? el('a', { href: `#/${p.page}` }, 'Set it up') : null, p.homepage ? el('a', { href: p.homepage, target: '_blank', rel: 'noopener noreferrer' }, 'Its web page') : null),
         );
       }),
     );

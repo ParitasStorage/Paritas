@@ -9,6 +9,7 @@ mod cache;
 mod containers;
 mod empty;
 mod machines;
+mod remote;
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
@@ -577,6 +578,12 @@ enum Command {
         #[command(subcommand)]
         action: machines::VmCommand,
     },
+    /// Tailscale: reach the server from anywhere, over a private network of
+    /// your own devices. The Paritas OS only; needs paritas serve.
+    Tailscale {
+        #[command(subcommand)]
+        action: remote::TailscaleCommand,
+    },
     /// Optional packages: tools that stay installed across restarts and
     /// updates. The Paritas OS only; needs paritas serve.
     Package {
@@ -724,6 +731,7 @@ fn main() -> ExitCode {
         Command::Compose { action } => containers::compose_cmd(action),
         Command::Vm { action } => machines::vm_cmd(action),
         Command::Package { action } => machines::package_cmd(action),
+        Command::Tailscale { action } => remote::tailscale_cmd(action),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -891,6 +899,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Disks(_)
         | Response::Shares(_)
         | Response::Users(_)
+        | Response::Tailscale(_)
         | Response::UserShares(_)
         | Response::FileRoots(_)
         | Response::Files(_)
@@ -1845,6 +1854,7 @@ fn serve(
         docker: Arc::new(serve_docker()),
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
+        tailscale: Arc::new(remote::serve_tailscale()),
         ..ServeOptions::default()
     };
     let warn = || {
@@ -1859,9 +1869,17 @@ fn serve(
     };
     options.docker.set_tell(warn());
     options.vms.set_tell(warn());
+    if let Some(why) = paritasd::update::started_from_another() {
+        warn()("The system came from another drive", &why);
+    }
     // The installed packages, before anything waits for disks.
     if let Some(why) = options.packages.start() {
         warn()("Packages are not all in use", &why);
+    }
+    // Its programs are among them, and it helps with an array that is not
+    // well: before that too.
+    if let Some(why) = options.tailscale.start() {
+        warn()("Tailscale did not start", &why);
     }
     if let Some(q) = queues {
         options.queues = q;

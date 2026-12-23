@@ -592,6 +592,22 @@ pub enum Request {
         /// The package.
         name: String,
     },
+    /// Tailscale (see [`crate::tailscale`]).
+    Tailscale,
+    /// Turn Tailscale on or off, or change what it does.
+    SetTailscale {
+        /// All its settings.
+        settings: crate::tailscale::TailscaleSettings,
+    },
+    /// Log the server in to a Tailscale network: with a key, or in the
+    /// browser, at the address [`Request::Tailscale`] then gives.
+    TailscaleLogin {
+        /// A key made for that in Tailscale's administration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// Take the server out of its Tailscale network.
+    TailscaleLogout,
     /// The virtual machines (see [`crate::vms`]).
     Vms,
     /// Turn virtual machines on or off, or choose their disks' data disk.
@@ -731,6 +747,9 @@ impl Request {
                 | Request::RemoveProject { .. }
                 | Request::InstallPackage { .. }
                 | Request::RemovePackage { .. }
+                | Request::SetTailscale { .. }
+                | Request::TailscaleLogin { .. }
+                | Request::TailscaleLogout
                 | Request::SetVms { .. }
                 | Request::SetSelfTests { .. }
                 | Request::Empty { .. }
@@ -770,6 +789,7 @@ impl Request {
                 | Request::ContainerDetail { .. }
                 | Request::ContainerLogs { .. }
                 | Request::Packages
+                | Request::Tailscale
                 | Request::Vms
                 | Request::VmImages
         )
@@ -872,6 +892,8 @@ pub enum Response {
     DockerImages(crate::docker_images::DockerImages),
     /// The answer to [`Request::Packages`].
     Packages(crate::packages::PackagesInfo),
+    /// The answer to [`Request::Tailscale`].
+    Tailscale(Box<crate::tailscale::TailscaleInfo>),
     /// The answer to [`Request::Vms`].
     Vms(Box<crate::vms::VmsInfo>),
     /// The answer to [`Request::VmImages`].

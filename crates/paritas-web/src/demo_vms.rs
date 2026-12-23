@@ -429,6 +429,7 @@ impl DemoVms {
                         .into(),
                     usage: "iperf3 -s".into(),
                     homepage: "https://iperf.fr/".into(),
+                    page: String::new(),
                     version: "3.18-2".into(),
                     bytes: 110 << 10,
                     sha256: String::new(),

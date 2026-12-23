@@ -18,6 +18,7 @@
 <script src="/assign.js" defer></script>
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
+<script src="/remote.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
 <body class="gated">
@@ -124,6 +125,7 @@
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
+        <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
@@ -1559,6 +1561,10 @@
         <span class="card-title">Network</span>
         <span class="card-text">How the server gets its address, and a diagram of its networks, containers and virtual machines</span>
       </a>
+      <a class="card" href="#/settings/remote">
+        <span class="card-title">Remote Access</span>
+        <span class="card-text">Reach the server from anywhere over Tailscale, without opening it to the internet</span>
+      </a>
       <a class="card" href="#/settings/boot">
         <span class="card-title">Boot Disk</span>
         <span class="card-text">The USB stick the system starts from: its health, space, and the backups of the settings kept on it</span>
@@ -1924,6 +1930,92 @@
         <h2>Network diagram</h2>
         <div class="netmap" id="netmap" role="group" aria-label="The server's networks"></div>
         <ul class="disk-legend" id="netmap-legend" aria-label="Lines"></ul>
+      </section>
+    </div>
+  </div>
+
+  <!-- Settings › Remote Access: Tailscale -->
+  <div class="page" data-page="settings/remote" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/settings">Settings</a> <span aria-hidden="true">›</span></p>
+        <h1>Remote Access</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see and change how the server is reached from elsewhere.</p>
+    </section>
+    <div class="stack" id="remote-page" hidden>
+      <p class="callout info" id="ts-unavailable" hidden></p>
+      <p class="callout crit" id="ts-error" hidden></p>
+      <section class="panel">
+        <div class="panel-head"><h2>Tailscale</h2><span id="ts-badge"></span></div>
+        <p class="note">A private, encrypted network between your own devices, wherever they are. This page and the
+          shares can then be used from away, and nothing is opened to the internet: your router stays as it is. You need
+          an account at <a href="https://tailscale.com/" target="_blank" rel="noopener noreferrer">tailscale.com</a>, and
+          Tailscale on the devices you use. Devices in your network reach everything this server offers, each with its
+          own passwords.</p>
+        <div class="callout info with-action" id="ts-login" hidden>
+          <p id="ts-login-text">Log in to add this server to your network.</p>
+          <a class="button small primary" id="ts-login-link" target="_blank" rel="noopener noreferrer" hidden>Log In to Tailscale</a>
+        </div>
+        <details id="ts-key-row" hidden>
+          <summary>Log in with a key instead</summary>
+          <form id="ts-key-form" class="inline-form settings-form" novalidate>
+            <label class="visually-hidden" for="ts-key">Key</label>
+            <input type="password" id="ts-key" autocomplete="off" spellcheck="false" placeholder="tskey-auth-…">
+            <button type="submit" class="button small secondary" id="ts-key-submit">Log In</button>
+          </form>
+          <p class="note">Made in Tailscale’s administration, under Settings › Keys. It is used once, and not kept.</p>
+        </details>
+        <p class="callout warn" id="ts-waiting" hidden></p>
+        <dl class="fb-dl docker-facts" id="ts-facts"></dl>
+        <ul class="note" id="ts-health" hidden></ul>
+        <div class="form-actions">
+          <button type="button" class="button small primary" id="ts-on">Turn On</button>
+          <button type="button" class="button small secondary" id="ts-off" hidden>Turn Off</button>
+          <button type="button" class="button small danger-outline" id="ts-logout" hidden>Log Out…</button>
+        </div>
+      </section>
+      <form id="ts-form" class="stack settings-form" novalidate hidden>
+        <section class="panel">
+          <h2>What It Shares</h2>
+          <div class="field-grid">
+            <span class="field-label">Networks here</span>
+            <div>
+              <div id="ts-here"></div>
+              <input type="text" id="ts-routes" autocomplete="off" spellcheck="false" aria-label="Other networks" placeholder="Others, such as 192.168.20.0/24">
+              <p class="field-note">Your other devices reach what is on these networks through this server: a printer, a
+                router’s page. Each has to be approved in Tailscale’s administration once.</p>
+            </div>
+            <span class="field-label">Exit node</span>
+            <label class="confirm"><input type="checkbox" id="ts-exit"> <span>Offer this server as your other devices’ way
+              to the internet: what they do online then comes from here</span></label>
+            <span class="field-label">Names</span>
+            <label class="confirm"><input type="checkbox" id="ts-names"> <span>Use the names Tailscale gives devices
+              (MagicDNS) on this server</span></label>
+            <label for="ts-server">Coordination server</label>
+            <div>
+              <input type="text" id="ts-server" autocomplete="off" spellcheck="false" placeholder="Tailscale’s">
+              <p class="field-note">Only for a Headscale server of your own. Changing it logs this server out.</p>
+            </div>
+          </div>
+        </section>
+        <div class="apply-bar" id="ts-actions">
+          <p class="form-error" id="ts-form-error" role="alert"></p>
+          <span class="apply-state muted" id="ts-state">No changes</span>
+          <button type="button" class="button secondary" id="ts-reset" disabled>Reset</button>
+          <button type="submit" class="button primary" id="ts-submit" disabled>Apply</button>
+        </div>
+      </form>
+      <section class="panel" id="ts-peers-panel" hidden>
+        <h2>Your Devices</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Device</th><th scope="col">Address</th><th scope="col">System</th><th scope="col">State</th></tr></thead>
+            <tbody id="ts-peers"></tbody>
+          </table>
+        </div>
       </section>
     </div>
   </div>

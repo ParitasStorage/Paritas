@@ -921,6 +921,10 @@ mod sys {
     /// Runs smartctl with `args`, again as SATA behind a USB bridge if it
     /// did not recognise the bridge.
     fn smartctl_any(disk: &Path, args: &[&str]) -> Result<Value, String> {
+        crate::stick::asking(disk, || ask_smartctl(disk, args))
+    }
+
+    fn ask_smartctl(disk: &Path, args: &[&str]) -> Result<Value, String> {
         let json = smartctl(disk, args, false)?;
         if unknown_usb_bridge(&json) {
             if let Ok(sat) = smartctl(disk, args, true) {

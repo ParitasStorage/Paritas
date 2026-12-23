@@ -132,6 +132,8 @@ pub struct ServeOptions {
     pub guests: Arc<Mutex<()>>,
     /// The optional packages installed.
     pub packages: Arc<crate::packages::Packages>,
+    /// Tailscale, to reach the server from elsewhere.
+    pub tailscale: Arc<crate::tailscale::Tailscale>,
     /// The cache's mover (see [`crate::cache`]).
     pub mover: Arc<crate::cache::Mover>,
 }
@@ -172,6 +174,7 @@ impl Default for ServeOptions {
             vms: Arc::default(),
             guests: Arc::default(),
             packages: Arc::default(),
+            tailscale: Arc::default(),
             mover: Arc::default(),
         }
     }
@@ -787,6 +790,11 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::vms::answer(&options.vms, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    // Before the packages, one of which is its.
+    let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -1931,6 +1939,10 @@ impl Shared<'_> {
             | Request::Packages
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
+            | Request::Tailscale
+            | Request::SetTailscale { .. }
+            | Request::TailscaleLogin { .. }
+            | Request::TailscaleLogout
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }
@@ -3627,6 +3639,7 @@ pub fn serve(
                     while !shared.finished.load(Ordering::SeqCst) {
                         shared.options.vms.watch_usb();
                         shared.options.vms.return_pci();
+                        shared.options.tailscale.keep();
                         for _ in 0..8 {
                             if shared.finished.load(Ordering::SeqCst) {
                                 break;
@@ -4082,6 +4095,10 @@ impl Idle<'_> {
             | Request::Packages
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
+            | Request::Tailscale
+            | Request::SetTailscale { .. }
+            | Request::TailscaleLogin { .. }
+            | Request::TailscaleLogout
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }

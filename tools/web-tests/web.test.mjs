@@ -283,6 +283,28 @@ test('VLANs: added, waiting to be kept, and used by Docker', async () => {
   await d.until('document.getElementById("net-pending").hidden && !document.querySelector(".vlan-row")');
 });
 
+test('remote access: on, logged in, and a network shared', async () => {
+  await d.go('settings/remote');
+  await d.until('!document.getElementById("ts-on").disabled && !document.getElementById("remote-page").hidden');
+  await d.click('#ts-on');
+  await d.until('!document.getElementById("ts-login-link").hidden && /^https:/.test(document.getElementById("ts-login-link").href)');
+  await d.set('ts-key', 'tskey-auth-x');
+  await d.js('document.getElementById("ts-key-form").requestSubmit()');
+  await d.until('/paritas\\.example\\.ts\\.net/.test(document.getElementById("ts-facts").innerText)');
+  assert.match(await d.text('#ts-peers'), /laptop[\s\S]*direct[\s\S]*phone[\s\S]*relayed[\s\S]*cabin[\s\S]*Away/);
+  await d.click('#ts-here input');
+  await d.set('ts-routes', 'nowhere');
+  await d.press('#ts-actions', 'Apply');
+  await d.until('/not a network/.test(document.getElementById("ts-form-error").textContent)');
+  await d.set('ts-routes', '');
+  await d.press('#ts-actions', 'Apply');
+  await d.until('/192\\.168\\.1\\.0/.test(document.getElementById("ts-waiting").textContent) && document.getElementById("ts-state").textContent === "No changes"');
+  await d.click('#ts-logout');
+  await d.until('!document.getElementById("ts-login").hidden');
+  await d.click('#ts-off');
+  await d.until('!document.getElementById("ts-on").hidden');
+});
+
 test('the console: a shell, a full-screen program, and a reload', async () => {
   await d.go('console');
   await d.until('/type help/i.test(document.querySelector(".term").innerText)');

@@ -1762,3 +1762,7 @@ pre.diag-text { max-height: 70vh; }
 .vm-usb summary { cursor: pointer; color: var(--muted); }
 .vm-usb details ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
 .vm-fields fieldset + fieldset { margin-top: 0.6rem; }
+
+/* Remote access. */
+#remote-page .panel .callout, #remote-page details { margin: 0.7rem 0; }
+#remote-page summary { cursor: pointer; }

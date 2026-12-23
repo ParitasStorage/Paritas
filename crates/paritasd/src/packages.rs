@@ -48,6 +48,10 @@ pub struct Package {
     /// Its own web page.
     #[serde(default)]
     pub homepage: String,
+    /// The web interface's page that sets it up, and installs it:
+    /// `settings/remote`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page: String,
     /// Its version.
     pub version: String,
     /// Its image's size.

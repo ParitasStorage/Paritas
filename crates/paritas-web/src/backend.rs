@@ -327,6 +327,21 @@ pub trait Backend: Send + Sync {
     fn set_package(&self, _name: &str, _installed: bool) -> Result<String, String> {
         Err(paritasd::packages::NOT_MANAGED.into())
     }
+    /// Tailscale, as it is.
+    fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
+        Err(paritasd::tailscale::NOT_MANAGED.into())
+    }
+    /// Turns Tailscale on or off, or changes what it does.
+    fn set_tailscale(
+        &self,
+        _settings: paritasd::tailscale::TailscaleSettings,
+    ) -> Result<String, String> {
+        Err(paritasd::tailscale::NOT_MANAGED.into())
+    }
+    /// Logs the server in to a Tailscale network, or, without `login`, out.
+    fn tailscale_login(&self, _login: bool, _key: Option<String>) -> Result<String, String> {
+        Err(paritasd::tailscale::NOT_MANAGED.into())
+    }
     /// The virtual machines.
     fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {
         Err(paritasd::vms::NOT_MANAGED.into())
@@ -1136,6 +1151,30 @@ mod socket {
                 Request::InstallPackage { name }
             } else {
                 Request::RemovePackage { name }
+            })
+        }
+
+        fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
+            match self.ask(&Request::Tailscale)? {
+                Some(Response::Tailscale(t)) => Ok(*t),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_tailscale(
+            &self,
+            settings: paritasd::tailscale::TailscaleSettings,
+        ) -> Result<String, String> {
+            self.done(&Request::SetTailscale { settings })
+        }
+
+        fn tailscale_login(&self, login: bool, key: Option<String>) -> Result<String, String> {
+            self.done(&if login {
+                Request::TailscaleLogin { key }
+            } else {
+                Request::TailscaleLogout
             })
         }
 

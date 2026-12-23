@@ -225,7 +225,7 @@ fn pick_pci(words: &str, pci: &[PciChoice]) -> Result<PciPick, String> {
 
 const NOT_RUNNING: &str = "paritas serve is not running";
 
-fn ask(req: Request) -> Result<Response, Box<dyn std::error::Error>> {
+pub fn ask(req: Request) -> Result<Response, Box<dyn std::error::Error>> {
     ask_server(&req)?.ok_or_else(|| NOT_RUNNING.into())
 }
 
@@ -489,7 +489,7 @@ pub fn package_cmd(action: PackageCommand) -> CmdResult {
 /// On the Paritas OS, machines and packages are managed; elsewhere, by the
 /// system's own tools.
 #[cfg(target_os = "linux")]
-fn managed() -> bool {
+pub fn managed() -> bool {
     std::path::Path::new(paritasd::system::RELEASE).exists()
 }
 

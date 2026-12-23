@@ -673,6 +673,8 @@ Logged in, it can also:
   terminal to `paritas web`, which stays in its sandbox; a folder of the
   array open in it (`cd /mnt/disk1`) keeps the array from stopping, as in
   any shell.
+- **Reach it from away** (logged in), on Settings › Remote Access:
+  Tailscale, as `paritas tailscale`.
 - **See the boot disk** (logged in), on Settings › Boot Disk: the USB stick
   the system started from, as `paritas system stick` shows it, with its
   device, size, model, serial number and connection (USB 2 is enough for
@@ -1502,6 +1504,43 @@ the guest's layout is the one that counts) and pointer, *Ctrl+Alt+Del* and
 *Full screen*. **Install Guest Tools…** there is `tools`: for Linux and
 FreeBSD it can type the command on the machine's screen, for you to read
 and press Enter. **VMs › VM Settings** is `enable` and `disable`.
+
+### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
+
+Reaching the server from anywhere over [Tailscale](https://tailscale.com/),
+a private, encrypted network between your own devices; on the Paritas OS.
+Nothing is opened to the internet, and the router stays as it is. Its programs
+are in the release (an optional package, installed when it is first turned
+on), so nothing is downloaded. It runs apart from the array and the server.
+
+- **`on`** turns it on, then says where to log in, in a browser on any
+  computer. The options change what it does, now or later; those not given
+  stay:
+
+  | Option | Meaning |
+  | --- | --- |
+  | `--route <NETWORK>` | A network here (`192.168.1.0/24`) the other devices reach through the server; repeat it for more, `none` for none. |
+  | `--exit-node [BOOL]` | Offer to be the other devices' way to the internet. |
+  | `--names [BOOL]` | Use the names the network gives devices (MagicDNS) on the server; on at first. |
+  | `--server <URL>` | A coordination server of your own ([Headscale](https://headscale.net/)); `tailscale` for Tailscale's. |
+
+  Routes and the exit node have to be approved once in the network's
+  administration; `show` says which wait for that.
+- **`login`** asks for a new login; with **`--key`**, it reads a key made in
+  Tailscale's administration from standard input instead. The key is not kept.
+- **`show`** prints whether it is on, the server's name and addresses in the
+  network, until when it is logged in (turn key expiry off for it in the
+  administration to avoid that), and the other devices, each reached directly
+  or through a relay.
+- **`off`** stops it, still logged in; **`logout`** takes the server out of
+  the network.
+
+The other devices reach all the server offers, each with its own passwords:
+the web page, shares, SSH and containers' ports. The settings are in
+`config/paritas/tailscale.json`, and the server's identity in
+`tailscale-state.json` beside it, so in the settings' backups too. No logs
+are sent to Tailscale. The web page has the same on **Settings › Remote
+Access**.
 
 ### `paritas package list | install <NAME> | remove <NAME>`
 

@@ -727,6 +727,13 @@ and last, *No scale-out*.
   shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
   and services listen where.
+- **Remote access is Tailscale only** (added 2026-12-23), tried with a
+  Headscale of the boot test's, not yet with an account at Tailscale. Not
+  there: a certificate for the server's name in the network (`tailscale
+  cert`), so browsers warn as on the local one; Tailscale's own SSH; using
+  another device as this server's exit node or its routes; limits on what the
+  other devices reach here but for Tailscale's own access rules; and plain
+  WireGuard for those who want no coordination server.
 - **One web password, no users.** There is one administrator password, set
   from a shell. Several users, roles (a read-only user, who must not get
   the Console), or the system's
