@@ -15,6 +15,13 @@
 
 ACTION!="add|change", GOTO="paritas_end"
 SUBSYSTEM!="block", GOTO="paritas_end"
+
+# When a disk that was open for writing is closed, udev looks at it again, and
+# has the kernel make its partitions anew: writable, until the rule below is
+# through. So an array's disk is not watched. Paritas has the partitions read
+# again itself when it changes them.
+ENV{DEVTYPE}=="disk", ENV{ID_PART_TABLE_TYPE}=="gpt", PROGRAM=="/usr/sbin/sfdisk --part-label $devnode 2", RESULT=="paritas-data|paritas-parity", OPTIONS+="nowatch"
+
 ENV{DEVTYPE}!="partition", GOTO="paritas_end"
 ENV{ID_PART_ENTRY_NAME}!="paritas-data|paritas-parity|paritas-metadata", GOTO="paritas_end"
 

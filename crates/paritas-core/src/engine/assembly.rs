@@ -302,6 +302,7 @@ mod tests {
             generation,
             region_size: 64 << 20,
             clean: true,
+            block_size: 0,
             members,
         }
     }

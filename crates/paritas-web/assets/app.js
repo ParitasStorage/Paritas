@@ -2265,6 +2265,9 @@ function diskChoice(disk, member) {
   } else if (c.kind === 'this_array') {
     what = `${c.member} of this array`;
     if (c.member !== member.name) why = `it is ${c.member}, not ${member.name}`;
+  } else if (c.kind === 'replaced') {
+    what = `was ${c.member}, until it was replaced`;
+    why = 'it still has data on it';
   } else if (c.kind === 'other_array') {
     what = `${c.member} of another array`;
     why = 'it belongs to another array';
@@ -2933,6 +2936,8 @@ function contentsText(c) {
       return ['Blank', 'ok'];
     case 'this_array':
       return [`${capitalise(c.member)} of this array, not in use`, 'warn'];
+    case 'replaced':
+      return [`Was ${c.member} of this array, until it was replaced`, null];
     case 'other_array':
       return [`${capitalise(c.member)} of another array`, 'warn'];
     case 'data':
@@ -3533,6 +3538,28 @@ $('restore-form').addEventListener('submit', async (event) => {
   $('stick-restored').hidden = false;
   showNotice('ok', capitalise(body.done));
   refreshStick();
+});
+
+// A backup downloaded before, sent back.
+$('stick-upload').addEventListener('click', () => $('stick-file').click());
+$('stick-file').addEventListener('change', async () => {
+  const file = $('stick-file').files[0];
+  $('stick-file').value = '';
+  if (!file) return;
+  if (!window.confirm(`Restore the settings from ${file.name}? Every setting on the stick is replaced by the backup’s: shares, users and their passwords, the web password, network, notifications. The system uses them once it restarts.`)) return;
+  $('stick-upload').disabled = true;
+  let ok = false;
+  let body = {};
+  try {
+    const response = await fetch('/api/stick/upload', { method: 'POST', headers: { 'Content-Type': 'application/x-tar', 'X-Paritas-CSRF': session.csrf || '' }, body: file });
+    ok = response.ok;
+    body = await response.json().catch(() => ({}));
+  } catch {
+    body = { error: 'the upload did not get through' };
+  }
+  $('stick-upload').disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+  if (ok) $('stick-restored').hidden = false;
 });
 
 $('stick-restart').addEventListener('click', async () => {

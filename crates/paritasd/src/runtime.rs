@@ -1059,7 +1059,7 @@ impl Array {
         let (inspection, unusable) = inspect(probes, options.array);
         let inspection = inspection?;
         let assembly = inspection.assembly;
-        let next = assembly.next_superblock();
+        let mut next = assembly.next_superblock();
         let mut repaired = inspection.needs_repair;
         let mut disks = BTreeMap::new();
         for (&member, path) in &assembly.present {
@@ -1216,11 +1216,15 @@ impl Array {
             record.forget(u);
         }
 
+        // As recorded when the array was made, whichever disks are here. An
+        // array of a version that did not record it: as it was served then.
         let block_size = disks
             .values()
             .map(|d| d.device().logical_block_size())
             .max()
-            .unwrap_or(512);
+            .unwrap_or(512)
+            .max(next.block_size);
+        next.block_size = block_size;
         let dirty = Arc::new(DirtyMirror::of(&bitmap));
         let slow = Arc::new(Mutex::new(BTreeMap::new()));
         // The newest lost-bytes record on any disk.
@@ -3312,6 +3316,18 @@ mod tests {
             buf
         }
 
+        /// Makes it an array of before its block size was recorded.
+        fn forget_block_size(&self) {
+            for d in &self.disks {
+                let m = MemberDisk::open(&d.path, true).unwrap();
+                let (mut sb, _) = m.read_superblock().unwrap();
+                sb.block_size = 0;
+                for copy in [crate::member::Copy::A, crate::member::Copy::B] {
+                    m.write_superblock(&sb, copy).unwrap();
+                }
+            }
+        }
+
         /// Checks P = ⊕ Dᵢ and Q = ⊕ 2ⁱ·Dᵢ everywhere, independently of the engine.
         pub(in crate::runtime) fn assert_parity(&self) {
             let p = self.read(0);
@@ -4392,8 +4408,28 @@ mod tests {
     }
 
     #[test]
+    fn the_block_size_is_the_arrays() {
+        let rig = Rig::new();
+        // A new array takes disks with blocks of either size, whichever it
+        // was made from.
+        let (a, _) = rig.start(&[]);
+        assert_eq!(a.logical_block_size(), 4096);
+        while a.step().unwrap().is_some() {}
+        let sb = a.stop().unwrap();
+        assert_eq!(sb.block_size, 4096);
+        // One made before that was recorded is served as it was, and that
+        // is recorded.
+        rig.forget_block_size();
+        let (a, _) = rig.start(&[]);
+        assert_eq!(a.logical_block_size(), 512);
+        assert_eq!(a.stop().unwrap().block_size, 512);
+    }
+
+    #[test]
     fn replace_refusals() {
         let rig = Rig::new();
+        // Disks of 512-byte blocks, which was not recorded.
+        rig.forget_block_size();
         let (array, _) = rig.start(&[]);
         run_to_completion(&array);
         array.stop().unwrap();
@@ -4653,6 +4689,8 @@ mod tests {
     #[test]
     fn add_data_disk_refusals() {
         let rig = Rig::new();
+        // Disks of 512-byte blocks, which was not recorded.
+        rig.forget_block_size();
         let (array, _) = rig.start(&[]);
         let refused = |array: &Array, dev: BlockDevice, why: &str| {
             let e = array.add_data_disk(dev).unwrap_err().to_string();

@@ -1635,6 +1635,12 @@ pub enum DiskContents {
         /// The member, such as `disk 2`.
         member: String,
     },
+    /// A disk that was a member of this array, and whose place another disk
+    /// has now.
+    Replaced {
+        /// The member it was, such as `disk 2`.
+        member: String,
+    },
     /// A member of another array.
     OtherArray {
         /// That array.

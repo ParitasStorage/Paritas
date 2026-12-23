@@ -452,16 +452,37 @@ mod sys {
     /// Processes with a file, directory or root inside `point`, as
     /// "name (pid N)", for saying why it cannot be unmounted.
     pub fn users_of(point: &Path) -> Vec<String> {
+        pids_of(point)
+            .into_iter()
+            .map(|pid| {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                format!("{} (pid {pid})", comm.trim())
+            })
+            .collect()
+    }
+
+    /// Ends the programs that use a file or folder on the filesystem mounted
+    /// on `point`: asked to, or at once if `now`. For when the system goes
+    /// down: who they are, in words.
+    pub fn end_users_of(point: &Path, now: bool) -> Vec<String> {
+        let users = users_of(point);
+        for pid in pids_of(point) {
+            // SAFETY: a plain system call; never this process, nor init.
+            unsafe { libc::kill(pid, if now { libc::SIGKILL } else { libc::SIGTERM }) };
+        }
+        users
+    }
+
+    /// The processes that use a file or folder on the filesystem mounted on
+    /// `point`, but for this one and init.
+    fn pids_of(point: &Path) -> Vec<i32> {
         let mut users = Vec::new();
         let Ok(procs) = std::fs::read_dir("/proc") else {
             return users;
         };
         for proc in procs.flatten() {
             let name = proc.file_name();
-            let Some(pid) = name
-                .to_str()
-                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            else {
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
                 continue;
             };
             let dir = proc.path();
@@ -473,9 +494,8 @@ mod sys {
                 .iter()
                 .filter_map(|l| std::fs::read_link(l).ok())
                 .any(|target| within(&target, point));
-            if uses && pid != std::process::id().to_string() {
-                let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
-                users.push(format!("{} (pid {pid})", comm.trim()));
+            if uses && pid > 1 && pid as u32 != std::process::id() {
+                users.push(pid);
             }
         }
         users

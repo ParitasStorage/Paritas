@@ -17,7 +17,8 @@
 //! | 56 | 8 | region size in bytes |
 //! | 64 | 4 | flags (bit 0: clean) |
 //! | 68 | 4 | member count |
-//! | 72 | 56 | reserved, zero |
+//! | 72 | 4 | logical block size of the served devices (0: not recorded, by versions before 0.9) |
+//! | 76 | 52 | reserved, zero |
 //! | 128 | 40 × count | member table |
 //! | … | | zero |
 //! | 16380 | 4 | CRC32C of bytes 0–16379 |
@@ -178,6 +179,10 @@ pub struct Superblock {
     pub region_size: u64,
     /// Set at clean stop, cleared at start.
     pub clean: bool,
+    /// The logical block size of the devices the array serves, which its
+    /// filesystems were made for: at least that of every disk. 0 if it was
+    /// not recorded, by a version before 0.9.
+    pub block_size: u32,
     /// Every member of the array.
     pub members: Vec<MemberEntry>,
 }
@@ -196,6 +201,10 @@ impl Superblock {
 
     /// Checks every rule of the format.
     pub fn validate(&self) -> Result<(), FormatError> {
+        let bs = self.block_size;
+        if bs != 0 && !(bs.is_power_of_two() && (512..=4096).contains(&bs)) {
+            return Err(invalid(format!("block size {bs}")));
+        }
         if self.array_uuid.is_nil() {
             return Err(invalid("array UUID is nil"));
         }
@@ -294,6 +303,7 @@ impl Superblock {
         w.u64(self.region_size);
         w.u32(if self.clean { FLAG_CLEAN } else { 0 });
         w.u32(members.len() as u32);
+        w.u32(self.block_size);
         w.seek(HEADER_LEN);
         for m in &members {
             let (role, index) = match m.member {
@@ -352,6 +362,7 @@ impl Superblock {
                 "member count {count} exceeds {MAX_MEMBERS}"
             )));
         }
+        let block_size = r.u32();
         r.seek(HEADER_LEN);
         let mut members = Vec::with_capacity(count);
         for _ in 0..count {
@@ -383,6 +394,7 @@ impl Superblock {
             generation,
             region_size,
             clean: flags & FLAG_CLEAN != 0,
+            block_size,
             members,
         };
         sb.validate()?;
@@ -454,6 +466,7 @@ mod tests {
             generation: 42,
             region_size: crate::format::DEFAULT_REGION_SIZE,
             clean: true,
+            block_size: 4096,
             members: vec![
                 entry(1, Member::Data(0), 4000 * GIB),
                 entry(2, Member::Data(1), 8000 * GIB),
@@ -671,6 +684,7 @@ mod tests {
                     generation,
                     region_size,
                     clean,
+                    block_size: 4096,
                     members,
                 }
             })

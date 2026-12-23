@@ -5,7 +5,7 @@
 use crate::consoles::Next;
 use crate::{
     App, CONSOLE_AT_HEADER, CONSOLE_OUTPUT_PATH, FILE_UPLOAD_PATH, HttpRequest, MAX_BODY,
-    MAX_UPLOAD, Reply, SECURITY_HEADERS, UPLOAD_PATH,
+    MAX_STICK_UPLOAD, MAX_UPLOAD, Reply, SECURITY_HEADERS, STICK_UPLOAD_PATH, UPLOAD_PATH,
 };
 use bytes::Bytes;
 use http_body_util::channel::Channel;
@@ -268,6 +268,13 @@ async fn handle(
             hsts,
         ));
     }
+    if parts.method == hyper::Method::POST && parts.uri.path() == STICK_UPLOAD_PATH {
+        let hsts = app.hsts;
+        return Ok(response(
+            stick_upload(&parts, body, declared, remote, app).await,
+            hsts,
+        ));
+    }
     if parts.method == hyper::Method::GET && parts.uri.path() == CONSOLE_OUTPUT_PATH {
         return Ok(console_output(&parts, remote, &app));
     }
@@ -485,6 +492,71 @@ async fn file_upload(
     })
     .await
     .unwrap_or_else(|_| Reply::error(500, "internal error"))
+}
+
+/// Receives a backup of the stick's settings: small, so read whole, but only
+/// from who is logged in.
+async fn stick_upload(
+    parts: &hyper::http::request::Parts,
+    body: Incoming,
+    declared: Option<u64>,
+    remote: SocketAddr,
+    app: Arc<App<'static>>,
+) -> Reply {
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (host, origin, cookie, csrf) = (
+        header("Host"),
+        header("Origin"),
+        header("Cookie"),
+        header(crate::CSRF_HEADER),
+    );
+    let ask = move |app: &App<'static>, data: Option<&[u8]>| {
+        let req = HttpRequest {
+            method: "POST",
+            url: STICK_UPLOAD_PATH,
+            host: host.as_deref(),
+            origin: origin.as_deref(),
+            cookie: cookie.as_deref(),
+            csrf: csrf.as_deref(),
+            remote: Some(remote),
+            ..HttpRequest::default()
+        };
+        app.upload_checks(&req)?;
+        Ok::<Option<Reply>, Reply>(data.map(|d| app.stick_uploaded(&req, d)))
+    };
+    let too_big = || Reply::error(413, "too large to be a backup of the settings");
+    let broken = |_| Err(Reply::error(500, "internal error"));
+    let (first, again) = (app.clone(), ask.clone());
+    if let Err(reply) = tokio::task::spawn_blocking(move || again(&first, None))
+        .await
+        .unwrap_or_else(broken)
+    {
+        return reply;
+    }
+    if declared.is_some_and(|n| n > MAX_STICK_UPLOAD) {
+        return too_big();
+    }
+    let data = match Limited::new(body, MAX_STICK_UPLOAD as usize)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => return too_big(),
+        Err(e) => return Reply::error(400, &format!("cannot read the request: {e}")),
+    };
+    match tokio::task::spawn_blocking(move || ask(&app, Some(&data)))
+        .await
+        .unwrap_or_else(broken)
+    {
+        Ok(Some(reply)) | Err(reply) => reply,
+        Ok(None) => Reply::error(500, "internal error"),
+    }
 }
 
 /// Receives a release zip (see [`App::upload_allowed`]): its body written

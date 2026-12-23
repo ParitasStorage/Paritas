@@ -662,6 +662,7 @@ mod tests {
             generation: 5,
             region_size: DEFAULT_REGION_SIZE,
             clean: true,
+            block_size: 0,
             members: vec![MemberEntry {
                 uuid: disk,
                 member: Member::Parity(0),

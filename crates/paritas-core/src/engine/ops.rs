@@ -651,6 +651,7 @@ mod tests {
             generation: 1,
             region_size,
             clean: false,
+            block_size: 0,
             members,
         }
     }

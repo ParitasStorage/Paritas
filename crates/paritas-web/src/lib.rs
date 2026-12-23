@@ -99,6 +99,7 @@
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
+//! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
 //! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` with `"path"`. Logged in. |
@@ -206,6 +207,10 @@ pub(crate) const UPLOAD_PATH: &str = "/api/update/upload";
 /// The largest release uploaded.
 pub(crate) const MAX_UPLOAD: u64 = 2 << 30;
 
+/// Where a backup of the stick's settings is uploaded, to be restored; and
+/// the largest there is.
+pub(crate) const STICK_UPLOAD_PATH: &str = "/api/stick/upload";
+pub(crate) const MAX_STICK_UPLOAD: u64 = 16 << 20;
 /// Where a file is uploaded into a folder, its body streamed (see
 /// [`App::file_upload_start`]).
 pub(crate) const FILE_UPLOAD_PATH: &str = "/api/files/upload";
@@ -1330,7 +1335,7 @@ impl<'a> App<'a> {
 
     /// Whether `req`, an upload whose body is not read yet, comes from
     /// this page, logged in.
-    fn upload_checks(&self, req: &HttpRequest) -> Result<(), Reply> {
+    pub(crate) fn upload_checks(&self, req: &HttpRequest) -> Result<(), Reply> {
         if let Some(origin) = req.origin {
             let scheme = if self.tls { "https" } else { "http" };
             let expected = req.host.map(|h| format!("{scheme}://{h}"));
@@ -1474,6 +1479,28 @@ impl<'a> App<'a> {
             Ok(_) => Ok(dir.join("upload.zip")),
             Err(e) => Err(Reply::error(502, &e)),
         }
+    }
+
+    /// Restores the stick's settings from an uploaded backup, `data`, once
+    /// [`App::upload_checks`] let it in.
+    pub(crate) fn stick_uploaded(&self, req: &HttpRequest, data: &[u8]) -> Reply {
+        log(req, "restore the stick's settings from an uploaded backup");
+        let Some(dir) = self.backend.upload_dir() else {
+            return Reply::error(400, "settings are restored on the Paritas OS only");
+        };
+        // It has passwords in it, if only as they are kept: for root alone,
+        // in memory, and not for long.
+        let file = dir.join("settings.tar");
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| paritasd::record::save(&file, data))
+            .map_err(|e| format!("the upload could not be kept: {e}"));
+        let reply = match written {
+            Ok(()) => Reply::done(self.backend.restore_stick(&file)),
+            Err(e) => Reply::error(500, &e),
+        };
+        let _ = std::fs::remove_file(paritasd::record::tmp_of(&file));
+        let _ = std::fs::remove_file(&file);
+        reply
     }
 
     /// Installs a release uploaded to `file` (see [`App::upload_allowed`]),

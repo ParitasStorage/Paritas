@@ -65,14 +65,6 @@ can lose files goes to the next milestone, whatever else is in it.
   server itself (`blockdev --setrw`). Until the rewriting check passes a
   place, a disk failing would be rebuilt wrong there. Related: design doc
   §11, open question 3.
-- **Partitions are writable for a moment when udev remakes them.**
-  Closing a member disk that was open for writing (at a stop) makes udev
-  look at it again, and it can re-read the partition table: the new
-  partition devices are writable until Paritas's udev rule marks them
-  read-only, a moment later. Something mounting one in that moment would
-  mount it writable (the boot test met it, as a flaky check). Marking
-  the partitions read-only from the kernel's side, or keeping the disk
-  open while stopped, would close it.
 - **A damaged primary GPT hides the partitions.** The Linux kernel does not
   fall back to the backup GPT, so a disk with a damaged primary table has no
   partition devices until Paritas repairs it at array start. Consider
@@ -117,19 +109,12 @@ can lose files goes to the next milestone, whatever else is in it.
   has an array device open without `O_EXCL` (`dd`, a VM's disk image) is not
   detected, and its I/O fails when the devices stop. Check open handles
   too, as is done for programs using a mounted filesystem.
-- **Shutdown can be killed while refused.** If a filesystem on an array
-  device is still in use when systemd stops the service (a program with a
-  file open in `/mnt/disk1`, or a mount made by hand), the stop is refused
-  until `TimeoutStopSec` (5 minutes) runs out, and systemd then kills the
-  server, leaving the array unclean. Services that use the disks (shares,
-  later) must be ordered after `paritas.service` so that they stop first;
-  at shutdown, the server could also wait and retry, or end the programs
-  holding a disk, as Unraid offers.
-- **Block size can change.** The devices report the largest member logical
-  block size at start. `replace` refuses a disk with larger blocks, but
-  nothing records the size: an array created from mixed disks, or whose
-  only 4 KiB-sector disk is missing at start, gets a different size, which
-  some filesystems will not mount. Record a fixed size per array at creation.
+- **An older array keeps its block size.** New arrays serve devices of 4 KiB
+  blocks, whatever their disks have, so that any disk can join them (recorded in the
+  superblock since 2026-12-23). One made before is served, and recorded, as its
+  disks were: if those have blocks of 512 bytes, a disk of 4 KiB blocks (*4Kn*) is
+  refused, as its filesystems might not mount. Making them anew, one emptied disk at a
+  time, would allow raising it.
 - **Catching up comes before everything else.** While disks found again
   are brought up to date, or a resync runs after an unclean stop (both
   in the background now), rebuilds, folds and checks wait. A rebuild of
@@ -426,14 +411,9 @@ can lose files goes to the next milestone, whatever else is in it.
   then. The journal also gets a progress line every 3 seconds, about 1,200
   lines an hour (about 800 for a 58 GB parity disk rebuilt at 25 MB/s on
   the test board); one a minute, plus the start and end, would do.
-- **A replaced disk still calls itself a member.** Once replaced, the old
-  disk keeps its superblock: `paritas scan` lists it as `parity P active
-  gen 2505` beside the array's real parity P (test board, 2026-12-17).
-  A start does tell them apart (each member's own UUID; tried there with
-  the new parity detached: the old disk was not taken for it), but a
-  person reading `scan`, or the disk list, could. Both should say the
-  disk was replaced (its member UUID is no longer the array's), and offer
-  to wipe it.
+- **A replaced disk still calls itself a member in `paritas scan`.** The disk lists say
+  that it *was* disk 2 of this array until it was replaced (2026-12-23), and it can be erased and
+  used. `scan`, which reads disks one by one, still prints what each says of itself.
 - **A member replaced by its by-id path shows that path.** `paritas
   replace P /dev/disk/by-id/usb-…` makes the member's row show the long
   by-id path until the next start, where other rows show `/dev/sdX`; the
@@ -1110,11 +1090,6 @@ can lose files goes to the next milestone, whatever else is in it.
   but a fire, a theft or a lost array takes them all. Sending one off the
   server (by email, or to a share of another machine) would keep one
   safe; a downloaded copy is the only one today.
-- **A backup cannot be uploaded to restore it.** The web page restores
-  only backups it finds on the array's disks; a downloaded one is
-  restored with `paritas system restore FILE` on the server, or written
-  with a new stick (`paritas-usb write --config`, which takes the
-  unpacked folder, not the archive itself).
 - **Restoring needs a restart, and replaces everything.** The settings
   are put on the stick and used at the next start; until then the
   running system has a mix (the web password and shares change at once).

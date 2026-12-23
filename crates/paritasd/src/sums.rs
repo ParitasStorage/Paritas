@@ -1108,6 +1108,10 @@ mod tests {
             assert_eq!((c.new, c.same, c.bytes), (4, 0, 5 + 12 + 14 + 1));
             let (c, _, _) = look(&d, 100, false);
             assert_eq!((c.new, c.same), (0, 4));
+            // The system's clock for files goes on in steps of some
+            // milliseconds. (What was written to lately is never recorded,
+            // but here it was.)
+            std::thread::sleep(Duration::from_millis(50));
             // Written to, also with its date set back; one gone, one new.
             d.file("z", "Z");
             let old = std::fs::metadata(d.0.join("a.txt"))

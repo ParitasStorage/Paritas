@@ -146,6 +146,7 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         generation: 1,
         region_size: spec.region_size,
         clean: true,
+        block_size: 4096,
         members,
     };
     sb.validate().map_err(|e| Error::Invalid(e.to_string()))?;

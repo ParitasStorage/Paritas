@@ -1190,8 +1190,7 @@ fn usable_disk(
             path.display()
         ));
     }
-    let disks = crate::scan::inventory(paritas_core::format::Uuid::NIL, in_use)
-        .map_err(|e| e.to_string())?;
+    let disks = crate::scan::inventory(None, in_use).map_err(|e| e.to_string())?;
     let Some(disk) = disks.iter().find(|d| d.path == path) else {
         if crate::scan::is_boot_disk(&path) {
             return Err(format!(
@@ -1209,7 +1208,10 @@ fn usable_disk(
         DiskContents::Unreadable { why } => {
             return Err(format!("{} cannot be read: {why}", path.display()));
         }
-        DiskContents::Data | DiskContents::ThisArray { .. } | DiskContents::OtherArray { .. }
+        DiskContents::Data
+        | DiskContents::ThisArray { .. }
+        | DiskContents::Replaced { .. }
+        | DiskContents::OtherArray { .. }
             if !erase =>
         {
             return Err(format!(
@@ -2054,10 +2056,10 @@ impl Shared<'_> {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
                 in_use.extend(self.cache_disk());
-                let uuid = self.array.superblock().array_uuid;
+                let sb = self.array.superblock();
                 let limits = self.options.limits;
                 return match self.disks.get(|| {
-                    crate::scan::inventory(uuid, &in_use)
+                    crate::scan::inventory(Some(&sb), &in_use)
                         .map(|d| unassigned_health(d, &limits))
                         .map_err(|e| e.to_string())
                 }) {
@@ -2069,8 +2071,8 @@ impl Shared<'_> {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
                 in_use.extend(self.cache_disk());
-                let uuid = self.array.superblock().array_uuid;
-                let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
+                let sb = self.array.superblock();
+                let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
                 self.disks.forget();
                 r
@@ -2089,8 +2091,8 @@ impl Shared<'_> {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
                 in_use.extend(self.cache_disk());
-                let uuid = self.array.superblock().array_uuid;
-                let disks = crate::scan::inventory(uuid, &in_use).map_err(|e| e.to_string());
+                let sb = self.array.superblock();
+                let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
                 self.disks.forget();
                 r
@@ -2533,6 +2535,15 @@ impl Shared<'_> {
     }
 
     /// The data disks mounted at their mount points, with those points.
+    /// Where everything of the array's is mounted: its shares, disks and
+    /// cache.
+    fn points(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.user_root().into_iter().collect();
+        out.extend(self.mounted_disks().into_iter().map(|(_, at)| at));
+        out.extend(self.cache_point());
+        out
+    }
+
     fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
         let Some(root) = &self.mount_root else {
             return Vec::new();
@@ -3874,7 +3885,12 @@ impl Find {
     }
 
     /// The disks the array was found on.
-    fn array_disks(&self) -> (Option<paritas_core::format::Uuid>, Vec<PathBuf>) {
+    fn array_disks(
+        &self,
+    ) -> (
+        Option<paritas_core::format::superblock::Superblock>,
+        Vec<PathBuf>,
+    ) {
         let devices = if self.devices.is_empty() {
             crate::scan::candidates().unwrap_or_default()
         } else {
@@ -3883,9 +3899,8 @@ impl Find {
         match crate::array::inspect(crate::scan::probe_all(&devices), self.array).0 {
             Ok(i) => {
                 let a = i.assembly;
-                let uuid = a.superblock.array_uuid;
                 (
-                    Some(uuid),
+                    Some(a.superblock),
                     a.present
                         .into_values()
                         .chain(a.stale.into_values())
@@ -4043,9 +4058,9 @@ impl Idle<'_> {
             Request::Disks => {
                 let find = self.find.lock().unwrap().clone();
                 return match self.disks.get(|| {
-                    let (uuid, mut in_use) = find.array_disks();
+                    let (sb, mut in_use) = find.array_disks();
                     in_use.extend(configured_cache_disk(&self.options.shares_file));
-                    crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
+                    crate::scan::inventory(sb.as_ref(), &in_use)
                         .map(|d| unassigned_health(d, &self.options.limits))
                         .map_err(|e| e.to_string())
                 }) {
@@ -4055,10 +4070,9 @@ impl Idle<'_> {
             }
             Request::MountDisk { disk } => {
                 let find = self.find.lock().unwrap().clone();
-                let (uuid, mut in_use) = find.array_disks();
+                let (sb, mut in_use) = find.array_disks();
                 in_use.extend(configured_cache_disk(&self.options.shares_file));
-                let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
-                    .map_err(|e| e.to_string());
+                let disks = crate::scan::inventory(sb.as_ref(), &in_use).map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
                 self.disks.forget();
                 r
@@ -4075,10 +4089,9 @@ impl Idle<'_> {
                 confirm,
             } => {
                 let find = self.find.lock().unwrap().clone();
-                let (uuid, mut in_use) = find.array_disks();
+                let (sb, mut in_use) = find.array_disks();
                 in_use.extend(configured_cache_disk(&self.options.shares_file));
-                let disks = crate::scan::inventory(uuid.unwrap_or_default(), &in_use)
-                    .map_err(|e| e.to_string());
+                let disks = crate::scan::inventory(sb.as_ref(), &in_use).map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
                 self.disks.forget();
                 r
@@ -4394,7 +4407,7 @@ impl Idle<'_> {
         self.stopped.forget();
         self.disks.forget();
         let options = crate::runtime::StartOptions {
-            array: array_uuid.or(find.array),
+            array: array_uuid.map(|s| s.array_uuid).or(find.array),
             ..Default::default()
         };
         let (array, _) = Array::start(crate::scan::probe_all(&members), &options)
@@ -4585,9 +4598,9 @@ pub fn daemon(
     }
     #[cfg(target_os = "linux")]
     {
-        let (uuid, mut in_use) = find.array_disks();
+        let (sb, mut in_use) = find.array_disks();
         in_use.extend(configured_cache_disk(&options.shares_file));
-        if let Ok(disks) = crate::scan::inventory(uuid.unwrap_or_default(), &in_use) {
+        if let Ok(disks) = crate::scan::inventory(sb.as_ref(), &in_use) {
             mount_again(options, &disks);
         }
         file_housekeeping(options);
@@ -5417,12 +5430,29 @@ fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
     });
 }
 
+/// How long a shutdown waits for the programs that use the disks to end by
+/// themselves, and then for those asked to, before they are killed: sessions
+/// and services end meanwhile.
+const SHUTDOWN_ASK: Duration = Duration::from_secs(15);
+const SHUTDOWN_KILL: Duration = Duration::from_secs(40);
+
+/// Whether the system is being shut down or restarted.
+fn system_stopping() -> bool {
+    crate::docker::system_programs()
+        .run("systemctl", &["list-jobs", "--no-legend", "--plain"])
+        .is_ok_and(|jobs| {
+            jobs.lines()
+                .any(|l| l.contains(" shutdown.target ") || l.contains(" umount.target "))
+        })
+}
+
 /// Runs operations and cleaning until a stop is asked for and allowed.
 fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let (array, stop, exit) = (shared.array, shared.stop, shared.exit);
     let mut last_clean = Instant::now();
     let mut last_seen = (None, None);
     let mut refused = None::<String>;
+    let mut going_down = None::<Instant>;
     loop {
         if stop.load(Ordering::Relaxed) || exit.load(Ordering::Relaxed) {
             let mut busy: Vec<String> = shared
@@ -5518,6 +5548,27 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                     "not stopping while the array is in use: {why}"
                 )));
                 refused = Some(why);
+            }
+            // The system goes down: it kills this server before long, and the
+            // array would be left unclean. What uses the disks is ended.
+            if exit.load(Ordering::Relaxed) && system_stopping() {
+                let since = *going_down.get_or_insert_with(Instant::now);
+                let now = since.elapsed() > SHUTDOWN_KILL;
+                if since.elapsed() > SHUTDOWN_ASK {
+                    for point in shared.points() {
+                        let ended = crate::fs::end_users_of(&point, now);
+                        if !ended.is_empty() {
+                            eprintln!(
+                                "paritasd: the system goes down: {} {}, using {}",
+                                if now { "killed" } else { "ended" },
+                                ended.join(", "),
+                                point.display()
+                            );
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_secs(2));
+                continue;
             }
             stop.store(false, Ordering::Relaxed);
             exit.store(false, Ordering::Relaxed);

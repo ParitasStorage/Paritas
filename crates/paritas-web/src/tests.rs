@@ -2471,6 +2471,25 @@ fn remote_access() {
     assert_eq!(state(), "login");
 }
 
+/// A backup of the settings is only taken from who is logged in.
+#[test]
+fn an_uploaded_backup() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let upload = |cookie: Option<&str>, csrf: Option<&str>| {
+        let req = HttpRequest {
+            cookie,
+            csrf,
+            ..post(crate::STICK_UPLOAD_PATH, "")
+        };
+        app.upload_checks(&req).err().map(|r| r.status)
+    };
+    assert_eq!(upload(None, None), Some(401));
+    let (cookie, csrf) = login(&app);
+    assert_eq!(upload(Some(&cookie), None), Some(403));
+    assert_eq!(upload(Some(&cookie), Some(&csrf)), None);
+}
+
 /// Checksums: seen and compared by whoever is logged in only.
 #[test]
 fn checksums() {

@@ -76,9 +76,9 @@ pub fn candidates() -> Result<Vec<PathBuf>> {
 }
 
 /// The disks on this system other than `in_use` (the running array's
-/// disks), with what is on them, for array `array_uuid`.
+/// disks), with what is on them, for the array `array`, if there is one.
 pub fn inventory(
-    array_uuid: paritas_core::format::Uuid,
+    array: Option<&paritas_core::format::superblock::Superblock>,
     in_use: &[PathBuf],
 ) -> Result<Vec<crate::control::DiskInfo>> {
     use crate::control::{DiskContents, DiskInfo};
@@ -135,8 +135,17 @@ pub fn inventory(
         let contents = match probe(&path) {
             Probe::Member { superblock, .. } => {
                 let member = member_name(superblock.this_member().member);
-                if superblock.array_uuid == array_uuid {
-                    DiskContents::ThisArray { member }
+                if array.is_some_and(|a| a.array_uuid == superblock.array_uuid) {
+                    // Its place is another disk's if the array does not name
+                    // it any more.
+                    let named = array.is_some_and(|a| {
+                        a.members.iter().any(|m| m.uuid == superblock.member_uuid)
+                    });
+                    if named {
+                        DiskContents::ThisArray { member }
+                    } else {
+                        DiskContents::Replaced { member }
+                    }
                 } else {
                     DiskContents::OtherArray {
                         array_uuid: superblock.array_uuid.to_string(),
