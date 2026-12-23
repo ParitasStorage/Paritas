@@ -609,6 +609,10 @@ pub trait Backend: Send + Sync {
     fn set_spin_down(&self, _disks: Vec<String>, _minutes: Option<u32>) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Has what shares hold counted (see [`Request::MeasureShares`]).
+    fn measure_shares(&self, _shares: Vec<String>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Spins disks of the running array down now.
     fn spin_down_now(&self, _disks: Vec<String>) -> Result<String, String> {
         Err("needs Linux".into())
@@ -1673,6 +1677,10 @@ mod socket {
             minutes: Option<u32>,
         ) -> Result<String, String> {
             self.done(&Request::SetSpinDown { disks, minutes })
+        }
+
+        fn measure_shares(&self, shares: Vec<String>) -> Result<String, String> {
+            self.done(&Request::MeasureShares { shares })
         }
 
         fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {

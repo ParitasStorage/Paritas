@@ -58,6 +58,14 @@ test('every page of the menu opens, fits, and has its title', async () => {
   await d.size(1440, 950);
 });
 
+test('the tools are together, and open at their old addresses', async () => {
+  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Console');
+  await d.load('files');
+  await d.until('/File Explorer/.test(document.title)');
+  assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
+  assert.equal(await d.js('document.querySelector("[data-group=tools] .group-button").getAttribute("aria-expanded")'), 'true');
+});
+
 test('each disk of the array shows its connection and serial number', async () => {
   await d.go('storage');
   await d.until('/DEMO\\d{4}/.test(document.querySelector(\'[data-page="storage"]\').innerText)');
@@ -481,6 +489,15 @@ test('a package is installed and removed', async () => {
   await d.until('document.querySelector(".package button").textContent === "Install"');
 });
 
+test('the array view shows the cache too, beside the array', async () => {
+  await d.go('dashboard');
+  await d.click('[data-view="array"]');
+  await d.until('document.querySelector("#disk-view .block.cache")');
+  assert.equal(await d.js('document.querySelector("#disk-view .block.cache").getAttribute("href")'), '#/storage/cache');
+  assert.equal(await d.js('document.querySelector(".array-outline .block.cache")'), null);
+  assert.match(await d.text('#disk-legend'), /Cache/);
+});
+
 test('a disk is put outside the chassis, and that is kept', async () => {
   await d.go('dashboard');
   await d.click('[data-view="chassis"]');
@@ -509,6 +526,51 @@ test('development versions are listed only when asked for, and that is kept', as
   await d.load('settings/update');
   await d.until(`/-rc/.test(${listed})`, 'after a reload');
   assert.equal(await d.js('document.getElementById("update-development").checked'), true);
+});
+
+test('how the array starts is chosen, and that is kept', async () => {
+  await d.go('storage');
+  await d.until('!document.getElementById("startup-panel").hidden');
+  assert.equal(await d.js('document.getElementById("startup-wait").value'), '120');
+  assert.match(await d.text('#startup-missing-note'), /Nothing is served/);
+  await d.set('startup-missing', 'start');
+  await d.until('/made from parity/.test(document.getElementById("startup-missing-note").innerText)');
+  await d.set('startup-wait', '300');
+  await sleep(400);
+  await d.load('storage');
+  await d.until('document.getElementById("startup-wait").value === "300"', 'after a reload');
+  assert.equal(await d.js('document.getElementById("startup-missing").value'), 'start');
+});
+
+test('quiet hours and the daily summary are kept', async () => {
+  await d.go('settings/notifications');
+  await d.until('!document.getElementById("notify-form").hidden');
+  assert.equal(await d.js('document.getElementById("quiet-times").hidden'), true);
+  await d.set('quiet-on', true);
+  await d.set('quiet-to', '06:30');
+  await d.set('digest-on', true);
+  assert.equal(await d.js('document.getElementById("digest-times").hidden'), false);
+  await d.click('#notify-apply');
+  await d.until('document.getElementById("notify-apply").disabled');
+  await sleep(400);
+  await d.load('settings/notifications');
+  await d.until('document.getElementById("quiet-on").checked', 'after a reload');
+  assert.equal(await d.js('document.getElementById("quiet-to").value'), '06:30');
+  assert.equal(await d.js('document.getElementById("digest-at").value'), '08:00');
+  await d.set('quiet-to', '22:00');
+  await d.click('#notify-apply');
+  await d.until('/same time/.test(document.getElementById("notify-error").innerText)');
+  await d.click('#notify-reset');
+});
+
+test('what each share holds is counted when asked', async () => {
+  await d.go('shares');
+  await d.until('document.querySelectorAll("#shares tr").length > 1');
+  assert.match(await d.text('#shares'), /Not counted/);
+  await d.click('#share-count');
+  await d.until('/Counting/.test(document.getElementById("shares").innerText)');
+  await d.until('/disk 1: .*B/.test(document.getElementById("shares").innerText)', 'counted', 15000);
+  assert.doesNotMatch(await d.text('#shares'), /Not counted|Counting/);
 });
 
 test('the password dialog checks what is typed', async () => {

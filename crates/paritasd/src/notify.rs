@@ -98,6 +98,19 @@ pub struct Notification {
     /// The destinations it could not be sent to yet, tried again later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsent: Vec<String>,
+    /// Kept back until a time (see [`crate::quiet`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<Later>,
+}
+
+/// A notification that waits for the quiet hours to end, or for the time of
+/// day at which information is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Later {
+    /// When it is sent, in seconds since 1970.
+    pub at: u64,
+    /// Where to.
+    pub to: Vec<String>,
 }
 
 /// The history, as answered to a request.
@@ -288,6 +301,13 @@ pub struct Settings {
     /// A disk this full (percent) is an alert; 0 never.
     #[serde(default = "default_usage_alert")]
     pub usage_alert: u8,
+    /// Hours during which only alerts are sent; the rest when they end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<crate::quiet::Quiet>,
+    /// The time of day (`HH:MM`) at which information is sent, a day's
+    /// together; without it, as it comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 fn default_usage_warning() -> u8 {
@@ -305,6 +325,8 @@ impl Default for Settings {
             push: Vec::new(),
             usage_warning: default_usage_warning(),
             usage_alert: default_usage_alert(),
+            quiet: None,
+            digest: None,
         }
     }
 }
@@ -400,7 +422,19 @@ impl Settings {
         {
             return Err("the disk-full warning level must be below the alert level".into());
         }
-        Ok(())
+        crate::quiet::check(self.quiet.as_ref(), self.digest.as_deref())
+    }
+
+    /// How many seconds a new notification of `level` waits before it is
+    /// sent; `None` if it does not.
+    fn wait(&self, level: Level) -> Option<u64> {
+        let now = crate::quiet::time_of_day();
+        crate::quiet::wait(self.quiet.as_ref(), self.digest.as_deref(), level, now)
+    }
+
+    /// How many seconds quiet hours keep back something of `level` now.
+    fn quiet_for(&self, level: Level) -> Option<u64> {
+        crate::quiet::quiet_for(self.quiet.as_ref(), level, crate::quiet::time_of_day())
     }
 
     /// A copy with each secret set replaced by [`KEPT`], to be shown.
@@ -798,6 +832,36 @@ fn deliver_to(
     })
 }
 
+/// What to send for notifications that waited for their time (oldest first):
+/// the one itself, or all in one.
+fn waited_message(waited: &[&Notification]) -> Notification {
+    if let [n] = waited {
+        let mut one = (*n).clone();
+        one.later = None;
+        return one;
+    }
+    let mut body = String::new();
+    for n in waited {
+        body += &format!(
+            "- {} ({}): {}\n",
+            format_time(n.time),
+            n.level.name(),
+            n.subject
+        );
+    }
+    body += "\nEach is in the notifications list, with more about it.";
+    Notification {
+        id: 0,
+        time: now(),
+        level: waited.iter().map(|n| n.level).max().unwrap_or(Level::Info),
+        subject: format!("{} notifications", waited.len()),
+        body,
+        read: false,
+        unsent: Vec::new(),
+        later: None,
+    }
+}
+
 /// What to send to a destination that is back, for the notifications it
 /// missed (oldest first): the one itself, said to be late, or a summary.
 fn catch_up_message(missed: &[&Notification]) -> Notification {
@@ -834,6 +898,7 @@ fn catch_up_message(missed: &[&Notification]) -> Notification {
         body,
         read: false,
         unsent: Vec::new(),
+        later: None,
     }
 }
 
@@ -974,7 +1039,11 @@ impl Notifier {
     /// Starts trying again to send what could not be sent before (by an
     /// earlier server, or a command that ended): for the server, at start.
     pub fn resume(self: &Arc<Self>) {
-        if self.settings_path.is_some() && !self.state.lock().unwrap().retry.is_empty() {
+        let waiting = {
+            let state = self.state.lock().unwrap();
+            !state.retry.is_empty() || state.history.iter().any(|n| n.later.is_some())
+        };
+        if self.settings_path.is_some() && waiting {
             self.post(Message::Wake);
         }
     }
@@ -1024,6 +1093,7 @@ impl Notifier {
             body,
             read: false,
             unsent: Vec::new(),
+            later: None,
         };
         state.next_id += 1;
         eprintln!(
@@ -1066,6 +1136,7 @@ impl Notifier {
                         if let Some(Message::New(n)) = message {
                             me.send_new(&n);
                         }
+                        me.send_waiting();
                         me.retry_due();
                     }
                 });
@@ -1078,10 +1149,15 @@ impl Notifier {
         let _ = queue.as_ref().unwrap().send(message);
     }
 
-    /// How long until a destination is due to be tried again.
+    /// How long until a destination is due to be tried again, or a
+    /// notification that waits is due to be sent.
     fn next_retry_in(&self) -> Duration {
         let state = self.state.lock().unwrap();
-        let next = state.retry.values().map(|r| r.at).min();
+        let waiting = state
+            .history
+            .iter()
+            .filter_map(|n| n.later.as_ref().map(|l| l.at));
+        let next = state.retry.values().map(|r| r.at).chain(waiting).min();
         Duration::from_secs(next.map_or(3600, |at| at.saturating_sub(now()).clamp(1, 3600)))
     }
 
@@ -1095,6 +1171,24 @@ impl Notifier {
                 return;
             }
         };
+        if let Some(wait) = settings.wait(n.level) {
+            let to: Vec<String> = destinations(&settings)
+                .into_iter()
+                .filter(|(_, level)| n.level >= *level)
+                .map(|(label, _)| label)
+                .collect();
+            let mut state = self.state.lock().unwrap();
+            if let Some(kept) = state.history.iter_mut().find(|k| k.id == n.id) {
+                if !to.is_empty() {
+                    kept.later = Some(Later {
+                        at: now() + wait,
+                        to,
+                    });
+                    self.save_history(&state);
+                }
+            }
+            return;
+        }
         let (failing, labels): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
             destinations(&settings)
@@ -1111,6 +1205,79 @@ impl Notifier {
             ..Delivery::default()
         }));
         self.mark_unsent(n.id, &results);
+    }
+
+    /// Sends the notifications whose time has come, or that need not wait any
+    /// more as the settings are now: to each destination, all in one.
+    fn send_waiting(&self) {
+        let Ok(settings) = self.settings() else {
+            return;
+        };
+        let t = now();
+        let due: Vec<Notification> = {
+            let mut state = self.state.lock().unwrap();
+            let due: Vec<Notification> = state
+                .history
+                .iter()
+                .filter(|n| {
+                    n.later
+                        .as_ref()
+                        .is_some_and(|l| l.at <= t || settings.wait(n.level).is_none())
+                })
+                .cloned()
+                .collect();
+            if due.is_empty() {
+                return;
+            }
+            // Until they are sent, they count as not sent yet: a server that
+            // ends here sends them when it is back.
+            for n in &mut state.history {
+                if due.iter().any(|d| d.id == n.id) {
+                    if let Some(later) = n.later.take() {
+                        n.unsent.extend(later.to);
+                    }
+                }
+            }
+            self.save_history(&state);
+            due
+        };
+        let host = host_name();
+        for (label, _) in destinations(&settings) {
+            let to_it: Vec<&Notification> = due
+                .iter()
+                .filter(|n| n.later.as_ref().is_some_and(|l| l.to.contains(&label)))
+                .collect();
+            if to_it.is_empty() || self.state.lock().unwrap().retry.contains_key(&label) {
+                // One that is failing gets them with what else it missed.
+                continue;
+            }
+            let message = waited_message(&to_it);
+            let results = deliver_to(&settings, &host, &message, std::slice::from_ref(&label));
+            self.record(&results);
+            let mut state = self.state.lock().unwrap();
+            if results.iter().all(|d| d.error.is_none()) {
+                for n in &mut state.history {
+                    if to_it.iter().any(|d| d.id == n.id) {
+                        n.unsent.retain(|l| l != &label);
+                    }
+                }
+                self.save_history(&state);
+            } else {
+                state.retry.insert(label, Retry::after(1));
+            }
+        }
+        // Destinations that are no longer set up.
+        let known: Vec<String> = destinations(&settings)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        let mut state = self.state.lock().unwrap();
+        for n in &mut state.history {
+            if due.iter().any(|d| d.id == n.id) {
+                n.unsent.retain(|l| known.contains(l));
+            }
+        }
+        self.save_history(&state);
     }
 
     /// Notes on notification `id` the destinations of `results` that
@@ -1197,6 +1364,13 @@ impl Notifier {
                 continue;
             }
             let refs: Vec<&Notification> = missed.iter().collect();
+            let level = refs.iter().map(|n| n.level).max().unwrap_or(Level::Info);
+            if let Some(wait) = settings.quiet_for(level) {
+                if let Some(r) = self.state.lock().unwrap().retry.get_mut(&label) {
+                    r.at = now() + wait;
+                }
+                continue;
+            }
             let message = catch_up_message(&refs);
             let results = deliver_to(&settings, &host, &message, std::slice::from_ref(&label));
             self.record(&results);
@@ -1353,6 +1527,10 @@ impl Notifier {
             .unwrap()
             .deliveries
             .retain(|k, _| labels.contains(k));
+        // What waited may not have to any more.
+        if let Some(tx) = self.queue.lock().unwrap().as_ref() {
+            let _ = tx.send(Message::Wake);
+        }
         Ok("notification settings saved".into())
     }
 
@@ -1375,6 +1553,7 @@ impl Notifier {
             body: format!("Paritas on {host} can reach you here."),
             read: false,
             unsent: Vec::new(),
+            later: None,
         };
         let results = deliver(&settings, &host, &n, true);
         if results.is_empty() {
@@ -2495,6 +2674,56 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_is_sent_together() {
+        let dir = std::env::temp_dir().join(format!("paritas-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = Service::Webhook {
+            url: format!("http://{}/hook", listener.local_addr().unwrap()),
+        };
+        // An hour from now, whatever the time is.
+        let in_an_hour = (crate::quiet::time_of_day() / 60 + 60) % 1440;
+        let time = format!("{:02}:{:02}", in_an_hour / 60, in_an_hour % 60);
+        let mut settings = Settings {
+            push: vec![Push {
+                id: 1,
+                service,
+                level: Level::Info,
+            }],
+            digest: Some(time),
+            ..Settings::default()
+        };
+        let (file, history) = (dir.join("notify.json"), dir.join("history.json"));
+        settings.save(&file).unwrap();
+        let n = Notifier::new(file.clone(), history.clone());
+        for subject in ["first", "second"] {
+            let made = n.keep(Level::Info, subject.into(), String::new());
+            n.send_new(&made);
+        }
+        n.send_waiting();
+        let waiting = |n: &Notifier| {
+            let list = n.list().notifications;
+            list.iter().filter(|x| x.later.is_some()).count()
+        };
+        assert_eq!(waiting(&n), 2, "not before their time");
+        assert!(n.next_retry_in() > Duration::from_secs(3000));
+        // They still wait after a restart, and go once they need not.
+        let n = Notifier::new(file.clone(), history);
+        assert_eq!(waiting(&n), 2);
+        settings.digest = None;
+        settings.save(&file).unwrap();
+        let got = catch_one(listener);
+        n.send_waiting();
+        let body = got.join().unwrap();
+        assert!(body.contains("\"subject\":\"2 notifications\""), "{body}");
+        assert!(body.contains("first") && body.contains("second"), "{body}");
+        assert_eq!(waiting(&n), 0);
+        assert!(n.list().notifications.iter().all(|x| x.unsent.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn one_missed_is_sent_late() {
         let n = Notification {
             id: 4,
@@ -2504,6 +2733,7 @@ mod tests {
             body: "Check it.".into(),
             read: false,
             unsent: vec!["email".into()],
+            later: None,
         };
         let late = catch_up_message(&[&n]);
         assert_eq!(late.subject, n.subject);
@@ -2566,6 +2796,7 @@ mod tests {
             body: "b".into(),
             read: false,
             unsent: Vec::new(),
+            later: None,
         };
         assert_eq!(
             message_text("tower", &n),

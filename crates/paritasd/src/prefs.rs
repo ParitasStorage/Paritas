@@ -1,7 +1,8 @@
 //! The web page's preferences that belong to the server rather than to one
 //! browser, so they hold on every computer: which parts of the Dashboard's
 //! *Getting started* list were skipped, and whether it is hidden; which
-//! view of the disks the Dashboard shows, and the chassis it draws.
+//! view of the disks the Dashboard shows, and the chassis it draws; and how
+//! the array starts with the server.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,7 +42,29 @@ pub struct WebPrefs {
     /// The server's chassis, for the chassis view.
     #[serde(default)]
     pub chassis: Chassis,
+    /// How the array starts with the server.
+    #[serde(default)]
+    pub startup: Startup,
 }
+
+/// How the array starts with the server: what is not set is as `paritas
+/// serve` was told by its options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Startup {
+    /// Whether it starts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<bool>,
+    /// Whether a disk that was in use at the last stop and is not found, after
+    /// the wait, holds the start until someone decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_if_missing: Option<bool>,
+    /// Seconds it waits for all its disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u32>,
+}
+
+/// The longest [`Startup::wait_seconds`].
+pub const MAX_WAIT: u32 = 1800;
 
 /// The minutes of [`WebPrefs::logout_after_minutes`] at first.
 pub const DEFAULT_LOGOUT_AFTER: u32 = 30;
@@ -71,6 +94,7 @@ impl Default for WebPrefs {
             skipped_steps: BTreeSet::new(),
             dashboard_view: DashboardView::default(),
             chassis: Chassis::default(),
+            startup: Startup::default(),
         }
     }
 }
@@ -134,6 +158,11 @@ impl WebPrefs {
         {
             return Err(format!(
                 "logging out after between 5 and {MAX_LOGOUT_AFTER} minutes, or never (0)"
+            ));
+        }
+        if self.startup.wait_seconds.is_some_and(|s| s > MAX_WAIT) {
+            return Err(format!(
+                "the array waits for its disks for at most {MAX_WAIT} seconds"
             ));
         }
         if self.chassis.bays > MAX_BAYS {

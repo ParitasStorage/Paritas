@@ -5,6 +5,7 @@
 //! The server checks one region at a time between other work (see
 //! [`crate::serve`]); this module only keeps the books.
 
+use crate::pace::Pace;
 use paritas_core::engine::ops::{CheckPolicy, CheckReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -232,33 +233,10 @@ pub struct Checks {
     /// When saving last failed and said so: said again only after
     /// [`COMPLAIN_EVERY`], as it is tried at every change.
     complained: Mutex<Option<std::time::Instant>>,
-    pace: Mutex<Option<Pace>>,
+    /// How fast the check in progress goes: the run measured (array and
+    /// start time), and its pace.
+    pace: Mutex<Option<((String, u64), Pace)>>,
 }
-
-/// How fast the check in progress has gone lately, for an estimate of the
-/// time left. Kept in memory only: after a restart it is measured again.
-#[derive(Debug)]
-struct Pace {
-    /// The run measured (array and start time).
-    run: (String, u64),
-    /// When it last went forward.
-    last: std::time::Instant,
-    /// Bytes a second, smoothed over about [`PACE_WINDOW`].
-    rate: f64,
-    /// Seconds measured so far.
-    measured: f64,
-}
-
-/// The time the speed is smoothed over: long enough to ride out bursts of
-/// file I/O, short enough to follow the disks' slower inner tracks.
-const PACE_WINDOW: f64 = 180.0;
-
-/// A gap between steps longer than this is a pause or a wait (for a
-/// rebuild, for missing disks), not a slow step: it is not measured.
-const PACE_GAP: f64 = 30.0;
-
-/// Seconds measured before an estimate is given.
-const PACE_SURE: f64 = 20.0;
 
 /// How often a check's progress is saved: losing a little of it to a crash
 /// only means checking a few minutes of it again, and on Paritas OS each
@@ -407,33 +385,11 @@ impl Checks {
 
     /// Counts `moved` bytes just checked into the pace of `run`.
     fn measure(&self, run: &Running, moved: u64) {
-        let now = std::time::Instant::now();
         let id = (run.array_uuid.clone(), run.started);
         let mut pace = self.pace.lock().unwrap();
         match pace.as_mut() {
-            Some(p) if p.run == id => {
-                let gap = now.duration_since(p.last).as_secs_f64();
-                p.last = now;
-                if gap > PACE_GAP || gap <= 0.0 {
-                    return;
-                }
-                let rate = moved as f64 / gap;
-                if p.measured == 0.0 {
-                    p.rate = rate;
-                } else {
-                    let weight = 1.0 - (-gap / PACE_WINDOW).exp();
-                    p.rate += weight * (rate - p.rate);
-                }
-                p.measured += gap;
-            }
-            _ => {
-                *pace = Some(Pace {
-                    run: id,
-                    last: now,
-                    rate: 0.0,
-                    measured: 0.0,
-                })
-            }
+            Some((of, p)) if *of == id => p.moved(moved),
+            _ => *pace = Some((id, Pace::new())),
         }
     }
 
@@ -446,12 +402,11 @@ impl Checks {
             return None;
         }
         let pace = self.pace.lock().unwrap();
-        let p = pace.as_ref()?;
-        if p.run != (run.array_uuid.clone(), run.started) || p.measured < PACE_SURE || p.rate <= 0.0
-        {
+        let (of, p) = pace.as_ref()?;
+        if *of != (run.array_uuid.clone(), run.started) {
             return None;
         }
-        Some((run.total.saturating_sub(run.position) as f64 / p.rate).ceil() as u64)
+        p.seconds_for(run.total.saturating_sub(run.position))
     }
 
     /// Ends the check `from` as failed, unless it was cancelled or replaced
@@ -563,14 +518,7 @@ mod tests {
         let run = checks.book().running.unwrap();
         assert!(checks.advance(&run, 100_000, 10, |_| {}));
         assert_eq!(checks.seconds_left(), None, "nothing measured yet");
-        {
-            let mut pace = checks.pace.lock().unwrap();
-            let p = pace.as_mut().unwrap();
-            p.rate = 1000.0;
-            p.measured = PACE_SURE / 2.0;
-        }
-        assert_eq!(checks.seconds_left(), None, "not long enough to tell");
-        checks.pace.lock().unwrap().as_mut().unwrap().measured = PACE_SURE;
+        checks.pace.lock().unwrap().as_mut().unwrap().1 = Pace::at(1000.0);
         assert_eq!(checks.seconds_left(), Some(900));
         checks.pause(true).unwrap();
         assert_eq!(checks.seconds_left(), None, "paused");

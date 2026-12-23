@@ -47,6 +47,9 @@ const DEMO_LOGS: [(&str, &str, &str); 2] = [
 /// The demo's password.
 pub const PASSWORD: &str = "demo";
 
+/// How long the demo counts what a share holds.
+const COUNTING: Duration = Duration::from_secs(3);
+
 /// How long the demo rebuild takes.
 pub const REBUILD: Duration = Duration::from_secs(90);
 /// How long taking a disk out does.
@@ -71,6 +74,8 @@ struct State {
     stopped: bool,
     /// Whether the share found on disk 1 was removed with its files.
     found_removed: bool,
+    /// The shares counted, and since when.
+    counted: std::collections::BTreeMap<String, Instant>,
     /// Members whose health counts were acknowledged.
     acked: std::collections::BTreeSet<String>,
     /// Backups of the stick made in the demo (times).
@@ -140,6 +145,7 @@ fn initial_notifications() -> Vec<Notification> {
         body: body.into(),
         read,
         unsent: Vec::new(),
+        later: None,
     };
     vec![
         n(1, 9 * 86_400, Level::Info, "The array started", "", true),
@@ -327,6 +333,7 @@ fn settle_tests(state: &mut State) {
             ),
             read: false,
             unsent: Vec::new(),
+            later: None,
         });
         state.tests_done.entry(member).or_default().insert(0, entry);
     }
@@ -922,6 +929,8 @@ impl Backend for Demo {
             }),
             bytes: tb * TB,
             checkpoint: None,
+            per_second: None,
+            seconds_left: None,
             read_errors: 0,
             write_errors: 0,
             slow_io: Default::default(),
@@ -1177,6 +1186,13 @@ impl Backend for Demo {
                     }
                     .into();
                     m.checkpoint = Some((m.bytes as f64 * part) as u64);
+                }
+            }
+            for m in &mut s.members {
+                if let Some(at) = m.checkpoint {
+                    let rate = m.bytes / REBUILD.as_secs().max(1);
+                    m.per_second = Some(rate);
+                    m.seconds_left = Some(m.bytes.saturating_sub(at) / rate.max(1));
                 }
             }
             s.summary = paritasd::control::HealthSummary::of(&s);
@@ -1492,7 +1508,26 @@ impl Backend for Demo {
                                 free: sum.free + s.free,
                             })
                         });
+                    let counted = state.counted.get(&config.name);
+                    let counting = counted.is_some_and(|at| at.elapsed() < COUNTING);
+                    let size = counted.filter(|_| !counting).map(|at| {
+                        let held = |(i, place): (usize, &String)| {
+                            let files = 1840 / (i as u64 + 1) + config.name.len() as u64 * 97;
+                            paritasd::sizes::Held {
+                                place: place.clone(),
+                                files,
+                                bytes: files * 412_000_000,
+                            }
+                        };
+                        paritasd::sizes::Size {
+                            at: paritasd::notify::now() - (at.elapsed() - COUNTING).as_secs(),
+                            held: on_disks.iter().enumerate().map(held).collect(),
+                            unread: 0,
+                        }
+                    });
                     ShareStatus {
+                        size,
+                        counting,
                         mount_point: Some(format!("/mnt/user/{}", config.name).into()),
                         on_disks,
                         space,
@@ -2511,6 +2546,23 @@ impl Backend for Demo {
              2026-12-17T08:00:04+0000 paritas[812]: The array started\n"
                 .into(),
         )
+    }
+
+    fn measure_shares(&self, shares: Vec<String>) -> Result<String, String> {
+        let all: Vec<String> = self
+            .shares()?
+            .ok_or(paritasd::control::ARRAY_STOPPED)?
+            .into_iter()
+            .map(|s| s.config.name)
+            .collect();
+        if let Some(unknown) = shares.iter().find(|s| !all.contains(s)) {
+            return Err(format!("there is no share {unknown}"));
+        }
+        let mut state = self.state.lock().unwrap();
+        for share in if shares.is_empty() { all } else { shares } {
+            state.counted.insert(share, Instant::now());
+        }
+        Ok("counting what the shares hold".into())
     }
 
     fn spin_down_now(&self, disks: Vec<String>) -> Result<String, String> {

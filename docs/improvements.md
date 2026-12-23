@@ -204,6 +204,9 @@ can lose files goes to the next milestone, whatever else is in it.
     with the single-array layout kept when there is only one.
   - Each share bound to one array, so a share's files keep one array's
     protection; shares named uniquely across arrays.
+  - One cache for all of them, or one each. It is a disk outside the array, so
+    one could serve several: each share is bound to an array, so the mover knows
+    where its files go.
   - The web page's Storage section showing an array switcher only when
     there is more than one, and a create flow that adds a second array
     without touching the first.
@@ -404,13 +407,6 @@ can lose files goes to the next milestone, whatever else is in it.
   fifth of the disks' time, at full speed otherwise. Neither the share
   nor the window can be set, and a check cannot be kept to quiet hours.
   How much file I/O it still costs on the board is to be measured.
-- **A rebuild shows no speed or time left.** `paritas status` gives a
-  parity check's speed and time left, but a rebuild only its percentage
-  (`rebuilding 37.6%`); the speed is only in the journal. A rebuild is
-  when the array is least protected, so how long that lasts matters most
-  then. The journal also gets a progress line every 3 seconds, about 1,200
-  lines an hour (about 800 for a 58 GB parity disk rebuilt at 25 MB/s on
-  the test board); one a minute, plus the start and end, would do.
 - **A member replaced by its by-id path shows that path.** `paritas
   replace P /dev/disk/by-id/usb-…` makes the member's row show the long
   by-id path until the next start, where other rows show `/dev/sdX`; the
@@ -513,7 +509,7 @@ can lose files goes to the next milestone, whatever else is in it.
     monthly, or several of these together) and **how many of each** are kept,
     such as 24 hourly, 7 daily and 4 weekly. The oldest goes when a new one
     is made. One made by hand, with a name, stays until it is deleted.
-  - Getting back: on the Files page, and in Windows as *Previous Versions*
+  - Getting back: in the File Explorer, and in Windows as *Previous Versions*
     (Samba's `shadow_copy2`), each person for the files they may read; or a
     whole folder put back as it was.
   - They cannot be changed through a share, so ransomware on a computer does
@@ -561,16 +557,10 @@ can lose files goes to the next milestone, whatever else is in it.
   mistake. Prevention would come first and is cheaper: a recycle bin for
   SMB shares (Samba's `vfs_recycle`, emptied after N days) and snapshots
   (Btrfs disks) would make most of these recoveries unnecessary.
-- **A share's used space is not shown** (roadmap). Status shows the free
-  space on the disks a share may use, not how much the share holds. Wanted:
-  the share's size and file count on the Shares page, in total and per
-  disk (as Unraid's *Compute* does), so the administrator sees where its
-  data lies. A walk of the share's folder on each data disk (not through
-  mergerfs) finds it, run on request and in the background: at idle I/O
-  priority, one disk at a time, showing progress, cancelled when the array
-  stops, and kept with when it was taken, so web polling never starts one
-  and it does not wake spun-down disks unasked. XFS project quotas could
-  give it at once later, at the cost of setting them up per share folder.
+- **A share's size is counted, not known.** *Count sizes* and `paritas share
+  size` walk its folders (2026-12-23), and the count is forgotten when the array
+  stops. XFS project quotas could give it at once, at the cost of setting them up
+  for each share's folder.
 - **Every file is the administrator's.** The file browser works as root:
   anyone logged in to the web page can read, change and delete every file
   in every share, whatever the share's SMB permissions say. That is the
@@ -890,18 +880,12 @@ can lose files goes to the next milestone, whatever else is in it.
   or self-hosted Gotify/ntfy with a certificate from a private CA cannot be
   used with TLS (only `--security none`, in clear). A setting to add a CA,
   or to trust a given certificate, is needed.
-- **No digest or quiet hours.** Every notification is sent as it happens;
-  a burst (a disk failing with many read errors) sends many. Unraid
-  offers per-category choices; grouping, a daily summary, or rate limiting
-  would help.
+- **Quiet hours and the daily summary are for every destination.** One could want
+  the phone quiet at night but not the mail (2026-12-23). A burst outside of them (a disk
+  failing with many read errors) still sends many: grouping them would help.
 - **The demo sends nothing.** `paritas web --demo` records test sends as if
   they went, so delivery to real services is only checked on the VM (with a
   local catcher, not the real services).
-- **The boot hold is not a setting.** Whether a disk missing at boot
-  holds the start (`serve --if-disks-missing hold`) is chosen in the
-  systemd unit only; the web page could offer it (Unraid's "start array
-  automatically" and its check for missing disks), and how long the boot
-  waits for disks (`--wait 120`).
 
 ## Docker
 

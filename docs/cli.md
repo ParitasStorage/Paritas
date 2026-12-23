@@ -436,10 +436,10 @@ The web page has it on **Storage › Assign Disks**, as *Change…* beside each 
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Files**; **Users**;
+**Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Tools** (**File Explorer**, **File Transfer**, **Console**); **Users**;
 **Docker** (**Overview**, **Templates**, **Stacks**, **Containers**,
 **Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **VM Settings**); **Hardware** (**Overview**,
-**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Packages**; **Console**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
+**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Packages**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
 Delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
 attention: the array's state when it is stopped, degraded or rebuilding,
@@ -493,7 +493,7 @@ so the Dashboard opens with them on every computer; the browser also
 remembers the view it drew last, so a reload draws it at once rather than
 the other view until the server's preferences arrive.
 
-**Files** browses the shares, the array's disks one by one, and the
+**File Explorer** browses the shares, the array's disks one by one, and the
 unassigned disks mounted to browse them, picked on its left (with each
 one's free space); the path above the list leads back up. The list shows
 names, sizes, types and when each was last changed, folders first,
@@ -554,7 +554,7 @@ has): the share would show only one of them.
 
 An unassigned disk with data on it has *Mount to browse* on **Storage ›
 Unassigned disks**: its filesystems (XFS, ext4, Btrfs, FAT, exFAT, NTFS)
-are mounted at `/mnt/disks/<label>` and appear in Files; *Unmount* there
+are mounted at `/mnt/disks/<label>` and appear in the File Explorer; *Unmount* there
 takes them away again. A disk still mounted to browse when the server
 stops is mounted again at its next start. A disk unplugged while mounted
 is noticed within half a minute: it is unmounted, and a warning says so.
@@ -887,6 +887,20 @@ controllers notice a hot-plugged disk by themselves; this is for those that
 do not, and after `detach`. Goes through `paritas serve` while it runs.
 Linux only.
 
+### `paritas startup [--automatic yes|no] [--wait <SECONDS>] [--if-disks-missing hold|start]`
+
+How the array starts with the server: shown, after changing what is given.
+Needs `paritas serve`, which uses it from its next start on, before its own
+options `--no-start`, `--wait` and `--if-disks-missing`; what was never set
+is as these say. Kept with the web page's settings (`web-ui.json`, in the
+state folder).
+
+| Option | Meaning |
+| --- | --- |
+| `--automatic yes\|no` | Whether the array starts by itself, or stays stopped until `paritas start`. |
+| `--wait <SECONDS>` | How long it waits for all its disks, at most 1800. It starts as soon as they are there. |
+| `--if-disks-missing hold\|start` | If a disk that was in use at the last stop is still not found: stay stopped until started by hand, or start without it, marking it missing. |
+
 ### `paritas spin-down [set <MINUTES|never|default> [DISKS]... | now <DISKS>...]`
 
 Spins the array's disks down when they are idle, as Unraid does: a disk
@@ -991,6 +1005,7 @@ server, the commands read and change the files directly.
 | `email [OPTIONS]` | Send them by email; settings not given are kept. `--server`, `--port` (default 587 for `--security starttls`, 465 for `tls`, 25 for `none`), `--user` and `--password` (`-` reads it from standard input), `--from` (such as `"Paritas <nas@example.com>"`), `--to` (comma-separated), `--level` (default warning). `--off` stops sending email. |
 | `push add <SERVICE> [OPTIONS]` | Add a push destination: `ntfy` (`--url` the topic's address, such as `https://ntfy.sh/mytopic`; `--token` for a protected topic), `gotify` (`--url` the server, `--token` the application's), `pushover` (`--user` key, `--token` the application's), `telegram` (`--token` the bot's, `--chat` an id or `@channel`), `discord` or `slack` (`--url` the webhook), or `webhook` (`--url`: gets a JSON POST of `host`, `id`, `time`, `level`, `subject` and `body`). `--level` the least level sent (default warning). A `--token` of `-` is read from standard input. |
 | `push remove <NUMBER>` | Remove a push destination, numbered as `show` lists them. |
+| `when [--quiet <FROM-TO>] [--digest <TIME>]` | When they are sent, in the server's local time. `--quiet 22:00-07:00`: between these only alerts are; the rest comes together when they end. `--digest 08:00`: information comes once a day at that time, together; warnings and alerts do not wait for it. `off` turns either off, and sends what waits. |
 | `disk-full [--warning <PCT>] [--alert <PCT>]` | When a data disk counts as full: a warning (default 90) and an alert (default 98); 0 turns either off. Told once each time a disk crosses the level, not again until it has dropped 2 points below it. |
 | `test` | Send a test to every destination and say how each went. A destination that gets it is sent what waits for it at once. |
 
@@ -1091,7 +1106,7 @@ type the disk's name to confirm; `--yes` skips that, and is needed without
 a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
 
-### `paritas share list | set <NAME> [OPTIONS] | remove <NAME> [--delete-files]`
+### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -1107,6 +1122,12 @@ too, with the default settings, until it is given settings with `set`.
 filesystem, so a file written there by mistake does not fill the system
 disk (and is lost at stop).
 
+- **`size`** counts what the shares named hold, or every share: their files
+  and the room these take, in all and on each disk, and waits for it. Every
+  folder is looked at, one disk after another, giving way to other use of the
+  disks: from seconds to many minutes, and it spins disks up. The web page
+  then shows it with its time (**Shares › Count sizes** does the same); it is
+  kept until the array stops.
 - **`list`** shows each share: where it is mounted and the space free on
   the disks it may use, its settings, and the disks holding its folder.
 - **`set <NAME>`** creates a share, or changes the settings given, keeping

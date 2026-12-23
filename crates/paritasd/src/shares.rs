@@ -182,6 +182,12 @@ pub struct ShareStatus {
     /// including the share definitions, …).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// What it held when last counted (see [`crate::sizes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::sizes::Size>,
+    /// Whether that is being counted now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counting: bool,
 }
 
 /// Checks a share name: letters, digits, spaces, `.`, `-` and `_`, at most

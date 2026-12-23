@@ -385,6 +385,12 @@ pub enum Request {
         /// Minutes.
         minutes: Option<u32>,
     },
+    /// Count what shares hold, in the background: the shares' status then
+    /// has it. Reads every folder, and spins their disks up.
+    MeasureShares {
+        /// The shares; every one if empty.
+        shares: Vec<String>,
+    },
     /// Spins disks of the running array down now.
     SpinDownNow {
         /// Member names.
@@ -862,6 +868,7 @@ impl Request {
             Request::Status
                 | Request::Disks
                 | Request::Shares
+                | Request::MeasureShares { .. }
                 | Request::Users
                 | Request::UserShares
                 | Request::FileRoots
@@ -1471,6 +1478,13 @@ pub struct MemberStatus {
     pub bytes: u64,
     /// Progress of its operation in bytes, if it has one.
     pub checkpoint: Option<u64>,
+    /// How fast its operation goes, in bytes a second, once it has gone long
+    /// enough to tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_second: Option<u64>,
+    /// Seconds its operation has left at that speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u64>,
     /// Read errors corrected since start.
     pub read_errors: u64,
     /// Failed writes retried since start (see
@@ -1689,6 +1703,8 @@ impl ArrayStatus {
                     .map(|(_, p)| p.clone()),
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
+                per_second: None,
+                seconds_left: None,
                 read_errors: read_errors.get(&e.member).copied().unwrap_or(0),
                 write_errors: write_errors.get(&e.member).copied().unwrap_or(0),
                 slow_io: slow
@@ -2199,6 +2215,8 @@ mod tests {
             disk: None,
             bytes: 1000,
             checkpoint: None,
+            per_second: None,
+            seconds_left: None,
             read_errors: 0,
             write_errors: 0,
             slow_io: Default::default(),

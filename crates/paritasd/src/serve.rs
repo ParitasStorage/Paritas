@@ -30,6 +30,7 @@
 
 mod changing;
 mod checksums;
+mod counting;
 mod emptying;
 
 use crate::array::check_replacement_disk;
@@ -1120,8 +1121,22 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
+    /// What the shares hold, as last counted, and whether a folder is being
+    /// gone through.
+    sizes: crate::sizes::Sizes,
+    sizes_busy: AtomicBool,
     /// When the change of a member's disk began, if one is under way.
     change_began: Mutex<Option<Instant>>,
+    /// How fast each member's operation goes: which it is, and its pace.
+    paces: Mutex<
+        BTreeMap<
+            String,
+            (
+                paritas_core::format::superblock::MemberState,
+                crate::pace::Pace,
+            ),
+        >,
+    >,
     /// Set once the disks and shares are mounted.
     ready: AtomicBool,
     /// Data disks taken out of the array since it started: their devices
@@ -1962,6 +1977,7 @@ impl Shared<'_> {
             }
             Request::Detach { disk } => self.detach(&disk),
             Request::SpinDownNow { disks } => self.spin_down_now(&disks),
+            Request::MeasureShares { shares } => self.measure_shares(shares),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -2165,8 +2181,13 @@ impl Shared<'_> {
             }
         }
         let health = self.options.health.lock().unwrap().clone();
+        let paces = self.paces.lock().unwrap().clone();
         for m in &mut status.members {
             m.suspect = self.options.suspects.of(&m.name);
+            if let (Some(at), Some((_, pace))) = (m.checkpoint, paces.get(&m.name)) {
+                m.per_second = pace.per_second();
+                m.seconds_left = pace.seconds_for(m.bytes.saturating_sub(at));
+            }
             // The attribute table is for the disk's page only.
             m.health = health.get(&m.name).map(|h| crate::health::DiskHealth {
                 attributes: Vec::new(),
@@ -2535,6 +2556,26 @@ impl Shared<'_> {
     }
 
     /// The data disks mounted at their mount points, with those points.
+    /// Counts a step of an operation into its members' pace.
+    fn measure(&self, step: &crate::runtime::StepReport) {
+        let mut paces = self.paces.lock().unwrap();
+        for m in &step.members {
+            let name = member_name(*m);
+            if step.done || step.set_aside.is_some() {
+                paces.remove(&name);
+                continue;
+            }
+            match paces.get_mut(&name) {
+                Some((state, pace)) if *state == step.state => {
+                    pace.moved(step.reached.saturating_sub(step.from));
+                }
+                _ => {
+                    paces.insert(name, (step.state, crate::pace::Pace::new()));
+                }
+            }
+        }
+    }
+
     /// Where everything of the array's is mounted: its shares, disks and
     /// cache.
     fn points(&self) -> Vec<PathBuf> {
@@ -2877,7 +2918,10 @@ impl Shared<'_> {
                 let on_cache = cache
                     .as_ref()
                     .is_some_and(|c| crate::shares::host_path(&c.join(&config.name)).is_dir());
+                let (size, counting) = self.sizes.of(&config.name);
                 ShareStatus {
+                    size,
+                    counting,
                     on_disks: on_cache
                         .then(|| "cache".to_string())
                         .into_iter()
@@ -3678,7 +3722,10 @@ pub fn serve(
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
+            sizes: crate::sizes::Sizes::default(),
+            sizes_busy: AtomicBool::new(false),
             change_began: Mutex::default(),
+            paces: Mutex::default(),
             ready: AtomicBool::new(false),
             leaving: Mutex::default(),
         };
@@ -3715,6 +3762,7 @@ pub fn serve(
                 s.spawn(move || run_mover_when_due(shared));
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || checksums::run(shared));
+                s.spawn(move || counting::run(shared));
                 s.spawn(move || changing::run(shared));
                 s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
@@ -3818,6 +3866,8 @@ impl Find {
                     .cloned(),
                 bytes: e.data_region_bytes,
                 checkpoint: e.state.has_checkpoint().then_some(e.checkpoint),
+                per_second: None,
+                seconds_left: None,
                 read_errors: 0,
                 write_errors: 0,
                 slow_io: Default::default(),
@@ -4100,6 +4150,7 @@ impl Idle<'_> {
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
+            Request::MeasureShares { .. } => Err(crate::control::ARRAY_STOPPED.into()),
             Request::SpinDownNow { .. } => {
                 Err("the array is stopped: start it to spin its disks down".into())
             }
@@ -5477,7 +5528,9 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             // So does the comparing of files, soon: it sees the stop asked
             // for between two pieces.
             let asked = Instant::now();
-            while shared.sums_busy.load(Ordering::SeqCst) {
+            while shared.sums_busy.load(Ordering::SeqCst)
+                || shared.sizes_busy.load(Ordering::SeqCst)
+            {
                 if asked.elapsed() > Duration::from_secs(60) {
                     busy.push("a file is being compared with its checksum".into());
                     break;
@@ -5585,6 +5638,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         match if catching_up { Ok(None) } else { array.step() } {
             Ok(Some(report)) => {
                 worked = report.reached > report.from;
+                shared.measure(&report);
                 if let Some(why) = &report.set_aside {
                     shared.options.notifier.notify(
                         crate::notify::Level::Alert,

@@ -1,4 +1,4 @@
-// The Files page: browse the shares, the array's disks and the unassigned
+// The File Explorer: browse the shares, the array's disks and the unassigned
 // disks mounted to browse them; make folders, rename, copy, move, delete,
 // download, and upload (with the buttons, the right-click menu, or by
 // dropping files from the computer). Loaded after app.js, whose helpers

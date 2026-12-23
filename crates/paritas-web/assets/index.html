@@ -81,7 +81,7 @@
     <li class="group" data-group="storage">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
-        <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
+        <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members boot startup automatic autostart wait missing"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
         <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
         <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/check" data-route="storage/check" data-keywords="checksums silent damage bit rot bitrot corruption hash sha-256 scrub scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
@@ -89,9 +89,15 @@
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
     </li>
-    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
-    <li><a href="#/files" data-route="files" title="Files" data-keywords="browse browser folders upload download copy move rename delete explorer"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg><span class="side-text">Files</span><span class="mark" id="mark-files" hidden></span></a></li>
-    <li><a href="#/transfer" data-route="transfer" title="File Transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/></svg><span class="side-text">File Transfer</span></a></li>
+    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network size used space count files"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
+    <li class="group" data-group="tools">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-tools" title="Tools"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg><span class="side-text">Tools</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-tools-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-tools">
+        <li><a href="#/files" data-route="files" data-keywords="browse browser folders upload download copy move rename delete explorer files file browser"><span class="side-text">File Explorer</span><span class="mark" id="mark-files" hidden></span></a></li>
+        <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh"><span class="side-text">File Transfer</span></a></li>
+        <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
+      </ul>
+    </li>
     <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
     <li class="group" data-group="docker">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-docker" title="Docker"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="side-text">Docker</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-docker-dot" hidden></span></button>
@@ -125,7 +131,6 @@
     </li>
     <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
     <li><a href="#/packages" data-route="packages" title="Packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h16v12H4zM4 8l2.5-4h11L20 8M12 4v4M9.5 12h5"/></svg><span class="side-text">Packages</span></a></li>
-    <li><a href="#/console" data-route="console" title="Console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v14H4zM7.5 9.5l3 2.5-3 2.5M12.5 15h4"/></svg><span class="side-text">Console</span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
@@ -134,7 +139,7 @@
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
-        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
+        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk quiet hours night digest daily summary"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
         <li><a href="#/settings/diagnostics" data-route="settings/diagnostics" data-keywords="diagnostics report bug issue github support troubleshooting help problem download redacted"><span class="side-text">Diagnostics</span></a></li>
@@ -409,6 +414,37 @@
         </div>
       </section>
     </div>
+
+    <section class="panel settings-form" id="startup-panel" hidden>
+      <h2>When the server starts</h2>
+      <div class="field-grid">
+        <label for="startup-automatic">The array</label>
+        <select id="startup-automatic">
+          <option value="yes">Starts by itself</option>
+          <option value="no">Stays stopped until started here</option>
+        </select>
+        <label for="startup-wait">Wait for its disks</label>
+        <div>
+          <select id="startup-wait">
+            <option value="30">Up to 30 seconds</option>
+            <option value="60">Up to a minute</option>
+            <option value="120">Up to 2 minutes</option>
+            <option value="300">Up to 5 minutes</option>
+            <option value="600">Up to 10 minutes</option>
+          </select>
+          <p class="field-note">It starts as soon as they are all there. Some enclosures take long to
+            show their disks.</p>
+        </div>
+        <label for="startup-missing">If a disk is still missing</label>
+        <div>
+          <select id="startup-missing">
+            <option value="hold">Stay stopped, and ask</option>
+            <option value="start">Start without it</option>
+          </select>
+          <p class="field-note" id="startup-missing-note"></p>
+        </div>
+      </div>
+    </section>
 
   </div>
 
@@ -701,7 +737,10 @@
   <div class="page" data-page="shares" hidden>
     <div class="page-head">
       <h1>Shares</h1>
-      <button type="button" class="button primary" id="share-new" hidden>New share…</button>
+      <div class="panel-actions">
+        <button type="button" class="button secondary" id="share-count" hidden title="Looks at every folder: it can take minutes, and spins the disks up">Count sizes</button>
+        <button type="button" class="button primary" id="share-new" hidden>New share…</button>
+      </div>
     </div>
     <section class="panel">
       <div class="table-wrap">
@@ -709,10 +748,10 @@
           <thead>
             <tr>
               <th scope="col">Share</th>
+              <th scope="col">Holds</th>
               <th scope="col">Free</th>
               <th scope="col">New files go to</th>
               <th scope="col">May use</th>
-              <th scope="col">On</th>
               <th scope="col">Network</th>
               <th scope="col"><span class="visually-hidden">Actions</span></th>
             </tr>
@@ -729,7 +768,10 @@
   <!-- File Transfer: between another computer and this server -->
   <div class="page" data-page="transfer" hidden>
     <div class="page-head">
-      <h1>File Transfer</h1>
+      <div>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>File Transfer</h1>
+      </div>
     </div>
     <section class="panel locked" data-locked hidden>
       <p>Log in to copy files from and to other computers.</p>
@@ -824,7 +866,10 @@
 
   <div class="page" data-page="files" hidden>
     <div class="page-head">
-      <h1>Files</h1>
+      <div>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>File Explorer</h1>
+      </div>
     </div>
     <section class="panel locked" data-locked hidden>
       <p>Log in to browse the files.</p>
@@ -1369,6 +1414,7 @@
   <div class="page" data-page="console" hidden>
     <div class="page-head">
       <div>
+        <p class="crumbs" id="console-tools-crumbs">Tools <span aria-hidden="true">›</span></p>
         <p class="crumbs" id="console-crumbs" hidden><a href="#/docker">Docker</a> <span aria-hidden="true">›</span> <a href="#/docker/containers">Containers</a> <span aria-hidden="true">›</span> <a id="console-container"></a> <span aria-hidden="true">›</span></p>
         <h1>Console</h1>
       </div>
@@ -2037,6 +2083,31 @@
         </div>
         <div id="push-list" class="push-list"></div>
         <p class="note" id="push-none">None yet: add one above.</p>
+      </section>
+
+      <section class="panel">
+        <h2>When they are sent</h2>
+        <div class="field-grid">
+          <label for="quiet-on">Quiet hours</label>
+          <div>
+            <label class="switch"><input type="checkbox" id="quiet-on"> Send only alerts during them</label>
+            <span class="time-range" id="quiet-times" hidden>
+              <label for="quiet-from">From</label> <input type="time" id="quiet-from">
+              <label for="quiet-to">to</label> <input type="time" id="quiet-to">
+            </span>
+            <p class="field-note">The rest is sent together when they end. Alerts, which need
+              action now, are always sent at once.</p>
+          </div>
+          <label for="digest-on">Daily summary</label>
+          <div>
+            <label class="switch"><input type="checkbox" id="digest-on"> Send information once a day</label>
+            <span class="time-range" id="digest-times" hidden>
+              <label for="digest-at">At</label> <input type="time" id="digest-at">
+            </span>
+            <p class="field-note">Notifications of the level info, together. Warnings and alerts do
+              not wait for it. Nothing is sent on a day without any.</p>
+          </div>
+        </div>
       </section>
 
       <section class="panel">

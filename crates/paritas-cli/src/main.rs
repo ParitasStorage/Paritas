@@ -223,6 +223,12 @@ enum UpdateCommand {
 enum ShareCommand {
     /// List the shares, with their settings and the disks holding them.
     List,
+    /// Count what shares hold, in all and on each disk, and wait for it.
+    /// Every folder is looked at: it can take minutes, and spins disks up.
+    Size {
+        /// The shares; every one if none is named.
+        names: Vec<String>,
+    },
     /// Create a share, or change its settings (those not given are kept).
     Set {
         /// The share's name: letters, digits, spaces, '.', '-' and '_'.
@@ -667,6 +673,21 @@ enum Command {
         #[command(subcommand)]
         action: Option<SpinDownCommand>,
     },
+    /// How the array starts with the server: shown, or changed with options.
+    /// Used from the next start of the server on. Needs paritas serve.
+    Startup {
+        /// Whether it starts by itself.
+        #[arg(long, value_parser = ["yes", "no"])]
+        automatic: Option<String>,
+        /// Seconds it waits for all its disks, at most 1800.
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u32>,
+        /// What to do if a disk that was in use at the last stop is still
+        /// not found: hold (stay stopped until started by hand) or start
+        /// (without it, marking it missing).
+        #[arg(long, value_parser = ["hold", "start"])]
+        if_disks_missing: Option<String>,
+    },
     /// Serve the web interface until Ctrl-C: the running array's state,
     /// updated every 2 seconds, and, once logged in, replacing a missing
     /// disk and stopping the array.
@@ -790,6 +811,11 @@ fn main() -> ExitCode {
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::SpinDown { action } => spin_down(action),
+        Command::Startup {
+            automatic,
+            wait,
+            if_disks_missing,
+        } => startup(automatic, wait, if_disks_missing),
         Command::Web {
             listen,
             tls,
@@ -1303,6 +1329,8 @@ struct Meter {
     label: String,
     started: Instant,
     last: Option<Instant>,
+    /// How long after one line the next comes at the earliest.
+    every: Duration,
 }
 
 impl Meter {
@@ -1311,6 +1339,16 @@ impl Meter {
             label: label.into(),
             started: Instant::now(),
             last: None,
+            every: Duration::from_secs(2),
+        }
+    }
+
+    /// For the journal, which keeps every line: one a minute.
+    #[cfg(target_os = "linux")]
+    fn for_the_journal(self) -> Meter {
+        Meter {
+            every: Duration::from_secs(60),
+            ..self
         }
     }
 
@@ -1318,7 +1356,7 @@ impl Meter {
     fn update(&mut self, done: u64, total: u64, start: u64, bytes: bool) {
         let now = Instant::now();
         let finished = done >= total;
-        if !finished && self.last.is_some_and(|t| now - t < Duration::from_secs(2)) {
+        if !finished && self.last.is_some_and(|t| now - t < self.every) {
             return;
         }
         self.last = Some(now);
@@ -1883,6 +1921,16 @@ fn serve(
     let exit = interrupt_flag()?;
     let array = parse_array(array)?;
     let find = Find { array, devices };
+    let prefs = Arc::new(paritasd::prefs::Prefs::new(Some(
+        state_dir.join("web-ui.json"),
+    )));
+    // As chosen on the web page or with `paritas startup`, before the options.
+    let startup = prefs.get().startup;
+    let wait = startup
+        .wait_seconds
+        .map_or(wait, |s| Duration::from_secs(s.into()));
+    let hold = startup.hold_if_missing.unwrap_or(hold);
+    let no_start = startup.automatic.map_or(no_start, |a| !a);
     let mut options = ServeOptions {
         socket: SOCKET.get().cloned(),
         mount_root,
@@ -1901,9 +1949,7 @@ fn serve(
         checks: Arc::new(paritasd::check::Checks::new(Some(
             state_dir.join("parity-checks.json"),
         ))),
-        prefs: Arc::new(paritasd::prefs::Prefs::new(Some(
-            state_dir.join("web-ui.json"),
-        ))),
+        prefs,
         acks: Arc::new(paritasd::health::Acknowledgements::new(Some(
             state_dir.join("health-acks.json"),
         ))),
@@ -2081,7 +2127,8 @@ fn serve(
                     format!("{:?}", step.state).to_lowercase()
                 );
                 if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
-                    meter = Some((step.members.clone(), Meter::new(label.clone()), step.from));
+                    let m = Meter::new(label.clone()).for_the_journal();
+                    meter = Some((step.members.clone(), m, step.from));
                 }
                 let (_, m, start) = meter.as_mut().unwrap();
                 m.update(step.reached, step.total, *start, true);
@@ -2357,6 +2404,49 @@ fn list_shares() -> Result<Vec<paritasd::shares::ShareStatus>, Box<dyn std::erro
 fn share_cmd(action: ShareCommand) -> CmdResult {
     use paritasd::shares::{Allocation, ShareConfig};
     match action {
+        ShareCommand::Size { names } => {
+            match ask_server(&Request::MeasureShares {
+                shares: names.clone(),
+            })? {
+                Some(Response::Done(_)) => {}
+                Some(other) => return done(other),
+                None => return Err("shares need the array served".into()),
+            }
+            let shares = loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let shares: Vec<_> = list_shares()?
+                    .into_iter()
+                    .filter(|s| names.is_empty() || names.contains(&s.config.name))
+                    .collect();
+                if !shares.iter().any(|s| s.counting) {
+                    break shares;
+                }
+            };
+            for s in shares {
+                let Some(size) = s.size else {
+                    println!("{:<20} not counted: the array stopped", s.config.name);
+                    continue;
+                };
+                println!(
+                    "{:<20} {:>10}  {} file(s)",
+                    s.config.name,
+                    human(size.bytes()),
+                    size.files()
+                );
+                for h in &size.held {
+                    println!(
+                        "  {:<18} {:>10}  {} file(s)",
+                        h.place,
+                        human(h.bytes),
+                        h.files
+                    );
+                }
+                if size.unread > 0 {
+                    println!("  {} folder(s) could not be read", size.unread);
+                }
+            }
+            Ok(())
+        }
         ShareCommand::List => {
             let shares = list_shares()?;
             if shares.is_empty() {
@@ -3425,6 +3515,55 @@ fn spin_down(action: Option<SpinDownCommand>) -> CmdResult {
     done(ask_server(&request)?.ok_or("paritas serve is not running")?)
 }
 
+/// Shows how the array starts with the server, after changing what is given.
+fn startup(
+    automatic: Option<String>,
+    wait: Option<u32>,
+    if_disks_missing: Option<String>,
+) -> CmdResult {
+    let prefs = |request: &Request| match ask_server(request)? {
+        Some(Response::WebPrefs(p)) => Ok(p),
+        Some(Response::Error(e)) => Err(e.into()),
+        Some(_) => Err("unexpected answer from paritas serve".into()),
+        None => Err::<_, Box<dyn std::error::Error>>("paritas serve is not running".into()),
+    };
+    let mut p = prefs(&Request::WebPrefs)?;
+    let was = p.startup.clone();
+    if let Some(a) = automatic {
+        p.startup.automatic = Some(a == "yes");
+    }
+    if let Some(w) = wait {
+        p.startup.wait_seconds = Some(w);
+    }
+    if let Some(m) = if_disks_missing {
+        p.startup.hold_if_missing = Some(m == "hold");
+    }
+    if p.startup != was {
+        p = prefs(&Request::SetWebPrefs { prefs: p })?;
+    }
+    let s = &p.startup;
+    let as_told = || "as paritas serve was told".to_string();
+    println!(
+        "starts by itself   {}",
+        s.automatic
+            .map_or_else(as_told, |a| if a { "yes" } else { "no" }.into())
+    );
+    println!(
+        "waits for disks    {}",
+        s.wait_seconds.map_or_else(as_told, |w| format!("{w} s"))
+    );
+    println!(
+        "a disk is missing  {}",
+        s.hold_if_missing.map_or_else(as_told, |h| if h {
+            "hold: stay stopped until started by hand"
+        } else {
+            "start without it"
+        }
+        .into())
+    );
+    Ok(())
+}
+
 /// Member names given as words: `disk 2` may come as two words.
 fn join_member_words(words: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -3820,6 +3959,16 @@ fn print_live(s: &ArrayStatus) {
                 m.slow_io.count,
                 m.slow_io.worst_ms as f64 / 1000.0
             ));
+        }
+        if let (Some(rate), Some(left)) = (m.per_second, m.seconds_left) {
+            notes.insert(
+                0,
+                format!(
+                    "{}/s, about {} left",
+                    human(rate),
+                    paritasd::notify::duration(left)
+                ),
+            );
         }
         println!(
             "  {:<9} {:<18} {:>10}  {:<12} {:<6}  {}",

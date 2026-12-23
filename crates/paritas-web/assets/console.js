@@ -885,6 +885,7 @@
     }
     const inside = target !== null;
     $('console-crumbs').hidden = !inside;
+    $('console-tools-crumbs').hidden = inside;
     $('console-container').textContent = target || '';
     $('console-container').href = `#/docker/containers/${encodeURIComponent(target || '')}`;
     $('console-root-label').hidden = !inside;

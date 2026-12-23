@@ -471,8 +471,8 @@ const PAGES = {
   'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
   // #/files/<place>/<folder>
-  files: { title: 'Files' },
-  transfer: { title: 'File Transfer' },
+  files: { title: 'Tools › File Explorer' },
+  transfer: { title: 'Tools › File Transfer' },
   users: { title: 'Users' },
   docker: { title: 'Docker › Overview' },
   'docker/templates': { title: 'Docker › Templates' },
@@ -491,7 +491,7 @@ const PAGES = {
   'vms/machine': { title: 'VMs › Virtual Machine', menu: 'vms' },
   'vms/settings': { title: 'VMs › VM Settings' },
   packages: { title: 'Packages' },
-  console: { title: 'Console' },
+  console: { title: 'Tools › Console' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
   'settings/network': { title: 'Settings › Network' },
@@ -647,46 +647,12 @@ function checkTime(c) {
   return timeLeft(c.seconds_left);
 }
 
-// The pace of each rebuild and fold, from one status to the next: a rate
-// smoothed over a few minutes, as the server does for checks. A gap
-// between two looks (the page hidden, the server busy) is not counted.
-const paces = new Map();
-const PACE_WINDOW = 180;
-const PACE_GAP = 30;
-const PACE_SURE = 20;
-
-function trackPace(members) {
-  const now = Date.now() / 1000;
-  const seen = new Set();
-  for (const m of members) {
-    if (m.checkpoint == null || !m.bytes) continue;
-    const key = `${m.name} ${m.state}`;
-    seen.add(key);
-    const p = paces.get(key);
-    if (!p || m.checkpoint < p.at) {
-      paces.set(key, { at: m.checkpoint, last: now, rate: 0, measured: 0 });
-      continue;
-    }
-    const dt = now - p.last;
-    const moved = m.checkpoint - p.at;
-    p.at = m.checkpoint;
-    p.last = now;
-    if (dt <= 0 || dt > PACE_GAP) continue;
-    const r = moved / dt;
-    const w = Math.min(1, dt / Math.min(PACE_WINDOW, p.measured + dt));
-    p.rate = p.measured ? p.rate + w * (r - p.rate) : r;
-    p.measured += dt;
-  }
-  for (const key of paces.keys()) if (!seen.has(key)) paces.delete(key);
-}
-
-// How long a member's rebuild or fold has left, in words, or ''.
+// How fast a member's rebuild or fold goes and how long it has left, in
+// words, or ''.
 function opTime(m) {
-  const p = paces.get(`${m.name} ${m.state}`);
-  if (!p || m.set_aside) return '';
-  if (p.measured < PACE_SURE) return 'Estimating the time left…';
-  if (p.rate <= 0) return 'Not moving';
-  return timeLeft((m.bytes - m.checkpoint) / p.rate);
+  if (m.checkpoint == null || !m.bytes || m.set_aside) return '';
+  if (m.seconds_left == null) return 'Estimating the time left…';
+  return `${human(m.per_second)}/s · ${timeLeft(m.seconds_left)}`;
 }
 
 // Finding a page: entries whose name or keywords match stay; Enter opens
@@ -883,6 +849,7 @@ function showRoute() {
   }
   renderLocks();
   if (route === 'settings/system') refreshSystem(true);
+  if (route === 'storage') refreshStartup();
   if (route === 'settings/boot') refreshStick();
   if (route === 'settings/update') refreshUpdate(true);
   if (route === 'settings/logs') refreshLogs();
@@ -1208,7 +1175,6 @@ let lastRendered = '';
 function render(body) {
   document.body.classList.remove('stale');
   lastStatus = body;
-  trackPace(body.running && body.status ? body.status.members : []);
   // Its own check for a change: a choice on it is kept until one.
   if (window.paritasAssign) window.paritasAssign.show(route);
   // Re-render only on change, so that buttons are not replaced under the
@@ -1322,6 +1288,7 @@ async function loadSession() {
   if (lastStatus) render(lastStatus);
   else renderAccount();
   refreshSystem(true);
+  if (route === 'storage') refreshStartup();
   refreshPendingNetwork(true);
   refreshNotes(true);
   if (route === 'settings/notifications') loadNotify(true);
@@ -1764,7 +1731,7 @@ function renderDiskView(s, devices) {
     $('chassis-form').hidden = true;
     $('chassis-edit').setAttribute('aria-expanded', 'false');
   }
-  const present = new Set((view === 'chassis' ? bayDisks(s) : s.members).map(roleOf));
+  const present = new Set(bayDisks(s).map(roleOf));
   $('disk-legend').replaceChildren(
     ...Object.entries(ROLES)
       .filter(([role]) => present.has(role))
@@ -1773,7 +1740,8 @@ function renderDiskView(s, devices) {
   $('disk-view').replaceChildren(view === 'chassis' ? chassisView(s, devices) : arrayView(s, devices));
 }
 
-// One block per disk, grouped by role inside the array's dashed outline.
+// One block per disk, grouped by role: the array's inside its dashed outline,
+// the cache's, which is no part of it, below.
 function arrayView(s, devices) {
   const total = s.members.reduce((n, m) => n + m.bytes, 0);
   const outline = el(
@@ -1781,13 +1749,15 @@ function arrayView(s, devices) {
     { className: 'array-outline' },
     el('span', { className: 'array-outline-label' }, `${plural(s.members.length, 'disk', 'disks')} · ${human(total)}`),
   );
+  const group = (role, blocks) =>
+    el('div', { className: `block-group ${role}` }, el('h3', {}, ROLES[role].plural), el('div', { className: 'blocks' }, ...blocks));
   for (const role of Object.keys(ROLES)) {
     const members = s.members.filter((m) => roleOf(m) === role);
-    if (!members.length) continue;
-    const blocks = el('div', { className: 'blocks' }, ...members.map((m) => diskBlock(m, devices.get(m.name))));
-    outline.append(el('div', { className: `block-group ${role}` }, el('h3', {}, ROLES[role].plural), blocks));
+    if (members.length) outline.append(group(role, members.map((m) => diskBlock(m, devices.get(m.name)))));
   }
-  return outline;
+  const cache = cacheMember(s);
+  if (!cache) return outline;
+  return el('div', { className: 'array-and-cache' }, outline, group('cache', [diskBlock(cache, { space: s.cache.space })]));
 }
 
 function diskBlock(m, d) {
@@ -1795,14 +1765,14 @@ function diskBlock(m, d) {
   const [cond, tone] = diskCondition(m);
   const missing = m.state.startsWith('missing');
   const block = el('a', {
-    href: diskHref(m.name),
+    href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
     className: `block ${role}${missing ? ' missing' : ''}`,
     title: diskSummary(m, d),
   });
   block.setAttribute('aria-label', diskSummary(m, d));
   block.append(
     el('span', { className: 'block-name' }, capitalise(m.name)),
-    el('span', { className: 'block-size' }, human(m.bytes)),
+    el('span', { className: 'block-size' }, m.bytes ? human(m.bytes) : ''),
   );
   if (d && d.space && d.space.bytes) {
     const used = Math.min(100, (100 * d.space.used) / d.space.bytes);
@@ -1826,8 +1796,8 @@ function diskBlock(m, d) {
 let arranging = null;
 let arrangeChosen = null;
 
-// The cache's disk, as a member for the chassis: it sits in a bay like the
-// array's disks. Null without a cache.
+// The cache's disk, as a member for the Dashboard's views: in the chassis it
+// sits in a bay like the array's disks. Null without a cache.
 function cacheMember(s) {
   const c = s && s.cache;
   if (!c || !c.config) return null;
@@ -2146,6 +2116,45 @@ function renderWebLogin() {
   $('web-logout-never').hidden = !never;
   $('web-login-panel').hidden = false;
 }
+
+// How the array starts with the server: what was never chosen is as the
+// Paritas OS has it.
+function renderStartup() {
+  $('startup-panel').hidden = !dashPrefs;
+  if (!dashPrefs) return;
+  const s = dashPrefs.startup || {};
+  const wait = String(s.wait_seconds ?? 120);
+  const select = $('startup-wait');
+  if (![...select.options].some((o) => o.value === wait)) {
+    select.append(el('option', { value: wait }, `Up to ${wait} seconds`));
+  }
+  select.value = wait;
+  $('startup-automatic').value = s.automatic === false ? 'no' : 'yes';
+  const hold = s.hold_if_missing !== false;
+  $('startup-missing').value = hold ? 'hold' : 'start';
+  $('startup-missing-note').textContent = hold
+    ? 'Nothing is served until you have put the disk back, or start without it here.'
+    : 'Its files are made from parity. The disk is taken back when it is found again, but until then another failure can lose data.';
+}
+
+async function refreshStartup() {
+  if (session.logged_in) await readPrefs();
+  else dashPrefs = null;
+  renderStartup();
+}
+
+async function saveStartup(change, said) {
+  await savePrefs((p) => (p.startup = { ...(p.startup || {}), ...change }));
+  renderStartup();
+  if (dashPrefs && Object.entries(change).every(([k, v]) => (dashPrefs.startup || {})[k] === v)) showNotice('ok', said);
+}
+
+$('startup-automatic').addEventListener('change', () => {
+  const on = $('startup-automatic').value === 'yes';
+  saveStartup({ automatic: on }, on ? 'The array starts with the server.' : 'The array stays stopped when the server starts.');
+});
+$('startup-wait').addEventListener('change', () => saveStartup({ wait_seconds: Number($('startup-wait').value) }, 'Used the next time the server starts.'));
+$('startup-missing').addEventListener('change', () => saveStartup({ hold_if_missing: $('startup-missing').value === 'hold' }, 'Used the next time the server starts.'));
 
 $('web-temperatures').addEventListener('change', async () => {
   const f = $('web-temperatures').value === 'f';
@@ -2509,6 +2518,7 @@ function renderShares(body) {
   lastShares = body.shares || [];
   setMark('shares', lastShares.length ? String(lastShares.length) : '', '');
   $('share-new').hidden = !(session.logged_in && body.running);
+  $('share-count').hidden = $('share-new').hidden || !lastShares.length;
   if (!lastShares.length) {
     const hint = body.running === false
       ? 'The array is not running: start it from Main to see its shares.'
@@ -2561,16 +2571,43 @@ function renderShares(body) {
           el('div', { className: 'muted small-text' }, s.mount_point || `/mnt/user/${c.name}`),
           s.configured ? null : el('span', { className: 'tag' }, 'found on disk'),
         ),
+        holdsCell(s),
         place,
         el('td', { className: 'wrap' }, rules.join(', ')),
         el('td', { className: 'wrap' }, c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks'),
-        el('td', { className: s.on_disks.length ? 'wrap' : 'wrap muted' }, s.on_disks.join(', ') || 'No disk yet'),
         network,
         actions,
       );
     }),
   );
 }
+
+// What a share held when last counted, in all and on each disk.
+function holdsCell(s) {
+  if (s.counting || !s.size) {
+    return el(
+      'td',
+      { className: 'wrap muted' },
+      s.counting ? 'Counting…' : 'Not counted',
+      el('div', { className: 'small-text' }, s.on_disks.length ? `On ${s.on_disks.join(', ')}` : 'On no disk yet'),
+    );
+  }
+  const files = (n) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;
+  const all = s.size.held.reduce((sum, h) => ({ bytes: sum.bytes + h.bytes, files: sum.files + h.files }), { bytes: 0, files: 0 });
+  const small = (...text) => el('div', { className: 'muted small-text' }, ...text);
+  const when = new Date(s.size.at * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return el(
+    'td',
+    { title: `Counted ${when}` },
+    human(all.bytes),
+    small(files(all.files)),
+    ...s.size.held.map((h) => small(`${h.place}: ${human(h.bytes)}`)),
+    s.size.unread ? el('div', { className: 'warn-text small-text' }, `${s.size.unread} folders could not be read`) : null,
+    small(when),
+  );
+}
+
+let sharesTimer = null;
 
 async function refreshShares() {
   try {
@@ -2579,7 +2616,18 @@ async function refreshShares() {
   } catch {
     // The status poll reports a lost connection.
   }
+  const counting = lastShares.some((s) => s.counting);
+  $('share-count').disabled = counting;
+  $('share-count').textContent = counting ? 'Counting…' : 'Count sizes';
+  clearTimeout(sharesTimer);
+  if (counting) sharesTimer = setTimeout(refreshShares, 2000);
 }
+
+$('share-count').addEventListener('click', async () => {
+  const [ok, body] = await post('/api/shares/measure', {});
+  if (!ok) showNotice('crit', capitalise(body.error || 'That did not work.'));
+  refreshShares();
+});
 
 let editingShare = null;
 
@@ -3011,7 +3059,7 @@ function browseLine(d) {
     return line;
   }
   if (d.contents.kind !== 'data' || !window.paritasFiles) return null;
-  const on = el('button', { type: 'button', className: 'button small secondary', title: 'Mount its filesystems to browse them in Files' }, 'Mount to browse');
+  const on = el('button', { type: 'button', className: 'button small secondary', title: 'Mount its filesystems to browse them in the File Explorer' }, 'Mount to browse');
   on.dataset.diskMount = d.path;
   return el('div', { className: 'browse-line' }, on);
 }
@@ -4131,7 +4179,18 @@ function fillNotify() {
   $('push-none').hidden = s.push.length > 0;
   $('usage-warning').value = s.usage_warning;
   $('usage-alert').value = s.usage_alert;
+  $('quiet-on').checked = Boolean(s.quiet);
+  $('quiet-from').value = s.quiet ? s.quiet.from : '22:00';
+  $('quiet-to').value = s.quiet ? s.quiet.to : '07:00';
+  $('digest-on').checked = Boolean(s.digest);
+  $('digest-at').value = s.digest || '08:00';
+  syncWhenSent();
   setNotifyDirty(false);
+}
+
+function syncWhenSent() {
+  $('quiet-times').hidden = !$('quiet-on').checked;
+  $('digest-times').hidden = !$('digest-on').checked;
 }
 
 function syncMailPort() {
@@ -4148,6 +4207,7 @@ function notifyChanged(event) {
   if (event.target.id === 'push-kind') return;
   if (event.target.id === 'mail-on') $('mail-fields').hidden = !$('mail-on').checked;
   if (event.target.id === 'mail-security') syncMailPort();
+  syncWhenSent();
   setNotifyDirty(true);
 }
 
@@ -4190,7 +4250,9 @@ function readNotify() {
     }
     return p;
   });
-  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert') };
+  const quiet = $('quiet-on').checked ? { from: $('quiet-from').value, to: $('quiet-to').value } : null;
+  const digest = $('digest-on').checked ? $('digest-at').value : null;
+  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert'), quiet, digest };
 }
 
 async function applyNotify(event) {

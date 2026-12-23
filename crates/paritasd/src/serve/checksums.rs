@@ -87,7 +87,7 @@ pub(super) fn run(shared: &Shared<'_>) {
 
 impl Shared<'_> {
     /// Whether the array is asked to stop.
-    fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.exit.load(Ordering::Relaxed)
     }
 

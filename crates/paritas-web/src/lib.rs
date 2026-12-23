@@ -100,6 +100,7 @@
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
+//! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
 //! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` with `"path"`. Logged in. |
@@ -1615,6 +1616,7 @@ impl<'a> App<'a> {
                 | "/api/update/rollback"
                 | "/api/spindown"
                 | "/api/spindown/now"
+                | "/api/shares/measure"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -2024,6 +2026,18 @@ impl<'a> App<'a> {
                 };
                 log(req, "set when disks spin down");
                 Reply::done(self.backend.set_spin_down(disks, minutes))
+            }
+            "/api/shares/measure" => {
+                let shares: Vec<String> = body["shares"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log(req, "count what shares hold");
+                Reply::done(self.backend.measure_shares(shares))
             }
             "/api/spindown/now" => {
                 let disks: Vec<String> = body["disks"]

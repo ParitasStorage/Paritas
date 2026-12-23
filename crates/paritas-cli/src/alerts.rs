@@ -82,6 +82,17 @@ pub enum NotifyCommand {
         #[arg(long)]
         alert: Option<u8>,
     },
+    /// When notifications are sent: quiet hours, during which only alerts
+    /// are, and a time of day at which information is sent together.
+    When {
+        /// Quiet hours, such as 22:00-07:00, or "off".
+        #[arg(long, value_name = "FROM-TO")]
+        quiet: Option<String>,
+        /// Send information once a day at this time (HH:MM), or "off": as
+        /// it comes. Warnings and alerts do not wait for it.
+        #[arg(long, value_name = "TIME")]
+        digest: Option<String>,
+    },
     /// Send a test notification to every destination set up, and say how
     /// each went.
     Test,
@@ -413,6 +424,28 @@ pub fn notify_cmd(action: NotifyCommand) -> CmdResult {
             }
             save(s)
         }
+        NotifyCommand::When { quiet, digest } => {
+            let mut s = settings()?;
+            match quiet.as_deref() {
+                None => {}
+                Some("off") => s.quiet = None,
+                Some(q) => {
+                    let (from, to) = q
+                        .split_once('-')
+                        .ok_or("quiet hours are given as FROM-TO, such as 22:00-07:00")?;
+                    s.quiet = Some(paritasd::quiet::Quiet {
+                        from: from.trim().into(),
+                        to: to.trim().into(),
+                    });
+                }
+            }
+            match digest.as_deref() {
+                None => {}
+                Some("off") => s.digest = None,
+                Some(d) => s.digest = Some(d.into()),
+            }
+            save(s)
+        }
         NotifyCommand::Test => done(ask(Request::TestNotify { settings: None })?),
     }
 }
@@ -492,6 +525,14 @@ fn print_settings(info: &notify::NotifyInfo) {
         pct(s.usage_warning),
         pct(s.usage_alert)
     );
+    match &s.quiet {
+        Some(q) => println!("quiet:     from {} to {}: alerts only", q.from, q.to),
+        None => println!("quiet:     never"),
+    }
+    match &s.digest {
+        Some(d) => println!("info:      together, every day at {d}"),
+        None => println!("info:      as it comes"),
+    }
 }
 
 pub fn smart_cmd(action: SmartCommand) -> CmdResult {

@@ -1,4 +1,4 @@
-//! The file browser's work, for the web page's *Files*: the places files
+//! The file browser's work, for the web page's *File Explorer*: the places files
 //! are browsed (the shares, the array's disks, and unassigned disks once
 //! mounted for it), listing a folder, making, renaming, copying, moving and
 //! deleting, and opening a file for the web server to send or fill.
