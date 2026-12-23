@@ -608,6 +608,23 @@ enum Command {
         #[command(subcommand)]
         action: ups::UpsCommand,
     },
+    /// Change the disk of a member that is in use for another one, as large
+    /// or larger: a larger parity or data disk, or one that is getting
+    /// worse. The array is protected meanwhile. Needs paritas serve.
+    Swap {
+        /// Which: disk1, disk2, …, P or Q.
+        #[arg(required_unless_present = "cancel")]
+        member: Option<String>,
+        /// The new disk: everything on it is lost.
+        #[arg(required_unless_present = "cancel")]
+        disk: Option<PathBuf>,
+        /// Erase it, if it is not blank.
+        #[arg(long)]
+        erase: bool,
+        /// End it before it is done: the old disk stays.
+        #[arg(long)]
+        cancel: bool,
+    },
     /// Optional packages: tools that stay installed across restarts and
     /// updates. The Paritas OS only; needs paritas serve.
     Package {
@@ -759,6 +776,12 @@ fn main() -> ExitCode {
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
         Command::Checksums { action } => sums::sums_cmd(action),
+        Command::Swap {
+            member,
+            disk,
+            erase,
+            cancel,
+        } => swap_cmd(member.zip(disk).filter(|_| !cancel), erase),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -2659,6 +2682,19 @@ fn user_local(_: Request) -> CmdResult {
     Err("users need Linux".into())
 }
 
+/// `paritas swap MEMBER DISK`, or with neither, `--cancel`.
+fn swap_cmd(change: Option<(String, PathBuf)>, erase: bool) -> CmdResult {
+    let request = match change {
+        None => Request::CancelChange,
+        Some((member, disk)) => Request::ChangeDisk {
+            member,
+            disk: std::path::absolute(disk)?,
+            erase,
+        },
+    };
+    done(machines::ask(request)?)
+}
+
 /// `paritas lost --checked DISK`.
 fn lost_checked(member: String) -> CmdResult {
     match ask_server(&Request::CheckedSuspect { member })? {
@@ -3708,6 +3744,19 @@ fn print_live(s: &ArrayStatus) {
         );
     }
     print_check(&s.parity_check);
+    if let Some(c) = &s.changing {
+        let left = c
+            .seconds_left
+            .map(|t| format!(", about {} left", paritasd::notify::duration(t)));
+        println!(
+            "changing   {} to {}: {} of {}{}",
+            c.member,
+            c.disk.display(),
+            human(c.done),
+            human(c.total),
+            left.unwrap_or_default()
+        );
+    }
     println!();
     for m in &s.members {
         let disk = m

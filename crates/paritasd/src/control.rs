@@ -608,6 +608,19 @@ pub enum Request {
     },
     /// Take the server out of its Tailscale network.
     TailscaleLogout,
+    /// Change the disk of a member that is in use for another, as large or
+    /// larger, with the array protected meanwhile.
+    ChangeDisk {
+        /// The member: `disk2`, `P`.
+        member: String,
+        /// The new disk.
+        disk: PathBuf,
+        /// Erase it, if it is not blank.
+        #[serde(default)]
+        erase: bool,
+    },
+    /// End that before it is done: the old disk stays.
+    CancelChange,
     /// The checksums of the files on the data disks (see [`crate::sums`]).
     Checksums,
     /// Have them compared, or change when they are.
@@ -1075,6 +1088,25 @@ pub struct ArrayStatus {
     /// The data disk being emptied, planned to be, or emptied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emptying: Option<Box<crate::empty::EmptyStatus>>,
+    /// The change of a member's disk, if one is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changing: Option<ChangeStatus>,
+}
+
+/// The change of a member's disk, under way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeStatus {
+    /// The member, by name.
+    pub member: String,
+    /// The new disk.
+    pub disk: PathBuf,
+    /// Bytes copied.
+    pub done: u64,
+    /// Bytes to copy.
+    pub total: u64,
+    /// About how long it takes yet, once that can be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u64>,
 }
 
 /// What the array catches up on in the background.
@@ -1717,6 +1749,7 @@ impl ArrayStatus {
             parity_check: CheckInfo::default(),
             cache: None,
             emptying: None,
+            changing: None,
         };
         status.catching_up = array.catching_up().map(|(what, done, total)| {
             let pct = if total == 0 {

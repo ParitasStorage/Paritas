@@ -339,6 +339,20 @@ test('remote access: on, logged in, and a network shared', async () => {
   await d.until('!document.getElementById("ts-on").hidden');
 });
 
+test('a disk is changed for another, protected meanwhile', async () => {
+  await d.go('storage/assign');
+  await d.until('document.querySelector("[data-assign-change]")');
+  await d.click('[data-assign-change]');
+  await d.until('document.getElementById("assign-change-disk")');
+  const pick = await d.js('[...document.getElementById("assign-change-disk").options].map((o) => o.value).filter(Boolean)');
+  assert.ok(pick.length > 0);
+  // The largest, so that it is large enough.
+  await d.js(`{ const s = document.getElementById("assign-change-disk"); const o = [...s.options].find((x) => /TiB/.test(x.textContent)) || s.options[1]; s.value = o.value; s.dispatchEvent(new Event("change", { bubbles: true })); }`);
+  await d.until('/copied to|Too small/.test(document.getElementById("assign-panel").innerText)');
+  await d.click('[data-assign-keep]');
+  await d.until('!document.getElementById("assign-change-disk")');
+});
+
 test('silent damage: files a parity check names, and checksums', async () => {
   await d.go('storage/check');
   await d.until('/Damaged:[\\s\\S]*lake\\.jpg[\\s\\S]*may be damaged[\\s\\S]*harbour/.test(document.getElementById("check-history").innerText)');

@@ -90,6 +90,9 @@ struct State {
     checks_done: Vec<paritasd::check::Record>,
     /// The disk that replaced disk 3, and when.
     replaced: Option<(PathBuf, Instant)>,
+    /// The member whose disk is being changed, the new disk, its bytes, and
+    /// since when.
+    changing: Option<(String, PathBuf, u64, Instant)>,
     /// Disks detached.
     detached: Vec<PathBuf>,
     /// Whether a rescan after a detach found the new disk.
@@ -1122,6 +1125,20 @@ impl Backend for Demo {
             summary: Default::default(),
             cache: self.cache.status().map(Box::new),
             emptying: emptying.map(Box::new),
+            changing: state
+                .changing
+                .as_ref()
+                .and_then(|(member, disk, total, at)| {
+                    // A minute for the whole of it.
+                    let took = at.elapsed().as_secs();
+                    (took < 60).then(|| paritasd::control::ChangeStatus {
+                        member: member.clone(),
+                        disk: disk.clone(),
+                        done: total / 60 * took,
+                        total: *total,
+                        seconds_left: Some(60 - took),
+                    })
+                }),
             members: {
                 let down = self.spun_down.lock().unwrap();
                 for m in &mut members {
@@ -1259,6 +1276,44 @@ impl Backend for Demo {
         state.replaced = Some((disk.to_path_buf(), Instant::now()));
         Ok(format!(
             "disk 3 replaced by {}; rebuilding in the background",
+            disk.display()
+        ))
+    }
+
+    fn change_disk(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String> {
+        let spares = self.disks()?;
+        let name = paritasd::names::member_name(paritasd::names::parse_member(member)?);
+        let spare = spares
+            .iter()
+            .find(|d| d.path == disk)
+            .ok_or_else(|| format!("{}: no such disk", disk.display()))?;
+        if spare.contents != DiskContents::Blank && !erase {
+            return Err(format!(
+                "{} is not blank: choose to erase it, or pick another disk",
+                disk.display()
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        if name == "disk 3" && state.replaced.is_none() {
+            return Err(
+                "disk 3 is missing, so there is nothing to copy from it: a missing disk is \
+                 replaced"
+                    .into(),
+            );
+        }
+        state.changing = Some((name.clone(), disk.into(), spare.bytes, Instant::now()));
+        Ok(format!(
+            "{name} is being copied to {}; the old disk is used, and the array protected, until \
+             that is done",
+            disk.display()
+        ))
+    }
+
+    fn cancel_change(&self) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        let (name, disk, ..) = state.changing.take().ok_or("no disk is being changed")?;
+        Ok(format!(
+            "cancelled: {name} keeps its old disk, and {} is blank",
             disk.display()
         ))
     }

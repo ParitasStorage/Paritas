@@ -76,6 +76,9 @@
 //! and are recomputed by the next [`Array::resync`] that can read every
 //! data disk there ([`Array::parity_in_doubt`] says how much is left).
 
+mod swap;
+pub use swap::{Swap, SwapStep};
+
 use crate::array::{inspect, write_superblocks};
 use crate::chunkio::ChunkIo;
 use crate::device::BlockDevice;
@@ -3236,7 +3239,7 @@ mod tests {
     use crate::device::tests::TempDisk;
     use crate::scan::probe_all;
 
-    const MIB: u64 = 1 << 20;
+    pub(super) const MIB: u64 = 1 << 20;
 
     /// GF(2⁸) multiply, bit by bit (independent of `paritas_core::gf`).
     fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -3256,12 +3259,12 @@ mod tests {
     }
 
     /// Test array: P and Q of 40 MiB, data disks of 39, 30 and 20 MiB.
-    struct Rig {
-        disks: Vec<TempDisk>,
+    pub(super) struct Rig {
+        pub(super) disks: Vec<TempDisk>,
     }
 
     impl Rig {
-        fn new() -> Rig {
+        pub(in crate::runtime) fn new() -> Rig {
             let disks: Vec<TempDisk> = [40, 40, 39, 30, 20]
                 .iter()
                 .map(|&s| TempDisk::new(s * MIB))
@@ -3291,18 +3294,18 @@ mod tests {
             Rig { disks }
         }
 
-        fn paths(&self, skip: &[usize]) -> Vec<PathBuf> {
+        pub(in crate::runtime) fn paths(&self, skip: &[usize]) -> Vec<PathBuf> {
             (0..self.disks.len())
                 .filter(|i| !skip.contains(i))
                 .map(|i| self.disks[i].path.clone())
                 .collect()
         }
 
-        fn start(&self, skip: &[usize]) -> (Array, StartReport) {
+        pub(in crate::runtime) fn start(&self, skip: &[usize]) -> (Array, StartReport) {
             Array::start(probe_all(&self.paths(skip)), &StartOptions::default()).unwrap()
         }
 
-        fn read(&self, i: usize) -> Vec<u8> {
+        pub(in crate::runtime) fn read(&self, i: usize) -> Vec<u8> {
             let m = MemberDisk::open(&self.disks[i].path, false).unwrap();
             let mut buf = vec![0u8; m.layout().data_bytes as usize];
             m.read_data(&mut buf, 0).unwrap();
@@ -3310,7 +3313,7 @@ mod tests {
         }
 
         /// Checks P = ⊕ Dᵢ and Q = ⊕ 2ⁱ·Dᵢ everywhere, independently of the engine.
-        fn assert_parity(&self) {
+        pub(in crate::runtime) fn assert_parity(&self) {
             let p = self.read(0);
             let q = self.read(1);
             let mut want_p = vec![0u8; p.len()];

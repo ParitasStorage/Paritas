@@ -126,6 +126,18 @@ impl DirtyBitmap {
         changed
     }
 
+    /// Covers `covered_bytes`, if that is more than it does: the new regions
+    /// are clean. For a parity disk changed for a larger one.
+    pub fn grow(&mut self, covered_bytes: u64) -> Result<(), FormatError> {
+        let count = covered_bytes.div_ceil(self.region_size);
+        Self::check_count(count, self.region_size)?;
+        if count > self.region_count {
+            self.region_count = count;
+            self.words.resize(words_for(count), 0);
+        }
+        Ok(())
+    }
+
     /// Marks every region dirty, for an unclean start with no usable bitmap.
     pub fn mark_all(&mut self) {
         self.words.fill(!0);

@@ -24,6 +24,13 @@ pub fn mount_point(root: &Path, slot: usize) -> PathBuf {
     root.join(format!("disk{}", slot + 1))
 }
 
+/// Whether a device has room its filesystem does not use: more than the
+/// filesystem's own tables, of which ext4 has the most.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn outgrown(device: u64, filesystem: u64) -> bool {
+    device > filesystem && device - filesystem > (device / 14).max(64 << 20)
+}
+
 /// What is on a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Contents {
@@ -293,6 +300,41 @@ mod sys {
             .arg(dev)
             .arg(point);
         run(&mut cmd, "mount").map(drop)
+    }
+
+    /// Grows the filesystem of `dev`, mounted on `point`, to the device's
+    /// size, if that is larger by more than a filesystem takes for itself.
+    /// It goes on as it is if that does not work.
+    pub fn grow(dev: &Path, point: &Path, fs: &str) {
+        let device = crate::device::BlockDevice::open(dev, false).map_or(0, |d| d.size());
+        let Some(space) = space(point) else {
+            return;
+        };
+        if !super::outgrown(device, space.bytes) {
+            return;
+        }
+        let point = point.as_os_str();
+        let grown = match fs {
+            "xfs" => host_run("xfs_growfs", &[point]),
+            "ext4" => host_run("resize2fs", &[dev.as_os_str()]),
+            "btrfs" => host_run(
+                "btrfs",
+                &[
+                    "filesystem".as_ref(),
+                    "resize".as_ref(),
+                    "max".as_ref(),
+                    point,
+                ],
+            ),
+            _ => return,
+        };
+        match grown {
+            Ok(()) => eprintln!("paritasd: {}: its filesystem was grown", dev.display()),
+            Err(e) => eprintln!(
+                "paritasd: {}: its filesystem did not grow: {e}",
+                dev.display()
+            ),
+        }
     }
 
     /// Mounts `dev` on `point` in the system's mount namespace with mount

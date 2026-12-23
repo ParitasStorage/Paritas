@@ -342,6 +342,14 @@ pub trait Backend: Send + Sync {
     fn tailscale_login(&self, _login: bool, _key: Option<String>) -> Result<String, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
     }
+    /// Changes the disk of a member that is in use for another.
+    fn change_disk(&self, _member: &str, _disk: &Path, _erase: bool) -> Result<String, String> {
+        Err("this server cannot change disks".into())
+    }
+    /// Ends that before it is done.
+    fn cancel_change(&self) -> Result<String, String> {
+        Err("this server cannot change disks".into())
+    }
     /// The checksums of the files on the data disks.
     fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {
         Err("the array's server has no checksums".into())
@@ -1231,6 +1239,18 @@ mod socket {
             } else {
                 Request::RemovePackage { name }
             })
+        }
+
+        fn change_disk(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String> {
+            self.done(&Request::ChangeDisk {
+                member: member.into(),
+                disk: disk.into(),
+                erase,
+            })
+        }
+
+        fn cancel_change(&self) -> Result<String, String> {
+            self.done(&Request::CancelChange)
         }
 
         fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {

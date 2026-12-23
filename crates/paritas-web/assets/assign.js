@@ -196,11 +196,18 @@
       if (m.state === 'missing' && running) {
         action = el('button', { type: 'button', className: 'button small' }, 'Replace…');
         action.dataset.assignReplace = m.name;
+      } else if (m.state === 'active' && running && !s.changing) {
+        action = el('button', { type: 'button', className: 'button small' }, 'Change…');
+        action.dataset.assignChange = m.name;
+        action.title = 'For a larger disk, or because this one is getting worse';
       }
       const note = m.state === 'missing' && !running ? 'Start the array to replace it (it is emulated from parity meanwhile).' : null;
-      return row(capitalise(m.name), d, human(m.bytes), stateBadge(m.state), action, note);
+      const line = row(capitalise(m.name), d, human(m.bytes), stateBadge(m.state), action, note);
+      if (pending && pending.role === 'change' && pending.member === m.name) return [line, changeRow(m, parity)];
+      if (s.changing && s.changing.member === m.name) return [line, changingRow(s.changing)];
+      return [line];
     };
-    for (const m of parity) rows.push(memberRow(m));
+    for (const m of parity) rows.push(...memberRow(m));
     // The next parity row, empty.
     if (parity.length < MAX_PARITY) {
       const name = `Parity ${PARITY_NAMES[parity.length]}`;
@@ -210,7 +217,7 @@
         return null;
       }, (d) => Math.min(dataBytes(d), largestParity)));
     }
-    for (const m of data) rows.push(memberRow(m));
+    for (const m of data) rows.push(...memberRow(m));
     const next = data.length + 1;
     rows.push(emptyRow('data', `Disk ${next}`, 'a new data disk', blocked, taken, (d) =>
       dataBytes(d) > smallestParity
@@ -220,10 +227,38 @@
     $('assign-slots').replaceChildren(...rows);
 
     $('assign-summary').className = 'create-summary muted';
-    $('assign-summary').textContent = blocked && blocked.startsWith('Stop') ? '' : blocked || '';
+    $('assign-summary').textContent = [
+      blocked && !blocked.startsWith('Stop') ? blocked : '',
+      s.changing ? `The old disk of ${s.changing.member} is used, and the array protected, until the copy is done. If the array stops before that, the change has to be started again.` : '',
+    ].filter(Boolean).join(' ');
     $('assign-stop').hidden = !running || !!working.length || !!missing.length;
     $('assign-slow').hidden = true;
     drawPending(smallestParity, largestParity);
+  }
+
+  // A member whose disk is to be changed: the new disk.
+  function changeRow(m, parity) {
+    const select = picker('assign-change-disk', `New disk for ${m.name}`, pending.disk, new Set());
+    select.dataset.assignNew = 'change';
+    const d = byPath(pending.disk);
+    const most = m.name.startsWith('parity') ? Infinity : Math.min(...parity.map((p) => p.bytes));
+    let note = `Choose a disk at least as large (${human(m.bytes)}).`;
+    if (d && dataBytes(d) < m.bytes) note = `Too small: ${human(m.bytes)} are needed.`;
+    else if (d) note = dataBytes(d) > most ? `Uses ${human(most)} of its ${human(dataBytes(d))}: no more than the smallest parity disk.` : null;
+    const back = el('button', { type: 'button', className: 'button small ghost' }, 'Keep the Old Disk');
+    back.dataset.assignKeep = '1';
+    return row('New disk', select, d ? human(Math.min(dataBytes(d), most)) : '—', null, back, note);
+  }
+
+  // One being changed: how far it is.
+  function changingRow(c) {
+    const pct = c.total ? Math.min(100, (100 * c.done) / c.total) : 0;
+    const bar = el('progress', { max: 100, value: pct });
+    bar.setAttribute('aria-label', `Changing ${c.member}, progress`);
+    const left = c.seconds_left ? `About ${took(c.seconds_left)} left.` : null;
+    const cancel = el('button', { type: 'button', className: 'button small danger-outline' }, 'Cancel');
+    cancel.dataset.assignCancel = c.member;
+    return row('New disk', el('span', { className: 'mono' }, c.disk), human(c.total), el('span', { className: 'badge busy' }, `Copying, ${pct.toFixed(0)}%`), cancel, left);
   }
 
   // An empty slot: a disk to put in it, and what it would use.
@@ -277,13 +312,26 @@
       text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, and it is computed from the data disks in the ` +
         'background. Until that is done, the array survives no more failures than now.' +
         (dataBytes(d) > largestParity ? ` It uses ${human(largestParity)} of its ${human(dataBytes(d))}.` : '');
+    } else if (pending.role === 'change') {
+      const m = ((lastStatus.status || {}).members || []).find((x) => x.name === pending.member);
+      if (!m || dataBytes(d) < m.bytes) {
+        $('assign-plan').hidden = true;
+        $('assign-apply').hidden = true;
+        setErase([]);
+        return;
+      }
+      text = `${capitalise(pending.member)} is copied to ${d.path} in the background, which takes hours for a large disk. ` +
+        'The shares stay available, and nothing is unprotected meanwhile. Then the old disk is free' +
+        (pending.member.startsWith('parity')
+          ? (dataBytes(d) > m.bytes ? `, and data disks of up to ${human(dataBytes(d))} can be used, once every parity disk is as large.` : '.')
+          : ', with its files still on it.' + (dataBytes(d) > m.bytes ? ' The larger size is there after the array was stopped and started once.' : ''));
     } else {
       text = `${d.path} becomes the cache, formatted XFS and mounted at /mnt/cache. Choose which shares use it on the Shares page.`;
     }
     $('assign-plan-text').textContent = text;
     setErase(dirty(d) ? [d] : []);
     $('assign-apply').hidden = false;
-    $('assign-apply').textContent = pending.role === 'cache' ? 'Make it the cache' : `Add as ${pending.label.toLowerCase()}`;
+    $('assign-apply').textContent = pending.role === 'cache' ? 'Make it the cache' : pending.role === 'change' ? `Change ${pending.member.replace(/^parity (.)/, (_, p) => `parity ${p.toUpperCase()}`)}` : `Add as ${pending.label.toLowerCase()}`;
     $('assign-apply').disabled = busy || (dirty(d) && !$('assign-erase').checked);
   }
 
@@ -294,7 +342,9 @@
     $('assign-apply').disabled = true;
     $('assign-apply').textContent = 'Adding…';
     const erase = $('assign-erase').checked;
-    const [ok, body] = pending.role === 'cache'
+    const [ok, body] = pending.role === 'change'
+      ? await post('/api/change', { member: pending.member, disk: pending.disk, erase })
+      : pending.role === 'cache'
       ? await post('/api/cache', { disk: pending.disk, filesystem: 'xfs', erase })
       : await post('/api/add', { disk: pending.disk, erase, parity: pending.role === 'parity' });
     busy = false;
@@ -305,6 +355,14 @@
     }
     pending = null;
     showNotice('ok', `${capitalise(body.done)}.`);
+    await load(true);
+    refresh();
+  }
+
+  async function cancelChange(button) {
+    button.disabled = true;
+    const [ok, body] = await post('/api/change/cancel', {});
+    showNotice(ok ? 'ok' : 'crit', `${capitalise(ok ? body.done : body.error || 'That did not work')}.`);
     await load(true);
     refresh();
   }
@@ -401,6 +459,9 @@
       chosen[t.dataset.assignSlot] = t.value;
       // A slot emptied: the optional ones after it go too (P before Q).
       if (!t.value && t.dataset.assignSlot === 'parity0') delete chosen.parity1;
+    } else if (t.dataset.assignNew === 'change') {
+      pending = { ...pending, disk: t.value };
+      $('assign-error').textContent = '';
     } else if (t.dataset.assignNew) {
       pending = t.value ? { role: t.dataset.assignNew, label: t.dataset.assignLabel, disk: t.value } : null;
       $('assign-error').textContent = '';
@@ -413,6 +474,15 @@
   $('assign-panel').addEventListener('click', (event) => {
     const replace = event.target.closest('[data-assign-replace]');
     if (replace) openReplace(replace.dataset.assignReplace);
+    const change = event.target.closest('[data-assign-change]');
+    if (change) pending = { role: 'change', member: change.dataset.assignChange, label: change.dataset.assignChange, disk: '' };
+    if (event.target.closest('[data-assign-keep]')) pending = null;
+    if (change || event.target.closest('[data-assign-keep]')) {
+      lastKey = '';
+      draw();
+    }
+    const cancel = event.target.closest('[data-assign-cancel]');
+    if (cancel && window.confirm(`Stop changing ${cancel.dataset.assignCancel}? It keeps its old disk, and what was copied is discarded.`)) cancelChange(cancel);
   });
   $('assign-apply').addEventListener('click', () => (mode() === 'create' ? create() : applyPending()));
   $('assign-stop').addEventListener('click', stopArray);

@@ -224,14 +224,34 @@ The reverse of fold-in. The disk's contribution is XORed back out of P and Q reg
 **Taking a disk out** (`Array::take_out`; `paritas remove` in the CLI, `take_out` on the control socket, the disk's page on the web): only when every other member is active, and never the last data disk. While served, the server first takes the disk out of the shares and unmounts it, then commits the state, so nothing writes to it any more; its ublk device stays, unused, until the array stops, and is not made again. When the fold is complete, the entry is dropped from every member's superblock, and only then is the disk released (`MemberDisk::release`): its metadata partition is cleared and dropped from its partition table, which leaves an ordinary disk with its data region as its only partition. Cut short between the two, it is a disk that no array names.
 
 ### 7.4 Replace a data disk with a larger one
-1. Rebuild the old disk's contents onto the new disk (§7.1).
-2. Fold in the extra space beyond the old size. It is zero after partitioning, so this is just a checkpoint advance.
-3. Grow the filesystem.
-
 ### 7.5 Replace a parity disk with a larger one (parity swap)
-Mark the parity disk missing, then rebuild it onto the larger disk (§7.1). The rebuild recomputes parity from the data disks. Beyond the largest data disk no data contributes, so the parity there is zero. (Copying the old parity disk instead would be faster but needs it to still be healthy; this can be added as an optimisation.)
 
-This allows data disks larger than the old parity to be added afterwards.
+Both are one operation (`Array::start_swap`, `swap_step` in `runtime/swap.rs`; `paritas
+swap`, control `change_disk`, *Change…* on Storage › Assign Disks), which also changes a
+disk that is failing for one as large. The first plan was to mark the member missing and
+rebuild it (§7.1), which leaves the array with one failure less to survive for as long as
+that takes. Instead the old disk stays the member until the new one has everything:
+
+1. The new disk is partitioned with a data region of its whole size (for a data disk, no
+   larger than the smallest parity disk, by rule 4), and becomes the *twin* of the old one,
+   in memory only.
+2. The member is copied range by range, each range locked against writes. A write to the
+   member below the place reached goes to both disks (`MemberDisk::write_data`, which every
+   write passes). An unreadable place of the old disk is corrected first, as for any read. The
+   twin's errors end the operation and fail nothing else.
+3. Beyond the old size the new disk is filled with zeros. For parity that is right, as no data
+   disk reaches there. For a data disk it adds nothing to parity.
+4. With no write under way, the table gets the new disk's UUID and size, and the dirty-region
+   bitmap grows with the largest parity disk. The bitmap, the records and the superblock are
+   written to the new disk *first*, then the superblock to every disk.
+
+A crash before 4 leaves the array as it was: no disk says anything of a twin. One within 4,
+after the new disk's superblock, finds the highest generation on the new disk, whose table
+names it, and the others active: the old disk is then foreign. Nothing is kept of a copy cut
+short: it begins again.
+
+A data disk's served device keeps its size until the next start; its filesystem is grown when it
+is mounted then.
 
 ### 7.6 New configuration (recompute all parity)
 The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.

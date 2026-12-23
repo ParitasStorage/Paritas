@@ -9,7 +9,7 @@ it is done (the commit that does it should say so).
 The order in which these are worked through, for all three repositories, is in
 [the roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md),
 which names entries by their titles below. It ranks what can cost someone their
-files first, then what cannot be changed once 1.0.0 is out, then what people
+files first, then what cannot be changed once the beta (0.9.9) is out, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
@@ -77,10 +77,6 @@ can lose files goes to the next milestone, whatever else is in it.
   fall back to the backup GPT, so a disk with a damaged primary table has no
   partition devices until Paritas repairs it at array start. Consider
   repairing on `scan` too, or offering a repair command.
-- **Folded-out disks keep their old superblock.** After a fold-out, the
-  removed disk still carries the array's superblock and shows up as
-  "foreign" at the next assembly. It should be marked as removed (or its
-  metadata wiped, keeping the filesystem).
 - **The read error budget is simple.** A member is failed after 20 corrected
   read errors since the array started. md's budget decays over time; and
   the counts are lost at stop, rather than kept with the disk's health
@@ -180,14 +176,18 @@ can lose files goes to the next milestone, whatever else is in it.
   disk's own files are not protected until the fold finishes (40
   minutes for the test board's 29 GB eMMC). Health should name it, as it
   names a rebuild.
-- **A replacement disk's extra space is unused.** A larger disk gets a data
-  region of the old size (design doc §7.1). Growing a data disk (§7.4) and
-  swapping in a larger parity disk (§7.5) are not implemented yet. So an
-  array cannot take a disk larger than its first parity disk, ever: on the
-  test board (2026-12-17) a 1 TB disk was refused beside 58 GB parity, and
-  making it parity would still keep 58 GB. Growing parity is how most
-  Unraid users start an upgrade, so this is felt early; the refusal now
-  says so, and gives the largest disk the array takes.
+- **A replacement disk's extra space is unused.** A *missing* member replaced by a
+  larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
+  is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can
+  be used in full only by changing it again. The rebuild could take the new size as well: the
+  engine allows it for parity.
+- **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
+  disks. Not there:
+  - Going on after a restart: the copy begins again, which for a 12 TB disk is a day. The place
+    reached could be kept on the new disk itself, with the dirty regions of the time since.
+  - If the old disk fails before the end, what was copied is thrown away, and a rebuild
+    starts from nothing. It could go on from the place reached.
+  - Several at once; a whole array moved to larger disks in one go.
 - **A refused `add` opens the array first.** With the server running, the
   array is stopped; `add` starts it to check the disk, then stops it
   again, even when the disk is too large (the generation goes up by two,
@@ -319,13 +319,10 @@ can lose files goes to the next milestone, whatever else is in it.
 ## Usability
 
 - **A larger data disk's extra space waits for larger parity** (added
-  2026-12-21). A data disk larger than the smallest parity disk is
-  added, but only that much of it is used; the rest stays unpartitioned.
-  Nothing yet grows it later: once parity is on larger disks (which itself
-  needs moving parity to a larger disk, not yet possible), the data region and its filesystem should
-  be grown into the rest. Ideas: `paritas grow <disk>` and a *Grow* button
-  on Assign disks, extending the partition, folding the new range into
-  parity, then growing the filesystem.
+  2026-12-21). A data disk larger than the smallest parity disk is added, but only that much
+  of it is used; the rest stays unpartitioned. Once parity is on larger disks (*Change…*), the
+  data region and its filesystem could be grown into the rest: `paritas grow <disk>`, zeroing
+  the new part first, as when a disk is changed.
 - **Assign Disks offers two parity disks** (added 2026-12-21). The format
   and `paritas add --parity` take up to six parity rows; the page, like
   Unraid, stops at Q. Taking a disk out of the array (folding it out) and
@@ -474,12 +471,13 @@ can lose files goes to the next milestone, whatever else is in it.
   Folders Paritas makes now are `root:users` `2775`, but older ones (and
   folders copied in by hand) are not changed; a "fix permissions" action,
   as Unraid has, would reset ownership and modes across a share.
-- **Samba takes a guest only without any name.** Shares open to anyone let
-  in a client that gives no name at all (`smbclient -N`), but one that
-  gives a name unknown here is refused (seen 2026-12-23 with `rclone`),
-  where most NAS systems take it as a guest (`map to guest = Bad User`), as
-  Debian's own `smb.conf` does. Windows gives its user's name, so it likely
-  asks for a password for an open share; to be tried with Windows.
+- **A public share asks Windows for a user.** That is meant (decided 2026-12-23):
+  a guest who gives a name unknown here is refused, though many NAS systems
+  take them in (`map to guest = Bad User`). Windows 11 (24H2) does not go on
+  as a guest by default, as nothing would be signed or encrypted: made one, it
+  gives up with an error about its policies, without asking who to sign in as,
+  also at shares that need a user. Refused, it asks. What could be better: the
+  Shares page saying so when a share is made public.
 - **SMB permissions are share-wide.** Access is per share and per user, as
   on Unraid; there are no groups of users, per-folder permissions or ACLs,
   and no SMB settings beyond these (signing, encryption, macOS Time

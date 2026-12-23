@@ -28,6 +28,7 @@
 //! the array is stopped, reporting the array as found on the disks, and
 //! starts it again when asked.
 
+mod changing;
 mod checksums;
 mod emptying;
 
@@ -1119,6 +1120,8 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
+    /// When the change of a member's disk began, if one is under way.
+    change_began: Mutex<Option<Instant>>,
     /// Set once the disks and shares are mounted.
     ready: AtomicBool,
     /// Data disks taken out of the array since it started: their devices
@@ -1931,6 +1934,12 @@ impl Shared<'_> {
                 disk,
                 force,
             } => self.replace(&member, &disk, force),
+            Request::ChangeDisk {
+                member,
+                disk,
+                erase,
+            } => self.change_disk(&member, &disk, erase),
+            Request::CancelChange => self.cancel_change(),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::Create { .. } => Err(
@@ -2138,6 +2147,7 @@ impl Shared<'_> {
     fn status(&self) -> ArrayStatus {
         let mut status = ArrayStatus::of(self.array, &self.devices);
         status.cache = self.cache_status().map(Box::new);
+        status.changing = self.change_status();
         status.emptying = self
             .options
             .emptying
@@ -2228,7 +2238,10 @@ impl Shared<'_> {
         if let (Some(root), Some(fs)) = (&self.mount_root, &state.mountable) {
             if crate::fs::mount_points(&device_name(path)).is_empty() {
                 let point = crate::fs::mount_point(root, slot);
-                match crate::fs::mount(path, &point, fs) {
+                match crate::fs::mount(path, &point, fs).inspect(|()| {
+                    // Its disk may have been changed for a larger one.
+                    crate::fs::grow(path, &point, fs);
+                }) {
                     Ok(()) => result = Ok(Some(point)),
                     Err(e) => {
                         state.error = Some(e.clone());
@@ -3654,6 +3667,7 @@ pub fn serve(
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
+            change_began: Mutex::default(),
             ready: AtomicBool::new(false),
             leaving: Mutex::default(),
         };
@@ -3690,6 +3704,7 @@ pub fn serve(
                 s.spawn(move || run_mover_when_due(shared));
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || checksums::run(shared));
+                s.spawn(move || changing::run(shared));
                 s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
                     while !shared.finished.load(Ordering::SeqCst) {
@@ -4227,6 +4242,8 @@ impl Idle<'_> {
                  to check it here"
                 .into()),
             Request::Replace { .. }
+            | Request::ChangeDisk { .. }
+            | Request::CancelChange
             | Request::Format { .. }
             | Request::Shares
             | Request::SaveShare { .. }

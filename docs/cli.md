@@ -319,9 +319,7 @@ largest parity disk already in the array.
   as far as that: its data partition is made that size, and the rest of
   the disk is left unpartitioned and unused (the command says how much of
   it is used). It must not have larger logical blocks than the array.
-  Parity cannot yet be moved to a larger disk: `replace` keeps the
-  member's recorded size, so a larger parity disk does not raise this
-  limit.
+  Parity is moved to a larger disk with `swap`, which raises this limit.
 - With the server running, the array is opened (and closed again) to
   add the disk, even when the disk is then refused.
 - Every member must be active: missing disks are replaced, and a rebuild
@@ -404,6 +402,34 @@ the rebuild from its checkpoint.
 | Option | Meaning |
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
+
+### `paritas swap <MEMBER> <DISK> [--erase]`, `paritas swap --cancel`
+
+Changes the disk of a member that is *in use* for another, as large or larger:
+for a **larger parity disk**, a **larger data disk**, or a disk that **still works
+but is getting worse**. **Destroys everything on `DISK`.** Needs `paritas serve`,
+with the array running.
+
+The array is protected all the time. The member is copied to the new disk in the
+background, and what is written to it meanwhile goes to both; the old disk stays in
+use until everything is there, and then the new one takes its place. What the old
+disk cannot read is made from the others. `paritas status` shows how far it is, and a
+notification says when it is done.
+
+- `DISK` must be blank, or `--erase` given, and hold at least as much as the member.
+- **Parity:** the whole new disk is used. Data disks as large can be added once *every*
+  parity disk is: with P and Q, change both, one after the other.
+- **Data:** the new disk is used as far as the smallest parity disk reaches. The new
+  room is there after the array was stopped and started once, when the filesystem is
+  grown (XFS, ext4 and Btrfs).
+- Afterwards the old disk can be taken out. A data disk has its files still, on an
+  ordinary partition; a parity disk is blank.
+- **Until it is done nothing depends on the new disk:** if it fails, the array stops, or
+  the power goes, the old disk is the member as before, and the change has to be started
+  again. `--cancel` does the same.
+- A *missing* disk is replaced instead (`paritas replace`), as there is nothing to copy.
+
+The web page has it on **Storage › Assign Disks**, as *Change…* beside each disk.
 
 ### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--redirect <ADDRESS:PORT>] [--demo]`
 

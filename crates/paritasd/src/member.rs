@@ -162,6 +162,92 @@ pub struct MemberDisk {
     dev: BlockDevice,
     layout: Layout,
     table: gpt::Gpt,
+    /// The disk that is to take this one's place, while it is filled.
+    twin: Option<Twin>,
+}
+
+/// A disk being filled to take a member disk's place (see
+/// [`crate::runtime`]'s `swap`). What is written to the member below the
+/// place reached is written to it too. Its errors are kept, not returned:
+/// they end the change of the disk, and are nothing to who wrote.
+#[derive(Debug)]
+pub struct Twin {
+    disk: Box<MemberDisk>,
+    reached: std::sync::atomic::AtomicU64,
+    failed: std::sync::Mutex<Option<String>>,
+}
+
+impl Twin {
+    /// Its path.
+    pub fn path(&self) -> &Path {
+        self.disk.path()
+    }
+
+    /// The size of its data region.
+    pub fn bytes(&self) -> u64 {
+        self.disk.layout.data_bytes
+    }
+
+    /// How far it holds what the member does. Only changed with everything
+    /// up to the new place locked against writes.
+    pub fn reached(&self) -> u64 {
+        self.reached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Moves that place on.
+    pub fn reach(&self, to: u64) {
+        self.reached.store(to, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Why it cannot be used, if it cannot.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.lock().unwrap().clone()
+    }
+
+    /// Notes why it cannot be used.
+    pub fn fail(&self, why: String) {
+        self.failed.lock().unwrap().get_or_insert(why);
+    }
+
+    fn try_to(&self, op: impl FnOnce(&MemberDisk) -> Result<()>) {
+        if self.failure().is_none() {
+            if let Err(e) = op(&self.disk) {
+                self.fail(format!("the new disk failed: {e}"));
+            }
+        }
+    }
+
+    /// Writes to it.
+    pub fn write(&self, buf: &[u8], offset: u64) {
+        self.try_to(|d| d.write_data(buf, offset));
+    }
+
+    /// Writes what was written to the member, as far as it is filled.
+    fn mirror(&self, buf: &[u8], offset: u64) {
+        let reached = self.reached();
+        if offset < reached {
+            let n = buf.len().min((reached - offset) as usize);
+            self.write(&buf[..n], offset);
+        }
+    }
+
+    /// Writes zeros to it.
+    pub fn zero(&self, range: &std::ops::Range<u64>) {
+        self.try_to(|d| {
+            let at = d.data_range(range.start, (range.end - range.start) as usize)?;
+            d.dev.zero(at, range.end - range.start)
+        });
+    }
+
+    /// Makes what was written to it durable.
+    pub fn flush(&self) {
+        self.try_to(MemberDisk::flush);
+    }
+
+    /// The disk, by itself.
+    pub fn into_disk(self) -> MemberDisk {
+        *self.disk
+    }
 }
 
 impl MemberDisk {
@@ -203,7 +289,12 @@ impl MemberDisk {
                 "data region extends past the end of the disk",
             ));
         }
-        Ok(MemberDisk { dev, layout, table })
+        Ok(MemberDisk {
+            dev,
+            layout,
+            table,
+            twin: None,
+        })
     }
 
     /// Partitions a disk as a new member, destroying its contents: wipes the
@@ -249,7 +340,12 @@ impl MemberDisk {
         )?;
         dev.flush()?;
         let table = gpt::read(&dev)?.ok_or_else(|| Error::NotMember(dev.path().into()))?;
-        Ok(MemberDisk { dev, layout, table })
+        Ok(MemberDisk {
+            dev,
+            layout,
+            table,
+            twin: None,
+        })
     }
 
     /// The device.
@@ -301,6 +397,34 @@ impl MemberDisk {
         self.dev.flush()
     }
 
+    /// Leaves the disk blank: no partitions, no superblock.
+    pub fn wipe(&self) -> Result<()> {
+        let tail = 1 << 20;
+        self.dev.zero(0, self.layout.data_offset + tail)?;
+        let end = self.dev.size() / tail * tail;
+        self.dev.zero(end - tail, tail)?;
+        self.dev.flush()
+    }
+
+    /// Has `disk` filled, from its start, to take this one's place.
+    pub fn attach_twin(&mut self, disk: MemberDisk) {
+        self.twin = Some(Twin {
+            disk: Box::new(disk),
+            reached: std::sync::atomic::AtomicU64::new(0),
+            failed: std::sync::Mutex::new(None),
+        });
+    }
+
+    /// The disk that is to take this one's place, if there is one.
+    pub fn twin(&self) -> Option<&Twin> {
+        self.twin.as_ref()
+    }
+
+    /// Parts from it.
+    pub fn take_twin(&mut self) -> Option<Twin> {
+        self.twin.take()
+    }
+
     fn data_range(&self, offset: u64, len: usize) -> Result<u64> {
         if offset
             .checked_add(len as u64)
@@ -324,7 +448,11 @@ impl MemberDisk {
     /// Writes to the data region, at an offset relative to its start.
     pub fn write_data(&self, buf: &[u8], offset: u64) -> Result<()> {
         let at = self.data_range(offset, buf.len())?;
-        self.dev.write_at(buf, at)
+        self.dev.write_at(buf, at)?;
+        if let Some(t) = &self.twin {
+            t.mirror(buf, offset);
+        }
+        Ok(())
     }
 
     /// Reads both superblock copies and chooses one.
@@ -449,7 +577,11 @@ impl MemberDisk {
 
     /// Makes completed writes durable.
     pub fn flush(&self) -> Result<()> {
-        self.dev.flush()
+        self.dev.flush()?;
+        if let Some(t) = &self.twin {
+            t.flush();
+        }
+        Ok(())
     }
 
     /// Checks the disk against its entry in a superblock: the data region's

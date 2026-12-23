@@ -99,6 +99,7 @@
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
+//! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
 //! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` with `"path"`. Logged in. |
 //! | `GET /api/sas` | `{"sas":{…}}` ([`SasInfo`](paritasd::sas::SasInfo)). Logged in. |
@@ -1557,6 +1558,8 @@ impl<'a> App<'a> {
                 | "/api/tailscale"
                 | "/api/ups"
                 | "/api/checksums"
+                | "/api/change"
+                | "/api/change/cancel"
                 | "/api/sas/take"
                 | "/api/sas/remove"
                 | "/api/sas/update"
@@ -2135,6 +2138,19 @@ impl<'a> App<'a> {
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close" => self.console_post(path, req, body),
+            "/api/change/cancel" => {
+                log(req, "cancel the change of a disk");
+                Reply::done(self.backend.cancel_change())
+            }
+            "/api/change" => {
+                let (Some(member), Some(disk)) = (body["member"].as_str(), body["disk"].as_str())
+                else {
+                    return Reply::error(400, "give member and disk");
+                };
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                log(req, &format!("change {member} for {disk}"));
+                Reply::done(self.backend.change_disk(member, Path::new(disk), erase))
+            }
             "/api/checksums" => {
                 let action = body["action"].as_str().unwrap_or_default();
                 let days = body["every_days"]
