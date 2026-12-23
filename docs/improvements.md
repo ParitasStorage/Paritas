@@ -724,7 +724,7 @@ and last, *No scale-out*.
   again when opened: whoever holds a login's browser has a root shell
   (they could already run containers as root).
 - **The network diagram leaves some links out** (added 2026-12-21): it
-  shows wired interfaces, Docker and virtual machines, not bonds, VLANs,
+  shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
   and services listen where.
 - **One web password, no users.** There is one administrator password, set
@@ -941,8 +941,20 @@ and last, *No scale-out*.
     while it is off is the choice made; they were tried with an emulated
     serial adapter, not yet a real Zigbee stick; one at USB 3 speed or that
     streams (a camera, a tuner) was not tried; and storage never can, so a
-    USB disk cannot be used in a machine. No PCI devices (a graphics card),
-    and no graphics but a plain one.
+    USB disk cannot be used in a machine.
+  - PCI devices can be given to a machine (added 2026-12-23), tried with a
+    USB controller behind an emulated IOMMU, not yet with a real graphics or
+    network card. A controller with any disk behind it stays with the
+    server, also an unused NVMe disk's, and so does the graphics card the
+    server's own screen is on, though many servers have no other. No ROM
+    file can be given for a card that needs one, no part of a card (SR-IOV)
+    chosen by itself, and no shared graphics. The machine's own screen stays
+    beside the card's.
+  - Up to 8 network cards, on VLANs or as trunks (added 2026-12-23), tried
+    without a switch that tags. A trunk goes without the VLANs the server
+    has on the same interface, as the kernel takes those first; a bridge
+    that knows VLANs would do better. The interface a trunk is on stays
+    promiscuous until a restart, and a VLAN made for a machine stays too.
   - One disk each, on the data disk all share: not on the cache, no
     second disk, no snapshots, no import of an existing image (a disk can
     be put in place by hand), no backup.
@@ -955,7 +967,7 @@ and last, *No scale-out*.
     Fedora 45, openSUSE Tumbleweed, Arch and Alpine 3.25, whose agents then
     answered; not on FreeBSD, and the disc for Windows was not tried in
     Windows. With its drivers in, a Windows machine keeps its slower SATA
-    disk: nothing moves it to virtio. The disc's version is fixed in
+    disk (its network cards can be changed): nothing moves it to virtio. The disc's version is fixed in
     `vm_tools.rs`, to be raised by hand (`cargo test the_disc_is_there --
     --ignored` checks it).
   - No limit on a machine's processor or disk use, and no graphs.
@@ -1038,7 +1050,8 @@ and last, *No scale-out*.
   Confirming at a new address means logging in there again.
 - **Only one fixed address.** The network settings cover DHCP, or one
   address (IPv4 or IPv6) with a gateway and DNS servers on one interface.
-  Bonds, bridges (for VMs), VLANs, several addresses, jumbo frames and
+  VLANs, each with its own address, were added 2026-12-23. Bonds, bridges
+  (for VMs), several addresses, VLANs within VLANs, jumbo frames and
   IPv6-only setups need systemd-networkd files written by hand in
   `config/network/`, and the page does not show them.
 - **The host name reaches SMB clients late.** Samba is reloaded, but

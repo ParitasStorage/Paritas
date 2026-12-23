@@ -37,7 +37,7 @@
     for (const d of disks.filter(usable)) {
       if (taken.has(d.path) && d.path !== value) continue;
       const note = dirty(d) ? ' — not blank' : '';
-      const option = el('option', { value: d.path }, `${d.path} · ${d.model || 'disk'} · ${human(d.bytes)}${note}`);
+      const option = el('option', { value: d.path }, `${diskWords(d)}${note}`);
       option.selected = d.path === value;
       select.append(option);
     }
@@ -324,7 +324,7 @@
     $('assign-erase-label').hidden = !list.length;
     if (!list.length) $('assign-erase').checked = false;
     $('assign-erase-text').textContent = list.length
-      ? `Erase ${list.map((d) => `${d.path}${d.model ? ` (${d.model})` : ''}`).join(', ')}: ` +
+      ? `Erase ${list.map((d) => `${d.path}${d.model || d.serial ? ` (${[d.model, d.serial].filter(Boolean).join(', ')})` : ''}`).join(', ')}: ` +
         `${list.length === 1 ? 'it is not blank, and everything on it' : 'they are not blank, and everything on them'} is lost.`
       : '';
   }

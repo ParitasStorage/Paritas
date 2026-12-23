@@ -22,6 +22,7 @@
 
 use crate::docker::{Location, Member, Programs};
 pub use crate::vm_nics::{NicModel, VmNetwork, VmNic};
+use crate::vm_pci::{self, PciPick};
 use crate::vm_tools::{self, Guest, GuestTools};
 use crate::vm_usb::{UsbChoice, UsbPick};
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,9 @@ pub struct VmSpec {
     /// The server's USB devices it is given while it runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<UsbPick>,
+    /// The server's PCI devices it is given while it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pci: Vec<PciPick>,
 }
 
 /// A machine's settings, as kept.
@@ -225,6 +229,12 @@ pub struct VmsInfo {
     /// The USB devices they can be given.
     #[serde(default)]
     pub usb: Vec<UsbChoice>,
+    /// The PCI devices, and which they can be given.
+    #[serde(default)]
+    pub pci_devices: Vec<vm_pci::Choice>,
+    /// Why they can be given none, if so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_unavailable: Option<String>,
     /// The guest tools there are for them.
     #[serde(default)]
     pub tools: GuestTools,
@@ -315,6 +325,15 @@ impl VmSpec {
                 return Err(format!("{} is given twice", u.name));
             }
         }
+        if self.pci.len() > vm_pci::MOST {
+            return Err(format!("give it at most {} PCI devices", vm_pci::MOST));
+        }
+        for (n, p) in self.pci.iter().enumerate() {
+            p.check()?;
+            if self.pci[..n].iter().any(|o| o.slot == p.slot) {
+                return Err(format!("{} is given twice", p.name));
+            }
+        }
         if self.nics.len() > crate::vm_nics::MOST {
             return Err(format!(
                 "give it at most {} network cards",
@@ -372,6 +391,7 @@ fn qemu_args(
     kvm: bool,
     vhost: bool,
     usb: &[Option<String>],
+    pci: &[Vec<String>],
 ) -> Vec<String> {
     let s = &c.spec;
     let windows = s.os == GuestOs::Windows;
@@ -487,6 +507,7 @@ fn qemu_args(
         add("-netdev", format!("tap,id=net{n},{end}{vhost}"));
         add("-device", format!("{card},netdev=net{n},mac={}", nic.mac));
     }
+    args.extend(vm_pci::qemu_args(pci));
     args.insert(0, "-no-user-config".into());
     args.insert(0, "-nodefaults".into());
     args
@@ -673,6 +694,10 @@ struct State {
     /// What the guest agents said, and when they were asked: addresses, and
     /// what one is, if one answered.
     asked: BTreeMap<String, (Instant, Said)>,
+    /// The PCI devices of machines that are starting, by machine.
+    pci_starting: BTreeMap<String, Vec<String>>,
+    /// The PCI devices' names, and when they were read.
+    pci_names: Option<(Instant, Vec<crate::hardware::PciDevice>)>,
     /// How much of the guest tools' disc has come, in percent, while it is
     /// being fetched.
     fetching: Option<u8>,
@@ -867,6 +892,148 @@ impl Vms {
         out
     }
 
+    /// The PCI devices as they are.
+    fn pci_parts(&self) -> Vec<vm_pci::Part> {
+        vm_pci::parts_at(&self.programs.host(Path::new("/sys")))
+    }
+
+    /// The server's interfaces.
+    fn interfaces(&self) -> Vec<crate::system::Interface> {
+        let args = ["-d", "-j", "address", "show"];
+        crate::system::interfaces_in(&self.programs.run("ip", &args).unwrap_or_default())
+    }
+
+    /// The PCI devices, and which a machine can be given; or why none.
+    fn pci_choices(&self) -> (Vec<vm_pci::Choice>, Option<String>) {
+        const AGAIN: Duration = Duration::from_secs(60);
+        let parts = self.pci_parts();
+        if parts.iter().all(|p| p.group.is_none()) {
+            return (Vec::new(), Some(vm_pci::NO_IOMMU.into()));
+        }
+        let known = {
+            let s = self.state.lock().unwrap();
+            let fresh = s.pci_names.as_ref().filter(|(at, _)| at.elapsed() < AGAIN);
+            fresh.map(|(_, names)| names.clone())
+        };
+        let names = known.unwrap_or_else(|| {
+            let text = self.programs.run("lspci", &["-vmmnnk", "-D"]);
+            let names = crate::hardware::parse_lspci(&text.unwrap_or_default());
+            self.state.lock().unwrap().pci_names = Some((Instant::now(), names.clone()));
+            names
+        });
+        (vm_pci::choices(&parts, &names, &self.interfaces()), None)
+    }
+
+    /// The PCI devices machines that run, or are starting, have: by machine.
+    fn pci_held(&self, parts: &[vm_pci::Part]) -> Vec<(String, Vec<String>)> {
+        // Those starting first: one that runs by now is among the others.
+        let starting = self.state.lock().unwrap().pci_starting.clone();
+        let running = self
+            .all()
+            .into_iter()
+            .filter(|c| !c.spec.pci.is_empty() && self.active(&c.spec.name))
+            .map(|c| {
+                let groups = c.spec.pci.iter().map(|p| vm_pci::group_of(parts, &p.slot));
+                let slots = groups.flatten().map(|p| p.slot.clone()).collect();
+                (c.spec.name, slots)
+            });
+        starting.into_iter().chain(running).collect()
+    }
+
+    /// Writes to one of the kernel's files, which are not replaced as
+    /// others are.
+    fn tell_kernel(&self, path: &str, text: &str) -> Result<(), String> {
+        const SCRIPT: &str = r#"printf '%s\n' "$2" > "$1""#;
+        self.programs
+            .run("sh", &["-c", SCRIPT, "sh", path, text])
+            .map(drop)
+    }
+
+    /// Has `driver` run the PCI device `slot`, or, if `None`, what the
+    /// kernel would choose.
+    fn drive(&self, slot: &str, driver: Option<&str>) -> Result<(), String> {
+        let dir = format!("/sys/bus/pci/devices/{slot}");
+        self.tell_kernel(&format!("{dir}/driver_override"), driver.unwrap_or(""))?;
+        let bound = Path::new(&dir).join("driver");
+        if self.programs.host(&bound).symlink_metadata().is_ok() {
+            self.tell_kernel(&format!("{dir}/driver/unbind"), slot)?;
+        }
+        self.tell_kernel("/sys/bus/pci/drivers_probe", slot)
+    }
+
+    /// Takes the PCI devices of `spec` from the server for machine `name`:
+    /// their addresses, by group, and the groups' numbers. Nothing is taken
+    /// unless all can be.
+    fn take_pci(&self, name: &str, spec: &VmSpec) -> Result<(Vec<Vec<String>>, Vec<u32>), String> {
+        if spec.pci.is_empty() {
+            return Ok(Default::default());
+        }
+        let parts = self.pci_parts();
+        let interfaces = self.interfaces();
+        let held = self.pci_held(&parts);
+        let (mut slots, mut groups) = (Vec::new(), Vec::new());
+        for pick in &spec.pci {
+            let taken = pick.take(&parts, &interfaces)?;
+            let has = |s: &Vec<String>| taken.iter().any(|p| s.contains(&p.slot));
+            if let Some((other, _)) = held.iter().find(|(n, s)| n != name && has(s)) {
+                return Err(format!("{other}, which is running, has {}", pick.name));
+            }
+            let group = taken.iter().find_map(|p| p.group).ok_or(vm_pci::NO_IOMMU)?;
+            // Two of one group: it is taken once.
+            if !groups.contains(&group) {
+                groups.push(group);
+                slots.push(taken.iter().map(|p| p.slot.clone()).collect::<Vec<_>>());
+            }
+        }
+        // Said first, or `return_pci` would give them back.
+        self.state
+            .lock()
+            .unwrap()
+            .pci_starting
+            .insert(name.into(), slots.concat());
+        self.programs
+            .run("modprobe", &[vm_pci::DRIVER])
+            .map_err(|e| format!("the driver that gives PCI devices away: {e}"))?;
+        for slot in slots.iter().flatten() {
+            let has = |parts: &[vm_pci::Part]| {
+                let p = parts.iter().find(|p| p.slot == *slot);
+                p.is_some_and(|p| p.driver.as_deref() == Some(vm_pci::DRIVER))
+            };
+            if !has(&parts) {
+                self.drive(slot, Some(vm_pci::DRIVER))
+                    .map_err(|e| format!("the server did not let go of {slot}: {e}"))?;
+                if !has(&self.pci_parts()) {
+                    return Err(format!("the server did not let go of {slot}"));
+                }
+            }
+        }
+        Ok((slots, groups))
+    }
+
+    /// Gives the server back the PCI devices of machines that are off.
+    pub fn return_pci(&self) {
+        let ours = Path::new("/sys/bus/pci/drivers").join(vm_pci::DRIVER);
+        let there: Vec<String> = std::fs::read_dir(self.programs.host(&ours))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| vm_pci::full_slot(&e.file_name().to_string_lossy()))
+            .collect();
+        if there.is_empty() || self.config.is_none() {
+            return;
+        }
+        let held = self.pci_held(&self.pci_parts());
+        for slot in there {
+            if held.iter().any(|(_, s)| s.contains(&slot)) {
+                continue;
+            }
+            match self.drive(&slot, None) {
+                Ok(()) => eprintln!("paritasd: the server has PCI device {slot} back"),
+                Err(e) => eprintln!("paritasd: PCI device {slot} is not back: {e}"),
+            }
+        }
+    }
+
     /// Hands running machines their USB devices that were plugged in since,
     /// and takes back those pulled out. Called every few seconds.
     pub fn watch_usb(&self) {
@@ -994,6 +1161,11 @@ impl Vms {
                 s.fetching,
             )
         };
+        let (pci_devices, pci_unavailable) = if self.config.is_some() {
+            self.pci_choices()
+        } else {
+            Default::default()
+        };
         let (total, free) = self.memory();
         let on_bridge = |program: &str, args: &[&str]| {
             private
@@ -1074,6 +1246,8 @@ impl Vms {
             private,
             error,
             machines,
+            pci_devices,
+            pci_unavailable,
             tools: GuestTools {
                 version: vm_tools::VERSION.into(),
                 bytes: vm_tools::BYTES,
@@ -1767,6 +1941,13 @@ impl Vms {
     }
 
     fn start(&self, name: &str) -> Result<String, String> {
+        let result = self.start_with(name);
+        // It runs, or its PCI devices go back to the server.
+        self.state.lock().unwrap().pci_starting.remove(name);
+        result
+    }
+
+    fn start_with(&self, name: &str) -> Result<String, String> {
         let config = self.load(name)?;
         let ready = self.ready()?;
         let spec = &config.spec;
@@ -1800,6 +1981,7 @@ impl Vms {
         let run = |program: &str, args: &[&str]| self.programs.run(program, args);
         // One that is not there is handed over when it comes.
         let usb = self.usb_nodes(name, spec);
+        let (pci, pci_groups) = self.take_pci(name, spec)?;
         run("mkdir", &["-p", "-m", "0700", RUN])?;
         // Left by a run that was cut short.
         for n in 0..spec.nics.len() {
@@ -1834,6 +2016,14 @@ impl Vms {
         properties.push(format!("ReadWritePaths={} {RUN}", dir.display()));
         for node in usb.iter().flatten() {
             properties.push(format!("DeviceAllow={node} rw"));
+        }
+        if !pci_groups.is_empty() {
+            properties.push("DeviceAllow=/dev/vfio/vfio rw".into());
+            // The devices reach into its memory, which must stay in place.
+            properties.push("LimitMEMLOCK=infinity".into());
+        }
+        for group in &pci_groups {
+            properties.push(format!("DeviceAllow=/dev/vfio/{group} rw"));
         }
         // The devices of the cards on the local network, in their order.
         let mut open: Vec<String> = Vec::new();
@@ -1899,7 +2089,7 @@ impl Vms {
             args.extend(["/bin/sh", "-c", &script, "sh"].map(String::from));
         }
         args.push("/usr/bin/qemu-system-x86_64".into());
-        args.extend(qemu_args(&config, &dir, kvm, vhost, &usb));
+        args.extend(qemu_args(&config, &dir, kvm, vhost, &usb, &pci));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let since = run("date", &["+%s"]).unwrap_or_default();
         let result = run("systemd-run", &args).map(drop).and_then(|()| {
@@ -1962,9 +2152,7 @@ impl Vms {
     /// a VLAN that VLAN's own over it, made if it is not there.
     fn lan_interface(&self, nic: &VmNic) -> Result<String, String> {
         let run = |args: &[&str]| self.programs.run("ip", args);
-        let found = crate::system::interfaces_in(
-            &run(&["-d", "-j", "address", "show"]).unwrap_or_default(),
-        );
+        let found = self.interfaces();
         let base = match &nic.interface {
             Some(i) => i.clone(),
             None => {
@@ -2189,6 +2377,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    impl Fake {
+        /// What the kernel does when told of a PCI device's driver.
+        fn kernel(&self, path: &str, text: &str) {
+            let pci = self.host(Path::new("/sys/bus/pci"));
+            let driver = |slot: &str| pci.join("devices").join(slot).join("driver");
+            let held = |slot: &str| pci.join("drivers/vfio-pci").join(slot);
+            if path.ends_with("driver_override") {
+                std::fs::write(self.host(Path::new(path)), text).unwrap();
+            } else if path.ends_with("unbind") {
+                std::fs::remove_file(driver(text)).unwrap();
+                let _ = std::fs::remove_file(held(text));
+            } else if path.ends_with("drivers_probe") {
+                let over = driver(text).with_file_name("driver_override");
+                let name = match std::fs::read_to_string(over).unwrap().as_str() {
+                    "" => "igc",
+                    _ => {
+                        std::fs::write(held(text), "").unwrap();
+                        "vfio-pci"
+                    }
+                };
+                std::os::unix::fs::symlink(format!("../../drivers/{name}"), driver(text)).unwrap();
+            }
+        }
+    }
+
     impl Programs for Fake {
         fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
             let line = format!("{program} {}", args.join(" "));
@@ -2200,6 +2414,13 @@ mod tests {
                 }
                 ("systemctl", ["stop", u]) => {
                     units.remove(*u);
+                    String::new()
+                }
+                // The kernel's files, for a PCI device.
+                ("sh", ["-c", _, "sh", path, text]) => {
+                    #[cfg(unix)]
+                    self.kernel(path, text);
+                    let _ = (path, text);
                     String::new()
                 }
                 ("systemd-run", _) => {
@@ -2367,7 +2588,7 @@ mod tests {
         };
         c.spec.nics[0].mac = "52:54:00:00:00:01".into();
         let line = |c: &VmConfig, kvm| {
-            qemu_args(c, Path::new("/mnt/disk1/vms/web"), kvm, true, &[]).join(" ")
+            qemu_args(c, Path::new("/mnt/disk1/vms/web"), kvm, true, &[], &[]).join(" ")
         };
         let l = line(&c, true);
         for part in [
@@ -2742,6 +2963,116 @@ mod tests {
         assert_eq!(there(&vms)[0], [true]);
         let since = fake.ran.lock().unwrap()[before..].join("\n");
         assert!(!since.contains("device_"), "{since}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A PCI device is taken from the server at the start, by one machine
+    /// only, and given back once it is off; not the way onto the network.
+    #[cfg(unix)]
+    #[test]
+    fn pci_devices() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("paritas-vm-pci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join("mnt");
+        std::fs::create_dir_all(mount.join("disk1")).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(
+            root.join("proc/meminfo"),
+            "MemTotal: 8388608 kB\nMemAvailable: 8388608 kB\n",
+        )
+        .unwrap();
+        let sys = root.join("sys");
+        std::fs::create_dir_all(sys.join("bus/pci/drivers/vfio-pci")).unwrap();
+        std::fs::create_dir_all(sys.join("class/net")).unwrap();
+        // The interfaces of the pretend `ip`: only the second has a link.
+        for (slot, interface, group) in [
+            ("0000:01:00.0", "enp1s0", "7"),
+            ("0000:02:00.0", "enp2s0", "8"),
+        ] {
+            let dir = sys.join("bus/pci/devices").join(slot);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (f, v) in [
+                ("vendor", "0x8086"),
+                ("device", "0x15f3"),
+                ("class", "0x020000"),
+            ] {
+                std::fs::write(dir.join(f), v).unwrap();
+            }
+            symlink("../../drivers/igc", dir.join("driver")).unwrap();
+            symlink(
+                format!("../../../kernel/iommu_groups/{group}"),
+                dir.join("iommu_group"),
+            )
+            .unwrap();
+            symlink(
+                format!("../../devices/pci0000:00/{slot}/net/{interface}"),
+                sys.join("class/net").join(interface),
+            )
+            .unwrap();
+        }
+        let fake = Fake {
+            root: root.clone(),
+            ran: Arc::default(),
+            units: Arc::default(),
+            obeys: Arc::new(Mutex::new(true)),
+            has: Arc::default(),
+            brings: Arc::default(),
+            locked: Arc::default(),
+            agent: Arc::default(),
+        };
+        let vms = Arc::new(Vms::with_programs(
+            Some(root.join("vms.json")),
+            root.join("machines"),
+            Box::new(fake.clone()),
+        ));
+        vms.set(Some(true), None).unwrap();
+        vms.array_started(&mount);
+        let choices = vms.info().pci_devices;
+        let words: Vec<_> = choices
+            .iter()
+            .map(|c| (c.pick.slot.as_str(), c.refused.is_some()))
+            .collect();
+        assert_eq!(words, [("0000:01:00.0", false), ("0000:02:00.0", true)]);
+        for (name, at) in [("router", 0), ("other", 0), ("bad", 1)] {
+            let mut s = spec(name);
+            s.nics.clear();
+            s.pci = vec![choices[at].pick.clone()];
+            vms.save(s, true).unwrap();
+        }
+        let driver = |slot: &str| {
+            let link = std::fs::read_link(sys.join("bus/pci/devices").join(slot).join("driver"));
+            link.unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let e = vms.act("bad", "start").unwrap_err();
+        assert!(e.contains("only way onto the network"), "{e}");
+        assert_eq!(driver("0000:02:00.0"), "igc");
+
+        vms.act("router", "start").unwrap();
+        assert_eq!(driver("0000:01:00.0"), "vfio-pci");
+        let line = fake.last("systemd-run");
+        for part in [
+            "--property=DeviceAllow=/dev/vfio/7 rw",
+            "--property=LimitMEMLOCK=infinity",
+            "vfio-pci,host=0000:01:00.0,bus=given0",
+        ] {
+            assert!(line.contains(part), "{part} not in {line}");
+        }
+        let e = vms.act("other", "start").unwrap_err();
+        assert!(e.contains("router, which is running, has"), "{e}");
+        // While it runs it keeps it; after that the server has it back.
+        vms.return_pci();
+        assert_eq!(driver("0000:01:00.0"), "vfio-pci");
+        vms.act("router", "force-off").unwrap();
+        vms.return_pci();
+        assert_eq!(driver("0000:01:00.0"), "igc");
+        let count = fake.ran.lock().unwrap().len();
+        vms.return_pci();
+        assert_eq!(fake.ran.lock().unwrap().len(), count, "nothing to do");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

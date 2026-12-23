@@ -656,6 +656,8 @@ Logged in, it can also:
   run, marked *VM*: those on the local network from the interface they
   use, those on the private one behind the server, with their addresses
   where they are known. In a narrow window it is a tree.
+  Below the interfaces are the server's **VLANs** (`--vlan`), each with an
+  address there or none.
 - **Use the command line** (logged in), on Console: root's shell, in the
   page. It is a terminal with colours, full-screen programs (`nano`,
   `less`, `top`), 3000 lines to scroll back, copying (select, then Ctrl-C;
@@ -1383,8 +1385,9 @@ On the web page, Docker's pages follow Portainer's (logged in):
   gateway and the containers on it. **Add Network…** makes a bridge
   network (its subnet chosen by Docker unless given), or a macvlan or
   ipvlan one on a network interface of the server, which puts
-  containers on the local network with their own addresses (its subnet
-  needed; an address range for the containers, and a gateway, optional);
+  containers on the local network, or on a VLAN of it, with their own
+  addresses (its subnet needed; an address range for the containers, and a
+  gateway, optional);
   any can be internal (no traffic outside it). Ticked ones are removed if
   no container is on them; Docker's own (`bridge`, `host`, `none`) stay.
 - **Docker › Images**: every image with its names, the containers using
@@ -1404,7 +1407,7 @@ On the web page, Docker's pages follow Portainer's (logged in):
   ticked ones are removed, with their files, if no container uses them,
   even a stopped one.
 
-### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | tools <NAME> [--eject] | remove <NAME> [--delete-disk] | usb`
+### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | tools <NAME> [--eject] | remove <NAME> [--delete-disk] | usb | pci`
 
 Virtual machines, on the Paritas OS. As with Docker, they run only while
 the array is started. A machine's settings are kept on the stick
@@ -1422,16 +1425,26 @@ like the rest, which takes space as it is filled.
   `--memory` in MiB (2048), `--disk` in GiB (32; it can be made larger
   later, never smaller; 0 for none), `--iso` (a disc image in a share, by
   full path; `none` takes it out), `--bios` (rather than UEFI),
-  `--network`, `--interface`, `--usb` (below) and `--autostart` (start it
-  with the array).
+  `--network`, `--usb`, `--pci` (below) and `--autostart` (start it with
+  the array).
   The disk is tried first, then the CD: a new machine starts its installer.
-- The networks: **`lan`** (the default) puts it on the local network
-  through one of the server's interfaces, with an address of its own from
-  the router; it and the server cannot reach each other that way.
-  **`private`** puts it behind the server, which gives it an address
+- **`--network <CARD>`** is a network card; repeat it for more, up to 8
+  (those given replace the ones it had, each keeping the MAC address of the
+  one in its place), or `none`. **`lan`** (the default) puts it on the
+  local network through one of the server's interfaces, with an address of
+  its own from the router; it and the server cannot reach each other that
+  way. **`private`** puts it behind the server, which gives it an address
   (192.168.122.x, or another range if that one is in use) and a way to
   the internet, and whose shares it can use; other computers cannot reach
-  it. **`both`** gives it a card on each.
+  it. After commas follow, for example `lan,interface=enp3s0,vlan=20`:
+
+  | Part | Meaning |
+  | --- | --- |
+  | `interface=<NAME>` | For `lan`: the server's interface; the one with its way out if not given (`auto`). |
+  | `vlan=<ID>` | For `lan`: the VLAN (802.1Q) it is on, which the machine itself sees untagged. The VLAN need not be among the server's own. |
+  | `trunk` | For `lan`: every VLAN, tagged, besides the untagged traffic, for a machine that is a router. Not those the server itself is on through that interface: it takes these first. |
+  | `model=virtio \| intel` | The card it sees: the fast one, for which Windows needs its guest tools, or an Intel gigabit one. By its system if not given. |
+  | `mac=<ADDRESS>` | Its MAC address; made up if not given. |
 - **`--usb <DEVICE>`** gives it a USB device of the server's, such as a
   Zigbee stick for Home Assistant; repeat it for more, up to 8. `DEVICE` is
   what **`paritas vm usb`** lists: its `vendor:product`, its serial number,
@@ -1444,6 +1457,16 @@ like the rest, which takes space as it is filled.
   has it. The machine's sandbox can open that device and no other. Hubs and
   storage (disks, sticks, card readers) are never listed nor given, as the
   array's disks and the boot stick are among them.
+- **`--pci <ADDRESS>`** gives it a PCI or PCIe device of the server's, such
+  as a graphics or network card; repeat it for more, up to 8. **`paritas vm
+  pci`** lists them by address (`01:00.0`), with what goes along (the
+  device's whole IOMMU group: a graphics card's HDMI audio) and why some
+  stay with the server: disks behind them, in a USB port too; the server's
+  only way onto the network; its own screen; parts of the mainboard. That is
+  looked at again at each start. The machine has the device while it runs,
+  and the server has it back within seconds afterwards. All the machine's
+  memory is taken when it starts. The IOMMU (VT-d or AMD-Vi) must be on in
+  the BIOS.
 - **`start`** refuses if there is not enough free memory (the system runs
   from memory, and keeps 512 MiB). **`shutdown`** asks its
   `qemu-guest-agent`, if it runs one, and presses its power button, then
@@ -1524,6 +1547,7 @@ would drop what the newer version put in it.
   | `--timezone <ZONE>` | The time zone, such as `Europe/London` or `UTC`. |
   | `--dhcp` | Get an address by DHCP on every wired interface (the default). |
   | `--address <ADDR/PREFIX> --interface <NAME>` | A fixed address on one interface, such as `--address 192.168.1.10/24 --interface enp2s0`; other interfaces keep DHCP. With `--gateway <IP>` and `--dns <IP,IP>`. |
+  | `--vlan <VLAN>` | A VLAN (802.1Q) over an interface, whose port on the switch must be a trunk: `enp2s0.20` (no address of the server's there), `enp2s0.20=dhcp`, or `enp2s0.20=192.168.20.5/24`, then, after commas, `gateway=<IP>` (used only if the untagged network has none) and `dns=<IP>`. Repeat it for more; those given replace the ones there were; `none` removes them all. Machines and containers can use VLANs that are not listed here. |
   | `--ssh-keys <FILE>` | The public keys that may log in as root over SSH, replacing those set: a file in `authorized_keys` form (`-` reads standard input; an empty file removes them all). Options before a key are not accepted. |
 
   Everything is checked before anything is changed. The network is changed

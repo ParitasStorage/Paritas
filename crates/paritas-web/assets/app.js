@@ -1521,6 +1521,8 @@ function degrees(text) {
 }
 // The unit is known before anything with a temperature is drawn.
 const unitKnown = async () => dashPrefs || !session.logged_in || (await readPrefs());
+// A disk in words that tell it from another of its kind, as its label does.
+const diskWords = (d) => [d.path, d.model || 'disk', d.serial, human(d.bytes)].filter(Boolean).join(' · ');
 async function readJson(response) {
   await unitKnown();
   return JSON.parse(degrees(await response.text()));
@@ -2297,7 +2299,7 @@ function renderOldDisks(member) {
           'span',
           { className: 'disk-text' },
           el('span', { className: 'disk-path mono' }, d.path),
-          el('span', { className: 'muted' }, [d.model, human(d.bytes), what].filter(Boolean).join(' · ')),
+          el('span', { className: 'muted' }, [d.model, d.serial, human(d.bytes), what].filter(Boolean).join(' · ')),
         ),
         button,
       );

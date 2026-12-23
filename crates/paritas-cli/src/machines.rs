@@ -4,6 +4,7 @@
 use crate::{CmdResult, ask_server, done};
 use clap::{Args, Subcommand, ValueEnum};
 use paritasd::control::{Request, Response};
+use paritasd::vm_pci::{Choice as PciChoice, PciPick};
 use paritasd::vm_usb::{UsbChoice, UsbPick};
 use paritasd::vms::{GuestOs, VmNic, VmSpec, VmsInfo};
 
@@ -77,6 +78,9 @@ pub enum VmCommand {
     },
     /// List the USB devices machines can be given.
     Usb,
+    /// List the PCI devices (graphics and network cards), and which of them
+    /// machines can be given.
+    Pci,
     /// Remove it; its disk is kept.
     Remove {
         /// The machine.
@@ -126,14 +130,31 @@ pub struct Hardware {
     /// more: those given replace the ones it had. "none" takes them away.
     #[arg(long, value_name = "DEVICE")]
     usb: Vec<String>,
+    /// Give it a PCI device of the server's while it runs, with its IOMMU
+    /// group, by the address `paritas vm pci` lists: 01:00.0. Repeat for
+    /// more: those given replace the ones it had. "none" takes them away.
+    #[arg(long, value_name = "ADDRESS")]
+    pci: Vec<String>,
     /// Start it with the array (false).
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     autostart: Option<bool>,
 }
 
 impl Hardware {
-    /// `spec` with what was given changed; `usb` are the devices there are.
-    fn over(self, mut spec: VmSpec, usb: &[UsbChoice]) -> Result<VmSpec, String> {
+    /// `spec` with what was given changed; `usb` and `pci` are the devices
+    /// there are.
+    fn over(
+        self,
+        mut spec: VmSpec,
+        usb: &[UsbChoice],
+        pci: &[PciChoice],
+    ) -> Result<VmSpec, String> {
+        if !self.pci.is_empty() {
+            let given = self.pci.iter().filter(|w| *w != "none");
+            spec.pci = given
+                .map(|words| pick_pci(words, pci))
+                .collect::<Result<_, _>>()?;
+        }
         if !self.usb.is_empty() {
             let given = self.usb.iter().filter(|w| *w != "none");
             spec.usb = given
@@ -185,6 +206,23 @@ fn pick(words: &str, usb: &[UsbChoice]) -> Result<UsbPick, String> {
     }
 }
 
+/// The PCI device at address `words`, if a machine can have it.
+fn pick_pci(words: &str, pci: &[PciChoice]) -> Result<PciPick, String> {
+    let slot = paritasd::vm_pci::full_slot(words);
+    let found = pci.iter().find(|c| Some(&c.pick.slot) == slot.as_ref());
+    match found {
+        None => Err(format!(
+            "there is no PCI device {words} to choose: `paritas vm pci` lists them"
+        )),
+        Some(PciChoice {
+            refused: Some(why),
+            pick,
+            ..
+        }) => Err(format!("{} stays with the server: {why}", pick.name)),
+        Some(c) => Ok(c.pick.clone()),
+    }
+}
+
 const NOT_RUNNING: &str = "paritas serve is not running";
 
 fn ask(req: Request) -> Result<Response, Box<dyn std::error::Error>> {
@@ -230,7 +268,8 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
                 nics: vec![VmNic::default()],
                 ..VmSpec::default()
             };
-            let spec = with.over(new, &vms()?.usb)?;
+            let all = vms()?;
+            let spec = with.over(new, &all.usb, &all.pci_devices)?;
             done(ask(Request::SaveVm { spec, new: true })?)
         }
         VmCommand::Set { name, with } => {
@@ -240,7 +279,7 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
                 .into_iter()
                 .find(|m| m.config.spec.name == name)
                 .ok_or_else(|| format!("there is no virtual machine {name}"))?;
-            let spec = with.over(now.config.spec, &all.usb)?;
+            let spec = with.over(now.config.spec, &all.usb, &all.pci_devices)?;
             done(ask(Request::SaveVm { spec, new: false })?)
         }
         VmCommand::Usb => {
@@ -254,6 +293,25 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
                     .serial
                     .map_or(String::new(), |s| format!(", serial {s}"));
                 println!("{}  {} at {}{serial}", c.pick.id, c.pick.name, c.at);
+            }
+            Ok(())
+        }
+        VmCommand::Pci => {
+            let info = vms()?;
+            if let Some(why) = info.pci_unavailable {
+                println!("machines can be given no PCI devices: {why}");
+            }
+            for c in info.pci_devices {
+                println!("{}  {} ({})", c.pick.slot, c.pick.name, c.pick.id);
+                for w in &c.with {
+                    println!("              with {w}");
+                }
+                if let Some(n) = &c.note {
+                    println!("              {n}");
+                }
+                if let Some(why) = &c.refused {
+                    println!("              stays with the server: {why}");
+                }
             }
             Ok(())
         }

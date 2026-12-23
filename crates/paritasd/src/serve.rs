@@ -3626,6 +3626,7 @@ pub fn serve(
                     // Soon after a device is plugged in, a machine has it.
                     while !shared.finished.load(Ordering::SeqCst) {
                         shared.options.vms.watch_usb();
+                        shared.options.vms.return_pci();
                         for _ in 0..8 {
                             if shared.finished.load(Ordering::SeqCst) {
                                 break;

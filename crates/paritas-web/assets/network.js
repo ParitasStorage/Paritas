@@ -76,14 +76,14 @@
     const on = el('select', {}, ...names.map((n) => el('option', { value: n }, n)));
     on.value = v.interface || names[0] || '';
     const id = el('input', { type: 'number', min: 1, max: 4094, step: 1, value: v.id || '', placeholder: '20' });
-    const mode = el('select', {}, el('option', { value: 'none' }, 'None: for VMs and containers'), el('option', { value: 'dhcp' }, 'DHCP'), el('option', { value: 'static' }, 'Fixed'));
+    const mode = el('select', {}, el('option', { value: 'none' }, 'None'), el('option', { value: 'dhcp' }, 'DHCP'), el('option', { value: 'static' }, 'Fixed'));
     mode.value = v.mode || 'none';
     const address = text(v.address || '', '192.168.20.10/24');
     const gateway = text(v.gateway || '', '192.168.20.1');
     const dns = text((v.dns || []).join(', '), '192.168.20.1');
     const remove = el('button', { type: 'button', className: 'button small danger-outline' }, 'Remove');
     const fixed = el('div', { className: 'vlan-fixed' }, field('Address', address), field('Gateway', gateway, 'Used only if the untagged network has none.'), field('DNS servers', dns));
-    const row = el('fieldset', { className: 'vlan-row' }, el('div', { className: 'vlan-main' }, field('Interface', on), field('VLAN ID', id), field('The server’s address', mode), remove), fixed);
+    const row = el('fieldset', { className: 'vlan-row' }, el('div', { className: 'vlan-main' }, field('Interface', on), field('VLAN ID', id), field('The server’s address', mode, 'None: for VMs and containers only.'), remove), fixed);
     row.vlan = () => ({
       interface: on.value,
       id: Number(id.value) || 0,
@@ -253,7 +253,7 @@
     }
     const lanColumn = el('div', { className: 'nm-column nm-lans' });
     [...lans.values()].forEach((lan, n) => {
-      const facts = [el('span', { className: 'nm-kicker' }, lan.vlan ? `Local network, VLAN ${lan.vlan.id}` : 'Local network'), el('span', { className: 'nm-address' }, lan.vlan && lan.subnet === 'No address' ? 'No address of the server’s' : lan.subnet)];
+      const facts = [el('span', { className: 'nm-kicker' }, lan.vlan ? `VLAN ${lan.vlan.id}` : 'Local network'), el('span', { className: 'nm-address' }, lan.vlan && lan.subnet === 'No address' ? 'No address of the server’s' : lan.subnet)];
       if (lan.gateway) facts.push(el('span', { className: 'nm-note' }, 'Router ', el('span', { className: 'mono' }, lan.gateway)));
       lanColumn.append(node(`lan${n}`, 'nm-lan', ...facts));
       for (const i of lan.interfaces) edges.push({ from: `lan${n}`, to: `if:${i.name}`, kind: 'lan' });

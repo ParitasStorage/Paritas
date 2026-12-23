@@ -327,6 +327,10 @@ test('a virtual machine is made, started and typed into', async () => {
   await d.js('document.getElementById("vm-edit-form").requestSubmit()');
   assert.match(await d.text('#vm-edit-error'), /name/i);
   await d.set('vm-edit-name', 'made');
+  // A graphics card; those that stay with the server cannot be chosen.
+  assert.equal(await d.js('document.querySelectorAll("#vm-edit-pci input").length'), 2);
+  assert.match(await d.js('document.getElementById("vm-edit-pci-refused").textContent'), /disks are behind it/);
+  await d.click('#vm-edit-pci input');
   // Three network cards: on a VLAN, a trunk, and the private network.
   const field = (row, label, value) => d.js(`(() => { const r = document.querySelectorAll('.vm-nic')[${row}]; const l = [...r.querySelectorAll('label')].find((x) => x.textContent === ${JSON.stringify(label)}); const e = document.getElementById(l.htmlFor); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('change', { bubbles: true })); return e.offsetParent !== null; })()`);
   await d.click('#vm-edit-nic-add');
@@ -338,6 +342,7 @@ test('a virtual machine is made, started and typed into', async () => {
   assert.equal(await d.js('[...document.querySelectorAll(".vm-nic")[2].querySelectorAll("label")].some((l) => l.offsetParent && l.textContent === "VLANs")'), false);
   await d.js('document.getElementById("vm-edit-form").requestSubmit()');
   await d.until('location.hash === "#/vms/machines/made" && document.querySelector("#vm-actions button")');
+  assert.match(await d.text('#vm-facts'), /Quadro P1000/);
   const cards = await d.text('#vm-facts');
   for (const words of [/Local network, VLAN 20/, /Local network, trunk/, /Private network/]) assert.match(cards, words);
   await d.press('#vm-actions', 'Start');

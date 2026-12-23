@@ -119,6 +119,58 @@ impl Default for DemoVms {
     }
 }
 
+/// The demo's PCI devices, and which machines can be given.
+fn pci_choices() -> Vec<paritasd::vm_pci::Choice> {
+    use paritasd::vm_pci::{Choice, PciPick};
+    let choice = |slot: &str, id: &str, name: &str, class: &str| Choice {
+        pick: PciPick {
+            slot: format!("0000:{slot}"),
+            id: id.into(),
+            name: name.into(),
+        },
+        class: class.into(),
+        ..Choice::default()
+    };
+    vec![
+        Choice {
+            with: vec!["NVIDIA Corporation GP107GL High Definition Audio Controller".into()],
+            ..choice(
+                "01:00.0",
+                "10de:1cb1",
+                "NVIDIA Corporation GP107GL [Quadro P1000]",
+                "VGA compatible controller",
+            )
+        },
+        Choice {
+            note: Some("the server uses it as enp3s0".into()),
+            ..choice(
+                "03:00.0",
+                "8086:15f3",
+                "Intel Corporation Ethernet Controller I225-V",
+                "Ethernet controller",
+            )
+        },
+        Choice {
+            refused: Some("it draws the server's own screen".into()),
+            ..choice(
+                "00:02.0",
+                "8086:46d1",
+                "Intel Corporation Alder Lake-N [UHD Graphics]",
+                "VGA compatible controller",
+            )
+        },
+        Choice {
+            refused: Some("disks are behind it: sda, sdb, sdc".into()),
+            ..choice(
+                "00:17.0",
+                "8086:54d3",
+                "Intel Corporation Alder Lake-N SATA AHCI Controller",
+                "SATA controller",
+            )
+        },
+    ]
+}
+
 fn give_macs(n: u8, spec: &mut VmSpec) {
     for (k, nic) in spec.nics.iter_mut().enumerate() {
         if nic.mac.is_empty() {
@@ -224,6 +276,8 @@ impl DemoVms {
                 })
                 .collect(),
             usb: choices(),
+            pci_devices: pci_choices(),
+            pci_unavailable: None,
             tools: GuestTools {
                 version: vm_tools::VERSION.into(),
                 bytes: vm_tools::BYTES,

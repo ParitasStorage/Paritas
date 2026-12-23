@@ -2160,6 +2160,13 @@
           this server, lets them.</p>
       </div>
       <fieldset class="vm-wide vm-usb">
+        <legend>PCIe devices</legend>
+        <div id="vm-edit-pci"></div>
+        <details id="vm-edit-pci-kept"><summary>Those that stay with the server</summary><ul id="vm-edit-pci-refused"></ul></details>
+        <p class="dialog-note">Such as a graphics card for a media server. The machine has them while it runs, and the
+          server does not. All the machine’s memory is then taken when it starts.</p>
+      </fieldset>
+      <fieldset class="vm-wide vm-usb">
         <legend>USB devices</legend>
         <div id="vm-edit-usb"></div>
         <p class="dialog-note">Such as a Zigbee stick for Home Assistant. The machine has them while it runs, and the

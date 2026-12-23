@@ -195,7 +195,7 @@
     // Solid-state disks first: a cache is meant to be fast.
     disks.sort((a, b) => Number(a.health?.rotational !== false) - Number(b.health?.rotational !== false) || (a.transport === 'nvme' ? -1 : 0));
     $('cache-pick').replaceChildren(
-      ...disks.map((d) => el('option', { value: d.path }, `${d.path} · ${d.model || 'disk'} · ${human(d.bytes)}${d.contents.kind === 'blank' ? '' : ' · not blank'}`)),
+      ...disks.map((d) => el('option', { value: d.path }, `${diskWords(d)}${d.contents.kind === 'blank' ? '' : ' · not blank'}`)),
     );
     $('cache-pick-none').hidden = disks.length > 0;
     $('cache-pick').hidden = !disks.length;

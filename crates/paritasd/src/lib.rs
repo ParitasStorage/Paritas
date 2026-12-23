@@ -59,6 +59,7 @@ pub mod units;
 pub mod update;
 pub mod users;
 pub mod vm_nics;
+pub mod vm_pci;
 pub mod vm_tools;
 pub mod vm_usb;
 pub mod vms;

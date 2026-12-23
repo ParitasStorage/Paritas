@@ -967,7 +967,7 @@
     writing.disks = usable;
     select.replaceChildren(
       ...(usable.length
-        ? [el('option', { value: '' }, 'Choose a disk'), ...usable.map((d) => el('option', { value: d.path }, `${d.path} · ${[d.model, human(d.bytes)].filter(Boolean).join(' · ')}${d.contents.kind === 'data' ? ' · has data' : ' · blank'}`))]
+        ? [el('option', { value: '' }, 'Choose a disk'), ...usable.map((d) => el('option', { value: d.path }, `${diskWords(d)}${d.contents.kind === 'data' ? ' · has data' : ' · blank'}`))]
         : [el('option', { value: '' }, `No unassigned disk of ${human(e.bytes)} or more, not in use`)]),
     );
   }

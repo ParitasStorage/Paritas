@@ -150,6 +150,7 @@
       [m.nics.length > 1 ? 'Network cards' : 'Network card', m.nics.length ? el('span', {}, ...m.nics.flatMap((c, i) => [i ? el('br') : null, nicWords(c, (m.through || [])[i]), ' ', el('code', {}, c.mac)]).filter(Boolean)) : 'None'],
       ['Addresses', m.addresses.length ? el('span', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ')) : m.state === 'stopped' || !m.nics.length ? null : 'Not known: on the local network, they show once it has guest tools'],
       ['Guest tools', m.state === 'stopped' ? null : guestTools(m)],
+      ['PCIe devices', (m.pci || []).length ? el('span', {}, ...m.pci.flatMap((p, i) => [i ? el('br') : null, p.name || p.slot]).filter(Boolean)) : null],
       ['USB devices', (m.usb || []).length ? el('span', {}, ...m.usb.flatMap((u, i) => [i ? el('br') : null, usbName(u), m.usb_there && m.usb_there.length ? (m.usb_there[i] ? null : ' (not plugged in)') : null]).filter(Boolean)) : null],
       ['Starts with the array', m.autostart ? 'Yes' : 'No'],
     ];
@@ -318,6 +319,29 @@
     $('vm-edit-usb').replaceChildren(...(rows.length ? rows : [el('p', { className: 'muted' }, 'None is plugged in that a machine can have.')]));
   }
 
+  // The PCI devices to choose from, those it was given that are not there
+  // now, and why the others cannot be chosen.
+  function drawPci(m) {
+    const given = (m && m.pci) || [];
+    const all = info.pci_devices || [];
+    const has = (p) => given.some((g) => g.slot === p.slot && g.id === p.id);
+    const row = (p, words) => {
+      const box = el('input', { type: 'checkbox', checked: has(p) });
+      box.pick = { slot: p.slot, id: p.id, name: p.name };
+      return el('label', { className: 'confirm' }, box, el('span', {}, p.name || p.slot, ' ', el('span', { className: 'muted' }, words)));
+    };
+    const rows = all.filter((c) => !c.refused || has(c)).map((c) => {
+      const other = info.machines.find((o) => (!m || o.name !== m.name) && (o.pci || []).some((p) => p.slot === c.slot));
+      const words = [c.slot.replace(/^0000:/, ''), (c.with || []).length ? `with ${c.with.join(', ')}` : '', c.note, c.refused ? `it stays with the server: ${c.refused}` : '', other ? `${other.name} is given it too: only one can run at a time` : ''];
+      return row(c, words.filter(Boolean).join('; '));
+    });
+    for (const p of given) if (!all.some((c) => c.slot === p.slot && c.id === p.id)) rows.push(row(p, `${p.slot.replace(/^0000:/, '')}, not there now`));
+    $('vm-edit-pci').replaceChildren(...(rows.length ? rows : [el('p', { className: 'muted' }, info.pci_unavailable ? `None can be given: ${info.pci_unavailable}.` : 'There is none that a machine can have.')]));
+    const kept = all.filter((c) => c.refused && !has(c));
+    $('vm-edit-pci-kept').hidden = !kept.length;
+    $('vm-edit-pci-refused').replaceChildren(...kept.map((c) => el('li', {}, c.name, ' ', el('span', { className: 'muted' }, c.refused))));
+  }
+
   async function openEdit(m) {
     editing = m ? m.name : null;
     $('vm-edit-title').textContent = m ? `Edit ${m.name}` : 'Add a Virtual Machine';
@@ -337,6 +361,7 @@
     $('vm-edit-autostart').checked = Boolean(m && m.autostart);
     $('vm-edit-submit').textContent = m ? 'Save' : 'Add';
     drawUsb(m);
+    drawPci(m);
     syncEdit();
     $('vm-edit-dialog').showModal();
     $(m ? 'vm-edit-cpus' : 'vm-edit-name').focus();
@@ -374,6 +399,7 @@
       nics: [...$('vm-edit-nics').children].map((r) => r.nic()),
       autostart: $('vm-edit-autostart').checked,
       usb: [...$('vm-edit-usb').querySelectorAll('input:checked')].map((b) => b.pick),
+      pci: [...$('vm-edit-pci').querySelectorAll('input:checked')].map((b) => b.pick),
     };
     const iso = $('vm-edit-iso').value.trim();
     if (iso) spec.iso = iso;
