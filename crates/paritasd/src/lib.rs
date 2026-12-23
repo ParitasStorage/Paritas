@@ -56,6 +56,7 @@ pub mod stick;
 pub mod suspect;
 pub mod system;
 pub mod tailscale;
+pub mod transfers;
 pub mod units;
 pub mod update;
 pub mod users;

@@ -311,6 +311,16 @@ pub trait Programs: Send + Sync {
         #[cfg(not(unix))]
         Err(format!("{path}: Linux only"))
     }
+    /// Runs `program` with `args`, telling it `input`: its output.
+    fn feed(&self, program: &str, args: &[&str], input: &str) -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        return crate::fs::host_feed(program, args, input);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (args, input);
+            Err(format!("{program}: Linux only"))
+        }
+    }
     /// Fetches `url`, of at most `limit` bytes, to the system's `path`: see
     /// [`crate::download::to_file`].
     fn download(

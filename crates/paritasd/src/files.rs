@@ -140,6 +140,8 @@ pub enum OpKind {
     Fetch,
     /// A disk image written to a disk.
     Write,
+    /// Copying from or to another computer (see [`crate::transfers`]).
+    Transfer,
     /// Undoing another job.
     Undo,
 }
@@ -532,6 +534,26 @@ impl FileJobs {
                 Ok(format!("job {id} is being cancelled"))
             }
             None => Err(format!("there is no job {id}")),
+        }
+    }
+
+    /// Cancels every transfer with another computer, and waits until they
+    /// have ended: they hold folders of the array, which is to stop.
+    pub fn end_transfers(&self, wait: std::time::Duration) {
+        let asked = std::time::Instant::now();
+        loop {
+            let going = {
+                let jobs = self.jobs.lock().unwrap();
+                let all = jobs
+                    .iter()
+                    .filter(|(j, _)| j.kind == OpKind::Transfer && j.state == JobState::Running);
+                all.map(|(_, stop)| stop.store(true, Ordering::SeqCst))
+                    .count()
+            };
+            if going == 0 || asked.elapsed() > wait {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
 
@@ -1058,6 +1080,103 @@ mod sys {
 
     /// Whether `rel` is in `dir`'s filesystem tree: its kind, if so (not
     /// following a link at its end).
+    /// Folder `path` of `place`: where it is, what it is called, and it,
+    /// open. No link on the way leads out of the place.
+    pub(crate) fn folder(
+        mount_root: &Path,
+        place: &str,
+        path: &str,
+    ) -> Result<(PathBuf, String, OwnedFd), String> {
+        let rel = check_path(path)?;
+        let p = open_place(mount_root, place)?;
+        let fd = beneath(p.fd.as_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .map_err(|e| p.err(&rel, e))?;
+        let label = if rel.as_os_str().is_empty() {
+            p.root.label.clone()
+        } else {
+            format!("{}/{}", p.root.label, rel.display())
+        };
+        Ok((p.root.path.join(&rel), label, fd))
+    }
+
+    /// Has a file copied into `dir` from elsewhere, and the folders made
+    /// for it on the way, belong as their surroundings do.
+    pub(crate) fn fit_copied(dir: BorrowedFd, rel: &Path) {
+        let Ok(mut at) = dir.try_clone_to_owned() else {
+            return;
+        };
+        let parts: Vec<_> = rel.components().collect();
+        for (n, part) in parts.iter().enumerate() {
+            let std::path::Component::Normal(name) = part else {
+                return;
+            };
+            let Ok(name) = CString::new(name.as_bytes()) else {
+                return;
+            };
+            let (Ok(st), Ok(parent)) = (stat_in(at.as_fd(), &name), fstat(at.as_fd())) else {
+                return;
+            };
+            let is_dir = kind_of(st.st_mode) == EntryKind::Dir;
+            let last = n + 1 == parts.len();
+            if last && kind_of(st.st_mode) != EntryKind::File {
+                return;
+            }
+            if last || (st.st_uid, st.st_gid) != (parent.st_uid, parent.st_gid) {
+                let _ = fit(at.as_fd(), &name, is_dir);
+            }
+            if !last {
+                match open_in(at.as_fd(), &name, libc::O_DIRECTORY | libc::O_RDONLY, 0) {
+                    Ok(fd) => at = fd,
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    /// The same for all that is under `rel`.
+    pub(crate) fn fit_tree(dir: BorrowedFd, rel: &Path) {
+        let Ok(name) = cstr(rel) else {
+            return;
+        };
+        let Ok(st) = stat_in(dir, &name) else {
+            return;
+        };
+        match kind_of(st.st_mode) {
+            EntryKind::File => {
+                let _ = fit(dir, &name, false);
+            }
+            EntryKind::Dir => {
+                let _ = fit(dir, &name, true);
+                if let Ok(sub) = open_in(dir, &name, libc::O_DIRECTORY | libc::O_RDONLY, 0) {
+                    for n in names(sub.as_fd()).unwrap_or_default() {
+                        fit_tree(
+                            sub.as_fd(),
+                            Path::new(std::ffi::OsStr::from_bytes(n.as_bytes())),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Removes the file `rel` in `dir`, which was cut short.
+    pub(crate) fn remove_part(dir: BorrowedFd, rel: &Path) {
+        let (Some(name), parent) = (rel.file_name(), rel.parent().unwrap_or(Path::new(""))) else {
+            return;
+        };
+        let Ok(name) = CString::new(name.as_bytes()) else {
+            return;
+        };
+        let flags = libc::O_DIRECTORY | libc::O_RDONLY;
+        if let Ok(folder) = beneath(dir, parent, flags, 0)
+            && stat_in(folder.as_fd(), &name).is_ok_and(|s| kind_of(s.st_mode) == EntryKind::File)
+        {
+            // SAFETY: a C string and an open descriptor.
+            unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
+
     fn kind_beneath(dir: BorrowedFd, rel: &Path) -> Option<EntryKind> {
         let fd = beneath(dir, rel, libc::O_PATH | libc::O_NOFOLLOW, 0).ok()?;
         fstat(fd.as_fd()).ok().map(|st| kind_of(st.st_mode))
@@ -1707,7 +1826,7 @@ mod sys {
         };
         let (what, dest) = match op.kind {
             OpKind::Delete => (format!("Deleting {}", short_list(&items)), None),
-            OpKind::Rename | OpKind::Fetch | OpKind::Write | OpKind::Undo => {
+            OpKind::Rename | OpKind::Fetch | OpKind::Write | OpKind::Transfer | OpKind::Undo => {
                 return Err("copy, move or delete only".into());
             }
             OpKind::Copy | OpKind::Move => {

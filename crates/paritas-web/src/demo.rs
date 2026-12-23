@@ -527,6 +527,7 @@ pub struct Demo {
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
+    transfers: crate::demo_transfers::DemoTransfers,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
     emptying: crate::demo_empty::DemoEmpty,
@@ -1258,6 +1259,7 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
+            transfers: Default::default(),
             cache: Default::default(),
             emptying: Default::default(),
         };
@@ -1833,6 +1835,43 @@ impl Backend for Demo {
     ) -> Result<Box<dyn crate::consoles::Terminal>, String> {
         let (cols, rows) = paritasd::console::size(cols, rows);
         Ok(Box::new(crate::demo_console::DemoTerminal::new(cols, rows)))
+    }
+
+    fn transfers(&self) -> Result<paritasd::transfers::TransfersInfo, String> {
+        Ok(self.transfers.info())
+    }
+
+    fn save_connection(&self, c: paritasd::transfers::Connection) -> Result<String, String> {
+        self.transfers.save(c)
+    }
+
+    fn forget_connection(&self, name: &str) -> Result<String, String> {
+        self.transfers.forget(name)
+    }
+
+    fn make_transfer_key(&self) -> Result<String, String> {
+        self.transfers.make_key()
+    }
+
+    fn identify_host(
+        &self,
+        _host: &str,
+        _port: Option<u16>,
+    ) -> Result<paritasd::transfers::HostKeys, String> {
+        self.transfers.identify()
+    }
+
+    fn list_remote(
+        &self,
+        remote: paritasd::transfers::Remote,
+        password: Option<String>,
+        path: &str,
+    ) -> Result<Vec<paritasd::transfers::RemoteEntry>, String> {
+        self.transfers.list(remote, password.as_deref(), path)
+    }
+
+    fn start_transfer(&self, t: paritasd::transfers::Transfer) -> Result<String, String> {
+        self.transfers.start(&self.files.jobs, t)
     }
 
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

@@ -472,6 +472,7 @@ const PAGES = {
   shares: { title: 'Shares' },
   // #/files/<place>/<folder>
   files: { title: 'Files' },
+  transfer: { title: 'File Transfer' },
   users: { title: 'Users' },
   docker: { title: 'Docker › Overview' },
   'docker/templates': { title: 'Docker › Templates' },
@@ -897,6 +898,7 @@ function showRoute() {
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasRemote) window.paritasRemote.show();
+  if (window.paritasTransfer) window.paritasTransfer.show();
   if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
     if (changedDisk) {
@@ -937,6 +939,7 @@ function renderLocks() {
     window.paritasPackages?.clear();
     window.paritasNetwork?.clear();
     window.paritasRemote?.clear();
+    window.paritasTransfer?.clear();
     window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
     $('dash-notes-locked').hidden = false;
@@ -1299,6 +1302,7 @@ async function loadSession() {
   window.paritasPackages?.show();
   window.paritasNetwork?.show();
   window.paritasRemote?.show();
+  window.paritasTransfer?.show();
   window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();
   else window.paritasDocker?.load();

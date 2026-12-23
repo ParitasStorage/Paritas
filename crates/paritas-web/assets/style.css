@@ -1766,3 +1766,27 @@ pre.diag-text { max-height: 70vh; }
 /* Remote access. */
 #remote-page .panel .callout, #remote-page details { margin: 0.7rem 0; }
 #remote-page summary { cursor: pointer; }
+
+/* File Transfer: the other computer beside this server. */
+.tf-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.8rem 1rem; margin-bottom: 0.8rem; }
+.tf-fields label, #tf-there-scp label { display: block; margin-bottom: 0.3rem; font-weight: 600; font-size: 0.88rem; }
+.tf-fields input, .tf-fields select, #tf-there-scp input { width: 100%; }
+.settings-form input.tf-name { width: 13rem; }
+#tf-form .callout, #tf-key-row { margin: 0 0 0.8rem; }
+.tf-panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 1rem 1.4rem; }
+.tf-pane { min-width: 0; }
+.tf-pane h2 { overflow-wrap: anywhere; }
+.tf-pane .panel-head select { max-width: 60%; }
+.tf-path { display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.3rem; min-height: 2rem; margin-top: 0.4rem; }
+.tf-crumb, .tf-folder { padding: 0.1rem 0.25rem; border: 0; border-radius: 5px; background: none; color: var(--accent); font: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.tf-crumb:hover, .tf-folder:hover { text-decoration: underline; }
+.tf-scroll { height: 22rem; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.tf-scroll td { padding: 0.35rem 0.6rem; }
+.tf-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 1rem; }
+.tf-jobs { display: grid; gap: 0.6rem; margin: 0; padding: 0; list-style: none; }
+.tf-prints { margin: 0 0 0.75rem; padding-left: 1.2rem; overflow-wrap: anywhere; }
+#tf-panes select { width: auto; }
+
+/* Secrets that are not this page's login: hidden as one, but browsers do not
+   offer to save them in its place. */
+.secret:not(:placeholder-shown) { -webkit-text-security: disc; }

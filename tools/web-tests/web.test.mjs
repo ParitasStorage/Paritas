@@ -283,6 +283,40 @@ test('VLANs: added, waiting to be kept, and used by Docker', async () => {
   await d.until('document.getElementById("net-pending").hidden && !document.querySelector(".vlan-row")');
 });
 
+test('file transfer: connected, trusted, looked through and copied', async () => {
+  await d.go('transfer');
+  await d.until('!document.getElementById("tf-page").hidden && document.getElementById("tf-place").options.length > 0');
+  await d.set('tf-host', 'old-nas.lan');
+  await d.js('document.getElementById("tf-form").requestSubmit()');
+  await d.until('/user/i.test(document.getElementById("tf-error").textContent)');
+  await d.set('tf-user', 'me');
+  await d.set('tf-password', 'secret');
+  await d.js('document.getElementById("tf-form").requestSubmit()');
+  await d.until('document.getElementById("tf-host-dialog").open && /SHA256:/.test(document.getElementById("tf-prints").textContent)');
+  await d.click('#tf-host-dialog button[value=trust]');
+  await d.until('!document.getElementById("tf-panes").hidden && /photos/.test(document.getElementById("tf-there-rows").innerText)');
+  assert.equal(await d.js('document.getElementById("tf-get").disabled'), true);
+  await d.js('[...document.querySelectorAll("#tf-there-rows .tf-folder")].find((b) => b.textContent === "photos/").click()');
+  await d.until('/cover\\.jpg/.test(document.getElementById("tf-there-rows").innerText)');
+  await d.js('document.querySelectorAll("#tf-there-rows input").forEach((b) => b.click())');
+  await d.until('/Copy 3 to This Server/.test(document.getElementById("tf-get").textContent) && !document.getElementById("tf-get").disabled');
+  await d.click('#tf-get');
+  await d.until('/of 480/.test(document.getElementById("tf-jobs").innerText)', 'its progress');
+  await d.until('/12 files copied/.test(document.getElementById("tf-jobs").innerText)', 'it ends');
+  // Kept, without the password, and with the key that was trusted.
+  await d.set('tf-name', 'Old NAS');
+  await d.click('#tf-save');
+  await d.until('document.getElementById("tf-saved").value === "Old NAS"');
+  const kept = await d.js('fetch("/api/transfers").then((r) => r.text())');
+  assert.match(kept, /ssh-ed25519/);
+  assert.doesNotMatch(kept, /secret/);
+  await d.set('tf-protocol', 'scp');
+  await d.js('document.getElementById("tf-form").requestSubmit()');
+  await d.until('!document.getElementById("tf-there-scp").hidden && !document.getElementById("tf-panes").hidden');
+  await d.set('tf-scp-path', '/data/films');
+  await d.until('!document.getElementById("tf-get").disabled && document.getElementById("tf-existing").value === "replace"');
+});
+
 test('remote access: on, logged in, and a network shared', async () => {
   await d.go('settings/remote');
   await d.until('!document.getElementById("ts-on").disabled && !document.getElementById("remote-page").hidden');

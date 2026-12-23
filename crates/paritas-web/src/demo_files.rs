@@ -25,7 +25,7 @@ enum Node {
 pub struct DemoFiles {
     /// Every entry, by place and path ("share/media", "films/a.mkv").
     tree: Mutex<BTreeMap<(String, String), (Node, i64)>>,
-    jobs: FileJobs,
+    pub jobs: std::sync::Arc<FileJobs>,
     /// Whether the unassigned disk is mounted to browse.
     mounted: Mutex<bool>,
 }
@@ -96,7 +96,7 @@ impl Default for DemoFiles {
         }
         DemoFiles {
             tree: Mutex::new(tree),
-            jobs: FileJobs::default(),
+            jobs: std::sync::Arc::new(FileJobs::default()),
             mounted: Mutex::new(true),
         }
     }

@@ -100,6 +100,11 @@
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/tailscale/login`, `/api/tailscale/logout` | `{}`, or `{"key":"tskey-…"}` to log in with a key. Logged in. |
+//! | `GET /api/transfers` | `{"transfers":{…}}` ([`TransfersInfo`](paritasd::transfers::TransfersInfo)): the connections to other computers. Logged in. |
+//! | `POST /api/transfers/save`, `/forget`, `/key` | A [`Connection`](paritasd::transfers::Connection); `{"name":"…"}`; `{}`: makes this server an SSH key. Logged in. |
+//! | `POST /api/transfers/identify` | `{"host":"…","port":22}`: answers `{"host_keys":{…}}` ([`HostKeys`](paritasd::transfers::HostKeys)). Logged in. |
+//! | `POST /api/transfers/list` | `{"remote":{…},"password":"…","path":"/"}` ([`Remote`](paritasd::transfers::Remote)): answers `{"entries":[…]}`. Logged in. |
+//! | `POST /api/transfers/start` | A [`Transfer`](paritasd::transfers::Transfer): a job of the file browser's. Logged in. |
 //! | `POST /api/packages/install`, `/api/packages/remove` | `{"name":"iperf3"}`. Logged in. |
 //! | `GET /api/vms` | `{"vms":{…}}` ([`VmsInfo`](paritasd::vms::VmsInfo)): the virtual machines. Logged in. |
 //! | `POST /api/vms` | `{"enabled":true,"location":"disk2"}` (either): turns them on or off, or chooses their data disk. Logged in. |
@@ -139,6 +144,7 @@ mod demo_empty;
 mod demo_files;
 mod demo_hardware;
 mod demo_tailscale;
+mod demo_transfers;
 mod demo_vms;
 pub mod diagnostics;
 mod server;
@@ -157,6 +163,7 @@ const CONSOLE_JS: &str = include_str!("../assets/console.js");
 const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
 const REMOTE_JS: &str = include_str!("../assets/remote.js");
+const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
@@ -561,6 +568,7 @@ impl<'a> App<'a> {
             "/vms.js" => Reply::new(200, "text/javascript; charset=utf-8", VMS_JS),
             "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
             "/remote.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTE_JS),
+            "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
             }
@@ -843,13 +851,15 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
-            "/api/packages" | "/api/tailscale" | "/api/vms" | "/api/vms/images" => {
+            "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/vms"
+            | "/api/vms/images" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/transfers" => self.backend.transfers().map(|t| json!({ "transfers": t })),
                     "/api/vms" => self.backend.vms().map(|v| json!({ "vms": v })),
                     _ => self.backend.vm_images().map(|i| json!({ "images": i })),
                 };
@@ -1008,6 +1018,12 @@ impl<'a> App<'a> {
             | "/api/packages/remove"
             | "/api/tailscale/login"
             | "/api/tailscale/logout"
+            | "/api/transfers/save"
+            | "/api/transfers/forget"
+            | "/api/transfers/key"
+            | "/api/transfers/identify"
+            | "/api/transfers/list"
+            | "/api/transfers/start"
             | "/api/vms/save"
             | "/api/vms/remove"
             | "/api/vms/action"
@@ -1086,6 +1102,69 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(409, &why),
                 }
             }
+        }
+    }
+
+    /// Connects to other computers, and copies files from and to them.
+    /// What is logged names them, never a password.
+    fn transfers_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
+        use paritasd::transfers::{Connection, Direction, Remote, Transfer};
+        let bad = |e: serde_json::Error| Reply::error(400, &e.to_string());
+        let port = body["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+        match path {
+            "/api/transfers/save" => match serde_json::from_value::<Connection>(body.clone()) {
+                Ok(c) => {
+                    log(req, &format!("keep the connection {}", c.name));
+                    Reply::done(self.backend.save_connection(c))
+                }
+                Err(e) => bad(e),
+            },
+            "/api/transfers/forget" => match body["name"].as_str() {
+                Some(name) => {
+                    log(req, &format!("forget the connection {name}"));
+                    Reply::done(self.backend.forget_connection(name))
+                }
+                None => Reply::error(400, "give name"),
+            },
+            "/api/transfers/key" => {
+                log(req, "make an SSH key for transfers");
+                Reply::done(self.backend.make_transfer_key())
+            }
+            "/api/transfers/identify" => match body["host"].as_str() {
+                Some(host) => match self.backend.identify_host(host, port) {
+                    Ok(k) => Reply::json(200, json!({ "host_keys": k })),
+                    Err(why) => Reply::error(409, &why),
+                },
+                None => Reply::error(400, "give host"),
+            },
+            "/api/transfers/list" => {
+                match serde_json::from_value::<Remote>(body["remote"].clone()) {
+                    Ok(remote) => {
+                        let password = body["password"].as_str().map(str::to_string);
+                        let at = body["path"].as_str().unwrap_or("");
+                        match self.backend.list_remote(remote, password, at) {
+                            Ok(l) => Reply::json(200, json!({ "entries": l })),
+                            Err(why) => Reply::error(409, &why),
+                        }
+                    }
+                    Err(e) => bad(e),
+                }
+            }
+            _ => match serde_json::from_value::<Transfer>(body.clone()) {
+                Ok(t) => {
+                    let (n, host) = (t.names.len(), &t.remote.host);
+                    let here = format!("{}/{}", t.place, t.path);
+                    log(
+                        req,
+                        &match t.direction {
+                            Direction::Get => format!("copy {n} item(s) from {host} to {here}"),
+                            Direction::Put => format!("copy {n} item(s) from {here} to {host}"),
+                        },
+                    );
+                    Reply::done(self.backend.start_transfer(t))
+                }
+                Err(e) => bad(e),
+            },
         }
     }
 
@@ -1459,6 +1538,12 @@ impl<'a> App<'a> {
                 | "/api/tailscale"
                 | "/api/tailscale/login"
                 | "/api/tailscale/logout"
+                | "/api/transfers/save"
+                | "/api/transfers/forget"
+                | "/api/transfers/key"
+                | "/api/transfers/identify"
+                | "/api/transfers/list"
+                | "/api/transfers/start"
                 | "/api/vms/save"
                 | "/api/vms/remove"
                 | "/api/vms/action"
@@ -2037,6 +2122,12 @@ impl<'a> App<'a> {
                     Err(e) => Reply::error(400, &format!("settings: {e}")),
                 }
             }
+            "/api/transfers/save"
+            | "/api/transfers/forget"
+            | "/api/transfers/key"
+            | "/api/transfers/identify"
+            | "/api/transfers/list"
+            | "/api/transfers/start" => self.transfers_post(path, req, body),
             "/api/tailscale/login" | "/api/tailscale/logout" => {
                 let login = path.ends_with("login");
                 let key = body["key"].as_str().map(str::to_string);

@@ -608,6 +608,43 @@ pub enum Request {
     },
     /// Take the server out of its Tailscale network.
     TailscaleLogout,
+    /// The connections to other computers (see [`crate::transfers`]).
+    Transfers,
+    /// Keep a connection.
+    SaveConnection {
+        /// It, without a password.
+        connection: crate::transfers::Connection,
+    },
+    /// Forget a connection.
+    ForgetConnection {
+        /// Its name.
+        name: String,
+    },
+    /// Make this server an SSH key of its own.
+    MakeTransferKey,
+    /// Ask a computer for its SSH host keys.
+    IdentifyHost {
+        /// The computer.
+        host: String,
+        /// Its port, if not 22.
+        #[serde(default)]
+        port: Option<u16>,
+    },
+    /// List a folder on another computer.
+    ListRemote {
+        /// The computer.
+        remote: crate::transfers::Remote,
+        /// The user's password there.
+        #[serde(default)]
+        password: Option<String>,
+        /// The folder.
+        path: String,
+    },
+    /// Copy files from or to another computer, in the background.
+    StartTransfer {
+        /// Which, and where.
+        transfer: crate::transfers::Transfer,
+    },
     /// The virtual machines (see [`crate::vms`]).
     Vms,
     /// Turn virtual machines on or off, or choose their disks' data disk.
@@ -750,6 +787,9 @@ impl Request {
                 | Request::SetTailscale { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
+                | Request::SaveConnection { .. }
+                | Request::ForgetConnection { .. }
+                | Request::MakeTransferKey
                 | Request::SetVms { .. }
                 | Request::SetSelfTests { .. }
                 | Request::Empty { .. }
@@ -790,6 +830,9 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::Transfers
+                | Request::IdentifyHost { .. }
+                | Request::ListRemote { .. }
                 | Request::Vms
                 | Request::VmImages
         )
@@ -894,6 +937,12 @@ pub enum Response {
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::Transfers`].
+    Transfers(crate::transfers::TransfersInfo),
+    /// The answer to [`Request::IdentifyHost`].
+    HostKeys(crate::transfers::HostKeys),
+    /// The answer to [`Request::ListRemote`].
+    RemoteFiles(Vec<crate::transfers::RemoteEntry>),
     /// The answer to [`Request::Vms`].
     Vms(Box<crate::vms::VmsInfo>),
     /// The answer to [`Request::VmImages`].

@@ -134,6 +134,8 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// Copying files from and to other computers.
+    pub transfers: Arc<crate::transfers::Transfers>,
     /// The cache's mover (see [`crate::cache`]).
     pub mover: Arc<crate::cache::Mover>,
 }
@@ -175,6 +177,7 @@ impl Default for ServeOptions {
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            transfers: Arc::default(),
             mover: Arc::default(),
         }
     }
@@ -790,6 +793,17 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::vms::answer(&options.vms, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    #[cfg(target_os = "linux")]
+    let req = match crate::transfers::answer(
+        &options.transfers,
+        &options.packages,
+        &options.files,
+        options.mount_root.as_deref(),
+        req,
+    ) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -1943,6 +1957,13 @@ impl Shared<'_> {
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::Transfers
+            | Request::SaveConnection { .. }
+            | Request::ForgetConnection { .. }
+            | Request::MakeTransferKey
+            | Request::IdentifyHost { .. }
+            | Request::ListRemote { .. }
+            | Request::StartTransfer { .. }
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }
@@ -2359,6 +2380,7 @@ impl Shared<'_> {
     /// disks; what is only starting gives up first. Why it could not, if so.
     fn stop_docker_and_vms(&self) -> Vec<String> {
         let (docker, vms) = (&self.options.docker, &self.options.vms);
+        self.options.files.end_transfers(Duration::from_secs(15));
         docker.cancel_start();
         vms.cancel_start();
         let _turn = self.options.guests.lock().unwrap();
@@ -4099,6 +4121,13 @@ impl Idle<'_> {
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::Transfers
+            | Request::SaveConnection { .. }
+            | Request::ForgetConnection { .. }
+            | Request::MakeTransferKey
+            | Request::IdentifyHost { .. }
+            | Request::ListRemote { .. }
+            | Request::StartTransfer { .. }
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }

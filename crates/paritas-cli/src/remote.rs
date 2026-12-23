@@ -176,3 +176,10 @@ pub fn serve_tailscale() -> paritasd::tailscale::Tailscale {
     use paritasd::tailscale::{DEFAULT_CONFIG, Tailscale};
     Tailscale::new(crate::machines::managed().then(|| DEFAULT_CONFIG.into()))
 }
+
+/// Transfers with other computers, for `paritas serve`.
+#[cfg(target_os = "linux")]
+pub fn serve_transfers() -> paritasd::transfers::Transfers {
+    use paritasd::transfers::{DEFAULT_CONFIG, Transfers};
+    Transfers::new(crate::machines::managed().then(|| DEFAULT_CONFIG.into()))
+}

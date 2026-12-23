@@ -900,6 +900,9 @@ fn done(response: Response) -> CmdResult {
         | Response::Shares(_)
         | Response::Users(_)
         | Response::Tailscale(_)
+        | Response::Transfers(_)
+        | Response::HostKeys(_)
+        | Response::RemoteFiles(_)
         | Response::UserShares(_)
         | Response::FileRoots(_)
         | Response::Files(_)
@@ -1855,6 +1858,7 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        transfers: Arc::new(remote::serve_transfers()),
         ..ServeOptions::default()
     };
     let warn = || {
@@ -1876,6 +1880,7 @@ fn serve(
     if let Some(why) = options.packages.start() {
         warn()("Packages are not all in use", &why);
     }
+    options.transfers.tidy();
     // Its programs are among them, and it helps with an array that is not
     // well: before that too.
     if let Some(why) = options.tailscale.start() {

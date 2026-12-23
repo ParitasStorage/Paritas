@@ -636,6 +636,25 @@ Logged in, it can also:
   typed (as `remove --delete-files`).
 - **Manage users** (logged in), on the Users page: add users, change their
   passwords and remove them, and see the shares each may use over SMB.
+- **Copy files from and to other computers** (logged in), on File Transfer:
+  over SFTP, SCP, FTP (with TLS or without) or SMB (Samba, Windows). The
+  other computer's folders are on one side and this server's shares and
+  disks on the other; what is ticked is copied into the folder open on the
+  other side, and files there already stay, are replaced by newer ones, or
+  if they differ. Nothing is ever deleted there. It goes on in the
+  background, with its progress, and can be cancelled; stopping the array
+  cancels it.
+  - Passwords are asked for and not kept; a connection can be saved without
+    one (`config/paritas/transfers.json`). For SSH the server can have a key
+    of its own (`transfer-key`, beside it) to log in with.
+  - The first time, an SSH computer's fingerprints are shown to be
+    confirmed; with a saved connection, another key is refused later.
+  - SCP cannot list folders, so its paths are typed, and it replaces what is
+    there. Use SFTP if the other computer has it.
+  - The copying runs in a sandbox that reaches the folder chosen and no
+    other. Files brought here belong as those around them do. `rclone`, an
+    optional package of the release, does it (`scp` for SCP): it is
+    installed the first time.
 - **Change the system's settings** (logged in), on Settings › System, as
   `paritas system` does: host name and time zone, root's SSH keys and
   root's console password. When the server's clock is more than 2 minutes from

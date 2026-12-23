@@ -342,6 +342,43 @@ pub trait Backend: Send + Sync {
     fn tailscale_login(&self, _login: bool, _key: Option<String>) -> Result<String, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
     }
+    /// The connections to other computers.
+    fn transfers(&self) -> Result<paritasd::transfers::TransfersInfo, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Keeps a connection.
+    fn save_connection(&self, _c: paritasd::transfers::Connection) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Forgets a connection.
+    fn forget_connection(&self, _name: &str) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Makes this server an SSH key.
+    fn make_transfer_key(&self) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Asks a computer for its SSH host keys.
+    fn identify_host(
+        &self,
+        _host: &str,
+        _port: Option<u16>,
+    ) -> Result<paritasd::transfers::HostKeys, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Lists a folder on another computer.
+    fn list_remote(
+        &self,
+        _remote: paritasd::transfers::Remote,
+        _password: Option<String>,
+        _path: &str,
+    ) -> Result<Vec<paritasd::transfers::RemoteEntry>, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Copies files from or to another computer.
+    fn start_transfer(&self, _t: paritasd::transfers::Transfer) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
     /// The virtual machines.
     fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {
         Err(paritasd::vms::NOT_MANAGED.into())
@@ -1176,6 +1213,69 @@ mod socket {
             } else {
                 Request::TailscaleLogout
             })
+        }
+
+        fn transfers(&self) -> Result<paritasd::transfers::TransfersInfo, String> {
+            match self.ask(&Request::Transfers)? {
+                Some(Response::Transfers(t)) => Ok(t),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn save_connection(
+            &self,
+            connection: paritasd::transfers::Connection,
+        ) -> Result<String, String> {
+            self.done(&Request::SaveConnection { connection })
+        }
+
+        fn forget_connection(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::ForgetConnection { name: name.into() })
+        }
+
+        fn make_transfer_key(&self) -> Result<String, String> {
+            self.done(&Request::MakeTransferKey)
+        }
+
+        fn identify_host(
+            &self,
+            host: &str,
+            port: Option<u16>,
+        ) -> Result<paritasd::transfers::HostKeys, String> {
+            let host = host.into();
+            match self.ask(&Request::IdentifyHost { host, port })? {
+                Some(Response::HostKeys(k)) => Ok(k),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn list_remote(
+            &self,
+            remote: paritasd::transfers::Remote,
+            password: Option<String>,
+            path: &str,
+        ) -> Result<Vec<paritasd::transfers::RemoteEntry>, String> {
+            match self.ask(&Request::ListRemote {
+                remote,
+                password,
+                path: path.into(),
+            })? {
+                Some(Response::RemoteFiles(l)) => Ok(l),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn start_transfer(
+            &self,
+            transfer: paritasd::transfers::Transfer,
+        ) -> Result<String, String> {
+            self.done(&Request::StartTransfer { transfer })
         }
 
         fn vms(&self) -> Result<paritasd::vms::VmsInfo, String> {

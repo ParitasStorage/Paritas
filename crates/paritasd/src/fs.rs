@@ -187,6 +187,32 @@ mod sys {
         run(&mut cmd, program)
     }
 
+    /// Runs `program` with `args` in the system's mount namespace, with
+    /// `input` on its standard input: its output.
+    pub fn host_feed(program: &str, args: &[&str], input: &str) -> Result<String, String> {
+        use std::io::Write;
+        let fail = |e: std::io::Error| format!("cannot run {program}: {e}");
+        let mut child = host_command(program)?
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(fail)?;
+        if let Some(mut to) = child.stdin.take() {
+            to.write_all(input.as_bytes()).map_err(fail)?;
+        }
+        let out = child.wait_with_output().map_err(fail)?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "{program}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
     /// Runs `program` with `args` in the system's mount namespace.
     pub fn host_run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
         let mut cmd = host_command(program)?;

@@ -2470,3 +2470,51 @@ fn remote_access() {
     assert_eq!(send("/api/tailscale/logout", "{}").0, 200);
     assert_eq!(state(), "login");
 }
+
+/// File transfers: for whoever is logged in only, checked, and never with a
+/// password in a connection that is kept.
+#[test]
+fn file_transfers() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/transfers")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        });
+        (r.status, json(&r))
+    };
+    let remote = r#"{"protocol":"smb","host":"old-nas","user":"me"}"#;
+    let list = |password: &str| {
+        send(
+            "/api/transfers/list",
+            &format!(r#"{{"remote":{remote},"password":"{password}","path":""}}"#),
+        )
+    };
+    assert_eq!(list("wrong").0, 409);
+    assert_eq!(list("x").1["entries"][0]["name"], "media");
+    let bad = r#"{"remote":{"protocol":"gopher","host":"x"},"path":""}"#;
+    assert_eq!(send("/api/transfers/list", bad).0, 400);
+    let kept = r#"{"name":"Old","protocol":"smb","host":"old-nas","user":"me","path":"","password":"secret"}"#;
+    assert_eq!(send("/api/transfers/save", kept).0, 200);
+    let info = json(&get_in(&app, "/api/transfers"));
+    assert_eq!(info["transfers"]["connections"][0]["name"], "Old");
+    assert!(!info.to_string().contains("secret"));
+    let start = |names: &str| {
+        send(
+            "/api/transfers/start",
+            &format!(
+                r#"{{"remote":{remote},"direction":"get","remote_path":"media","place":"share/media","path":"","names":{names}}}"#
+            ),
+        )
+    };
+    assert_eq!(start("[]").0, 409);
+    assert_eq!(start(r#"["../x"]"#).0, 409);
+    assert_eq!(start(r#"["films"]"#).0, 200);
+    let jobs = json(&get_in(&app, "/api/files/jobs"));
+    assert_eq!(jobs["jobs"][0]["kind"], "transfer");
+    assert_eq!(send("/api/transfers/forget", r#"{"name":"Old"}"#).0, 200);
+}

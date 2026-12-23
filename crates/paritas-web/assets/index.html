@@ -19,6 +19,7 @@
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
 <script src="/remote.js" defer></script>
+<script src="/transfer.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
 <body class="gated">
@@ -87,6 +88,7 @@
     </li>
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
     <li><a href="#/files" data-route="files" title="Files" data-keywords="browse browser folders upload download copy move rename delete explorer"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg><span class="side-text">Files</span><span class="mark" id="mark-files" hidden></span></a></li>
+    <li><a href="#/transfer" data-route="transfer" title="File Transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/></svg><span class="side-text">File Transfer</span></a></li>
     <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
     <li class="group" data-group="docker">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-docker" title="Docker"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="side-text">Docker</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-docker-dot" hidden></span></button>
@@ -690,6 +692,102 @@
   </div>
 
   <!-- Files: the shares, the array's disks and mounted unassigned disks -->
+  <!-- File Transfer: between another computer and this server -->
+  <div class="page" data-page="transfer" hidden>
+    <div class="page-head">
+      <h1>File Transfer</h1>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to copy files from and to other computers.</p>
+    </section>
+    <div class="stack" id="tf-page" hidden>
+      <p class="callout info" id="tf-unavailable" hidden></p>
+      <form class="panel settings-form" id="tf-form" novalidate>
+        <div class="panel-head"><h2>Other Computer</h2>
+          <span class="with-button"><label for="tf-saved" class="visually-hidden">Saved connections</label>
+            <select id="tf-saved" class="compact"><option value="">New connection</option></select>
+            <button type="button" class="button small danger-outline" id="tf-forget" hidden>Forget</button></span></div>
+        <div class="tf-fields">
+          <div><label for="tf-protocol">Protocol</label>
+            <select id="tf-protocol">
+              <option value="sftp">SFTP (files over SSH)</option>
+              <option value="scp">SCP (older SSH copying)</option>
+              <option value="ftp">FTP</option>
+              <option value="smb">Samba / Windows share (SMB)</option>
+            </select></div>
+          <div><label for="tf-host">Name or address</label>
+            <input type="text" id="tf-host" autocomplete="off" spellcheck="false" placeholder="old-nas.lan"></div>
+          <div><label for="tf-port">Port</label>
+            <input type="number" id="tf-port" min="1" max="65535" step="1"></div>
+          <div><label for="tf-user">User</label>
+            <input type="text" id="tf-user" autocomplete="off" spellcheck="false"></div>
+          <div id="tf-with-row"><label for="tf-with">Log in with</label>
+            <select id="tf-with"><option value="password">A password</option><option value="key">This server’s SSH key</option></select></div>
+          <div id="tf-password-row"><label for="tf-password">Password</label>
+            <input type="text" class="secret" id="tf-password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder=" "></div>
+          <div id="tf-domain-row" hidden><label for="tf-domain">Domain</label>
+            <input type="text" id="tf-domain" autocomplete="off" spellcheck="false" placeholder="Usually empty"></div>
+          <div id="tf-tls-row" hidden><label for="tf-tls">Encryption</label>
+            <select id="tf-tls"><option value="explicit">TLS (FTPES)</option><option value="implicit">TLS from the start (FTPS)</option><option value="none">None</option></select></div>
+        </div>
+        <label class="confirm" id="tf-any-row" hidden><input type="checkbox" id="tf-any"> <span>Accept any certificate, such as one the computer made itself</span></label>
+        <p class="callout warn" id="tf-plain" hidden>Without encryption, the password and the files can be read by anyone on the way. Use it only on a network you trust.</p>
+        <div id="tf-key-row" hidden>
+          <p class="note" id="tf-key-words"></p>
+          <pre class="vm-tools-line"><code id="tf-key"></code></pre>
+          <button type="button" class="button small secondary" id="tf-key-make">Make a Key</button>
+          <button type="button" class="button small secondary" id="tf-key-copy">Copy</button>
+        </div>
+        <p class="form-error" id="tf-error" role="alert"></p>
+        <div class="form-actions">
+          <button type="submit" class="button primary" id="tf-connect">Connect</button>
+          <span class="spacer"></span>
+          <label for="tf-name" class="visually-hidden">Name to save the connection by</label>
+          <input type="text" id="tf-name" class="tf-name" autocomplete="off" maxlength="60" placeholder="Name to save it by">
+          <button type="button" class="button small secondary" id="tf-save">Save</button>
+        </div>
+        <p class="note">A saved connection has no password: that is asked for each time, and kept only while this page is open.</p>
+      </form>
+      <section class="panel settings-form" id="tf-panes" hidden>
+        <div class="tf-panes">
+          <div class="tf-pane">
+            <h2 id="tf-there-title"></h2>
+            <div id="tf-there-list">
+              <div class="tf-path" id="tf-there-path"></div>
+              <p class="form-error" id="tf-there-error"></p>
+              <div class="tf-scroll"><table><tbody id="tf-there-rows"></tbody></table></div>
+            </div>
+            <div id="tf-there-scp" class="settings-form" hidden>
+              <label for="tf-scp-path">Path there</label>
+              <input type="text" id="tf-scp-path" autocomplete="off" spellcheck="false" placeholder="/volume1/photos">
+              <p class="note">SCP cannot list folders. To copy here, give the file’s or folder’s path; to copy there, the folder to copy into.</p>
+            </div>
+          </div>
+          <div class="tf-pane">
+            <div class="panel-head"><h2>This Server</h2>
+              <label for="tf-place" class="visually-hidden">Share or disk</label><select id="tf-place"></select></div>
+            <div class="tf-path" id="tf-here-path"></div>
+            <p class="form-error" id="tf-here-error"></p>
+            <div class="tf-scroll"><table><tbody id="tf-here-rows"></tbody></table></div>
+          </div>
+        </div>
+        <div class="tf-actions">
+          <button type="button" class="button primary" id="tf-get" disabled>Copy to This Server →</button>
+          <button type="button" class="button primary" id="tf-put" disabled>← Copy to the Other Computer</button>
+          <span class="spacer"></span>
+          <label for="tf-existing">Files there already</label>
+          <select id="tf-existing"><option value="skip">Stay as they are</option><option value="newer">Are replaced by newer ones</option><option value="replace">Are replaced if different</option></select>
+        </div>
+        <p class="form-error" id="tf-start-error" role="alert"></p>
+        <p class="note">What is ticked is copied into the folder open on the other side; nothing is ever deleted there.</p>
+      </section>
+      <section class="panel" id="tf-jobs-panel" hidden>
+        <h2>Transfers</h2>
+        <ul class="tf-jobs" id="tf-jobs"></ul>
+      </section>
+    </div>
+  </div>
+
   <div class="page" data-page="files" hidden>
     <div class="page-head">
       <h1>Files</h1>
@@ -1963,7 +2061,7 @@
           <summary>Log in with a key instead</summary>
           <form id="ts-key-form" class="inline-form settings-form" novalidate>
             <label class="visually-hidden" for="ts-key">Key</label>
-            <input type="password" id="ts-key" autocomplete="off" spellcheck="false" placeholder="tskey-auth-…">
+            <input type="text" class="secret" id="ts-key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="tskey-auth-…">
             <button type="submit" class="button small secondary" id="ts-key-submit">Log In</button>
           </form>
           <p class="note">Made in Tailscale’s administration, under Settings › Keys. It is used once, and not kept.</p>
@@ -2273,6 +2371,20 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="vm-edit-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tf-host-dialog" aria-labelledby="tf-host-title">
+  <form method="dialog">
+    <h2 id="tf-host-title">Is This the Right Computer?</h2>
+    <p>This server has not met <strong id="tf-host-name"></strong> before. It shows these fingerprints:</p>
+    <ul id="tf-prints" class="tf-prints"></ul>
+    <p class="dialog-note">On that computer, <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> prints one of
+      them. Once trusted, and the connection saved, another key is refused.</p>
+    <div class="dialog-actions">
+      <button type="submit" class="button secondary" value="">Cancel</button>
+      <button type="submit" class="button primary" value="trust">Trust It</button>
     </div>
   </form>
 </dialog>

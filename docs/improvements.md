@@ -520,6 +520,12 @@ and last, *No scale-out*.
   Folders Paritas makes now are `root:users` `2775`, but older ones (and
   folders copied in by hand) are not changed; a "fix permissions" action,
   as Unraid has, would reset ownership and modes across a share.
+- **Samba takes a guest only without any name.** Shares open to anyone let
+  in a client that gives no name at all (`smbclient -N`), but one that
+  gives a name unknown here is refused (seen 2026-12-23 with `rclone`),
+  where most NAS systems take it as a guest (`map to guest = Bad User`), as
+  Debian's own `smb.conf` does. Windows gives its user's name, so it likely
+  asks for a password for an open share; to be tried with Windows.
 - **SMB permissions are share-wide.** Access is per share and per user, as
   on Unraid; there are no groups of users, per-folder permissions or ACLs,
   and no SMB settings beyond these (signing, encryption, macOS Time
@@ -727,6 +733,14 @@ and last, *No scale-out*.
   shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
   and services listen where.
+- **File transfers are a first version** (added 2026-12-23). Tried with SSH
+  and Samba servers in the boot test, and its settings for FTP by hand with
+  an FTP server; not with a real NAS of another make. Not there: from the command line; on a schedule,
+  or keeping two folders alike; a limit on the speed; making a folder on the
+  other computer; checksums compared after (size and time are); WebDAV, S3
+  and others `rclone` speaks. With SCP, how much is left is not known, and
+  one that is cancelled may leave a file cut short; so may any that is
+  cancelled on its way to the other computer.
 - **Remote access is Tailscale only** (added 2026-12-23), tried with a
   Headscale of the boot test's, not yet with an account at Tailscale. Not
   there: a certificate for the server's name in the network (`tailscale
