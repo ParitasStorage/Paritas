@@ -955,8 +955,29 @@ mod sys {
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         })?;
-        check(unsafe { libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), mode, 0) })?;
-        Ok(())
+        chmod_in(dir, name, mode)
+    }
+
+    /// [`chmod_in`] for a path, whose last part is not followed.
+    pub(crate) fn chmod_at(path: &Path, mode: libc::mode_t) -> io::Result<()> {
+        // SAFETY: AT_FDCWD stands for the current folder in the calls it is
+        // given to, and is never closed.
+        let here = unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) };
+        chmod_in(here, &cstr(path)?, mode)
+    }
+
+    /// Sets the permissions of entry `name` of `dir`, never those of what a
+    /// link leads to: whoever may write to `dir` could put one in its place
+    /// meanwhile, and this runs as root.
+    pub(crate) fn chmod_in(dir: BorrowedFd, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
+        let entry = open_in(dir, name, libc::O_PATH, 0)?;
+        if fstat(entry.as_fd())?.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        // By the open file, wherever its name leads by now.
+        let c = cstr(Path::new(&format!("/proc/self/fd/{}", entry.as_raw_fd())))?;
+        // SAFETY: a valid C string.
+        check(unsafe { libc::chmod(c.as_ptr(), mode) }).map(|_| ())
     }
 
     fn rename_noreplace(
@@ -2824,6 +2845,30 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link put in a new file's place does not have what it leads to
+    /// changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permissions_are_never_set_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("paritas-chmod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("share")).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("share/new")).unwrap();
+        assert!(chmod_at(&dir.join("share/new"), 0o666).is_err());
+        assert_eq!(mode(&secret), 0o600);
+        std::fs::write(dir.join("share/file"), "x").unwrap();
+        chmod_at(&dir.join("share/file"), 0o664).unwrap();
+        assert_eq!(mode(&dir.join("share/file")), 0o664);
+        chmod_at(&dir.join("share"), 0o2775).unwrap();
+        assert_eq!(mode(&dir.join("share")), 0o2775);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn names_and_paths() {

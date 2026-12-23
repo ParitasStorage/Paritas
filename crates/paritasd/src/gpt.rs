@@ -37,12 +37,17 @@ pub struct Partition {
 impl Partition {
     /// Byte offset of the partition on the disk.
     pub fn offset(&self, block_size: u32) -> u64 {
-        self.first_lba * block_size as u64
+        // What a disk says may be anything: past every disk, then.
+        self.first_lba.saturating_mul(block_size as u64)
     }
 
     /// Size in bytes.
     pub fn len(&self, block_size: u32) -> u64 {
-        (self.last_lba + 1 - self.first_lba) * block_size as u64
+        // None at all if it ends before it begins.
+        self.last_lba
+            .saturating_add(1)
+            .saturating_sub(self.first_lba)
+            .saturating_mul(block_size as u64)
     }
 }
 
@@ -291,7 +296,8 @@ fn read_one(dev: &BlockDevice, g: &Geometry, lba: u64) -> Result<Option<Gpt>> {
         || array_bytes > MAX_ENTRY_ARRAY_BYTES
         || last_usable_lba > g.last_lba
         || first_usable_lba > last_usable_lba
-        || entries_lba + array_bytes.div_ceil(bs) > g.last_lba + 1
+        || entries_lba > g.last_lba
+        || array_bytes.div_ceil(bs) > g.last_lba + 1 - entries_lba
     {
         return Ok(None);
     }
@@ -422,6 +428,56 @@ mod tests {
         p[1].number = 1;
         assert!(write(&dev, guid(9), &p).is_err());
         assert_eq!(read(&dev).unwrap(), None);
+    }
+
+    /// Tables whose checksums are right, with made-up places and sizes, as
+    /// someone could write on a disk to be plugged in.
+    #[test]
+    fn hostile_tables() {
+        let disk = TempDisk::new(8 << 20);
+        let dev = disk.open(true);
+        let g = Geometry::new(dev.size(), 512).unwrap();
+        // As a member of an array has them, so that the rest is read too.
+        let mut parts = sample(&g);
+        parts[0].type_guid = paritas_core::format::METADATA_PARTITION_TYPE;
+        write(&dev, guid(9), &parts).unwrap();
+        let mut whole = vec![0u8; 34 * 512];
+        dev.read_at(&mut whole, 0).unwrap();
+        dev.write_at(&[0; 512], g.last_lba * 512).unwrap();
+        for seed in 0..crate::hostile::rounds() {
+            let mut dice = crate::hostile::Dice::new(seed + 1);
+            let mut t = whole.clone();
+            for _ in 0..=dice.below(3) {
+                let n = dice.number().to_le_bytes();
+                match dice.below(3) {
+                    // The header: usable blocks, the entries' place, how many
+                    // and how large.
+                    0 => {
+                        let at = 512 + [40, 48, 72][dice.below(3)];
+                        t[at..at + 8].copy_from_slice(&n);
+                    }
+                    1 => {
+                        let at = 512 + [12, 80, 84][dice.below(3)];
+                        t[at..at + 4].copy_from_slice(&n[..4]);
+                    }
+                    // A partition's blocks.
+                    _ => {
+                        let at = 1024 + dice.below(2) * 128 + [32, 40][dice.below(2)];
+                        t[at..at + 8].copy_from_slice(&n);
+                    }
+                }
+            }
+            let entries = crc32(&t[1024..1024 + 128 * 128]);
+            t[512 + 88..512 + 92].copy_from_slice(&entries.to_le_bytes());
+            let size = (le32(&t, 512 + 12) as usize).clamp(92, 512);
+            t[512 + 16..512 + 20].fill(0);
+            let header = crc32(&t[512..512 + size]);
+            t[512 + 16..512 + 20].copy_from_slice(&header.to_le_bytes());
+            dev.write_at(&t, 0).unwrap();
+            let _ = read(&dev);
+            // And what is made of it: whether it is a member of an array.
+            let _ = crate::scan::probe(dev.path());
+        }
     }
 
     #[test]

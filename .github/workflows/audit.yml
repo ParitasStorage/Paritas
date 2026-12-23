@@ -1,0 +1,30 @@
+# Looks the crates in Cargo.lock up among the known vulnerabilities
+# (https://rustsec.org/): when they change, and every week, as new ones become
+# known. It fails on a vulnerability; crates that are only unmaintained are
+# listed.
+name: Audit
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock"]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install --locked --version 0.23.0 cargo-audit
+      - run: cargo audit

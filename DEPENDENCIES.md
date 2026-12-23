@@ -14,7 +14,7 @@ mount tools) come with the OS: see ParitasOS's `DEPENDENCIES.md`.
 
 ## Rust crates (paritas-cli, paritas-core, paritas-web, paritasd)
 
-266 packages from `Cargo.lock`. *Shipped*: *yes* if it is built
+274 packages from `Cargo.lock`. *Shipped*: *yes* if it is built
 into the program that ships (x86_64-unknown-linux-gnu); *build* if it only
 runs while building it (build scripts, code generators); *no* if it
 is for tests or other platforms only.
@@ -58,11 +58,11 @@ is for tests or other platforms only.
 | block-buffer | 0.10.4 | crates.io | MIT OR Apache-2.0 | digest | normal | all | yes |
 | block2 | 0.6.2 | crates.io | MIT | dispatch2 | normal | all | yes |
 | blocking | 1.7.0 | crates.io | Apache-2.0 OR MIT | async-fs, async-net, async-process, smol | normal | Windows, all | yes |
-| bumpalo | 3.20.4 | crates.io | MIT OR Apache-2.0 | zopfli | normal | all | yes |
+| bumpalo | 3.20.4 | crates.io | MIT OR Apache-2.0 | wasm-bindgen-macro-support, zopfli | normal | all | yes |
 | bytes | 1.12.2 | crates.io | MIT | http, http-body, http-body-util, hyper, hyper-util, paritas-web | normal | all | yes |
 | cc | 1.14.0 | crates.io | MIT OR Apache-2.0 | aws-lc-sys, cmake, ring | build, normal | all | build |
 | cexpr | 0.6.0 | crates.io | Apache-2.0/MIT | bindgen | normal | all | build |
-| cfg-if | 1.0.5 | crates.io | MIT OR Apache-2.0 | async-io, async-process, async-signal, crc32fast, getrandom, hostname, io-uring, libloading, nix, polling, ring | normal | Unix, all | yes |
+| cfg-if | 1.0.5 | crates.io | MIT OR Apache-2.0 | async-io, async-process, async-signal, crc32fast, getrandom, hostname, io-uring, js-sys, libloading, nix, polling, ring, wasm-bindgen | normal | Unix, all | yes |
 | cfg_aliases | 0.2.2 | crates.io | MIT | nix | build | all | build |
 | clang-sys | 1.9.1 | crates.io | Apache-2.0 | bindgen | normal | all | build |
 | clap | 4.6.10 | crates.io | MIT OR Apache-2.0 | paritas-cli | normal | all | yes |
@@ -72,6 +72,7 @@ is for tests or other platforms only.
 | cmake | 0.1.58 | crates.io | MIT OR Apache-2.0 | aws-lc-sys | build | all | build |
 | colorchoice | 1.0.6 | crates.io | MIT OR Apache-2.0 | anstream | normal | all | yes |
 | concurrent-queue | 2.5.0 | crates.io | Apache-2.0 OR MIT | async-channel, async-executor, async-io, polling | normal | Windows, all | yes |
+| constant_time_eq | 0.6.2 | crates.io | CC0-1.0 OR MIT-0 OR Apache-2.0 | zip | normal | all | yes |
 | cpufeatures | 0.2.17 | crates.io | MIT OR Apache-2.0 | argon2 | normal | cfg(any(target_arch = "x86", target_arch = "x86_64")) | yes |
 | crc32fast | 1.5.6 | crates.io | MIT OR Apache-2.0 | flate2, zip, zopfli | normal | all | yes |
 | crossbeam-utils | 0.8.23 | crates.io | MIT OR Apache-2.0 | concurrent-queue | normal | all | yes |
@@ -107,7 +108,7 @@ is for tests or other platforms only.
 | generic-array | 0.14.7 | crates.io | MIT | block-buffer, crypto-common | normal | all | yes |
 | getrandom | 0.2.17 | crates.io | MIT OR Apache-2.0 | ring | normal | all | yes |
 | getrandom | 0.3.4 | crates.io | MIT OR Apache-2.0 | paritas-web, paritasd, rand_core | normal | all | yes |
-| getrandom | 0.4.4 | crates.io | MIT OR Apache-2.0 | jobserver, tempfile | normal | Windows, cfg(any(unix, windows, target_os = "wasi")) | no |
+| getrandom | 0.4.4 | crates.io | MIT OR Apache-2.0 | jobserver, tempfile, zip | normal | Windows, cfg(any(unix, windows, target_os = "wasi")), cfg(not(target_arch = "wasm32")), cfg(target_arch = "wasm32") | yes |
 | glob | 0.3.4 | crates.io | MIT OR Apache-2.0 | clang-sys | build, normal | all | build |
 | hashbrown | 0.17.2 | crates.io | MIT OR Apache-2.0 | indexmap | normal | all | yes |
 | heck | 0.5.0 | crates.io | MIT OR Apache-2.0 | clap_derive | normal | all | yes |
@@ -137,10 +138,11 @@ is for tests or other platforms only.
 | itertools | 0.12.1 | crates.io | MIT OR Apache-2.0 | bindgen | normal | all | build |
 | itoa | 1.0.19 | crates.io | MIT OR Apache-2.0 | http, hyper, serde_json, time | normal | all | yes |
 | jobserver | 0.1.35 | crates.io | MIT OR Apache-2.0 | cc | normal | all | build |
+| js-sys | 0.3.107 | crates.io | MIT OR Apache-2.0 | getrandom | normal | cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none"), target_feature = "atomics")) | yes |
 | lazy_static | 1.5.1 | crates.io | MIT OR Apache-2.0 | bindgen, x509-parser | normal | all | yes |
 | lazycell | 1.3.0 | crates.io | MIT/Apache-2.0 | bindgen | normal | all | build |
 | lettre | 0.11.26 | crates.io | MIT | paritasd | normal | all | yes |
-| libc | 0.2.191 | crates.io | MIT OR Apache-2.0 | cc, clang-sys, cpufeatures, dispatch2, errno, getrandom, hostname, io-uring, jobserver, libublk, libublk-rs-sys, mio, nix, paritas-cli, paritasd, ring, rpassword, rtoolbox, rustix, signal-hook-registry, socket2, tokio, wait-timeout | normal | Linux, Unix, aarch64-linux-android, all, cfg(all(all(target_arch = "aarch64", target_endian = "little"), target_vendor = "apple", any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "visionos", target_os = "watchos"))), cfg(all(any(all(target_arch = "aarch64", target_endian = "little"), all(target_arch = "arm", target_endian = "little")), any(target_os = "android", target_os = "linux"))), cfg(all(any(target_os = "linux", target_os = "android"), not(any(all(target_os = "linux", target_env = ""), getrandom_backend = "custom", getrandom_backend = "linux_raw", getrandom_backend = "rdrand", getrandom_backend = "rndr")))), cfg(all(not(rustix_use_libc), not(miri), target_os = "linux", any(target_endian = "little", any(target_arch = "s390x", target_arch = "powerpc")), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc"), all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64")))), cfg(all(not(rustix_use_libc), not(miri), target_os = "linux", any(target_endian = "little", target_arch = "s390x"), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64")))), cfg(all(not(windows), any(rustix_use_libc, miri, not(all(target_os = "linux", any(target_endian = "little", any(target_arch = "s390x", target_arch = "powerpc")), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc"), all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64"))))))), cfg(all(not(windows), any(rustix_use_libc, miri, not(all(target_os = "linux", any(target_endian = "little", target_arch = "s390x"), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64"))))))), cfg(all(target_arch = "aarch64", target_os = "linux")), cfg(all(target_arch = "aarch64", target_vendor = "apple")), cfg(all(target_arch = "loongarch64", target_os = "linux")), cfg(all(tokio_unstable, target_os = "linux")), cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", all(target_os = "horizon", target_arch = "arm"))), cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "nuttx", all(target_os = "horizon", target_arch = "arm"))), cfg(any(target_os = "haiku", target_os = "nto", target_os = "aix", target_os = "qnx")), cfg(any(target_os = "haiku", target_os = "redox", target_os = "nto", target_os = "aix")), cfg(any(target_os = "ios", target_os = "visionos", target_os = "watchos", target_os = "tvos")), cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "watchos", target_os = "tvos")), cfg(any(target_os = "macos", target_os = "openbsd", target_os = "vita", target_os = "emscripten")), cfg(any(target_os = "openbsd", target_os = "vita", target_os = "emscripten")), cfg(any(unix, target_os = "hermit", target_os = "wasi")), cfg(any(unix, target_os = "redox")), cfg(any(unix, target_os = "wasi")), cfg(target_os = "hermit"), cfg(target_os = "netbsd"), cfg(target_os = "redox"), cfg(target_os = "solaris"), cfg(target_os = "vxworks"), cfg(target_os = "wasi") | yes |
+| libc | 0.2.191 | crates.io | MIT OR Apache-2.0 | cc, clang-sys, cpufeatures, dispatch2, errno, getrandom, hostname, io-uring, jobserver, libublk, libublk-rs-sys, mio, nix, paritas-cli, paritasd, ring, rpassword, rtoolbox, rustix, signal-hook-registry, socket2, tokio, wait-timeout, zip | normal | Linux, Unix, aarch64-linux-android, all, cfg(all(all(target_arch = "aarch64", target_endian = "little"), target_vendor = "apple", any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "visionos", target_os = "watchos"))), cfg(all(any(all(target_arch = "aarch64", target_endian = "little"), all(target_arch = "arm", target_endian = "little")), any(target_os = "android", target_os = "linux"))), cfg(all(any(target_os = "linux", target_os = "android"), not(any(all(target_os = "linux", target_env = ""), getrandom_backend = "custom", getrandom_backend = "linux_raw", getrandom_backend = "rdrand", getrandom_backend = "rndr")))), cfg(all(not(rustix_use_libc), not(miri), target_os = "linux", any(target_endian = "little", any(target_arch = "s390x", target_arch = "powerpc")), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc"), all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64")))), cfg(all(not(rustix_use_libc), not(miri), target_os = "linux", any(target_endian = "little", target_arch = "s390x"), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64")))), cfg(all(not(windows), any(rustix_use_libc, miri, not(all(target_os = "linux", any(target_endian = "little", any(target_arch = "s390x", target_arch = "powerpc")), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc"), all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64"))))))), cfg(all(not(windows), any(rustix_use_libc, miri, not(all(target_os = "linux", any(target_endian = "little", target_arch = "s390x"), any(target_arch = "arm", all(target_arch = "aarch64", target_pointer_width = "64"), target_arch = "riscv64", all(rustix_use_experimental_asm, target_arch = "powerpc64"), all(rustix_use_experimental_asm, target_arch = "s390x"), all(rustix_use_experimental_asm, target_arch = "mips"), all(rustix_use_experimental_asm, target_arch = "mips32r6"), all(rustix_use_experimental_asm, target_arch = "mips64"), all(rustix_use_experimental_asm, target_arch = "mips64r6"), target_arch = "x86", all(target_arch = "x86_64", target_pointer_width = "64"))))))), cfg(all(target_arch = "aarch64", target_os = "linux")), cfg(all(target_arch = "aarch64", target_vendor = "apple")), cfg(all(target_arch = "loongarch64", target_os = "linux")), cfg(all(tokio_unstable, target_os = "linux")), cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", all(target_os = "horizon", target_arch = "arm"))), cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "nuttx", all(target_os = "horizon", target_arch = "arm"))), cfg(any(target_os = "haiku", target_os = "nto", target_os = "aix", target_os = "qnx")), cfg(any(target_os = "haiku", target_os = "redox", target_os = "nto", target_os = "aix")), cfg(any(target_os = "ios", target_os = "visionos", target_os = "watchos", target_os = "tvos")), cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "watchos", target_os = "tvos")), cfg(any(target_os = "macos", target_os = "openbsd", target_os = "vita", target_os = "emscripten")), cfg(any(target_os = "openbsd", target_os = "vita", target_os = "emscripten")), cfg(any(unix, target_os = "hermit", target_os = "wasi")), cfg(any(unix, target_os = "redox")), cfg(any(unix, target_os = "wasi")), cfg(target_os = "hermit"), cfg(target_os = "netbsd"), cfg(target_os = "redox"), cfg(target_os = "solaris"), cfg(target_os = "vxworks"), cfg(target_os = "wasi") | yes |
 | libloading | 0.8.9 | crates.io | ISC | clang-sys | normal | all | build |
 | libublk | 0.4.9 | crates.io | MIT OR Apache-2.0 | paritasd | normal | Linux | yes |
 | libublk-rs-sys | 0.1.2 | crates.io | MIT OR Apache-2.0 | libublk | normal | all | yes |
@@ -153,11 +155,11 @@ is for tests or other platforms only.
 | minimal-lexical | 0.2.1 | crates.io | MIT/Apache-2.0 | nom | normal | all | yes |
 | miniz_oxide | 0.9.1 | crates.io | MIT OR Zlib OR Apache-2.0 | flate2 | normal | all | yes |
 | mio | 1.2.6 | crates.io | MIT | tokio | normal | all, cfg(all(tokio_unstable, target_os = "linux")) | yes |
-| nix | 0.32.0 | crates.io | MIT | ctrlc | normal | Unix | yes |
+| nix | 0.32.0 | crates.io | MIT | ctrlc, zip | normal | Unix, cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) | yes |
 | nom | 7.1.3 | crates.io | MIT | asn1-rs, cexpr, der-parser, rusticata-macros, x509-parser | normal | all | yes |
 | nom | 8.0.0 | crates.io | MIT | lettre | normal | all | yes |
 | num-bigint | 0.4.8 | crates.io | MIT OR Apache-2.0 | der-parser | normal | all | yes |
-| num-conv | 0.1.0 | crates.io | MIT OR Apache-2.0 | time, time-macros | normal | all | yes |
+| num-conv | 0.2.2 | crates.io | MIT OR Apache-2.0 | time, time-macros | normal | all | yes |
 | num-integer | 0.1.47 | crates.io | MIT OR Apache-2.0 | num-bigint | normal | all | yes |
 | num-traits | 0.2.19 | crates.io | MIT OR Apache-2.0 | asn1-rs, der-parser, num-bigint, num-integer, proptest | normal | all | yes |
 | objc2 | 0.6.5 | crates.io | MIT | block2, dispatch2 | normal | all | yes |
@@ -177,13 +179,13 @@ is for tests or other platforms only.
 | powerfmt | 0.2.1 | crates.io | MIT OR Apache-2.0 | deranged, time | normal | all | yes |
 | ppv-lite86 | 0.2.21 | crates.io | MIT OR Apache-2.0 | rand_chacha | normal | all | no |
 | prettyplease | 0.2.37 | crates.io | MIT OR Apache-2.0 | bindgen | normal | all | build |
-| proc-macro2 | 1.0.107 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, clap_derive, darling_core, derive_setters, displaydoc, prettyplease, quote, serde_derive, syn, synstructure, thiserror-impl, tokio-macros, yoke-derive, zerocopy-derive, zerofrom-derive, zerovec-derive | normal | all | yes |
+| proc-macro2 | 1.0.107 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, clap_derive, darling_core, derive_setters, displaydoc, prettyplease, quote, serde_derive, syn, synstructure, thiserror-impl, tokio-macros, wasm-bindgen-macro-support, yoke-derive, zerocopy-derive, zerofrom-derive, zeroize_derive, zerovec-derive | normal | all | yes |
 | proptest | 1.11.0 | crates.io | MIT OR Apache-2.0 | paritas-core | dev | all | no |
 | quick-error | 1.2.3 | crates.io | MIT/Apache-2.0 | rusty-fork | normal | all | no |
-| quote | 1.0.47 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, clap_derive, darling_core, darling_macro, derive_setters, displaydoc, serde_derive, syn, synstructure, thiserror-impl, tokio-macros, yoke-derive, zerocopy-derive, zerofrom-derive, zerovec-derive | normal | all | yes |
+| quote | 1.0.47 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, clap_derive, darling_core, darling_macro, derive_setters, displaydoc, serde_derive, syn, synstructure, thiserror-impl, tokio-macros, wasm-bindgen-macro, wasm-bindgen-macro-support, yoke-derive, zerocopy-derive, zerofrom-derive, zeroize_derive, zerovec-derive | normal | all | yes |
 | quoted_printable | 0.5.2 | crates.io | 0BSD | lettre | normal | all | yes |
 | r-efi | 5.3.0 | crates.io | MIT OR Apache-2.0 OR LGPL-2.1-or-later | getrandom | normal | cfg(all(target_os = "uefi", getrandom_backend = "efi_rng")) | yes |
-| r-efi | 7.2.0 | crates.io | MIT OR Apache-2.0 OR LGPL-2.1-or-later | getrandom | normal | cfg(all(target_os = "uefi", getrandom_backend = "efi_rng")) | no |
+| r-efi | 7.2.0 | crates.io | MIT OR Apache-2.0 OR LGPL-2.1-or-later | getrandom | normal | cfg(all(target_os = "uefi", getrandom_backend = "efi_rng")) | yes |
 | rand | 0.9.5 | crates.io | MIT OR Apache-2.0 | proptest | normal | all | no |
 | rand_chacha | 0.9.0 | crates.io | MIT OR Apache-2.0 | proptest, rand | normal | all | no |
 | rand_core | 0.6.4 | crates.io | MIT OR Apache-2.0 | password-hash | normal | all | yes |
@@ -203,6 +205,7 @@ is for tests or other platforms only.
 | rustls | 0.23.49 | crates.io | Apache-2.0 OR ISC OR MIT | lettre, paritas-web, tokio-rustls, ureq | normal | all | yes |
 | rustls-pki-types | 1.16.0 | crates.io | MIT OR Apache-2.0 | rcgen, rustls, rustls-webpki, ureq, webpki-roots | normal | all | yes |
 | rustls-webpki | 0.103.17 | crates.io | ISC | rustls | normal | all | yes |
+| rustversion | 1.0.23 | crates.io | MIT OR Apache-2.0 | constant_time_eq, wasm-bindgen | build | all | build |
 | rusty-fork | 0.3.1 | crates.io | MIT/Apache-2.0 | proptest | normal | all | no |
 | serde | 1.0.230 | crates.io | MIT OR Apache-2.0 | libublk, libublk-rs-sys, paritasd, serde_json, url | normal | all, cfg(any()) | yes |
 | serde_core | 1.0.230 | crates.io | MIT OR Apache-2.0 | pem, serde, serde_json, time | normal | all | yes |
@@ -219,8 +222,8 @@ is for tests or other platforms only.
 | stable_deref_trait | 1.2.1 | crates.io | MIT OR Apache-2.0 | yoke | normal | all | yes |
 | strsim | 0.11.1 | crates.io | MIT | clap_builder, darling_core | normal | all | yes |
 | subtle | 2.6.1 | crates.io | BSD-3-Clause | digest, password-hash, rustls | normal | all | yes |
-| syn | 2.0.119 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, darling_core, darling_macro, derive_setters, prettyplease, synstructure, thiserror-impl, zerocopy-derive | normal | all | yes |
-| syn | 3.0.10 | crates.io | MIT OR Apache-2.0 | clap_derive, displaydoc, serde_derive, synstructure, thiserror-impl, tokio-macros, yoke-derive, zerofrom-derive, zerovec-derive | normal | all | yes |
+| syn | 2.0.119 | crates.io | MIT OR Apache-2.0 | asn1-rs-derive, asn1-rs-impl, bindgen, darling_core, darling_macro, derive_setters, prettyplease, synstructure, thiserror-impl, zerocopy-derive, zeroize_derive | normal | all | yes |
+| syn | 3.0.10 | crates.io | MIT OR Apache-2.0 | clap_derive, displaydoc, serde_derive, synstructure, thiserror-impl, tokio-macros, wasm-bindgen-macro-support, yoke-derive, zerofrom-derive, zerovec-derive | normal | all | yes |
 | synstructure | 0.13.2 | crates.io | MIT | asn1-rs-derive | normal | all | yes |
 | synstructure | 0.14.0 | crates.io | MIT | yoke-derive, zerofrom-derive | normal | all | yes |
 | tempfile | 3.27.0 | crates.io | MIT OR Apache-2.0 | proptest, rusty-fork | normal | all | no |
@@ -228,17 +231,17 @@ is for tests or other platforms only.
 | thiserror | 2.0.21 | crates.io | MIT OR Apache-2.0 | asn1-rs, x509-parser | normal | all | yes |
 | thiserror-impl | 1.0.69 | crates.io | MIT OR Apache-2.0 | thiserror | normal | all | yes |
 | thiserror-impl | 2.0.21 | crates.io | MIT OR Apache-2.0 | thiserror | normal | all | yes |
-| time | 0.3.45 | crates.io | MIT OR Apache-2.0 | asn1-rs, rcgen, x509-parser, yasna | normal | all | yes |
-| time-core | 0.1.7 | crates.io | MIT OR Apache-2.0 | time, time-macros | normal | all | yes |
-| time-macros | 0.2.25 | crates.io | MIT OR Apache-2.0 | time | normal | all | yes |
+| time | 0.3.47 | crates.io | MIT OR Apache-2.0 | asn1-rs, rcgen, x509-parser, yasna | normal | all | yes |
+| time-core | 0.1.8 | crates.io | MIT OR Apache-2.0 | time, time-macros | normal | all | yes |
+| time-macros | 0.2.27 | crates.io | MIT OR Apache-2.0 | time | normal | all | yes |
 | tinystr | 0.8.5 | crates.io | Unicode-3.0 | icu_locale_core | normal | all | yes |
 | tokio | 1.54.2 | crates.io | MIT | http-body-util, hyper, hyper-util, lettre, paritas-web, tokio-rustls | normal | all, cfg(not(any(target_family = "wasm", target_os = "fuchsia"))) | yes |
 | tokio-macros | 2.7.2 | crates.io | MIT | tokio | normal | all | yes |
 | tokio-rustls | 0.26.6 | crates.io | MIT OR Apache-2.0 | paritas-web | normal | all | yes |
-| typed-path | 0.12.4 | crates.io | MIT OR Apache-2.0 | zip | normal | all | yes |
+| typed-path | 0.13.0 | crates.io | MIT OR Apache-2.0 | zip | normal | all | yes |
 | typenum | 1.20.1 | crates.io | MIT OR Apache-2.0 | crypto-common, generic-array | normal | all | yes |
 | unarray | 0.1.4 | crates.io | MIT OR Apache-2.0 | proptest | normal | all | no |
-| unicode-ident | 1.0.27 | crates.io | (MIT OR Apache-2.0) AND Unicode-3.0 | proc-macro2, syn | normal | all | yes |
+| unicode-ident | 1.0.27 | crates.io | (MIT OR Apache-2.0) AND Unicode-3.0 | proc-macro2, syn, wasm-bindgen-shared | normal | all | yes |
 | untrusted | 0.7.1 | crates.io | ISC | aws-lc-rs | normal | all | yes |
 | untrusted | 0.9.0 | crates.io | ISC | ring, rustls-webpki | normal | all | yes |
 | ureq | 3.6.0 | crates.io | MIT OR Apache-2.0 | paritasd | normal | all | yes |
@@ -252,11 +255,15 @@ is for tests or other platforms only.
 | wait-timeout | 0.2.1 | crates.io | MIT/Apache-2.0 | rusty-fork | normal | all | no |
 | wasi | 0.11.1+wasi-snapshot-preview1 | crates.io | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | getrandom, mio | normal | cfg(target_os = "wasi") | yes |
 | wasip2 | 1.0.1+wasi-0.2.4 | crates.io | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | getrandom | normal | cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2")) | yes |
+| wasm-bindgen | 0.2.130 | crates.io | MIT OR Apache-2.0 | getrandom, js-sys | normal | all, cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none"))) | yes |
+| wasm-bindgen-macro | 0.2.130 | crates.io | MIT OR Apache-2.0 | wasm-bindgen | normal | all | yes |
+| wasm-bindgen-macro-support | 0.2.130 | crates.io | MIT OR Apache-2.0 | wasm-bindgen-macro | normal | all | yes |
+| wasm-bindgen-shared | 0.2.130 | crates.io | MIT OR Apache-2.0 | wasm-bindgen, wasm-bindgen-macro-support | normal | all | yes |
 | webpki-roots | 1.0.12 | crates.io | CDLA-Permissive-2.0 | lettre, ureq | normal | all | yes |
 | which | 4.4.2 | crates.io | MIT | bindgen | normal | all | build |
 | windows-link | 0.101.0 | crates.io | MIT OR Apache-2.0 | windows-sys | normal | all | no |
 | windows-link | 0.2.1 | crates.io | MIT OR Apache-2.0 | hostname, libloading, windows-sys | normal | Windows, all, cfg(target_os = "windows") | yes |
-| windows-sys | 0.101.0 | crates.io | MIT OR Apache-2.0 | anstyle-query, anstyle-wincon, async-signal, polling | normal | Windows | no |
+| windows-sys | 0.101.0 | crates.io | MIT OR Apache-2.0 | anstyle-query, anstyle-wincon, async-signal, polling, zip | normal | Windows | no |
 | windows-sys | 0.52.0 | crates.io | MIT OR Apache-2.0 | ring | normal | cfg(all(all(target_arch = "aarch64", target_endian = "little"), target_os = "windows")) | yes |
 | windows-sys | 0.59.0 | crates.io | MIT OR Apache-2.0 | home, rustix | normal | Windows | no |
 | windows-sys | 0.61.2 | crates.io | MIT OR Apache-2.0 | async-io, ctrlc, errno, mio, rpassword, rtoolbox, rustix, socket2, tempfile, tokio | normal | Windows | no |
@@ -279,11 +286,12 @@ is for tests or other platforms only.
 | zerocopy-derive | 0.8.66 | crates.io | BSD-2-Clause OR Apache-2.0 OR MIT | zerocopy | normal | cfg(any()) | no |
 | zerofrom | 0.1.8 | crates.io | Unicode-3.0 | icu_collections, icu_provider, yoke, zerotrie, zerovec | normal | all | yes |
 | zerofrom-derive | 0.1.8 | crates.io | Unicode-3.0 | zerofrom | normal | all | yes |
-| zeroize | 1.9.2 | crates.io | Apache-2.0 OR MIT | aws-lc-rs, rustls, rustls-pki-types | normal | all | yes |
+| zeroize | 1.9.2 | crates.io | Apache-2.0 OR MIT | aws-lc-rs, rustls, rustls-pki-types, zip | normal | all | yes |
+| zeroize_derive | 1.5.0 | crates.io | Apache-2.0 OR MIT | zeroize | normal | all | yes |
 | zerotrie | 0.2.5 | crates.io | Unicode-3.0 | icu_properties, icu_provider | normal | all | yes |
 | zerovec | 0.11.9 | crates.io | Unicode-3.0 | icu_collections, icu_locale_core, icu_normalizer, icu_properties, icu_provider, potential_utf, tinystr | normal | all | yes |
 | zerovec-derive | 0.11.7 | crates.io | Unicode-3.0 | zerovec | normal | all | yes |
-| zip | 7.3.0 | crates.io | MIT | paritasd | normal | all | yes |
+| zip | 9.10.1 | crates.io | MIT | paritasd | normal | all | yes |
 | zlib-rs | 0.6.9 | crates.io | Zlib | flate2 | normal | all | yes |
 | zmij | 1.0.23 | crates.io | MIT | serde_json | normal | all | yes |
 | zopfli | 0.8.3 | crates.io | Apache-2.0 | zip | normal | all | yes |
@@ -359,6 +367,13 @@ paritas-cli v0.1.0
 |   |   |   `-- dunce v1.0.5
 |   |   |-- untrusted v0.7.1
 |   |   `-- zeroize v1.9.2
+|   |       `-- zeroize_derive v1.5.0 (proc-macro)
+|   |           |-- proc-macro2 v1.0.107 (*)
+|   |           |-- quote v1.0.47 (*)
+|   |           `-- syn v2.0.119
+|   |               |-- proc-macro2 v1.0.107 (*)
+|   |               |-- quote v1.0.47 (*)
+|   |               `-- unicode-ident v1.0.27
 |   |-- bytes v1.12.2
 |   |-- getrandom v0.3.4
 |   |   |-- cfg-if v1.0.5
@@ -503,13 +518,13 @@ paritas-cli v0.1.0
 |   |   |   |   |-- log v0.4.35
 |   |   |   |   |-- once_cell v1.21.4
 |   |   |   |   |-- rustls-pki-types v1.16.0
-|   |   |   |   |   `-- zeroize v1.9.2
+|   |   |   |   |   `-- zeroize v1.9.2 (*)
 |   |   |   |   |-- rustls-webpki v0.103.17
 |   |   |   |   |   |-- aws-lc-rs v1.20.0 (*)
 |   |   |   |   |   |-- rustls-pki-types v1.16.0 (*)
 |   |   |   |   |   `-- untrusted v0.9.0
 |   |   |   |   |-- subtle v2.6.1
-|   |   |   |   `-- zeroize v1.9.2
+|   |   |   |   `-- zeroize v1.9.2 (*)
 |   |   |   |-- socket2 v0.6.7 (*)
 |   |   |   |-- url v2.5.9
 |   |   |   |   |-- form_urlencoded v1.2.3
@@ -538,10 +553,7 @@ paritas-cli v0.1.0
 |   |   |   |   |   |   |-- proc-macro2 v1.0.107 (*)
 |   |   |   |   |   |   |-- quote v1.0.47 (*)
 |   |   |   |   |   |   |-- strsim v0.11.1
-|   |   |   |   |   |   `-- syn v2.0.119
-|   |   |   |   |   |       |-- proc-macro2 v1.0.107 (*)
-|   |   |   |   |   |       |-- quote v1.0.47 (*)
-|   |   |   |   |   |       `-- unicode-ident v1.0.27
+|   |   |   |   |   |   `-- syn v2.0.119 (*)
 |   |   |   |   |   `-- darling_macro v0.21.3 (proc-macro)
 |   |   |   |   |       |-- darling_core v0.21.3 (*)
 |   |   |   |   |       |-- quote v1.0.47 (*)
@@ -720,14 +732,22 @@ paritas-cli v0.1.0
 |   |   |   |   `-- log v0.4.35
 |   |   |   |-- utf8-zero v0.8.1
 |   |   |   `-- webpki-roots v1.0.12 (*)
-|   |   `-- zip v7.3.0
+|   |   `-- zip v9.10.1
+|   |       |-- constant_time_eq v0.6.2
+|   |       |   [build-dependencies]
+|   |       |   `-- rustversion v1.0.23 (proc-macro)
 |   |       |-- crc32fast v1.5.6 (*)
 |   |       |-- flate2 v1.1.11 (*)
+|   |       |-- getrandom v0.4.4
+|   |       |   |-- cfg-if v1.0.5
+|   |       |   `-- libc v0.2.191
 |   |       |-- indexmap v2.15.0
 |   |       |   |-- equivalent v1.0.3
 |   |       |   `-- hashbrown v0.17.2
+|   |       |-- libc v0.2.191
 |   |       |-- memchr v2.8.4
-|   |       |-- typed-path v0.12.4
+|   |       |-- typed-path v0.13.0
+|   |       |-- zeroize v1.9.2 (*)
 |   |       `-- zopfli v0.8.3
 |   |           |-- bumpalo v3.20.4
 |   |           |-- crc32fast v1.5.6 (*)
@@ -738,14 +758,14 @@ paritas-cli v0.1.0
 |   |   |-- pem v3.0.6
 |   |   |   `-- base64 v0.22.1
 |   |   |-- rustls-pki-types v1.16.0 (*)
-|   |   |-- time v0.3.45
+|   |   |-- time v0.3.47
 |   |   |   |-- deranged v0.5.9
 |   |   |   |   `-- powerfmt v0.2.1
-|   |   |   |-- num-conv v0.1.0
+|   |   |   |-- num-conv v0.2.2
 |   |   |   |-- powerfmt v0.2.1
-|   |   |   `-- time-core v0.1.7
+|   |   |   `-- time-core v0.1.8
 |   |   `-- yasna v0.5.2
-|   |       `-- time v0.3.45 (*)
+|   |       `-- time v0.3.47 (*)
 |   |-- rustls v0.23.49 (*)
 |   |-- serde_json v1.0.157 (*)
 |   |-- tokio v1.54.2 (*)

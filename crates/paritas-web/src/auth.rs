@@ -165,6 +165,9 @@ pub struct Auth {
     /// Failed logins in the last [`FAILURE_WINDOW`], oldest first, and
     /// where from (`None`: unknown).
     failures: Mutex<VecDeque<(Instant, Option<[u8; 8]>)>>,
+    /// Held while a password is checked: one at a time, so that guesses sent
+    /// all at once are counted one by one, and take the memory of one.
+    checking: Mutex<()>,
     /// Held while the first password is set, so two cannot race.
     setting_up: Mutex<()>,
     /// How long a session lasts without a request; `None`: until the
@@ -179,6 +182,7 @@ impl Auth {
             source,
             sessions: Mutex::new(HashMap::new()),
             failures: Mutex::new(VecDeque::new()),
+            checking: Mutex::new(()),
             setting_up: Mutex::new(()),
             idle: Mutex::new(Some(IDLE)),
         }
@@ -242,6 +246,7 @@ impl Auth {
         from: Option<std::net::IpAddr>,
         password: &str,
     ) -> Result<Login, String> {
+        let _checking = self.checking.lock().unwrap();
         let now = Instant::now();
         let source = source_of(from);
         {
@@ -398,6 +403,24 @@ mod tests {
         assert!(verify_password("nonsense", "x").is_err());
         assert!(check_new_password("short").is_err());
         assert!(check_new_password("long enough").is_ok());
+    }
+
+    /// Guesses sent all at once are no more than those sent in turn.
+    #[test]
+    fn guesses_at_once_are_counted() {
+        let a = auth("hunter22");
+        let from = Some("192.0.2.7".parse().unwrap());
+        let wrong = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..24)
+                .map(|_| s.spawn(|| a.login_from(from, "wrong").unwrap() == Login::Wrong))
+                .collect();
+            tries
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|w| *w)
+                .count()
+        });
+        assert_eq!(wrong, MAX_FAILURES);
     }
 
     #[test]

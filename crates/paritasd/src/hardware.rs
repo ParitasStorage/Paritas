@@ -280,7 +280,7 @@ pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
         text.lines().find_map(|l| {
             let rest = l.strip_prefix(name)?.strip_prefix(':')?;
             let kib: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            Some(kib * 1024)
+            Some(kib.saturating_mul(1024))
         })
     };
     (field("MemTotal"), field("MemAvailable"))

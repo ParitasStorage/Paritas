@@ -899,7 +899,7 @@ mod stick_ops {
             if f.is_dir() {
                 continue;
             }
-            let name = f.name().to_string();
+            let name = f.name().map_err(|e| e.to_string())?.to_string();
             let Some((top, rest)) = name.split_once('/') else {
                 continue;
             };

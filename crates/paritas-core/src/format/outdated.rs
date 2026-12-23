@@ -334,6 +334,7 @@ fn split(unit: u64) -> (usize, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     const MIB: u64 = 1 << 20;
     const ARRAY: Uuid = Uuid([7; 16]);
@@ -393,5 +394,31 @@ mod tests {
             full.track(Uuid([i as u8; 16]));
         }
         assert!(full.encode_next().1.len() <= SLOT_BYTES as usize);
+    }
+
+    proptest! {
+        /// Made-up contents behind a right checksum are refused or read, and
+        /// never panic.
+        #[test]
+        fn garbage_never_panics(
+            mut bytes in proptest::collection::vec(any::<u8>(), 4096),
+            count in 0u32..40,
+        ) {
+            bytes[..8].copy_from_slice(&MAGIC);
+            bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+            bytes[12..16].copy_from_slice(&count.to_le_bytes());
+            bytes[16..32].copy_from_slice(&ARRAY.0);
+            // Units of 64 KiB to 4 MiB, and few enough to fit.
+            let unit = 1u64 << (16 + bytes[60] % 7);
+            let units = u64::from(bytes[61]) + 1;
+            bytes[48..56].copy_from_slice(&unit.to_le_bytes());
+            bytes[56..64].copy_from_slice(&units.to_le_bytes());
+            let len = encoded_len(count as usize, units);
+            if len <= bytes.len() {
+                let crc = crc32c(&bytes[..len - 4]);
+                bytes[len - 4..len].copy_from_slice(&crc.to_le_bytes());
+            }
+            let _ = OutOfDate::decode(&bytes, ARRAY);
+        }
     }
 }

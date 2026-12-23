@@ -542,7 +542,7 @@ mod sys {
         check(unsafe { libc::lchown(p.as_ptr(), st.st_uid, st.st_gid) })?;
         if !link {
             // After the owner: chown clears the set-user-ID bits.
-            check(unsafe { libc::chmod(p.as_ptr(), st.st_mode & 0o7777) })?;
+            crate::files::chmod_at(path, st.st_mode & 0o7777)?;
         }
         set_xattrs(path, &xattrs(from)?)?;
         let times = [

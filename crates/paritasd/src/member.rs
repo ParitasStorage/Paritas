@@ -103,7 +103,7 @@ impl Layout {
         let d = table
             .partitions
             .iter()
-            .find(|p| p.first_lba == m.last_lba + 1)
+            .find(|p| Some(p.first_lba) == m.last_lba.checked_add(1))
             .ok_or("no data region partition after the metadata partition")?;
         Ok(Some(Layout {
             metadata_offset: m.offset(bs),
@@ -283,7 +283,11 @@ impl MemberDisk {
         let layout = Layout::find(&table)
             .map_err(|why| Error::layout(dev.path(), why))?
             .ok_or_else(not_member)?;
-        if layout.data_offset + layout.data_bytes > dev.size() {
+        if layout
+            .data_offset
+            .checked_add(layout.data_bytes)
+            .is_none_or(|end| end > dev.size())
+        {
             return Err(Error::layout(
                 dev.path(),
                 "data region extends past the end of the disk",

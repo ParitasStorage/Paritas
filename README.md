@@ -60,7 +60,7 @@ stripped-down Debian that boots from a USB stick and runs from RAM with its
 settings kept on the stick.
 See the [command-line reference](docs/cli.md) and the
 [design](docs/design/parity-array.md).
-Working on it: [AGENTS.md](AGENTS.md); what it is built from, for
+Working on it: [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md); what it is built from, for
 tracking vulnerabilities: [DEPENDENCIES.md](DEPENDENCIES.md).
 
 ## License

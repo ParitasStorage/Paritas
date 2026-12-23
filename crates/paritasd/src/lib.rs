@@ -76,6 +76,8 @@ pub mod vms;
 mod aligned;
 mod chunkio;
 mod fault;
+#[cfg(test)]
+mod hostile;
 mod random;
 
 pub use error::{Error, Result};

@@ -887,6 +887,27 @@ can lose files goes to the next milestone, whatever else is in it.
   they went, so delivery to real services is only checked on the VM (with a
   local catcher, not the real services).
 
+## Security
+
+Reviewed 2026-12-23 (the web server, logging in, uploads, the file browser, the console, names
+given to programs, what is read from disks), by the same hands that wrote most of it. Found and
+fixed: guesses of the password sent all at once were not all counted; eight slow downloads held up
+the whole page; one address could take every connection; permissions were set by a file's name,
+which someone writing to the share could have made a link meanwhile.
+
+- **Nobody else has reviewed it.** What the network reaches and the parity engine deserve a second
+  reader before 1.0.0.
+- **The mover and emptying a disk go by names.** They run as root through folders that users of a
+  share may change meanwhile. A link in place of a folder is refused, and the copy is made in a
+  folder of root's own, but each step looks the path up again: opening the folders once, and working
+  from those (as the file browser does, with `openat2`), would leave no moment between.
+- **The first password is whoever's comes first.** Until it is chosen, anyone on the local network
+  who opens the page can choose it. The page says so; a code shown on the server's screen would
+  close it, at the cost of needing a screen.
+- **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random
+  (`PARITAS_HOSTILE_ROUNDS` for longer runs). A fuzzer that follows the code's paths (`cargo fuzz`)
+  would get deeper.
+
 ## Docker
 
 - **Docker is a first version.** Docker runs with the array, its data on

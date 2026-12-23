@@ -268,6 +268,7 @@ fn merge(mut list: Vec<Range<u64>>) -> Vec<Range<u64>> {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     const A: Uuid = Uuid([7; 16]);
 
@@ -335,5 +336,26 @@ mod tests {
             choose(&[zeros], A).is_empty(),
             "never written: nothing lost"
         );
+    }
+
+    proptest! {
+        /// Made-up contents behind a right checksum are refused or read, and
+        /// never panic.
+        #[test]
+        fn garbage_never_panics(
+            mut bytes in proptest::collection::vec(any::<u8>(), 4096),
+            count in 0u32..200,
+        ) {
+            bytes[..8].copy_from_slice(&MAGIC);
+            bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+            bytes[12..16].copy_from_slice(&count.to_le_bytes());
+            bytes[16..32].copy_from_slice(&A.0);
+            let len = HEADER_LEN + count as usize * RANGE_LEN + 4;
+            if len <= bytes.len() {
+                let crc = crc32c(&bytes[..len - 4]);
+                bytes[len - 4..len].copy_from_slice(&crc.to_le_bytes());
+            }
+            let _ = Lost::decode(&bytes, A);
+        }
     }
 }

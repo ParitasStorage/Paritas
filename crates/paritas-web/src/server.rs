@@ -17,11 +17,12 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
@@ -29,6 +30,58 @@ use tokio_rustls::TlsAcceptor;
 /// How long a client has to finish the TLS handshake, or to send a
 /// request's headers.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a client has to send the body of an ordinary request, which is
+/// small.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The connections one address may have open at a time, and all together:
+/// more are closed at once. A browser has a handful; whoever holds many
+/// open would keep others out.
+const MAX_FROM_ONE: usize = 64;
+const MAX_CONNECTIONS: usize = 512;
+
+/// Threads for requests and for files sent and received, each of which holds
+/// one for as long as it takes: a few slow downloads must not hold up the
+/// page.
+const THREADS: usize = 128;
+
+/// The connections open, by address.
+#[derive(Clone, Default)]
+struct Open(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One of them, for as long as it is kept.
+struct Slot(Open, IpAddr);
+
+impl Open {
+    /// Takes one more from `ip`, if there may be.
+    fn take(&self, ip: IpAddr) -> Option<Slot> {
+        let ip = ip.to_canonical();
+        let mut open = self.0.lock().unwrap();
+        if open.values().sum::<usize>() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let from = open.entry(ip).or_default();
+        if *from >= MAX_FROM_ONE {
+            return None;
+        }
+        *from += 1;
+        drop(open);
+        Some(Slot(self.clone(), ip))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.0.0.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// The first byte of a TLS handshake.
 const TLS_HANDSHAKE: u8 = 0x16;
@@ -85,7 +138,7 @@ impl Web {
     pub fn run(self, app: Arc<App<'static>>, stop: &AtomicBool) -> io::Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(8)
+            .max_blocking_threads(THREADS)
             .enable_all()
             .build()?;
         let acceptor = self.tls.map(TlsAcceptor::from);
@@ -96,13 +149,20 @@ impl Web {
                 Some(l) => Some(tokio::net::TcpListener::from_std(l)?),
                 None => None,
             };
+            let open = Open::default();
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             let mut reap = tokio::time::interval(Duration::from_secs(2));
             while !stop.load(Ordering::SeqCst) {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, remote)) => {
-                            tokio::spawn(connection(stream, remote, acceptor.clone(), app.clone()));
+                            if let Some(slot) = open.take(remote.ip()) {
+                                let answer = connection(stream, remote, acceptor.clone(), app.clone());
+                                tokio::spawn(async move {
+                                    let _slot = slot;
+                                    answer.await;
+                                });
+                            }
                         }
                         Err(e) => {
                             eprintln!("paritas web: {e}");
@@ -110,8 +170,13 @@ impl Web {
                         }
                     },
                     accepted = accept(redirect.as_ref()) => {
-                        if let Ok((stream, _)) = accepted {
-                            tokio::spawn(redirect_connection(stream, https_port));
+                        if let Ok((stream, remote)) = accepted {
+                            if let Some(slot) = open.take(remote.ip()) {
+                                tokio::spawn(async move {
+                                    let _slot = slot;
+                                    redirect_connection(stream, https_port).await;
+                                });
+                            }
                         }
                     }
                     _ = tick.tick() => {}
@@ -283,7 +348,14 @@ async fn handle(
     let reply = if declared_too_big {
         Reply::error(413, "request too large")
     } else {
-        match Limited::new(body, MAX_BODY as usize).collect().await {
+        let read = Limited::new(body, MAX_BODY as usize).collect();
+        let Ok(read) = tokio::time::timeout(BODY_TIMEOUT, read).await else {
+            return Ok(response(
+                Reply::error(408, "the request took too long to come"),
+                hsts,
+            ));
+        };
+        match read {
             Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
                 Reply::error(413, "request too large")
             }
@@ -752,6 +824,28 @@ fn file_body(file: crate::Reader) -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_address_cannot_take_every_connection() {
+        let open = Open::default();
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let mut slots: Vec<Slot> = (0..MAX_FROM_ONE)
+            .map(|_| open.take(ip(1)).unwrap())
+            .collect();
+        assert!(open.take(ip(1)).is_none());
+        // The same address, as an IPv6 socket has it.
+        assert!(open.take("::ffff:192.0.2.1".parse().unwrap()).is_none());
+        assert!(open.take(ip(2)).is_some());
+        slots.pop();
+        assert!(open.take(ip(1)).is_some());
+        drop(slots);
+        assert!(open.0.lock().unwrap().is_empty());
+        let all: Vec<Slot> = (0..MAX_CONNECTIONS)
+            .map(|n| open.take(ip((n / MAX_FROM_ONE) as u8)).unwrap())
+            .collect();
+        assert!(open.take(ip(200)).is_none());
+        drop(all);
+    }
 
     #[test]
     fn locations() {
