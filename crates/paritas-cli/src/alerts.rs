@@ -653,7 +653,7 @@ fn print_detail(d: &DiskDetail) {
     for r in &d.history {
         let mut facts = vec![r.state.name().to_owned()];
         if let Some(t) = r.temperature {
-            facts.push(format!("{t} °C"));
+            facts.push(crate::degrees(&format!("{t} °C")));
         }
         for (label, value) in [
             ("reallocated", r.reallocated),

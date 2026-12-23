@@ -176,6 +176,64 @@ test('a machine is given a USB device', async () => {
   await d.until('/CP2102N/.test(document.getElementById("vm-facts").innerText)');
 });
 
+test('guest tools: the command, typed; the disc for Windows', async () => {
+  await d.go('vms/machines/homeassistant');
+  await d.until('/Installed: Home Assistant OS/.test(document.getElementById("vm-facts").textContent)');
+  await d.go('vms/machines/debian-test');
+  await d.until('/Not found/.test(document.getElementById("vm-facts").textContent) && document.getElementById("vm-screen-message").hidden', 'the screen is live');
+  const open = () => d.js('[...document.querySelectorAll("#vm-facts button")].find((b) => /Install Guest Tools/.test(b.textContent)).click()');
+  await open();
+  await d.until('document.getElementById("vm-tools-dialog").open');
+  const line = () => d.js('document.getElementById("vm-tools-line").textContent');
+  // Known by its image's name, and shown as it is to be typed.
+  assert.equal(await line(), 'sudo apt-get update && sudo apt-get install -y qemu-guest-agent && sudo systemctl start qemu-guest-agent');
+  await d.set('vm-tools-system', '4');
+  assert.match(await line(), /^sudo apk add/);
+  await d.click('#vm-tools-root');
+  assert.doesNotMatch(await line(), /sudo/);
+  const before = await d.js('document.getElementById("vm-canvas").toDataURL().length + document.getElementById("vm-canvas").toDataURL()');
+  await d.click('#vm-tools-type');
+  await d.until(`(document.getElementById("vm-canvas").toDataURL().length + document.getElementById("vm-canvas").toDataURL()) !== ${JSON.stringify(before)}`, 'typed');
+
+  await d.go('vms/machines/windows');
+  await d.until('/^windows/i.test(document.getElementById("vm-title").textContent) && !document.getElementById("vm-panels").hidden');
+  await d.js('[...document.querySelectorAll("#vm-actions button")].find((b) => b.textContent === "Start").click()');
+  await d.until('/Not found/.test(document.getElementById("vm-facts").textContent)');
+  await open();
+  await d.until('document.getElementById("vm-tools-dialog").open && !document.getElementById("vm-tools-windows").hidden && document.getElementById("vm-tools-type").hidden');
+  await d.click('#vm-tools-disc');
+  await d.until('/The guest tools’ disc/.test(document.getElementById("vm-facts").textContent)');
+  await d.js('[...document.querySelectorAll("#vm-facts button")].find((b) => /Take the Disc Out/.test(b.textContent)).click()');
+  await d.until('/Empty/.test(document.getElementById("vm-facts").textContent)');
+});
+
+test('temperatures in Fahrenheit, everywhere', async () => {
+  const text = 'document.querySelector(".page:not([hidden])").innerText';
+  const pages = ['dashboard', 'storage', 'disk/disk1', 'hardware'];
+  const read = async (unit) => {
+    for (const page of pages) {
+      await d.go(page);
+      await d.until(`/\\d °${unit}/.test(${text})`, `${page} in °${unit}`);
+      assert.doesNotMatch(await d.js(text), unit === 'F' ? /\d °C/ : /\d °F/, page);
+    }
+  };
+  await read('C');
+  await d.go('settings/system');
+  await d.until('!document.getElementById("web-login-panel").hidden && document.getElementById("web-temperatures").value === "c"');
+  await d.set('web-temperatures', 'f');
+  await d.until('document.getElementById("web-temperatures")?.value === "f" && document.readyState === "complete"', 'kept');
+  await sleep(1500);
+  // From the first thing drawn, also when a page is opened by its address.
+  await d.load('disk/disk1');
+  await d.until(`/93 °F/.test(${text})`, '34 °C');
+  await read('F');
+  await d.go('settings/system');
+  await d.until('!document.getElementById("web-login-panel").hidden && document.getElementById("web-temperatures").value === "f"');
+  await d.set('web-temperatures', 'c');
+  await sleep(1500);
+  await read('C');
+});
+
 test('a network change waits to be kept', async () => {
   await d.go('settings/network');
   await d.until('document.querySelectorAll("#netmap [data-node]").length > 4', 'the diagram is drawn');
@@ -187,6 +245,42 @@ test('a network change waits to be kept', async () => {
   await d.until('!document.getElementById("net-pending").hidden');
   await d.click('#net-revert');
   await d.until('document.getElementById("net-pending").hidden && document.getElementById("system-network").value === "dhcp"');
+});
+
+test('VLANs: added, waiting to be kept, and used by Docker', async () => {
+  await d.go('settings/network');
+  await d.until('!document.getElementById("network-page").hidden');
+  await d.click('#vlan-add');
+  const set = (label, value) => d.js(`(() => { const r = document.querySelector('.vlan-row:last-child'); const l = [...r.querySelectorAll('label')].find((x) => x.textContent === ${JSON.stringify(label)}); const e = document.getElementById(l.htmlFor); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await set('VLAN ID', '5000');
+  await d.press('#network-actions', 'Apply');
+  await d.until('/1 to 4094/.test(document.getElementById("network-error").textContent)');
+  await set('VLAN ID', '30');
+  await set('The server’s address', 'static');
+  await set('Address', '10.0.30.5/24');
+  await d.press('#network-actions', 'Apply');
+  await d.until('!document.getElementById("net-pending").hidden && /VLAN 30 on enp2s0/.test(document.getElementById("net-pending").innerText)');
+  await d.until('/VLAN 30/.test(document.getElementById("netmap").innerText) && /10\\.0\\.30\\.0\\/24/.test(document.getElementById("netmap").innerText)', 'it is in the diagram');
+  await d.click('#net-keep');
+  await d.until('document.getElementById("net-pending").hidden');
+  await d.go('docker/networks');
+  await d.until('!document.getElementById("docker-network-add").disabled');
+  await d.click('#docker-network-add');
+  await d.set('docker-network-driver', 'macvlan');
+  await d.until('document.getElementById("docker-network-parent").options.length === 3');
+  await d.set('docker-network-name', 'lab');
+  await d.set('docker-network-vlan', '20');
+  await d.set('docker-network-subnet', '10.0.20.0/24');
+  await d.js('document.getElementById("docker-network-form").requestSubmit()');
+  await d.until('!document.getElementById("docker-network-dialog").open && /lab/.test(document.getElementById("docker-networks").innerText)');
+  // Taken away again.
+  await d.go('settings/network');
+  await d.until('document.querySelectorAll(".vlan-row").length === 1');
+  await d.js('document.querySelector(".vlan-row button").click()');
+  await d.press('#network-actions', 'Apply');
+  await d.until('!document.getElementById("net-pending").hidden');
+  await d.click('#net-keep');
+  await d.until('document.getElementById("net-pending").hidden && !document.querySelector(".vlan-row")');
 });
 
 test('the console: a shell, a full-screen program, and a reload', async () => {
@@ -233,9 +327,19 @@ test('a virtual machine is made, started and typed into', async () => {
   await d.js('document.getElementById("vm-edit-form").requestSubmit()');
   assert.match(await d.text('#vm-edit-error'), /name/i);
   await d.set('vm-edit-name', 'made');
-  await d.set('vm-edit-network', 'both');
+  // Three network cards: on a VLAN, a trunk, and the private network.
+  const field = (row, label, value) => d.js(`(() => { const r = document.querySelectorAll('.vm-nic')[${row}]; const l = [...r.querySelectorAll('label')].find((x) => x.textContent === ${JSON.stringify(label)}); const e = document.getElementById(l.htmlFor); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('change', { bubbles: true })); return e.offsetParent !== null; })()`);
+  await d.click('#vm-edit-nic-add');
+  await d.click('#vm-edit-nic-add');
+  assert.equal(await field(0, 'VLANs', 'one'), true);
+  await field(0, 'VLAN ID', '20');
+  await field(1, 'VLANs', 'trunk');
+  await field(2, 'Network', 'private');
+  assert.equal(await d.js('[...document.querySelectorAll(".vm-nic")[2].querySelectorAll("label")].some((l) => l.offsetParent && l.textContent === "VLANs")'), false);
   await d.js('document.getElementById("vm-edit-form").requestSubmit()');
   await d.until('location.hash === "#/vms/machines/made" && document.querySelector("#vm-actions button")');
+  const cards = await d.text('#vm-facts');
+  for (const words of [/Local network, VLAN 20/, /Local network, trunk/, /Private network/]) assert.match(cards, words);
   await d.press('#vm-actions', 'Start');
   await d.until('/running/i.test(document.getElementById("vm-badge").innerText)');
   const square = `(() => { const c = document.getElementById('vm-canvas'); const p = c.getContext('2d').getImageData(0, 195, c.width, 1).data; for (let x = 0; x < c.width; x++) if (p[x * 4] === 250) return x; return -1; })()`;

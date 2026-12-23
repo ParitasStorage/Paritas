@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | host name | `hostname` | `/etc/hostname`, `/etc/hosts`, the kernel |
 //! | time zone | `timezone` | `/etc/localtime`, `/etc/timezone` |
-//! | network | `network/10-paritas.network` (absent: DHCP) | `/etc/systemd/network/`, then `networkctl` |
+//! | network | `network/10-paritas.network` (absent: DHCP), and for VLANs `11-paritas-…` and `12-paritas-…` | `/etc/systemd/network/`, then `networkctl` |
 //! | SSH keys | `ssh/authorized_keys` | `/root/.ssh/authorized_keys` |
 //! | root's password | `users/root` (its hash) | `/etc/shadow` |
 //!
@@ -25,6 +25,7 @@
 //! starts from the stick's settings anyway.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 /// The stick's settings folder, as mounted by the Paritas OS.
@@ -59,6 +60,115 @@ pub enum Network {
     },
 }
 
+/// The network settings: how the server gets its address, and its VLANs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Networks {
+    /// The addresses of its interfaces, untagged.
+    #[serde(flatten)]
+    pub main: Network,
+    /// The VLANs (802.1Q) it is on, over its interfaces, whose ports on the
+    /// switch are then trunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vlans: Vec<Vlan>,
+}
+
+/// A VLAN the server is on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vlan {
+    /// The interface its tagged traffic goes through.
+    pub interface: String,
+    /// Its ID, 1 to 4094.
+    pub id: u16,
+    /// The server's address on it.
+    #[serde(flatten)]
+    pub address: VlanAddress,
+}
+
+/// The server's address on a VLAN.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum VlanAddress {
+    /// None: only virtual machines and containers are on it.
+    #[default]
+    None,
+    /// By DHCP.
+    Dhcp,
+    /// A fixed one.
+    Static {
+        /// The address and prefix length.
+        address: String,
+        /// A router there, used when the untagged network has none.
+        #[serde(default)]
+        gateway: Option<String>,
+        /// DNS servers.
+        #[serde(default)]
+        dns: Vec<String>,
+    },
+}
+
+impl Vlan {
+    /// The name of its own interface.
+    pub fn name(&self) -> String {
+        vlan_name(&self.interface, self.id)
+    }
+
+    /// Reads one as the command line takes it: `enp2s0.20` (no address),
+    /// `enp2s0.20=dhcp`, or
+    /// `enp2s0.20=192.168.20.5/24,gateway=192.168.20.1,dns=192.168.20.1`.
+    pub fn parse(words: &str) -> Result<Vlan, String> {
+        let (at, address) = words.split_once('=').unwrap_or((words, "none"));
+        let bad = || format!("{at:?}: give the interface and the VLAN's ID, such as enp2s0.20");
+        let (interface, id) = at.rsplit_once('.').ok_or_else(bad)?;
+        let address = match address {
+            "none" => VlanAddress::None,
+            "dhcp" => VlanAddress::Dhcp,
+            fixed => {
+                let mut parts = fixed.split(',');
+                let address = parts.next().unwrap_or_default().to_string();
+                let (mut gateway, mut dns) = (None, Vec::new());
+                for part in parts {
+                    match part.split_once('=') {
+                        Some(("gateway", v)) => gateway = Some(v.to_string()),
+                        Some(("dns", v)) => dns.push(v.to_string()),
+                        _ => return Err(format!("{part:?}: not gateway=ADDRESS or dns=ADDRESS")),
+                    }
+                }
+                VlanAddress::Static {
+                    address,
+                    gateway,
+                    dns,
+                }
+            }
+        };
+        Ok(Vlan {
+            interface: interface.into(),
+            id: id.parse().map_err(|_| bad())?,
+            address,
+        })
+    }
+}
+
+/// The name of the interface for VLAN `id` over `interface`: `enp2s0.20`.
+/// The kernel takes 15 characters: of a longer one the end is kept, which
+/// for those named by their MAC address (`enx…`) is what tells them apart.
+pub fn vlan_name(interface: &str, id: u16) -> String {
+    let whole = format!("{interface}.{id}");
+    if whole.len() <= 15 {
+        return whole;
+    }
+    let keep = 14 - id.to_string().len() - 1;
+    format!("v{}.{id}", &interface[interface.len() - keep..])
+}
+
+/// Checks a VLAN's ID.
+pub fn check_vlan_id(id: u16) -> Result<(), String> {
+    if (1..=4094).contains(&id) {
+        Ok(())
+    } else {
+        Err(format!("VLAN {id}: IDs go from 1 to 4094"))
+    }
+}
+
 /// How long a network change waits to be confirmed before it is undone.
 pub const CONFIRM_SECS: u64 = 120;
 
@@ -66,9 +176,9 @@ pub const CONFIRM_SECS: u64 = 120;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingNetwork {
     /// The settings it goes back to (those on the stick).
-    pub old: Network,
+    pub old: Networks,
     /// The settings in effect.
-    pub new: Network,
+    pub new: Networks,
     /// When it is undone, in seconds since 1970.
     pub until: u64,
 }
@@ -80,8 +190,8 @@ pub struct SystemSettings {
     pub hostname: String,
     /// The time zone, such as `Europe/London` or `UTC`.
     pub timezone: String,
-    /// How it gets its address.
-    pub network: Network,
+    /// How it gets its address, and its VLANs.
+    pub network: Networks,
     /// Public keys that may log in as root over SSH, one per entry.
     pub ssh_keys: Vec<String>,
 }
@@ -100,6 +210,18 @@ pub struct Interface {
     /// The router its default route goes through, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    /// For a VLAN's: its ID, and the interface it is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<VlanOf>,
+}
+
+/// What a VLAN's interface is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanOf {
+    /// The VLAN's ID.
+    pub id: u16,
+    /// The interface its tagged traffic goes through.
+    pub interface: String,
 }
 
 /// The system's settings and state, as shown.
@@ -193,7 +315,7 @@ fn check_ip(what: &str, ip: &str) -> Result<IpAddr, String> {
 }
 
 /// Checks an interface name (as the kernel allows).
-fn check_interface(name: &str) -> Result<(), String> {
+pub(crate) fn check_interface(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() < 16
         && name
@@ -268,27 +390,13 @@ pub fn check(settings: &mut SystemSettings) -> Result<(), String> {
         address,
         gateway,
         dns,
-    } = &mut settings.network
+    } = &mut settings.network.main
     {
         *interface = interface.trim().to_string();
-        *address = address.trim().to_string();
         check_interface(interface)?;
-        check_cidr(address)?;
-        if let Some(g) = gateway {
-            *g = g.trim().to_string();
-        }
-        if gateway.as_deref() == Some("") {
-            *gateway = None;
-        }
-        if let Some(g) = gateway {
-            check_ip("gateway", g)?;
-        }
-        dns.iter_mut().for_each(|d| *d = d.trim().to_string());
-        dns.retain(|d| !d.is_empty());
-        for d in dns.iter() {
-            check_ip("DNS server", d)?;
-        }
+        check_fixed(address, gateway, dns)?;
     }
+    check_vlans(&mut settings.network)?;
     settings.ssh_keys = settings
         .ssh_keys
         .iter()
@@ -299,6 +407,172 @@ pub fn check(settings: &mut SystemSettings) -> Result<(), String> {
         check_ssh_key(key)?;
     }
     Ok(())
+}
+
+/// Checks, and tidies, a fixed address with what goes with it.
+fn check_fixed(
+    address: &mut String,
+    gateway: &mut Option<String>,
+    dns: &mut Vec<String>,
+) -> Result<(), String> {
+    *address = address.trim().to_string();
+    check_cidr(address)?;
+    *gateway = gateway
+        .take()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
+    if let Some(g) = gateway {
+        check_ip("gateway", g)?;
+    }
+    dns.iter_mut().for_each(|d| *d = d.trim().to_string());
+    dns.retain(|d| !d.is_empty());
+    for d in dns.iter() {
+        check_ip("DNS server", d)?;
+    }
+    Ok(())
+}
+
+fn check_vlans(network: &mut Networks) -> Result<(), String> {
+    const MOST: usize = 64;
+    if network.vlans.len() > MOST {
+        return Err(format!("at most {MOST} VLANs"));
+    }
+    let mut names = Vec::new();
+    for v in &mut network.vlans {
+        v.interface = v.interface.trim().to_string();
+        check_interface(&v.interface)?;
+        check_vlan_id(v.id)?;
+        if let VlanAddress::Static {
+            address,
+            gateway,
+            dns,
+        } = &mut v.address
+        {
+            check_fixed(address, gateway, dns).map_err(|e| format!("VLAN {}: {e}", v.id))?;
+        }
+        let name = v.name();
+        if names.contains(&name) {
+            return Err(format!("VLAN {} on {} is given twice", v.id, v.interface));
+        }
+        names.push(name);
+    }
+    // One over another's would be tagged twice (802.1ad), which few mean.
+    let over = network.vlans.iter().map(|v| &v.interface);
+    let fixed = match &network.main {
+        Network::Static { interface, .. } => Some(interface),
+        Network::Dhcp => None,
+    };
+    if let Some(i) = over.chain(fixed).find(|i| names.contains(i)) {
+        return Err(format!(
+            "{i} is a VLAN's own interface: use the one it is over"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a file in systemd-networkd's folder is written by Paritas.
+#[cfg(any(test, target_os = "linux"))]
+fn is_ours(file: &str) -> bool {
+    file == NETWORK_FILE || file.starts_with("11-paritas-") || file.starts_with("12-paritas-")
+}
+
+/// The metric of the routes over VLANs: above that of systemd-networkd's
+/// others (1024), so that the untagged network's router is used if there
+/// is one.
+const VLAN_METRIC: u32 = 2048;
+
+/// What starts the line that says what a VLAN's file is for.
+const VLAN_MARK: &str = "# paritas-vlan: ";
+
+/// The systemd-networkd files for the network settings, by name.
+pub fn network_files(network: &Networks) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    // Which interface carries which VLANs is said in that interface's file.
+    let mut over: BTreeMap<&str, String> = BTreeMap::new();
+    for v in &network.vlans {
+        *over.entry(&v.interface).or_default() += &format!("VLAN={}\n", v.name());
+    }
+    if let (Some(text), Network::Static { interface, .. }) =
+        (network_file(&network.main), &network.main)
+    {
+        let vlans = over.remove(interface.as_str()).unwrap_or_default();
+        files.insert(NETWORK_FILE.to_string(), text + &vlans);
+    }
+    for (interface, vlans) in over {
+        // As the default (80-wired.network), whose place it takes.
+        files.insert(
+            format!("11-paritas-{interface}.network"),
+            format!(
+                "# Written by Paritas: an interface with VLANs.\n\
+                 [Match]\nName={interface}\n\n[Network]\nDHCP=yes\nLinkLocalAddressing=yes\n\
+                 MulticastDNS=no\n{vlans}\n[DHCPv4]\nClientIdentifier=mac\n\n\
+                 [DHCPv6]\nDUIDType=link-layer\n"
+            ),
+        );
+    }
+    for v in &network.vlans {
+        let name = v.name();
+        files.insert(
+            format!("12-paritas-{name}.netdev"),
+            format!(
+                "# Written by Paritas.\n[NetDev]\nName={name}\nKind=vlan\n\n[VLAN]\nId={}\n",
+                v.id
+            ),
+        );
+        let address = match &v.address {
+            VlanAddress::None => "LinkLocalAddressing=no\nIPv6AcceptRA=no\n".to_string(),
+            VlanAddress::Dhcp => format!(
+                "DHCP=yes\nMulticastDNS=no\n\n[DHCPv4]\nClientIdentifier=mac\n\
+                 RouteMetric={VLAN_METRIC}\n\n[DHCPv6]\nDUIDType=link-layer\n\n\
+                 [IPv6AcceptRA]\nRouteMetric={VLAN_METRIC}\n"
+            ),
+            VlanAddress::Static {
+                address,
+                gateway,
+                dns,
+            } => {
+                let mut text = format!("Address={address}\n");
+                for d in dns {
+                    text += &format!("DNS={d}\n");
+                }
+                text += &format!("\n[IPv6AcceptRA]\nRouteMetric={VLAN_METRIC}\n");
+                if let Some(g) = gateway {
+                    text += &format!("\n[Route]\nGateway={g}\nMetric={VLAN_METRIC}\n");
+                }
+                text
+            }
+        };
+        files.insert(
+            format!("12-paritas-{name}.network"),
+            format!(
+                "# Written by Paritas (the web page, or `paritas system set`), which reads the\n\
+                 # next line back.\n{VLAN_MARK}{}\n[Match]\nName={name}\n\n\
+                 [Link]\nRequiredForOnline=no\n\n[Network]\n{address}",
+                serde_json::to_string(v).expect("serialises")
+            ),
+        );
+    }
+    files
+}
+
+/// The network settings in files written by [`network_files`].
+pub fn parse_network_files(files: &BTreeMap<String, String>) -> Networks {
+    let mut vlans: Vec<Vlan> = files
+        .iter()
+        .filter(|(name, _)| name.starts_with("12-paritas-"))
+        .filter_map(|(_, text)| {
+            let line = text.lines().find_map(|l| l.strip_prefix(VLAN_MARK))?;
+            serde_json::from_str(line).ok()
+        })
+        .collect();
+    vlans.sort_by(|a, b| (&a.interface, a.id).cmp(&(&b.interface, b.id)));
+    Networks {
+        main: files
+            .get(NETWORK_FILE)
+            .map(|t| parse_network_file(t))
+            .unwrap_or_default(),
+        vlans,
+    }
 }
 
 /// The systemd-networkd file for a network setting (None for DHCP, which
@@ -360,16 +634,19 @@ pub fn parse_network_file(text: &str) -> Network {
     }
 }
 
-/// The wired interfaces in `ip -j address show` output (not loopback,
-/// bridges or virtual ones other tools add, which have no `link_type`
-/// ether or have a `linkinfo`).
+/// The wired interfaces, and their VLANs', in `ip -d -j address show`
+/// output (not loopback, bridges or virtual ones other tools add, which
+/// have no `link_type` ether or have a `linkinfo`).
 pub fn interfaces_in(ip_json: &str) -> Vec<Interface> {
     let Ok(serde_json::Value::Array(links)) = serde_json::from_str(ip_json) else {
         return Vec::new();
     };
     let mut found: Vec<Interface> = links
         .iter()
-        .filter(|l| l["link_type"] == "ether" && l.get("linkinfo").is_none())
+        .filter(|l| {
+            l["link_type"] == "ether"
+                && (l.get("linkinfo").is_none() || l["linkinfo"]["info_kind"] == "vlan")
+        })
         .map(|l| Interface {
             name: l["ifname"].as_str().unwrap_or("").to_string(),
             mac: l["address"].as_str().unwrap_or("").to_string(),
@@ -388,6 +665,12 @@ pub fn interfaces_in(ip_json: &str) -> Vec<Interface> {
                 })
                 .collect(),
             gateway: None,
+            vlan: l["linkinfo"]["info_data"]["id"].as_u64().and_then(|id| {
+                Some(VlanOf {
+                    id: u16::try_from(id).ok()?,
+                    interface: l["link"].as_str()?.to_string(),
+                })
+            }),
         })
         .filter(|i| !i.name.is_empty())
         .collect();
@@ -619,9 +902,7 @@ mod sys {
     pub fn info() -> SystemInfo {
         let managed = managed();
         let hostname = read(&host("/etc/hostname")).trim().to_string();
-        let network = parse_network_file(&read(&host(&format!(
-            "/etc/systemd/network/{NETWORK_FILE}"
-        ))));
+        let network = parse_network_files(&files_in(&running_network()));
         let ssh_keys = keys_in(&read(&host("/root/.ssh/authorized_keys")));
         let version = read(&host(RELEASE))
             .lines()
@@ -649,36 +930,99 @@ mod sys {
     static PENDING: std::sync::Mutex<Option<PendingNetwork>> = std::sync::Mutex::new(None);
 
     fn running_network() -> PathBuf {
-        host(&format!("/etc/systemd/network/{NETWORK_FILE}"))
+        host("/etc/systemd/network")
     }
 
     fn stick_network() -> PathBuf {
-        stick(&format!("network/{NETWORK_FILE}"))
+        stick("network")
+    }
+
+    /// Paritas' network files in `dir`, by name.
+    fn files_in(dir: &Path) -> BTreeMap<String, String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .filter(|(name, _)| is_ours(name))
+            .map(|(name, path)| (name, read(&path)))
+            .collect()
+    }
+
+    /// Makes those `files`, writing only what differs.
+    fn write_files(dir: &Path, files: &BTreeMap<String, String>) -> Result<(), String> {
+        let there = files_in(dir);
+        for (name, text) in files.iter().filter(|(n, t)| there.get(*n) != Some(*t)) {
+            write(&dir.join(name), text, 0o644)?;
+        }
+        for name in there.keys().filter(|n| !files.contains_key(*n)) {
+            remove(&dir.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// The interfaces over `name` in this system: virtual machines' links.
+    fn links_over(name: &str) -> Vec<String> {
+        let out = Command::new("ip")
+            .args(["-j", "link", "show"])
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        serde_json::from_slice::<Vec<serde_json::Value>>(&out)
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| l["link"] == name)
+            .filter_map(|l| Some(l["ifname"].as_str()?.to_string()))
+            .collect()
+    }
+
+    /// The VLANs `old` has and `new` has not: their interfaces go.
+    fn gone(old: &Networks, new: &Networks) -> Vec<String> {
+        let kept: Vec<String> = new.vlans.iter().map(Vlan::name).collect();
+        old.vlans
+            .iter()
+            .map(Vlan::name)
+            .filter(|n| !kept.contains(n))
+            .collect()
     }
 
     /// Puts `new` in effect on the running system (not the stick).
-    fn run_network(old: &Network, new: &Network) -> Result<(), String> {
-        let etc = running_network();
-        match network_file(new) {
-            Some(text) => write(&etc, &text, 0o644)?,
-            None => remove(&etc)?,
+    fn run_network(old: &Networks, new: &Networks) -> Result<(), String> {
+        write_files(&running_network(), &network_files(new))?;
+        // systemd-networkd leaves an interface whose file has gone.
+        for name in gone(old, new) {
+            let _ = host_run("ip", &["link", "delete", &name]);
         }
         host_run("networkctl", &["reload"])?;
+        let mut again: Vec<&str> = Vec::new();
         for network in [old, new] {
-            if let Network::Static { interface, .. } = network {
-                // Not found (unplugged, renamed) is no error here.
-                let _ = host_run("networkctl", &["reconfigure", interface]);
+            if let Network::Static { interface, .. } = &network.main {
+                again.push(interface);
             }
+            // The interface under a VLAN only if its VLANs changed.
+            if old.vlans != new.vlans {
+                again.extend(network.vlans.iter().map(|v| v.interface.as_str()));
+            }
+        }
+        again.sort();
+        again.dedup();
+        let vlans: Vec<String> = new
+            .vlans
+            .iter()
+            .filter(|v| !old.vlans.contains(v))
+            .map(Vlan::name)
+            .collect();
+        for interface in again.into_iter().chain(vlans.iter().map(String::as_str)) {
+            // Not found (unplugged, renamed) is no error here.
+            let _ = host_run("networkctl", &["reconfigure", interface]);
         }
         Ok(())
     }
 
     /// Keeps `network` on the stick.
-    fn keep_network(network: &Network) -> Result<(), String> {
-        match network_file(network) {
-            Some(text) => write(&stick_network(), &text, 0o644),
-            None => remove(&stick_network()),
-        }
+    fn keep_network(network: &Networks) -> Result<(), String> {
+        write_files(&stick_network(), &network_files(network))
     }
 
     /// The network change waiting: this process's, or one made by
@@ -688,13 +1032,13 @@ mod sys {
         if let Some(p) = pending {
             return Ok(p.clone());
         }
-        let (running, kept) = (read(&running_network()), read(&stick_network()));
+        let (running, kept) = (files_in(&running_network()), files_in(&stick_network()));
         if !managed() || running == kept {
             return Err("no network change is waiting to be confirmed".into());
         }
         Ok(PendingNetwork {
-            old: parse_network_file(&kept),
-            new: parse_network_file(&running),
+            old: parse_network_files(&kept),
+            new: parse_network_files(&running),
             until: 0,
         })
     }
@@ -743,12 +1087,12 @@ mod sys {
         if !managed() {
             return None;
         }
-        let running = read(&running_network());
-        let kept = read(&stick_network());
+        let running = files_in(&running_network());
+        let kept = files_in(&stick_network());
         if running == kept {
             return None;
         }
-        let (old, new) = (parse_network_file(&kept), parse_network_file(&running));
+        let (old, new) = (parse_network_files(&kept), parse_network_files(&running));
         Some(match run_network(&new, &old) {
             Ok(()) => format!(
                 "A network change ({}) was not confirmed before the server restarted: it was undone.",
@@ -758,13 +1102,19 @@ mod sys {
         })
     }
 
-    fn network_words(network: &Network) -> String {
-        match network {
+    fn network_words(network: &Networks) -> String {
+        let main = match &network.main {
             Network::Dhcp => "DHCP".to_string(),
             Network::Static {
                 interface, address, ..
             } => format!("{address} on {interface}"),
-        }
+        };
+        let vlans: Vec<String> = network
+            .vlans
+            .iter()
+            .map(|v| format!("VLAN {} on {}", v.id, v.interface))
+            .collect();
+        [vec![main], vlans].concat().join(", ")
     }
 
     /// Applies new settings, and keeps them on the stick. Returns what
@@ -831,6 +1181,14 @@ mod sys {
         // only once confirmed (see the module).
         let mut confirm = false;
         if new.network != old.network {
+            for name in gone(&old.network, &new.network) {
+                let users = links_over(&name);
+                if !users.is_empty() {
+                    return Err(format!(
+                        "{name} is in use by a running virtual machine: shut it down first"
+                    ));
+                }
+            }
             let mut pending = PENDING.lock().unwrap();
             // A change while one waits goes back to where the first would.
             let back_to = pending
@@ -909,16 +1267,23 @@ mod sys {
 mod tests {
     use super::*;
 
+    fn main(main: Network) -> Networks {
+        Networks {
+            main,
+            vlans: Vec::new(),
+        }
+    }
+
     fn settings() -> SystemSettings {
         SystemSettings {
             hostname: " tower ".into(),
             timezone: "Europe/London".into(),
-            network: Network::Static {
+            network: main(Network::Static {
                 interface: "enp2s0".into(),
                 address: "192.168.1.10/24".into(),
                 gateway: Some("".into()),
                 dns: vec!["192.168.1.1".into(), " ".into()],
-            },
+            }),
             ssh_keys: vec![
                 " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGg4cXk2bmV3a2V5Zm9ydGVzdGluZ3BhcmkK me@pc "
                     .into(),
@@ -936,7 +1301,7 @@ mod tests {
         assert_eq!(s.hostname, "tower");
         assert_eq!(s.ssh_keys.len(), 1);
         assert!(s.ssh_keys[0].starts_with("ssh-ed25519 "));
-        let Network::Static { gateway, dns, .. } = &s.network else {
+        let Network::Static { gateway, dns, .. } = &s.network.main else {
             panic!()
         };
         assert_eq!(gateway, &None);
@@ -962,12 +1327,12 @@ mod tests {
         }
         assert!(check_cidr("fd00::10/64").is_ok());
         let mut s = settings();
-        s.network = Network::Static {
+        s.network = main(Network::Static {
             interface: "enp2s0\n[Network]".into(),
             address: "10.0.0.2/8".into(),
             gateway: None,
             dns: vec![],
-        };
+        });
         assert!(check(&mut s).is_err(), "no injection into the network file");
         assert!(check_ssh_key("ssh-ed25519 AAAA").is_err());
         let blob = "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAI";
@@ -982,14 +1347,14 @@ mod tests {
     }
 
     #[test]
-    fn network_files() {
+    fn main_network_file() {
         let mut s = settings();
         check(&mut s).unwrap();
-        let text = network_file(&s.network).unwrap();
+        let text = network_file(&s.network.main).unwrap();
         assert!(text.contains("[Match]\nName=enp2s0\n"));
         assert!(text.contains("Address=192.168.1.10/24\n"));
         assert!(!text.contains("Gateway"));
-        assert_eq!(parse_network_file(&text), s.network);
+        assert_eq!(parse_network_file(&text), s.network.main);
         let full = Network::Static {
             interface: "eth0".into(),
             address: "10.0.0.5/8".into(),
@@ -1002,6 +1367,117 @@ mod tests {
     }
 
     #[test]
+    fn vlans() {
+        let vlan = |interface: &str, id: u16, address: VlanAddress| Vlan {
+            interface: interface.into(),
+            id,
+            address,
+        };
+        let fixed = VlanAddress::Static {
+            address: " 10.0.30.5/24 ".into(),
+            gateway: Some("10.0.30.1".into()),
+            dns: vec!["10.0.30.1".into(), "".into()],
+        };
+        let mut s = settings();
+        s.network.vlans = vec![
+            vlan("enp2s0", 20, VlanAddress::None),
+            vlan("enp2s0", 30, fixed),
+            vlan("enp3s0", 20, VlanAddress::Dhcp),
+        ];
+        check(&mut s).unwrap();
+        let files = network_files(&s.network);
+        let names: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "10-paritas.network",
+                "11-paritas-enp3s0.network",
+                "12-paritas-enp2s0.20.netdev",
+                "12-paritas-enp2s0.20.network",
+                "12-paritas-enp2s0.30.netdev",
+                "12-paritas-enp2s0.30.network",
+                "12-paritas-enp3s0.20.netdev",
+                "12-paritas-enp3s0.20.network",
+            ]
+        );
+        assert!(names.iter().all(|n| is_ours(n)) && !is_ours("80-wired.network"));
+        // Each interface's file names its VLANs, in its [Network] part.
+        assert!(files["10-paritas.network"].ends_with("VLAN=enp2s0.20\nVLAN=enp2s0.30\n"));
+        let dhcp = &files["11-paritas-enp3s0.network"];
+        assert!(dhcp.contains("DHCP=yes\n") && dhcp.contains("VLAN=enp3s0.20\n\n[DHCPv4]"));
+        assert!(files["12-paritas-enp2s0.20.netdev"].contains("Kind=vlan\n\n[VLAN]\nId=20\n"));
+        assert!(!files["12-paritas-enp2s0.20.network"].contains("DHCP"));
+        let fixed = &files["12-paritas-enp2s0.30.network"];
+        assert!(fixed.contains("Address=10.0.30.5/24\nDNS=10.0.30.1\n"));
+        assert!(fixed.contains("[Route]\nGateway=10.0.30.1\nMetric=2048\n"));
+        // Read back as they were; and as they are sent.
+        assert_eq!(parse_network_files(&files), s.network);
+        let sent = serde_json::to_value(&s.network).unwrap();
+        assert_eq!(sent["mode"], "static");
+        assert_eq!(sent["vlans"][0]["mode"], "none");
+        assert_eq!(serde_json::from_value::<Networks>(sent).unwrap(), s.network);
+        // As an older version kept them.
+        let old = serde_json::from_str::<Networks>(r#"{"mode":"dhcp"}"#).unwrap();
+        assert_eq!(old, Networks::default());
+        assert!(network_files(&old).is_empty());
+
+        for bad in [
+            vec![vlan("enp2s0", 0, VlanAddress::None)],
+            vec![vlan("enp2s0", 4095, VlanAddress::None)],
+            vec![vlan("enp2s0\n", 20, VlanAddress::None); 2],
+            vec![vlan("a b", 20, VlanAddress::None)],
+            vec![
+                vlan("enp2s0", 20, VlanAddress::None),
+                vlan("enp2s0.20", 30, VlanAddress::None),
+            ],
+            vec![vlan(
+                "enp2s0",
+                20,
+                VlanAddress::Static {
+                    address: "10.0.0.1".into(),
+                    gateway: None,
+                    dns: vec![],
+                },
+            )],
+        ] {
+            let mut s = settings();
+            s.network.vlans = bad.clone();
+            assert!(check(&mut s).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(
+            Vlan::parse("enp2s0.20"),
+            Ok(vlan("enp2s0", 20, VlanAddress::None))
+        );
+        assert_eq!(
+            Vlan::parse("enp2s0.20=dhcp"),
+            Ok(vlan("enp2s0", 20, VlanAddress::Dhcp))
+        );
+        assert_eq!(
+            Vlan::parse("enp2s0.20=10.0.0.5/24,gateway=10.0.0.1,dns=10.0.0.1,dns=9.9.9.9"),
+            Ok(vlan(
+                "enp2s0",
+                20,
+                VlanAddress::Static {
+                    address: "10.0.0.5/24".into(),
+                    gateway: Some("10.0.0.1".into()),
+                    dns: vec!["10.0.0.1".into(), "9.9.9.9".into()],
+                }
+            ))
+        );
+        for bad in ["20", "enp2s0", "enp2s0.x", "enp2s0.20=10.0.0.5/24,10.0.0.1"] {
+            assert!(Vlan::parse(bad).is_err(), "{bad}");
+        }
+
+        // The kernel's 15 characters.
+        assert_eq!(vlan_name("enp2s0", 4094), "enp2s0.4094");
+        let long = vlan_name("enx001122334455", 100);
+        assert_eq!(long, "v1122334455.100");
+        assert!(check_interface(&long).is_ok());
+        assert_eq!(vlan_name("enx001122334455", 7).len(), 15);
+    }
+
+    #[test]
     fn interfaces() {
         let ip = r#"[
           {"ifname":"lo","link_type":"loopback","operstate":"UNKNOWN","address":"00:00:00:00:00:00","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host"}]},
@@ -1009,10 +1485,21 @@ mod tests {
           {"ifname":"enp2s0","link_type":"ether","operstate":"UP","address":"52:54:00:00:00:01","addr_info":[
             {"family":"inet","local":"192.168.1.10","prefixlen":24,"scope":"global"},
             {"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"}]},
-          {"ifname":"docker0","link_type":"ether","operstate":"DOWN","address":"02:42:00:00:00:01","linkinfo":{"info_kind":"bridge"},"addr_info":[]}
+          {"ifname":"docker0","link_type":"ether","operstate":"DOWN","address":"02:42:00:00:00:01","linkinfo":{"info_kind":"bridge"},"addr_info":[]},
+          {"ifname":"enp2s0.20","link":"enp2s0","link_type":"ether","operstate":"UP","address":"52:54:00:00:00:01","linkinfo":{"info_kind":"vlan","info_data":{"protocol":"802.1Q","id":20,"flags":["REORDER_HDR"]}},"addr_info":[]}
         ]"#;
-        let found = interfaces_in(ip);
-        assert_eq!(found.len(), 2);
+        let mut found = interfaces_in(ip);
+        assert_eq!(found.len(), 3);
+        let vlan = found.remove(1);
+        assert_eq!(vlan.name, "enp2s0.20");
+        assert_eq!(
+            vlan.vlan,
+            Some(VlanOf {
+                id: 20,
+                interface: "enp2s0".into()
+            })
+        );
+        assert_eq!(found[0].vlan, None);
         assert_eq!(found[0].name, "enp2s0");
         assert!(found[0].up);
         assert_eq!(found[0].addresses, ["192.168.1.10/24"]);

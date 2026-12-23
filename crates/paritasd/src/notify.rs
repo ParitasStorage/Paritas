@@ -845,6 +845,8 @@ pub struct Notifier {
     queue: Mutex<Option<mpsc::Sender<Message>>>,
     /// What was last told of the array, as kept (see [`Notifier::told`]).
     told: Mutex<Option<Told>>,
+    /// Whether temperatures are told in Fahrenheit.
+    fahrenheit: std::sync::atomic::AtomicBool,
 }
 
 /// To the sending thread.
@@ -928,6 +930,7 @@ impl Notifier {
             }),
             queue: Mutex::new(None),
             told: Mutex::new(None),
+            fahrenheit: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -942,6 +945,7 @@ impl Notifier {
             }),
             queue: Mutex::new(None),
             told: Mutex::new(None),
+            fahrenheit: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -994,8 +998,23 @@ impl Notifier {
         results
     }
 
+    /// Has temperatures told in Fahrenheit from now on, or not.
+    pub fn set_fahrenheit(&self, fahrenheit: bool) {
+        self.fahrenheit
+            .store(fahrenheit, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Adds a notification to the history, and to the log.
     fn keep(&self, level: Level, subject: String, body: String) -> Notification {
+        let fahrenheit = self.fahrenheit.load(std::sync::atomic::Ordering::SeqCst);
+        let (subject, body) = if fahrenheit {
+            (
+                crate::units::degrees(&subject, true),
+                crate::units::degrees(&body, true),
+            )
+        } else {
+            (subject, body)
+        };
         let mut state = self.state.lock().unwrap();
         let n = Notification {
             id: state.next_id,

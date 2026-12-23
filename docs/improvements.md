@@ -629,8 +629,8 @@ and last, *No scale-out*.
   it would put back has been taken since.
 - **A download from a URL cannot always be cancelled.** *Cancel* is seen
   between reads; a server that stops sending in the middle of the body
-  holds the job (and its temporary file) until the connection drops, as
-  only connecting (30 s) and the reply's headers (60 s) have time limits.
+  holds the job (and its temporary file) until it is given up, 30 seconds
+  later.
   It is not resumed either, and nothing checks it against a checksum.
 - **A zip that fails part-way is cut short.** A folder's zip is made as it
   is sent, so an item that cannot be read (a disk error, a file removed
@@ -951,6 +951,13 @@ and last, *No scale-out*.
     each other; a bridge on the interface would let them, but needs the
     server's own address moved to it.
   - On the local network an address is known only from the guest agent.
+  - Guest tools (added 2026-12-23): the commands were run on Debian 13,
+    Fedora 45, openSUSE Tumbleweed, Arch and Alpine 3.25, whose agents then
+    answered; not on FreeBSD, and the disc for Windows was not tried in
+    Windows. With its drivers in, a Windows machine keeps its slower SATA
+    disk: nothing moves it to virtio. The disc's version is fixed in
+    `vm_tools.rs`, to be raised by hand (`cargo test the_disc_is_there --
+    --ignored` checks it).
   - No limit on a machine's processor or disk use, and no graphs.
   - The screen is sent as drawn, not compressed as video: fine for
     installing and administering, not for films. No clipboard, no sound.

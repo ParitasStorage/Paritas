@@ -756,13 +756,39 @@
   }
 
   function openNetwork() {
-    for (const id of ['name', 'parent', 'subnet', 'gateway', 'range']) $(`docker-network-${id}`).value = '';
+    for (const id of ['name', 'vlan', 'subnet', 'gateway', 'range']) $(`docker-network-${id}`).value = '';
     $('docker-network-driver').value = 'bridge';
     $('docker-network-internal').checked = false;
     $('docker-network-error').textContent = '';
     networkDriverChanged();
     $('docker-network-dialog').showModal();
+    fillParents();
     $('docker-network-name').focus();
+  }
+
+  // The server's interfaces: those with a link first, and VLANs' own, which
+  // are tagged already.
+  async function fillParents() {
+    const [ok, body] = await getJson('/api/system');
+    const all = ok ? body.system.interfaces : [];
+    const order = (i) => (i.vlan ? 2 : i.up ? 0 : 1);
+    $('docker-network-parent').replaceChildren(
+      ...[...all]
+        .sort((a, b) => order(a) - order(b))
+        .map((i) => {
+          const o = el('option', { value: i.name }, `${i.name}${i.vlan ? ` (VLAN ${i.vlan.id})` : i.up ? '' : ' (no link)'}`);
+          o.tagged = Boolean(i.vlan);
+          return o;
+        }),
+    );
+    parentChanged();
+  }
+
+  function parentChanged() {
+    const chosen = $('docker-network-parent').selectedOptions[0];
+    const tagged = Boolean(chosen && chosen.tagged);
+    $('docker-network-vlan').disabled = tagged;
+    if (tagged) $('docker-network-vlan').value = '';
   }
 
   function networkDriverChanged() {
@@ -780,7 +806,7 @@
     }
     const v = (id) => $(`docker-network-${id}`).value.trim() || undefined;
     $('docker-network-submit').disabled = true;
-    const [ok, res] = await post('/api/docker/network', { name, driver: $('docker-network-driver').value, parent: v('parent'), subnet: v('subnet'), gateway: v('gateway'), ip_range: v('range'), internal: $('docker-network-internal').checked });
+    const [ok, res] = await post('/api/docker/network', { name, driver: $('docker-network-driver').value, ...($('docker-network-driver').value === 'bridge' ? {} : { parent: v('parent'), vlan: Number(v('vlan')) || undefined }), subnet: v('subnet'), gateway: v('gateway'), ip_range: v('range'), internal: $('docker-network-internal').checked });
     $('docker-network-submit').disabled = false;
     if (!ok) {
       $('docker-network-error').textContent = capitalise(res.error || 'Not made.');
@@ -1002,6 +1028,7 @@
   });
   $('docker-network-add').addEventListener('click', openNetwork);
   $('docker-network-driver').addEventListener('change', networkDriverChanged);
+  $('docker-network-parent').addEventListener('change', parentChanged);
   $('docker-network-form').addEventListener('submit', submitNetwork);
   $('docker-networks-remove').addEventListener('click', removeNetworks);
   $('docker-images-remove').addEventListener('click', removeImages);

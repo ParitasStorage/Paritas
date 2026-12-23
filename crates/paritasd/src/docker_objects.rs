@@ -235,6 +235,9 @@ pub struct NewNetwork {
     /// For `macvlan` and `ipvlan`: the host's network interface it uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// For those too: the VLAN on that interface its traffic is tagged for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<u16>,
     /// Its subnet, `172.30.0.0/16`; Docker picks one if `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subnet: Option<String>,
@@ -680,6 +683,27 @@ impl Docker {
         if let Some(p) = parent {
             check_object_name(p)?;
         }
+        // Docker makes the VLAN's interface itself, by its name, unless it
+        // is there, and again whenever it starts.
+        let tagged = match (network.vlan, parent) {
+            (None, _) => None,
+            (Some(_), _) if driver == "bridge" => {
+                return Err("a bridge network is on no VLAN: use macvlan or ipvlan".into());
+            }
+            (Some(_), None) => return Err("give the interface the VLAN is on".into()),
+            (Some(id), Some(p)) => {
+                crate::system::check_vlan_id(id)?;
+                let name = format!("{p}.{id}");
+                if name.len() > 15 {
+                    return Err(format!(
+                        "{name} is too long for an interface's name: add the VLAN under \
+                         Settings › Network, and choose its interface here"
+                    ));
+                }
+                Some(name)
+            }
+        };
+        let parent = tagged.as_deref().or(parent);
         self.need_engine()?;
         let mut args: Vec<String> = vec!["network".into(), "create".into(), "--driver".into()];
         args.push(driver.into());

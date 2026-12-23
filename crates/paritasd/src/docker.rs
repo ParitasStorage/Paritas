@@ -311,6 +311,21 @@ pub trait Programs: Send + Sync {
         #[cfg(not(unix))]
         Err(format!("{path}: Linux only"))
     }
+    /// Fetches `url`, of at most `limit` bytes, to the system's `path`: see
+    /// [`crate::download::to_file`].
+    fn download(
+        &self,
+        url: &str,
+        path: &Path,
+        limit: u64,
+        go_on: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<(), String> {
+        crate::download::to_file(url, &self.host(path), limit, go_on)
+    }
+    /// A file's SHA-256, by the system's `path`.
+    fn sha256(&self, path: &Path) -> Result<String, String> {
+        crate::update::sha256_file(&self.host(path)).map_err(|e| e.to_string())
+    }
     /// How long to wait where a user would wait `usual`: tests are quicker.
     fn patience(&self, usual: std::time::Duration) -> std::time::Duration {
         usual
@@ -1384,6 +1399,31 @@ not json"#;
             last(),
             "docker network create --driver macvlan --subnet 192.0.2.0/24 --opt parent=eth0 lan"
         );
+        let tagged = |driver: &str, parent: &str, vlan: u16| crate::docker_objects::NewNetwork {
+            vlan: Some(vlan),
+            parent: Some(parent.into()),
+            ..net("lab", driver, Some("10.0.20.0/24"))
+        };
+        docker
+            .create_network(&tagged("ipvlan", "enp2s0", 20))
+            .unwrap();
+        assert_eq!(
+            last(),
+            "docker network create --driver ipvlan --subnet 10.0.20.0/24 --opt parent=enp2s0.20 lab"
+        );
+        for (driver, parent, vlan) in [
+            ("bridge", "enp2s0", 20),
+            ("macvlan", "", 20),
+            ("macvlan", "enp2s0", 5000),
+            ("macvlan", "enx001122334455", 20),
+        ] {
+            assert!(
+                docker
+                    .create_network(&tagged(driver, parent, vlan))
+                    .is_err(),
+                "{driver} {parent} {vlan}"
+            );
+        }
         assert!(docker.create_network(&net("lan", "macvlan", None)).is_err());
         assert!(docker.create_network(&net("lan", "overlay", None)).is_err());
         assert!(

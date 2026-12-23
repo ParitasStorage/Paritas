@@ -2405,12 +2405,7 @@ mod sys {
     }
 
     fn fetch(ctl: &Ctl, p: &Place, url: &str, mut file: std::fs::File) -> Result<(), String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(30)))
-            .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
-            .build()
-            .into();
-        let mut resp = agent
+        let mut resp = crate::download::agent()
             .get(url)
             .header("User-Agent", "Paritas")
             .call()

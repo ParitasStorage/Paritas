@@ -24,7 +24,7 @@
     ['reset', 'Reset', 'Press its reset button: what it had not written is lost', (s) => s !== 'stopped'],
     ['force-off', 'Force Off', 'Cut its power: what it had not written is lost', (s) => s !== 'stopped'],
   ];
-  const NETWORKS = { lan: 'Local network', private: 'Private network', both: 'Local and private networks', none: 'None' };
+  const NETWORKS = { lan: 'Local network', private: 'Private network' };
 
   async function getJson(url) {
     try {
@@ -133,7 +133,7 @@
       return;
     }
     screen.follow(m);
-    const key = JSON.stringify([m, info.ready]);
+    const key = JSON.stringify([m, info.ready, info.tools]);
     if (drawn.machine === key) return;
     drawn.machine = key;
     $('vm-badge').replaceChildren(badge(m));
@@ -144,11 +144,12 @@
       ['Memory', memory(m.memory_mib)],
       ['Disk', m.disk_gib ? `${m.disk_gib} GiB${m.disk_used ? `, ${human(m.disk_used)} used` : ''}` : 'None'],
       ['Disk file', m.disk_path ? el('code', {}, m.disk_path) : null],
-      ['CD drive', m.iso ? el('code', {}, m.iso) : 'Empty'],
+      ['CD drive', m.tools_disc ? 'The guest tools’ disc' : m.iso ? el('code', {}, m.iso) : 'Empty'],
       ['Firmware', m.uefi ? 'UEFI' : 'BIOS'],
       ['Hardware for', m.os === 'windows' ? 'Windows' : 'Linux'],
-      ['Networks', NETWORKS[m.network] + (m.on_interface ? ` (through ${m.on_interface})` : '')],
-      ['Addresses', m.addresses.length ? el('span', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ')) : m.state === 'stopped' || m.network === 'none' ? null : 'Not known: on the local network, they show once the guest runs qemu-guest-agent'],
+      [m.nics.length > 1 ? 'Network cards' : 'Network card', m.nics.length ? el('span', {}, ...m.nics.flatMap((c, i) => [i ? el('br') : null, nicWords(c, (m.through || [])[i]), ' ', el('code', {}, c.mac)]).filter(Boolean)) : 'None'],
+      ['Addresses', m.addresses.length ? el('span', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ')) : m.state === 'stopped' || !m.nics.length ? null : 'Not known: on the local network, they show once it has guest tools'],
+      ['Guest tools', m.state === 'stopped' ? null : guestTools(m)],
       ['USB devices', (m.usb || []).length ? el('span', {}, ...m.usb.flatMap((u, i) => [i ? el('br') : null, usbName(u), m.usb_there && m.usb_there.length ? (m.usb_there[i] ? null : ' (not plugged in)') : null]).filter(Boolean)) : null],
       ['Starts with the array', m.autostart ? 'Yes' : 'No'],
     ];
@@ -160,7 +161,136 @@
     $('vm-actions').replaceChildren(...buttons(m, false), el('span', { className: 'spacer' }), edit, remove);
   }
 
+  // ----- Guest tools -----
+
+  function guestTools(m) {
+    if (m.guest) return `Installed${m.guest.system ? `: ${m.guest.system}` : ''} (version ${m.guest.agent})`;
+    const open = el('button', { type: 'button', className: 'button small secondary' }, 'Install Guest Tools…');
+    open.addEventListener('click', () => openTools(m));
+    const words = m.os === 'windows' && info.tools.fetching != null ? `Downloading, ${info.tools.fetching}%` : 'Not found';
+    const out = el('button', { type: 'button', className: 'button small secondary' }, 'Take the Disc Out');
+    out.addEventListener('click', () => disc(m.name, 'eject-tools', out));
+    return el('span', { className: 'with-button' }, words, m.tools_disc ? out : open);
+  }
+
+  // One with tools may still have their disc.
+  async function disc(name, action, button) {
+    button.disabled = true;
+    const [ok, res] = await post('/api/vms/action', { name, action });
+    button.disabled = false;
+    if (ok || !$('vm-tools-dialog').open) showNotice(ok ? 'ok' : 'crit', capitalise(ok ? res.done : res.error || 'Not done.'));
+    if (ok) $('vm-tools-dialog').close();
+    else $('vm-tools-error').textContent = capitalise(res.error || 'Not done.');
+    refresh(true);
+  }
+
+  const toolsLine = () => {
+    const c = info.tools.commands[$('vm-tools-system').value];
+    return c.steps.map((s) => ($('vm-tools-root').checked ? s : `sudo ${s}`)).join(' && ');
+  };
+
+  function openTools(m) {
+    const windows = m.os === 'windows';
+    $('vm-tools-title').textContent = `Install Guest Tools in ${m.name}`;
+    $('vm-tools-error').textContent = '';
+    $('vm-tools-linux').hidden = $('vm-tools-copy').hidden = $('vm-tools-type').hidden = windows;
+    $('vm-tools-windows').hidden = $('vm-tools-disc').hidden = !windows;
+    if (windows) {
+      $('vm-tools-fetch').textContent = info.tools.have ? '' : `The server downloads it first (${human(info.tools.bytes)}, from fedorapeople.org), and keeps it for other machines.`;
+      $('vm-tools-disc').disabled = info.tools.fetching != null;
+    } else {
+      const file = (m.iso || '').toLowerCase();
+      const guess = info.tools.commands.findIndex((c) => c.known_by.some((w) => `${m.name} ${file}`.includes(w)));
+      $('vm-tools-system').replaceChildren(...info.tools.commands.map((c, i) => el('option', { value: String(i) }, c.system)));
+      $('vm-tools-system').value = String(Math.max(0, guess));
+      $('vm-tools-line').textContent = toolsLine();
+      $('vm-tools-type').disabled = !(screen.vnc && screen.vnc.live);
+    }
+    $('vm-tools-dialog').machine = m.name;
+    $('vm-tools-dialog').showModal();
+  }
+
+  for (const id of ['vm-tools-system', 'vm-tools-root']) $(id).addEventListener('change', () => ($('vm-tools-line').textContent = toolsLine()));
+  $('vm-tools-disc').addEventListener('click', () => disc($('vm-tools-dialog').machine, 'insert-tools', $('vm-tools-disc')));
+  $('vm-tools-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('vm-tools-line').textContent);
+      showNotice('ok', 'Copied.');
+    } catch {
+      $('vm-tools-error').textContent = 'The browser did not allow copying: select the line, and copy it.';
+    }
+  });
+  $('vm-tools-type').addEventListener('click', () => {
+    const text = $('vm-tools-line').textContent;
+    $('vm-tools-dialog').close();
+    canvas.scrollIntoView({ block: 'center' });
+    canvas.focus({ preventScroll: true });
+    if (screen.vnc) screen.vnc.type(text);
+  });
+
+  function nicWords(c, through) {
+    const way = through || c.interface;
+    return [NETWORKS[c.network], c.vlan ? `VLAN ${c.vlan}` : '', c.trunk ? 'trunk' : '', way ? `through ${way}` : ''].filter(Boolean).join(', ');
+  }
+
   // ----- Making and changing one -----
+
+  // The server's interfaces, but for VLANs' own: a card names its VLAN.
+  let interfaces = [];
+  let nicCount = 0;
+
+  // One network card's fields; its `nic()` is what they say.
+  function nicRow(c) {
+    nicCount += 1;
+    const field = (name, label, input, note) => {
+      input.id = `vm-nic-${nicCount}-${name}`;
+      return el('div', {}, el('label', { htmlFor: input.id }, label), input, note ? el('p', { className: 'dialog-note' }, note) : null);
+    };
+    const choose = (options, value) => {
+      const s = el('select', {}, ...options.map(([v, words]) => el('option', { value: v }, words)));
+      s.value = value;
+      return s;
+    };
+    const network = choose([['lan', 'Local network'], ['private', 'Private network']], c.network || 'lan');
+    const names = () => [...new Set([...interfaces, ...(c.interface ? [c.interface] : [])])];
+    const on = choose([['', 'Automatic'], ...names().map((n) => [n, n])], c.interface || '');
+    const tag = choose([['none', 'None: untagged'], ['one', 'On one VLAN'], ['trunk', 'All, tagged (a trunk)']], c.trunk ? 'trunk' : c.vlan ? 'one' : 'none');
+    const id = el('input', { type: 'number', min: 1, max: 4094, step: 1, value: c.vlan || '', placeholder: '20' });
+    const model = choose([['', 'Automatic'], ['virtio', 'VirtIO: fast, needs drivers'], ['intel', 'Intel gigabit']], c.model || '');
+    const mac = el('input', { type: 'text', autocomplete: 'off', spellcheck: false, value: c.mac || '', placeholder: 'Made up' });
+    const remove = el('button', { type: 'button', className: 'button small danger-outline' }, 'Remove');
+    const idField = field('vlan', 'VLAN ID', id);
+    const trunkNote = el('p', { className: 'dialog-note vm-nic-wide' }, 'The machine gets the untagged traffic, and every VLAN’s with its tag, except VLANs this server is on itself through that interface.');
+    const lan = [field('interface', 'Through the server’s', on), field('tag', 'VLANs', tag), idField];
+    const row = el('fieldset', { className: 'vm-nic' }, field('network', 'Network', network), ...lan, field('model', 'Card', model), field('mac', 'MAC address', mac), trunkNote, remove);
+    const show = () => {
+      for (const f of lan) f.hidden = network.value !== 'lan';
+      idField.hidden = network.value !== 'lan' || tag.value !== 'one';
+      trunkNote.hidden = network.value !== 'lan' || tag.value !== 'trunk';
+    };
+    row.nic = () => ({
+      network: network.value,
+      ...(mac.value.trim() ? { mac: mac.value.trim() } : {}),
+      ...(model.value ? { model: model.value } : {}),
+      ...(network.value === 'lan' && on.value ? { interface: on.value } : {}),
+      ...(network.value === 'lan' && tag.value === 'one' ? { vlan: Number(id.value) || 0 } : {}),
+      ...(network.value === 'lan' && tag.value === 'trunk' ? { trunk: true } : {}),
+    });
+    row.offer = () => {
+      const chosen = on.value;
+      on.replaceChildren(...[['', 'Automatic'], ...names().map((n) => [n, n])].map(([v, words]) => el('option', { value: v }, words)));
+      on.value = chosen;
+    };
+    network.addEventListener('change', show);
+    tag.addEventListener('change', show);
+    remove.addEventListener('click', () => {
+      row.remove();
+      syncEdit();
+      $('vm-edit-nic-add').focus();
+    });
+    show();
+    return row;
+  }
 
   const usbName = (u) => u.name || `USB device ${u.id}`;
   const usbKey = (u) => JSON.stringify([u.id, u.serial || '', u.port || '']);
@@ -203,10 +333,8 @@
     $('vm-edit-disk').min = m ? m.disk_gib : 0;
     $('vm-edit-iso').value = (m && m.iso) || '';
     $('vm-edit-firmware').value = m && !m.uefi ? 'bios' : 'uefi';
-    $('vm-edit-network').value = m ? m.network : 'lan';
+    $('vm-edit-nics').replaceChildren(...(m ? m.nics : [{}]).map(nicRow));
     $('vm-edit-autostart').checked = Boolean(m && m.autostart);
-    $('vm-edit-interface').replaceChildren(el('option', { value: '' }, 'Automatic: one with a link'), ...(m && m.interface ? [el('option', { value: m.interface }, m.interface)] : []));
-    $('vm-edit-interface').value = (m && m.interface) || '';
     $('vm-edit-submit').textContent = m ? 'Save' : 'Add';
     drawUsb(m);
     syncEdit();
@@ -215,23 +343,15 @@
     const [[okI, images], [okS, system]] = await Promise.all([getJson('/api/vms/images'), getJson('/api/system')]);
     if (okI) $('vm-images').replaceChildren(...images.images.map((i) => el('option', { value: i })));
     if (okS) {
-      const chosen = $('vm-edit-interface').value;
-      const names = system.system.interfaces.map((i) => i.name);
-      if (chosen && !names.includes(chosen)) names.push(chosen);
-      $('vm-edit-interface').replaceChildren(el('option', { value: '' }, 'Automatic: one with a link'), ...names.map((n) => el('option', { value: n }, n)));
-      $('vm-edit-interface').value = chosen;
+      interfaces = system.system.interfaces.filter((i) => !i.vlan).map((i) => i.name);
+      for (const row of $('vm-edit-nics').children) row.offer();
     }
   }
 
   function syncEdit() {
-    const network = $('vm-edit-network').value;
-    $('vm-edit-interface-row').hidden = network !== 'lan' && network !== 'both';
-    $('vm-edit-network-note').textContent = {
-      lan: 'It gets its own address from your router, like any computer there. It and this server cannot reach each other this way: for that, choose both.',
-      private: 'It reaches this server, its shares, and through it the internet. Other computers cannot reach it.',
-      both: 'With a network card on each: its own address on the local network, and a way to this server.',
-      none: 'It has no network card.',
-    }[network];
+    const cards = $('vm-edit-nics').childElementCount;
+    $('vm-edit-nics-none').hidden = cards > 0;
+    $('vm-edit-nic-add').disabled = cards >= 8;
     $('vm-edit-windows').hidden = $('vm-edit-os').value !== 'windows';
   }
 
@@ -251,13 +371,12 @@
       memory_mib: Math.round(number('vm-edit-memory') * 1024),
       disk_gib: Math.round(number('vm-edit-disk') || 0),
       uefi: $('vm-edit-firmware').value === 'uefi',
-      network: $('vm-edit-network').value,
+      nics: [...$('vm-edit-nics').children].map((r) => r.nic()),
       autostart: $('vm-edit-autostart').checked,
       usb: [...$('vm-edit-usb').querySelectorAll('input:checked')].map((b) => b.pick),
     };
     const iso = $('vm-edit-iso').value.trim();
     if (iso) spec.iso = iso;
-    if ($('vm-edit-interface').value && !$('vm-edit-interface-row').hidden) spec.interface = $('vm-edit-interface').value;
     $('vm-edit-submit').disabled = true;
     const [ok, res] = await post('/api/vms/save', { new: !editing, spec });
     $('vm-edit-submit').disabled = false;
@@ -347,6 +466,15 @@
   // X11's names for keys that are not characters.
   const SYMS = { Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Home: 0xff50, ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, PageUp: 0xff55, PageDown: 0xff56, End: 0xff57, Insert: 0xff63, Delete: 0xffff, Shift: 0xffe1, Control: 0xffe3, CapsLock: 0xffe5, Alt: 0xffe9, AltGraph: 0xfe03, Meta: 0xffeb };
   const symOf = (key) => (/^F\d+$/.test(key) ? 0xffbd + Number(key.slice(1)) : SYMS[key] || (key.length <= 2 ? (key.codePointAt(0) > 255 ? 0x1000000 + key.codePointAt(0) : key.codePointAt(0)) : 0));
+
+  // Where a US keyboard has the characters of the guest tools' commands,
+  // and whether with Shift.
+  const US = { ' ': ['Space'], '-': ['Minus'], '=': ['Equal'], '&': ['Digit7', true], _: ['Minus', true] };
+  for (const c of 'abcdefghijklmnopqrstuvwxyz') {
+    US[c] = [`Key${c.toUpperCase()}`];
+    US[c.toUpperCase()] = [`Key${c.toUpperCase()}`, true];
+  }
+  for (const c of '0123456789') US[c] = [`Digit${c}`];
 
   const canvas = $('vm-canvas');
   const picture = canvas.getContext('2d');
@@ -544,6 +672,21 @@
       else this.down.delete(code);
     }
 
+    // Types `text` as a US keyboard would, no faster than a small system
+    // takes it in. Enter is left to the user.
+    async type(text) {
+      for (const c of text) {
+        if (!this.live) return;
+        const [code, shift] = US[c] || [];
+        if (!code) continue;
+        if (shift) this.key('ShiftLeft', SYMS.Shift, true);
+        this.key(code, symOf(c), true);
+        this.key(code, symOf(c), false);
+        if (shift) this.key('ShiftLeft', SYMS.Shift, false);
+        await new Promise((done) => setTimeout(done, 20));
+      }
+    }
+
     // No key stays down once the screen is left.
     release() {
       for (const [code, sym] of [...this.down]) this.key(code, sym, false);
@@ -695,7 +838,12 @@
 
   $('vm-add').addEventListener('click', () => openEdit(null));
   $('vm-edit-form').addEventListener('submit', submitEdit);
-  $('vm-edit-network').addEventListener('change', syncEdit);
+  $('vm-edit-nic-add').addEventListener('click', () => {
+    const row = nicRow({});
+    $('vm-edit-nics').append(row);
+    syncEdit();
+    row.querySelector('select').focus();
+  });
   $('vm-edit-os').addEventListener('change', syncEdit);
   $('vm-remove-form').addEventListener('submit', submitRemove);
   $('vm-settings').addEventListener('submit', submitSettings);

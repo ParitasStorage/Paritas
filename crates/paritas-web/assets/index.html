@@ -95,7 +95,7 @@
         <li><a href="#/docker/stacks" data-route="docker/stacks" data-keywords="compose projects yaml apps applications services up down"><span class="side-text">Stacks</span><span class="mark" id="mark-docker" hidden></span></a></li>
         <li><a href="#/docker/containers" data-route="docker/containers" data-keywords="container start stop restart kill pause logs inspect console shell exec"><span class="side-text">Containers</span></a></li>
         <li><a href="#/docker/images" data-route="docker/images" data-keywords="image space size clean up cleanup prune unused old remove"><span class="side-text">Images</span></a></li>
-        <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
+        <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="vlan network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
         <li><a href="#/docker/volumes" data-route="docker/volumes" data-keywords="volume data storage persistent unused"><span class="side-text">Volumes</span></a></li>
         <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location"><span class="side-text">Docker Settings</span></a></li>
       </ul>
@@ -122,8 +122,8 @@
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page"><span class="side-text">System</span></a></li>
-        <li><a href="#/settings/network" data-route="settings/network" data-keywords="ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
@@ -1902,6 +1902,17 @@
             </table>
           </div>
         </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>VLANs</h2>
+            <button type="button" class="button small" id="vlan-add">Add VLAN…</button>
+          </div>
+          <p class="note">Several networks over one cable (802.1Q). The switch’s port must be a trunk that carries
+            them, tagged; what is untagged stays as set above. On a VLAN where the server has an address, its page and
+            shares can be reached too. Virtual machines and containers can use any VLAN without it being listed here.</p>
+          <div id="vlans"></div>
+          <p class="muted" id="vlans-none">None.</p>
+        </section>
         <div class="apply-bar" id="network-actions" hidden>
           <p class="form-error" id="network-error" role="alert"></p>
           <span class="apply-state muted" id="network-state">No changes</span>
@@ -2021,9 +2032,17 @@
         <button type="submit" class="button primary" id="system-submit" disabled>Apply</button>
       </div>
     </form>
-    <section class="panel" id="web-login-panel" hidden>
+    <section class="panel settings-form" id="web-login-panel" hidden>
       <h2>Web page</h2>
       <div class="field-grid">
+        <label for="web-temperatures">Temperatures in</label>
+        <div>
+          <select id="web-temperatures">
+            <option value="c">Celsius (°C)</option>
+            <option value="f">Fahrenheit (°F)</option>
+          </select>
+          <p class="field-note">Here, in notifications and in the <code>paritas</code> command.</p>
+        </div>
         <label for="web-logout-after">Log out</label>
         <div>
           <select id="web-logout-after">
@@ -2132,18 +2151,13 @@
           while there is nothing on its disk.</p>
       </div>
       <div class="vm-wide">
-        <label for="vm-edit-network">Network</label>
-        <select id="vm-edit-network">
-          <option value="lan">Local network</option>
-          <option value="private">Private network</option>
-          <option value="both">Both</option>
-          <option value="none">None</option>
-        </select>
-        <p class="dialog-note" id="vm-edit-network-note"></p>
-      </div>
-      <div id="vm-edit-interface-row">
-        <label for="vm-edit-interface">Through the server’s</label>
-        <select id="vm-edit-interface"></select>
+        <div class="vm-nics-head"><h3>Network cards</h3>
+          <button type="button" class="button small secondary" id="vm-edit-nic-add">Add Network Card</button></div>
+        <div id="vm-edit-nics"></div>
+        <p class="dialog-note" id="vm-edit-nics-none">None: it has no network.</p>
+        <p class="dialog-note">On the <strong>local network</strong> it gets its own address from your router, but it
+          and this server cannot reach each other that way: a second card on the <strong>private network</strong>, behind
+          this server, lets them.</p>
       </div>
       <fieldset class="vm-wide vm-usb">
         <legend>USB devices</legend>
@@ -2160,6 +2174,38 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="vm-edit-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vm-tools-dialog" class="wide" aria-labelledby="vm-tools-title">
+  <form method="dialog" class="settings-form">
+    <h2 id="vm-tools-title">Install Guest Tools</h2>
+    <p>With them, the server knows the machine’s addresses and system, and can shut it down properly.</p>
+    <div id="vm-tools-linux">
+      <div class="field-grid">
+        <label for="vm-tools-system">Its system</label>
+        <select id="vm-tools-system"></select>
+      </div>
+      <p>Log in to it, and run:</p>
+      <pre class="vm-tools-line"><code id="vm-tools-line"></code></pre>
+      <label class="confirm"><input type="checkbox" id="vm-tools-root"> <span>I am logged in as root, so <code>sudo</code> is not needed</span></label>
+      <p class="note"><strong>Type It</strong> types it on the machine’s screen, for you to read and press Enter:
+        log in there first. A machine set to another keyboard than a US one may show other characters.</p>
+    </div>
+    <ol id="vm-tools-windows" class="steps">
+      <li><strong>Insert Disc</strong> puts the disc of the virtio-win project in the machine’s CD drive.
+        <span id="vm-tools-fetch"></span></li>
+      <li>In Windows, open the CD drive and run <code>virtio-win-guest-tools</code>. It installs the guest agent, and
+        drivers signed for Windows 10, Windows Server 2016 and later.</li>
+      <li>Take the disc out again.</li>
+    </ol>
+    <p class="form-error" id="vm-tools-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Close</button>
+      <button type="button" class="button secondary" id="vm-tools-copy">Copy</button>
+      <button type="button" class="button primary" id="vm-tools-type">Type It</button>
+      <button type="button" class="button primary" id="vm-tools-disc">Insert Disc</button>
     </div>
   </form>
 </dialog>
@@ -2214,8 +2260,11 @@
       <option value="ipvlan">IPvlan: as macvlan, sharing the server’s network card address</option>
     </select>
     <div id="docker-network-parent-row" hidden>
-      <label for="docker-network-parent">Parent network interface</label>
-      <input type="text" id="docker-network-parent" autocomplete="off" spellcheck="false" placeholder="eth0">
+      <label for="docker-network-parent">Through the server’s interface</label>
+      <select id="docker-network-parent"></select>
+      <label for="docker-network-vlan">VLAN ID</label>
+      <input type="number" id="docker-network-vlan" min="1" max="4094" step="1" placeholder="None: untagged">
+      <p class="dialog-note" id="docker-network-vlan-note">The switch’s port must carry it, tagged.</p>
     </div>
     <label for="docker-network-subnet">Subnet</label>
     <input type="text" id="docker-network-subnet" autocomplete="off" spellcheck="false" placeholder="172.30.0.0/16">

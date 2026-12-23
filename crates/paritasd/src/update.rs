@@ -718,7 +718,7 @@ mod stick_ops {
 
     /// Fetches the release list from `url`.
     pub fn releases(url: &str) -> Result<Vec<Release>, String> {
-        let agent = agent();
+        let agent = crate::download::agent();
         let mut resp = agent
             .get(url)
             .header("Accept", "application/vnd.github+json")
@@ -734,18 +734,10 @@ mod stick_ops {
         parse_releases(&body, &running_version())
     }
 
-    fn agent() -> ureq::Agent {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(15)))
-            .timeout_recv_body(Some(std::time::Duration::from_secs(60)))
-            .build()
-            .into()
-    }
-
     /// Downloads `url` to `to`, telling `progress` the bytes done and the
     /// total.
     pub fn download(url: &str, to: &Path, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
-        let mut resp = agent()
+        let mut resp = crate::download::agent()
             .get(url)
             .header("User-Agent", "paritas-updater")
             .call()

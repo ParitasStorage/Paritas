@@ -1737,3 +1737,22 @@ pre.diag-text { max-height: 70vh; }
 #empty-to { display: flex; flex-direction: column; gap: 0.35rem; }
 .empty-form { align-items: start; }
 #empty-to .confirm { margin: 0; font-weight: 400; color: var(--text); }
+
+/* The guest tools of a machine. */
+.with-button { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.75rem; }
+.vm-tools-line { margin: 0 0 0.75rem; padding: 0.7rem 0.85rem; border: 1px solid var(--border); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.steps { margin: 0 0 0.75rem; padding-left: 1.3rem; }
+.steps li { margin: 0.45rem 0; }
+#web-login-panel .form-actions { margin-top: 0.9rem; }
+
+/* VLANs, and a machine's network cards: a box of fields for each. */
+.vlan-row, .vm-nic { min-width: 0; margin: 0 0 0.75rem; padding: 0.8rem 0.9rem; border: 1px solid var(--border); border-radius: 10px; }
+.vlan-main, .vlan-fixed, .vm-nic { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.6rem 0.9rem; align-items: start; }
+.vlan-fixed { margin-top: 0.7rem; }
+.vlan-main > .button, .vm-nic > .button { justify-self: end; align-self: end; }
+.vlan-row label { display: block; margin-bottom: 0.3rem; font-weight: 600; font-size: 0.88rem; }
+.vlan-row input, .vlan-row select, .vm-nic input, .vm-nic select { width: 100%; }
+.vm-nic .dialog-note { margin-bottom: 0; }
+.vm-nic-wide { grid-column: 1 / -1; }
+.vm-nics-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; }
+.vm-nics-head h3 { margin: 0; padding: 0; border: 0; font-size: 0.9rem; }

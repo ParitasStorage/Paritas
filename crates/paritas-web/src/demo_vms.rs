@@ -5,8 +5,10 @@
 use crate::consoles::Terminal;
 use paritasd::docker::Location;
 use paritasd::packages::{Package, PackageInfo, PackagesInfo};
+use paritasd::vm_tools::{self, Guest, GuestTools};
 use paritasd::vms::{
-    ACTIONS, GuestOs, PrivateNetwork, VmAddress, VmConfig, VmInfo, VmNetwork, VmSpec, VmsInfo,
+    ACTIONS, EJECT_TOOLS, GuestOs, INSERT_TOOLS, PrivateNetwork, VmAddress, VmConfig, VmInfo,
+    VmNetwork, VmNic, VmSpec, VmsInfo,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -16,6 +18,8 @@ use std::time::Duration;
 struct Machine {
     config: VmConfig,
     state: &'static str,
+    /// The guest tools' disc is in its CD drive.
+    disc: bool,
 }
 
 struct State {
@@ -25,6 +29,8 @@ struct State {
     machines: BTreeMap<String, Machine>,
     /// The packages installed.
     installed: Vec<String>,
+    /// The guest tools' disc was fetched.
+    tools: bool,
 }
 
 /// The demo's machines and packages.
@@ -36,17 +42,17 @@ impl std::fmt::Debug for DemoVms {
     }
 }
 
-fn machine(n: u8, state: &'static str, spec: VmSpec) -> (String, Machine) {
+fn machine(n: u8, state: &'static str, mut spec: VmSpec) -> (String, Machine) {
+    give_macs(n, &mut spec);
     (
         spec.name.clone(),
         Machine {
             state,
+            disc: false,
             config: VmConfig {
                 spec,
                 uuid: format!("00000000-0000-4000-a000-0000000000{n:02x}"),
                 machine: "pc-q35-10.0".into(),
-                mac_lan: format!("52:54:00:00:01:{n:02x}"),
-                mac_private: format!("52:54:00:00:02:{n:02x}"),
             },
         },
     )
@@ -59,6 +65,7 @@ impl Default for DemoVms {
             array: true,
             location: Location::Auto,
             installed: Vec::new(),
+            tools: false,
             machines: BTreeMap::from([
                 machine(
                     1,
@@ -69,7 +76,7 @@ impl Default for DemoVms {
                         memory_mib: 4096,
                         disk_gib: 64,
                         uefi: true,
-                        network: VmNetwork::Lan,
+                        nics: vec![VmNic::default()],
                         autostart: true,
                         usb: choices()
                             .into_iter()
@@ -89,7 +96,7 @@ impl Default for DemoVms {
                         disk_gib: 32,
                         uefi: true,
                         iso: Some("/mnt/user/isos/debian-13-netinst.iso".into()),
-                        network: VmNetwork::Private,
+                        nics: vec![VmNic::on(VmNetwork::Private)],
                         ..VmSpec::default()
                     },
                 ),
@@ -103,12 +110,20 @@ impl Default for DemoVms {
                         memory_mib: 8192,
                         disk_gib: 120,
                         uefi: true,
-                        network: VmNetwork::Lan,
+                        nics: vec![VmNic::default()],
                         ..VmSpec::default()
                     },
                 ),
             ]),
         }))
+    }
+}
+
+fn give_macs(n: u8, spec: &mut VmSpec) {
+    for (k, nic) in spec.nics.iter_mut().enumerate() {
+        if nic.mac.is_empty() {
+            nic.mac = format!("52:54:00:00:{:02x}:{n:02x}", k + 1);
+        }
     }
 }
 
@@ -165,36 +180,43 @@ impl DemoVms {
             machines: s
                 .machines
                 .values()
-                .map(|m| {
+                .enumerate()
+                .map(|(at, m)| {
                     let c = &m.config;
                     let up = m.state != "stopped";
-                    let last = c.mac_lan.rsplit(':').next().unwrap_or("1");
-                    let last = 40 + u64::from_str_radix(last, 16).unwrap_or(1);
-                    let on =
-                        |n: VmNetwork| c.spec.network == n || c.spec.network == VmNetwork::Both;
-                    let mut addresses = Vec::new();
-                    if up && on(VmNetwork::Lan) {
-                        addresses.push(VmAddress {
-                            network: "lan".into(),
-                            address: format!("192.168.1.{last}"),
-                        });
-                    }
-                    if up && on(VmNetwork::Private) {
-                        addresses.push(VmAddress {
-                            network: "private".into(),
-                            address: format!("192.168.122.{last}"),
-                        });
-                    }
+                    let nics = c.spec.nics.iter().enumerate();
+                    let addresses = nics.clone().filter(|_| up).map(|(n, nic)| VmAddress {
+                        nic: n,
+                        network: nic.network.name().into(),
+                        address: match (nic.network, nic.vlan) {
+                            (VmNetwork::Private, _) => format!("192.168.122.{}", 41 + at),
+                            (_, Some(id)) => format!("10.0.{}.{}", id % 256, 41 + at),
+                            _ => format!("192.168.1.{}", 41 + at + 20 * n),
+                        },
+                    });
+                    let through = nics.filter(|_| up).map(|(_, nic)| match nic.network {
+                        VmNetwork::Private => String::new(),
+                        VmNetwork::Lan => {
+                            let base = nic.interface.clone().unwrap_or("enp2s0".into());
+                            nic.vlan
+                                .map_or(base.clone(), |id| paritasd::system::vlan_name(&base, id))
+                        }
+                    });
                     let disk = ready && c.spec.disk_gib > 0;
                     VmInfo {
                         state: m.state.into(),
-                        addresses,
-                        on_interface: (up && on(VmNetwork::Lan)).then(|| "enp2s0".into()),
+                        addresses: addresses.collect(),
+                        through: through.collect(),
                         disk_path: disk.then(|| {
                             format!("/mnt/disk{}/vms/{}/disk.qcow2", slot + 1, c.spec.name)
                         }),
                         disk_used: disk.then_some((c.spec.disk_gib << 30) / 6),
                         usb_there: vec![true; if up { c.spec.usb.len() } else { 0 }],
+                        guest: (up && c.spec.name == "homeassistant").then(|| Guest {
+                            agent: "10.0.2".into(),
+                            system: Some("Home Assistant OS 16.3".into()),
+                        }),
+                        tools_disc: up && m.disc,
                         busy: None,
                         error: None,
                         config: c.clone(),
@@ -202,6 +224,13 @@ impl DemoVms {
                 })
                 .collect(),
             usb: choices(),
+            tools: GuestTools {
+                version: vm_tools::VERSION.into(),
+                bytes: vm_tools::BYTES,
+                have: s.tools,
+                fetching: None,
+                commands: vm_tools::commands(),
+            },
         }
     }
 
@@ -233,7 +262,7 @@ impl DemoVms {
         })
     }
 
-    pub fn save(&self, spec: VmSpec, new: bool) -> Result<String, String> {
+    pub fn save(&self, mut spec: VmSpec, new: bool) -> Result<String, String> {
         spec.check()?;
         let mut s = self.0.lock().unwrap();
         Self::need_ready(&s)?;
@@ -248,6 +277,7 @@ impl DemoVms {
                 if spec.disk_gib < m.config.spec.disk_gib {
                     return Err("a disk can be made larger, not smaller".into());
                 }
+                give_macs(m.config.uuid.bytes().last().unwrap_or(1), &mut spec);
                 m.config.spec = spec;
                 Ok(format!("{name} is saved"))
             }
@@ -297,9 +327,22 @@ impl DemoVms {
             ("resume", _) => ("running", "goes on"),
             ("reset", _) => ("running", "is starting again"),
             ("shutdown", _) => ("stopped", "is shutting down"),
+            (INSERT_TOOLS, now) => {
+                if m.config.spec.os != GuestOs::Windows {
+                    return Err("the disc is for Windows".into());
+                }
+                m.disc = true;
+                (now, "has the guest tools' disc in its CD drive")
+            }
+            (EJECT_TOOLS, now) => {
+                m.disc = false;
+                (now, "has the guest tools' disc no more")
+            }
             _ => ("stopped", "is off"),
         };
         m.state = state;
+        m.disc &= state != "stopped";
+        s.tools |= action == INSERT_TOOLS;
         Ok(format!("{name} {said}"))
     }
 

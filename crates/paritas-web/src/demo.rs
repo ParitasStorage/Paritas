@@ -21,7 +21,9 @@ use paritasd::health::{DiskHealth, HealthRecord, HealthState, SelfTest, SelfTest
 use paritasd::names::{member_name, parse_member};
 use paritasd::notify::{Delivery, Level, Notification, NotificationList, NotifyInfo, Settings};
 use paritasd::shares::{Allocation, ShareConfig, ShareStatus};
-use paritasd::system::{Interface, Network, PendingNetwork, SystemInfo, SystemSettings};
+use paritasd::system::{
+    Interface, Network, Networks, PendingNetwork, SystemInfo, SystemSettings, VlanAddress, VlanOf,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -332,7 +334,7 @@ fn initial_system() -> SystemSettings {
     SystemSettings {
         hostname: "paritas".into(),
         timezone: "UTC".into(),
-        network: Network::Dhcp,
+        network: Networks::default(),
         ssh_keys: vec![],
     }
 }
@@ -1553,16 +1555,55 @@ impl Backend for Demo {
             state.system = Some(back);
         }
         let settings = state.system.clone().unwrap_or_else(initial_system);
-        let address = match &settings.network {
+        let address = match &settings.network.main {
             Network::Static {
                 interface, address, ..
             } if interface == "enp2s0" => address.clone(),
             _ => "192.168.1.23/24".into(),
         };
-        let gateway = match &settings.network {
+        let gateway = match &settings.network.main {
             Network::Static { gateway, .. } => gateway.clone(),
             Network::Dhcp => Some("192.168.1.1".into()),
         };
+        let mut interfaces = vec![
+            Interface {
+                name: "enp2s0".into(),
+                mac: "52:54:00:12:34:56".into(),
+                up: true,
+                addresses: vec![address],
+                gateway,
+                vlan: None,
+            },
+            Interface {
+                name: "enp3s0".into(),
+                mac: "52:54:00:12:34:57".into(),
+                up: false,
+                addresses: vec![],
+                gateway: None,
+                vlan: None,
+            },
+        ];
+        for v in &settings.network.vlans {
+            let Some(over) = interfaces.iter().find(|i| i.name == v.interface) else {
+                continue;
+            };
+            interfaces.push(Interface {
+                name: v.name(),
+                mac: over.mac.clone(),
+                up: over.up,
+                addresses: match &v.address {
+                    VlanAddress::None => vec![],
+                    VlanAddress::Dhcp => vec![format!("10.0.{}.23/24", v.id % 256)],
+                    VlanAddress::Static { address, .. } => vec![address.clone()],
+                },
+                gateway: None,
+                vlan: Some(VlanOf {
+                    id: v.id,
+                    interface: v.interface.clone(),
+                }),
+            });
+        }
+        interfaces.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(SystemInfo {
             managed: true,
             version: Some("demo".into()),
@@ -1571,22 +1612,7 @@ impl Backend for Demo {
             time: demo_clock(&state),
             clock_synced: false,
             pending_network: state.pending_network.clone(),
-            interfaces: vec![
-                Interface {
-                    name: "enp2s0".into(),
-                    mac: "52:54:00:12:34:56".into(),
-                    up: true,
-                    addresses: vec![address],
-                    gateway,
-                },
-                Interface {
-                    name: "enp3s0".into(),
-                    mac: "52:54:00:12:34:57".into(),
-                    up: false,
-                    addresses: vec![],
-                    gateway: None,
-                },
-            ],
+            interfaces,
             timezones: [
                 "UTC",
                 "America/Chicago",
@@ -2578,12 +2604,16 @@ mod tests {
     #[test]
     fn network_change_waits() {
         let demo = Demo::new();
-        let fixed = Network::Static {
-            interface: "enp2s0".into(),
-            address: "192.168.1.50/24".into(),
-            gateway: None,
-            dns: vec![],
+        let on = |address: &str| Networks {
+            main: Network::Static {
+                interface: "enp2s0".into(),
+                address: address.into(),
+                gateway: None,
+                dns: vec![],
+            },
+            vlans: vec![],
         };
+        let fixed = on("192.168.1.50/24");
         let mut settings = demo.system().unwrap().settings;
         settings.network = fixed.clone();
         assert!(
@@ -2592,22 +2622,17 @@ mod tests {
                 .contains("confirm")
         );
         let waiting = demo.system().unwrap().pending_network.unwrap();
-        assert_eq!((&waiting.old, &waiting.new), (&Network::Dhcp, &fixed));
+        assert_eq!((&waiting.old, &waiting.new), (&Networks::default(), &fixed));
         assert!(demo.confirm_network().is_ok());
         assert!(demo.system().unwrap().pending_network.is_none());
         assert!(demo.confirm_network().is_err(), "nothing waits");
 
         // A second change goes back to the first's settings, and undoing it
         // does.
-        settings.network = Network::Dhcp;
+        settings.network = Networks::default();
         demo.set_system(settings.clone()).unwrap();
         settings.timezone = "Europe/London".into();
-        settings.network = Network::Static {
-            interface: "enp2s0".into(),
-            address: "192.168.1.60/24".into(),
-            gateway: None,
-            dns: vec![],
-        };
+        settings.network = on("192.168.1.60/24");
         demo.set_system(settings).unwrap();
         assert_eq!(demo.system().unwrap().pending_network.unwrap().old, fixed);
         demo.revert_network().unwrap();
@@ -2620,7 +2645,7 @@ mod tests {
 
         // Not confirmed in time: undone.
         let mut settings = info.settings;
-        settings.network = Network::Dhcp;
+        settings.network = Networks::default();
         demo.set_system(settings).unwrap();
         demo.state
             .lock()

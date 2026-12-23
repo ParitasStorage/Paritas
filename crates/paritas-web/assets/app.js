@@ -169,7 +169,7 @@ function healthCell(m) {
   const info = HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' };
   const cell = el('td', { className: 'health' }, el('span', { className: `badge ${info.tone}` }, info.label));
   if (h.temperature !== null && h.temperature !== undefined && h.state !== 'unavailable') {
-    cell.append(' ', el('span', { className: h.state === 'standby' ? 'muted' : '' }, `${h.temperature} °C`));
+    cell.append(' ', el('span', { className: h.state === 'standby' ? 'muted' : '' }, temp(h.temperature)));
   }
   for (const p of h.problems || []) {
     cell.append(el('div', { className: `problem ${info.tone === 'crit' ? 'crit-text' : 'warn-text'}` }, p));
@@ -1511,6 +1511,20 @@ let dashStick = null;
 // The page's preferences kept on the server: Getting started hidden,
 // optional steps skipped.
 let dashPrefs = null;
+
+// Temperatures in the unit chosen in Settings › System. The server measures
+// in Celsius; words with a temperature in them are changed as they arrive.
+const temp = (c) => (dashPrefs && dashPrefs.fahrenheit ? `${Math.round((c * 9) / 5 + 32)} °F` : `${Math.round(c)} °C`);
+function degrees(text) {
+  const wanted = dashPrefs && dashPrefs.fahrenheit ? 'F' : 'C';
+  return text.replace(/(-?\d+(?:\.\d+)?) °([CF])/g, (all, n, unit) => (unit === wanted ? all : wanted === 'F' ? temp(Number(n)) : `${Math.round(((Number(n) - 32) * 5) / 9)} °C`));
+}
+// The unit is known before anything with a temperature is drawn.
+const unitKnown = async () => dashPrefs || !session.logged_in || (await readPrefs());
+async function readJson(response) {
+  await unitKnown();
+  return JSON.parse(degrees(await response.text()));
+}
 let dashReadAt = 0;
 const DASH_EVERY_MS = 60000;
 
@@ -1611,7 +1625,7 @@ function renderDashboard() {
         if (STATES[m.state] && m.state !== 'active') tags.append(badge(m.state), ' ');
         if (info) tags.append(el('span', { className: `badge ${info.tone}` }, info.label));
         if (h && h.temperature != null && h.state !== 'unavailable') {
-          tags.append(el('span', { className: 'muted' }, ` ${h.temperature} °C`));
+          tags.append(el('span', { className: 'muted' }, ` ${temp(h.temperature)}`));
         }
         parts.push(tags);
         if (d && d.space && d.space.bytes) {
@@ -1683,7 +1697,7 @@ function diskSummary(m, d) {
   const [cond] = diskCondition(m);
   const parts = [capitalise(m.name), ROLES[roleOf(m)].label.toLowerCase(), human(m.bytes)];
   if (d && d.space && d.space.bytes) parts.push(`${Math.round((100 * d.space.used) / d.space.bytes)}% used`);
-  if (m.health && m.health.temperature != null && m.health.state !== 'unavailable') parts.push(`${m.health.temperature} °C`);
+  if (m.health && m.health.temperature != null && m.health.state !== 'unavailable') parts.push(temp(m.health.temperature));
   parts.push(cond);
   return parts.join(', ');
 }
@@ -2080,6 +2094,7 @@ $('web-logout-all').addEventListener('click', async () => {
 
 function renderWebLogin() {
   const minutes = String(dashPrefs ? dashPrefs.logout_after_minutes ?? 30 : 30);
+  if (dashPrefs) $('web-temperatures').value = dashPrefs.fahrenheit ? 'f' : 'c';
   const select = $('web-logout-after');
   if (![...select.options].some((o) => o.value === minutes)) {
     select.append(el('option', { value: minutes }, `After ${minutes} minutes without use`));
@@ -2091,6 +2106,12 @@ function renderWebLogin() {
   $('web-login-panel').hidden = false;
 }
 
+$('web-temperatures').addEventListener('change', async () => {
+  const f = $('web-temperatures').value === 'f';
+  await savePrefs((p) => (p.fahrenheit = f));
+  // Everything shown so far is in the other unit.
+  if (dashPrefs && dashPrefs.fahrenheit === f) location.reload();
+});
 $('web-logout-after').addEventListener('change', async () => {
   await savePrefs((p) => (p.logout_after_minutes = parseInt($('web-logout-after').value, 10)));
   renderWebLogin();
@@ -3545,10 +3566,16 @@ function systemSettingsOf(s) {
   return {
     hostname: s.hostname,
     timezone: s.timezone,
-    network:
-      s.network.mode === 'static'
+    network: {
+      ...(s.network.mode === 'static'
         ? { mode: 'static', interface: s.network.interface, address: s.network.address, gateway: s.network.gateway || null, dns: s.network.dns }
-        : { mode: 'dhcp' },
+        : { mode: 'dhcp' }),
+      vlans: (s.network.vlans || []).map((v) => ({
+        interface: v.interface,
+        id: v.id,
+        ...(v.mode === 'static' ? { mode: 'static', address: v.address, gateway: v.gateway || null, dns: v.dns || [] } : { mode: v.mode }),
+      })),
+    },
     ssh_keys: s.ssh_keys,
   };
 }
@@ -3559,7 +3586,7 @@ function systemForm() {
     hostname: $('system-hostname').value.trim(),
     timezone: $('system-timezone').value,
     // Changed on Settings › Network.
-    network: lastSystem ? systemSettingsOf(lastSystem.settings).network : { mode: 'dhcp' },
+    network: lastSystem ? systemSettingsOf(lastSystem.settings).network : { mode: 'dhcp', vlans: [] },
     ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
   };
 }
@@ -3652,7 +3679,8 @@ function showPendingNetwork(pending, serverTime) {
 }
 
 function networkWords(n) {
-  return n.mode === 'static' ? `${n.address} on ${n.interface}` : 'DHCP';
+  const vlans = (n.vlans || []).map((v) => `VLAN ${v.id} on ${v.interface}`);
+  return [n.mode === 'static' ? `${n.address} on ${n.interface}` : 'DHCP', ...vlans].join(', ');
 }
 
 function drawPendingNetwork() {
@@ -3771,7 +3799,7 @@ async function refreshNotes(force) {
   notesReadAt = Date.now();
   try {
     const response = await fetch('/api/notifications', { cache: 'no-store' });
-    if (response.ok) renderNotes(await response.json());
+    if (response.ok) renderNotes(await readJson(response));
   } catch {
     // The status poll reports a lost connection.
   }
@@ -4152,7 +4180,7 @@ async function refreshDisk(force) {
   const wanted = routeArg;
   try {
     const response = await fetch(`/api/disk/${encodeURIComponent(wanted)}`, { cache: 'no-store' });
-    const body = await response.json();
+    const body = await readJson(response);
     if (route !== 'disk' || routeArg !== wanted) return;
     if (!response.ok) {
       $('disk-panel').hidden = true;
@@ -4201,7 +4229,7 @@ function renderDisk(d) {
       ),
     );
     if (h.rotational != null) rows.push(row('Kind', h.rotational ? 'Hard disk' : 'SSD'));
-    if (h.temperature != null && h.state !== 'unavailable') rows.push(row('Temperature', `${h.temperature} °C`));
+    if (h.temperature != null && h.state !== 'unavailable') rows.push(row('Temperature', temp(h.temperature)));
     if (h.power_on_hours != null) {
       rows.push(row('Powered on', `${h.power_on_hours.toLocaleString()} hours${years(h.power_on_hours)}`));
     }
@@ -4302,7 +4330,7 @@ function renderDisk(d) {
             {},
             el('td', {}, new Date(r.time * 1000).toLocaleString()),
             el('td', {}, el('span', { className: `badge ${info.tone}` }, info.label)),
-            el('td', { className: 'num' }, r.temperature == null ? '—' : `${r.temperature} °C`),
+            el('td', { className: 'num' }, r.temperature == null ? '—' : temp(r.temperature)),
             n(r.reallocated),
             n(r.pending),
             n(r.uncorrectable),
@@ -4346,7 +4374,7 @@ function renderHealthCharts(history) {
   const points = history.filter((r) => r.time);
   $('disk-charts').hidden = points.length < 2;
   if (points.length < 2) return;
-  lineChart($('chart-temp'), points, (r) => r.temperature, 'Temperature', (v) => `${v} °C`);
+  lineChart($('chart-temp'), points, (r) => r.temperature, 'Temperature', temp);
   lineChart(
     $('chart-sectors'),
     points,
@@ -4615,7 +4643,7 @@ async function refresh() {
     const response = await fetch('/api/status', { cache: 'no-store' });
     let body = null;
     try {
-      body = await response.json();
+      body = await readJson(response);
     } catch {
       body = null;
     }

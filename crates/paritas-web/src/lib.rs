@@ -103,7 +103,7 @@
 //! | `GET /api/vms/images` | `{"images":["/mnt/user/isos/…"]}`: the disc images in the shares. Logged in. |
 //! | `POST /api/vms/save` | `{"new":true,"spec":{…}}` ([`VmSpec`](paritasd::vms::VmSpec)): makes a machine, or changes one that is off. Logged in. |
 //! | `POST /api/vms/remove` | `{"name":"web","disk":false}`: removes one that is off, and its disk if so. Logged in. |
-//! | `POST /api/vms/action` | `{"name":"web","action":"start"}` (`shutdown`, `force-off`, `reset`, `pause`, `resume`). Logged in. |
+//! | `POST /api/vms/action` | `{"name":"web","action":"start"}` (or another of [`ACTIONS`](paritasd::vms::ACTIONS)). Logged in. |
 //! | `POST /api/vms/screen` | `{"name":"web"}`: opens its screen, a VNC connection read and written as a console is; answers `{"id":"3f…"}`. Logged in. |
 //! | `GET /api/prefs` | `{"prefs":{…}}` ([`WebPrefs`](paritasd::prefs::WebPrefs)): the page's preferences kept on the server (Getting started hidden, steps skipped). Logged in. |
 //! | `POST /api/prefs` | A [`WebPrefs`](paritasd::prefs::WebPrefs), all of it; answers `{"prefs":{…}}`. Logged in. |

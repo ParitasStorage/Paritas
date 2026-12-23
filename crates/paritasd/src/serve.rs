@@ -845,7 +845,10 @@ fn answer_common(
         Request::RollBackUpdate => return Ok(roll_back_update()),
         Request::SetWebPrefs { prefs } => {
             return Ok(match options.prefs.set(prefs) {
-                Ok(p) => Response::WebPrefs(p),
+                Ok(p) => {
+                    options.notifier.set_fahrenheit(p.fahrenheit);
+                    Response::WebPrefs(p)
+                }
                 Err(e) => Response::Error(e),
             });
         }

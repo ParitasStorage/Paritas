@@ -762,6 +762,11 @@ its Consoles; setting one with `paritas web-password` ends them all. **Log
 out everywhere** ends every session without a new password. Logins, failed logins and actions are logged on stderr (the
 journal, under systemd).
 
+**Temperatures in** (Settings › System) is Celsius or Fahrenheit, for the
+web page on every computer, for notifications, and for what the `paritas`
+command prints. The limits of `paritas serve --hdd-temp` and `--ssd-temp`,
+and `/api/`, stay in degrees Celsius.
+
 | Option | Meaning |
 | --- | --- |
 | `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Nothing is shown to anyone who can reach the address until they log in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
@@ -1399,7 +1404,7 @@ On the web page, Docker's pages follow Portainer's (logged in):
   ticked ones are removed, with their files, if no container uses them,
   even a stopped one.
 
-### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | remove <NAME> [--delete-disk] | usb`
+### `paritas vm list | enable [--on <WHERE>] | disable | create <NAME> [HARDWARE] | set <NAME> [HARDWARE] | start | shutdown | force-off | reset | pause | resume <NAME> | tools <NAME> [--eject] | remove <NAME> [--delete-disk] | usb`
 
 Virtual machines, on the Paritas OS. As with Docker, they run only while
 the array is started. A machine's settings are kept on the stick
@@ -1448,10 +1453,21 @@ like the rest, which takes space as it is filled.
 - When the array stops, every machine is asked to shut down; one still
   running after 90 seconds is cut off, which is notified. A small
   Linux may mind neither: give it `qemu-guest-agent`, or `acpid`.
+- **`tools`** installs the guest tools, through which the server knows a
+  machine's addresses and system, and shuts it down properly. For Linux and
+  FreeBSD, which have them among their own packages (`qemu-guest-agent`),
+  it prints the command to run inside. For Windows it puts the virtio-win
+  project's disc in the running machine's CD drive, to run
+  `virtio-win-guest-tools` from: the server downloads it from
+  `fedorapeople.org` the first time (837 MiB, one fixed version, used only
+  if its SHA-256 is the one Paritas knows) and keeps it in
+  `vms/.guest-tools` on the machines' data disk. **`--eject`** takes it out
+  again, and puts back the machine's own disc.
 - **`remove`** keeps its disk unless `--delete-disk`.
 - **`list`** shows each machine's state and addresses. On the private
   network the server knows them; on the local one, only once the guest
-  runs `qemu-guest-agent`.
+  has the guest tools (`paritas vm tools`), whose version, and the guest's
+  system, are shown too.
 
 The processor's virtualization (VT-x, AMD-V or SVM) must be on in the
 BIOS: without it machines are emulated, which is said, and very slow.
@@ -1460,7 +1476,9 @@ Also on the web page: **VMs › Virtual Machines** lists them, with **Add
 VM…**; each has a page (**VMs › Virtual Machines › name**) with its state,
 the actions above, and its **screen**, with the keyboard (by key place, so
 the guest's layout is the one that counts) and pointer, *Ctrl+Alt+Del* and
-*Full screen*. **VMs › VM Settings** is `enable` and `disable`.
+*Full screen*. **Install Guest Tools…** there is `tools`: for Linux and
+FreeBSD it can type the command on the machine's screen, for you to read
+and press Enter. **VMs › VM Settings** is `enable` and `disable`.
 
 ### `paritas package list | install <NAME> | remove <NAME>`
 

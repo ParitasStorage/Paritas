@@ -47,20 +47,65 @@
   // ----- The settings -----
 
   function form() {
-    if ($('system-network').value !== 'static') return { mode: 'dhcp' };
+    const vlans = [...$('vlans').querySelectorAll('.vlan-row')].map((r) => r.vlan());
+    if ($('system-network').value !== 'static') return { mode: 'dhcp', vlans };
     return {
       mode: 'static',
       interface: $('system-interface').value,
       address: $('system-address').value.trim(),
       gateway: $('system-gateway').value.trim() || null,
-      dns: $('system-dns').value.split(',').map((d) => d.trim()).filter(Boolean),
+      dns: list($('system-dns').value),
+      vlans,
     };
+  }
+
+  const list = (text) => text.split(',').map((d) => d.trim()).filter(Boolean);
+  let rows = 0;
+
+  // One VLAN's fields: the interface, its ID and the server's address
+  // there. Its `vlan()` is what they say.
+  function vlanRow(v) {
+    rows += 1;
+    const field = (label, input, note) => {
+      input.id = `vlan-${rows}-${label.toLowerCase().replace(/\W+/g, '-')}`;
+      return el('div', {}, el('label', { htmlFor: input.id }, label), input, note ? el('p', { className: 'field-note' }, note) : null);
+    };
+    const text = (value, placeholder) => el('input', { type: 'text', autocomplete: 'off', spellcheck: false, value, placeholder });
+    const names = info.interfaces.filter((i) => !i.vlan).map((i) => i.name);
+    if (v.interface && !names.includes(v.interface)) names.push(v.interface);
+    const on = el('select', {}, ...names.map((n) => el('option', { value: n }, n)));
+    on.value = v.interface || names[0] || '';
+    const id = el('input', { type: 'number', min: 1, max: 4094, step: 1, value: v.id || '', placeholder: '20' });
+    const mode = el('select', {}, el('option', { value: 'none' }, 'None: for VMs and containers'), el('option', { value: 'dhcp' }, 'DHCP'), el('option', { value: 'static' }, 'Fixed'));
+    mode.value = v.mode || 'none';
+    const address = text(v.address || '', '192.168.20.10/24');
+    const gateway = text(v.gateway || '', '192.168.20.1');
+    const dns = text((v.dns || []).join(', '), '192.168.20.1');
+    const remove = el('button', { type: 'button', className: 'button small danger-outline' }, 'Remove');
+    const fixed = el('div', { className: 'vlan-fixed' }, field('Address', address), field('Gateway', gateway, 'Used only if the untagged network has none.'), field('DNS servers', dns));
+    const row = el('fieldset', { className: 'vlan-row' }, el('div', { className: 'vlan-main' }, field('Interface', on), field('VLAN ID', id), field('The server’s address', mode), remove), fixed);
+    row.vlan = () => ({
+      interface: on.value,
+      id: Number(id.value) || 0,
+      ...(mode.value === 'static' ? { mode: 'static', address: address.value.trim(), gateway: gateway.value.trim() || null, dns: list(dns.value) } : { mode: mode.value }),
+    });
+    const show = () => (fixed.hidden = mode.value !== 'static');
+    mode.addEventListener('change', show);
+    show();
+    remove.addEventListener('click', () => {
+      row.remove();
+      sync();
+      $('vlan-add').focus();
+    });
+    row.disabled = !info.managed;
+    return row;
   }
 
   const changed = () => saved !== null && JSON.stringify(form()) !== saved;
 
   function sync() {
     $('system-static').hidden = $('system-network').value !== 'static';
+    $('vlans-none').hidden = Boolean($('vlans').childElementCount);
     const c = changed();
     $('network-submit').disabled = !c;
     $('network-reset').disabled = !c;
@@ -72,7 +117,8 @@
   function fill() {
     const net = info.settings.network;
     $('system-network').value = net.mode;
-    const names = info.interfaces.map((i) => i.name);
+    const own = info.interfaces.filter((i) => !i.vlan);
+    const names = own.map((i) => i.name);
     if (net.mode === 'static' && !names.includes(net.interface)) names.unshift(net.interface);
     $('system-interface').replaceChildren(
       ...names.map((n) => {
@@ -81,9 +127,10 @@
         return el('option', { value: n }, label);
       }),
     );
-    const up = info.interfaces.find((i) => i.up);
+    const up = own.find((i) => i.up);
     const fixed = net.mode === 'static' ? net : null;
-    $('system-interface').value = fixed ? fixed.interface : (up || info.interfaces[0] || {}).name || '';
+    $('system-interface').value = fixed ? fixed.interface : (up || own[0] || {}).name || '';
+    $('vlans').replaceChildren(...(net.vlans || []).map(vlanRow));
     $('system-address').value = fixed ? fixed.address : (up && up.addresses.find((a) => a.includes('.'))) || '';
     $('system-gateway').value = fixed ? fixed.gateway || '' : (up && up.gateway) || '';
     $('system-dns').value = fixed ? fixed.dns.join(', ') : '';
@@ -96,7 +143,7 @@
     drawnForm = key;
     $('network-unmanaged').hidden = info.managed;
     $('network-actions').hidden = !info.managed;
-    for (const id of ['system-network', 'system-interface', 'system-address', 'system-gateway', 'system-dns']) $(id).disabled = !info.managed;
+    for (const id of ['system-network', 'system-interface', 'system-address', 'system-gateway', 'system-dns', 'vlan-add']) $(id).disabled = !info.managed;
     const was = saved;
     const edited = changed();
     saved = JSON.stringify(systemSettingsOf(info.settings).network);
@@ -107,7 +154,7 @@
             el(
               'tr',
               {},
-              el('th', { scope: 'row' }, i.name),
+              el('th', { scope: 'row' }, i.name, i.vlan ? el('span', { className: 'muted' }, ` · VLAN ${i.vlan.id} on ${i.vlan.interface}`) : null),
               el('td', {}, el('span', { className: i.up ? 'badge ok' : 'badge off' }, i.up ? 'Up' : 'No link')),
               el('td', { className: i.addresses.length ? 'wrap' : 'wrap muted' }, i.addresses.join(', ') || 'None'),
               el('td', { className: i.gateway ? '' : 'muted' }, i.gateway || 'None'),
@@ -186,7 +233,7 @@
     const cs = objects ? objects.containers : [];
     const ns = (objects ? objects.networks : []).filter((n) => n.name !== 'none' && (n.attached.length || !n.builtin));
     const up = vms ? vms.machines.filter((m) => m.state !== 'stopped') : [];
-    const key = JSON.stringify([up.map((m) => [m.name, m.state, m.network, m.addresses, m.on_interface]), vms && vms.private, info.settings.hostname, info.interfaces, ns, cs.map((c) => [c.name, c.ports]), docker && [docker.enabled, docker.running, docker.unavailable]]);
+    const key = JSON.stringify([up.map((m) => [m.name, m.state, m.nics, m.addresses, m.through]), vms && vms.private, info.settings.hostname, info.interfaces, ns, cs.map((c) => [c.name, c.ports]), docker && [docker.enabled, docker.running, docker.unavailable]]);
     if (key === drawnMap) return;
     drawnMap = key;
     edges = [];
@@ -198,14 +245,15 @@
     const lans = new Map();
     for (const i of info.interfaces.filter((x) => x.up)) {
       const subnet = i.addresses.map(subnetOf).find(Boolean) || (i.addresses.length ? 'IPv6 only' : 'No address');
-      if (!lans.has(subnet)) lans.set(subnet, { interfaces: [], gateway: null });
-      const lan = lans.get(subnet);
+      const which = `${i.vlan ? i.vlan.id : ''} ${subnet}`;
+      if (!lans.has(which)) lans.set(which, { subnet, vlan: i.vlan, interfaces: [], gateway: null });
+      const lan = lans.get(which);
       lan.interfaces.push(i);
       lan.gateway = lan.gateway || i.gateway || null;
     }
     const lanColumn = el('div', { className: 'nm-column nm-lans' });
-    [...lans].forEach(([subnet, lan], n) => {
-      const facts = [el('span', { className: 'nm-kicker' }, 'Local network'), el('span', { className: 'nm-address' }, subnet)];
+    [...lans.values()].forEach((lan, n) => {
+      const facts = [el('span', { className: 'nm-kicker' }, lan.vlan ? `Local network, VLAN ${lan.vlan.id}` : 'Local network'), el('span', { className: 'nm-address' }, lan.vlan && lan.subnet === 'No address' ? 'No address of the server’s' : lan.subnet)];
       if (lan.gateway) facts.push(el('span', { className: 'nm-note' }, 'Router ', el('span', { className: 'mono' }, lan.gateway)));
       lanColumn.append(node(`lan${n}`, 'nm-lan', ...facts));
       for (const i of lan.interfaces) edges.push({ from: `lan${n}`, to: `if:${i.name}`, kind: 'lan' });
@@ -223,12 +271,14 @@
     );
     const server = node('server', 'nm-server', el('div', { className: 'nm-server-head' }, el('span', { className: 'nm-kicker' }, 'Server'), el('span', { className: 'nm-host' }, info.settings.hostname)), ...rows);
 
+    // The node of an interface, or of the one a VLAN's is over.
+    const near = (name) => [`if:${name}`, `if:${name.split('.')[0]}`].find((id) => nodes.has(id)) || 'server';
     const lanes = el('div', { className: 'nm-column nm-lanes' });
     const order = { host: 0, direct: 1, bridge: 2 };
     for (const n of [...ns].sort((a, b) => order[kindOf(a)] - order[kindOf(b)] || b.attached.length - a.attached.length || a.name.localeCompare(b.name))) {
       const kind = kindOf(n);
       const net = `net:${n.name}`;
-      const parent = kind === 'direct' && n.parent && nodes.has(`if:${n.parent.split('.')[0]}`) ? `if:${n.parent.split('.')[0]}` : 'server';
+      const parent = kind === 'direct' && n.parent ? near(n.parent) : 'server';
       edges.push({ from: parent, to: net, kind });
       const card = node(
         net,
@@ -261,20 +311,20 @@
     }
     // The virtual machines that run: on the local network through an
     // interface, on the private one behind the server, or both.
-    const interfaces = [...new Set(up.filter((m) => m.on_interface).map((m) => m.on_interface))];
-    const groups = interfaces.map((i) => ({ id: `vm:${i}`, kind: 'direct', from: nodes.has(`if:${i}`) ? `if:${i}` : 'server', title: 'On the local network', note: `Through ${i}`, network: 'lan', machines: up.filter((m) => m.on_interface === i) }));
-    const inside = up.filter((m) => m.network === 'private' || m.network === 'both');
-    if (inside.length) groups.push({ id: 'vm:private', kind: 'bridge', from: 'server', title: 'Private network', address: vms.private ? vms.private.subnet : '', network: 'private', machines: inside });
+    const interfaces = [...new Set(up.flatMap((m) => m.through || []).filter(Boolean))].sort();
+    const groups = interfaces.map((i) => ({ id: `vm:${i}`, kind: 'direct', from: near(i), title: 'On the local network', note: `Through ${i}`, has: (m, n) => (m.through || [])[n] === i }));
+    const inside = (m, n) => m.nics[n].network === 'private';
+    if (up.some((m) => m.nics.some((_, n) => inside(m, n)))) groups.push({ id: 'vm:private', kind: 'bridge', from: 'server', title: 'Private network', address: vms.private ? vms.private.subnet : '', has: inside });
     for (const g of groups) {
       edges.push({ from: g.from, to: g.id, kind: g.kind });
       const card = node(g.id, `nm-net ${g.kind}`, el('span', { className: 'nm-kicker' }, 'Virtual machines'), el('a', { className: 'nm-name', href: '#/vms' }, g.title), g.address ? el('span', { className: 'nm-address' }, g.address) : null, g.note ? el('span', { className: 'nm-note' }, g.note) : null);
       const list = el('div', { className: 'nm-containers' });
-      for (const m of g.machines) {
+      for (const m of up.filter((x) => x.nics.some((_, n) => g.has(x, n)))) {
         const id = `${g.id}:${m.name}`;
-        const address = (m.addresses.find((a) => a.network === g.network) || {}).address;
+        const address = m.addresses.filter((a) => g.has(m, a.nic)).map((a) => a.address).join(', ');
         const chip = node(id, `nm-container nm-vm ${g.kind}`, el('span', { className: 'nm-vm-head' }, el('a', { className: 'nm-name', href: `#/vms/machines/${encodeURIComponent(m.name)}` }, m.name), el('span', { className: 'nm-tag' }, m.state === 'paused' ? 'VM, paused' : 'VM')), el('span', { className: `nm-note${address ? ' mono' : ''}` }, address || 'Address not known'));
         chip.dataset.container = `vm ${m.name}`;
-        if (m.network === 'both') chip.append(el('span', { className: 'nm-note' }, 'On both networks'));
+        if (m.nics.length > 1) chip.append(el('span', { className: 'nm-note' }, `${m.nics.length} network cards`));
         list.append(chip);
         edges.push({ from: g.id, to: id, kind: g.kind });
       }
@@ -391,6 +441,12 @@
   $('network-form').addEventListener('submit', submit);
   $('network-form').addEventListener('input', sync);
   $('network-form').addEventListener('change', sync);
+  $('vlan-add').addEventListener('click', () => {
+    const row = vlanRow({});
+    $('vlans').append(row);
+    sync();
+    row.querySelector('input').focus();
+  });
   $('network-reset').addEventListener('click', () => {
     fill();
     sync();

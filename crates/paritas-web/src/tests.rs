@@ -2418,3 +2418,23 @@ fn container_console() {
     let others = json(&get_in(&app, "/api/console"));
     assert_eq!(others["containers"].as_array().unwrap().len(), 0);
 }
+
+/// The unit of temperatures is a preference, off until chosen.
+#[test]
+fn fahrenheit() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let prefs = || json(&get_in(&app, "/api/prefs"))["prefs"].clone();
+    let mut p = prefs();
+    assert_eq!(p["fahrenheit"], false);
+    p["fahrenheit"] = true.into();
+    let body = p.to_string();
+    let r = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        ..post("/api/prefs", &body)
+    });
+    assert_eq!(r.status, 200, "{:?}", json(&r));
+    assert_eq!(prefs()["fahrenheit"], true);
+}

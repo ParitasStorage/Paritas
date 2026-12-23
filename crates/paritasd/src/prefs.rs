@@ -26,6 +26,9 @@ pub struct WebPrefs {
     /// Development versions are listed, and told of, too.
     #[serde(default)]
     pub development_releases: bool,
+    /// Temperatures are shown, and told of, in Fahrenheit.
+    #[serde(default)]
+    pub fahrenheit: bool,
     /// *Getting started* is hidden from the Dashboard.
     #[serde(default)]
     pub getting_started_hidden: bool,
@@ -63,6 +66,7 @@ impl Default for WebPrefs {
             logout_after_minutes: DEFAULT_LOGOUT_AFTER,
             announce_releases: true,
             development_releases: false,
+            fahrenheit: false,
             getting_started_hidden: false,
             skipped_steps: BTreeSet::new(),
             dashboard_view: DashboardView::default(),

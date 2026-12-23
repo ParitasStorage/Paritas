@@ -46,6 +46,7 @@
     if (reading) return;
     reading = true;
     try {
+      await unitKnown();
       const response = await fetch('/api/hardware', { cache: 'no-store' });
       const body = await response.json();
       if (!response.ok) {
@@ -110,7 +111,7 @@
     $('hw-sensors').replaceChildren(
       ...sensors.map((s) => {
         const value =
-          s.kind === 'temperature' ? `${Math.round(s.value)} °C` : s.kind === 'fan' ? `${Math.round(s.value)} RPM` : `${s.value.toFixed(2)} V`;
+          s.kind === 'temperature' ? temp(s.value) : s.kind === 'fan' ? `${Math.round(s.value)} RPM` : `${s.value.toFixed(2)} V`;
         return el('tr', {}, el('td', {}, s.chip), el('td', {}, s.label), el('td', { className: 'num' }, value));
       }),
     );

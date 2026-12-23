@@ -706,6 +706,9 @@ impl DemoDocker {
             n.subnet = Some("172.30.0.0/16".into());
             n.gateway = Some("172.30.0.1".into());
         }
+        if let (Some(p), Some(id)) = (&n.parent, n.vlan) {
+            n.parent = Some(format!("{p}.{id}"));
+        }
         let name = n.name.clone();
         self.0.lock().unwrap().networks.insert(name.clone(), n);
         Ok(format!("network {name} made"))

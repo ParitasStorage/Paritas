@@ -5,7 +5,7 @@ use crate::{CmdResult, ask_server, done};
 use clap::{Args, Subcommand, ValueEnum};
 use paritasd::control::{Request, Response};
 use paritasd::vm_usb::{UsbChoice, UsbPick};
-use paritasd::vms::{GuestOs, VmNetwork, VmSpec, VmsInfo};
+use paritasd::vms::{GuestOs, VmNic, VmSpec, VmsInfo};
 
 #[derive(Subcommand)]
 pub enum VmCommand {
@@ -65,6 +65,16 @@ pub enum VmCommand {
         /// The machine.
         name: String,
     },
+    /// Install the guest tools, through which the server knows a machine's
+    /// addresses and shuts it down: says how on Linux and BSD; puts their
+    /// disc in the CD drive of one that runs Windows.
+    Tools {
+        /// The machine.
+        name: String,
+        /// Take the disc out again.
+        #[arg(long)]
+        eject: bool,
+    },
     /// List the USB devices machines can be given.
     Usb,
     /// Remove it; its disk is kept.
@@ -81,16 +91,6 @@ pub enum VmCommand {
 pub enum Os {
     Linux,
     Windows,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Network {
-    /// The local network, with its own address there.
-    Lan,
-    /// A private one behind the server.
-    Private,
-    Both,
-    None,
 }
 
 #[derive(Args)]
@@ -114,13 +114,13 @@ pub struct Hardware {
     /// Start it with a BIOS (true) rather than UEFI (false, the default).
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     bios: Option<bool>,
-    /// The networks it is on (lan).
-    #[arg(long, value_enum)]
-    network: Option<Network>,
-    /// The server's interface to the local network; "auto" for one with a
-    /// link (the default).
-    #[arg(long)]
-    interface: Option<String>,
+    /// A network card: lan (the local network; the default) or private (one
+    /// behind the server), then, after commas, any of interface=NAME (the
+    /// server's to go through), vlan=ID, trunk (every VLAN, tagged),
+    /// model=virtio|intel and mac=ADDRESS. Repeat for more: those given
+    /// replace the ones it had. "none" for no card.
+    #[arg(long, value_name = "CARD")]
+    network: Vec<String>,
     /// Give it a USB device of the server's while it runs, by what `paritas
     /// vm usb` lists: vendor:product, serial number or port. Repeat for
     /// more: those given replace the ones it had. "none" takes them away.
@@ -146,13 +146,11 @@ impl Hardware {
                 Os::Windows => GuestOs::Windows,
             };
         }
-        if let Some(n) = self.network {
-            spec.network = match n {
-                Network::Lan => VmNetwork::Lan,
-                Network::Private => VmNetwork::Private,
-                Network::Both => VmNetwork::Both,
-                Network::None => VmNetwork::None,
-            };
+        if !self.network.is_empty() {
+            let given = self.network.iter().filter(|w| *w != "none");
+            spec.nics = given
+                .map(|words| VmNic::parse(words))
+                .collect::<Result<_, _>>()?;
         }
         spec.cpus = self.cpus.unwrap_or(spec.cpus);
         spec.memory_mib = self.memory.unwrap_or(spec.memory_mib);
@@ -161,9 +159,6 @@ impl Hardware {
         spec.autostart = self.autostart.unwrap_or(spec.autostart);
         if let Some(iso) = self.iso {
             spec.iso = Some(iso).filter(|i| i != "none");
-        }
-        if let Some(i) = self.interface {
-            spec.interface = Some(i).filter(|i| i != "auto");
         }
         Ok(spec)
     }
@@ -232,6 +227,7 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
                 memory_mib: 2048,
                 disk_gib: 32,
                 uefi: true,
+                nics: vec![VmNic::default()],
                 ..VmSpec::default()
             };
             let spec = with.over(new, &vms()?.usb)?;
@@ -261,6 +257,29 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
             }
             Ok(())
         }
+        VmCommand::Tools { name, eject } => {
+            if eject {
+                return act(name, paritasd::vms::EJECT_TOOLS);
+            }
+            let all = vms()?;
+            let m = all
+                .machines
+                .iter()
+                .find(|m| m.config.spec.name == name)
+                .ok_or_else(|| format!("there is no virtual machine {name}"))?;
+            if let Some(g) = &m.guest {
+                println!("{name} has them: {}", guest_words(g));
+                return Ok(());
+            }
+            if m.config.spec.os == GuestOs::Windows {
+                return act(name, paritasd::vms::INSERT_TOOLS);
+            }
+            println!("Run this in {name}:");
+            for c in &all.tools.commands {
+                println!("\n{}\n  {}", c.system, c.line());
+            }
+            Ok(())
+        }
         VmCommand::Start { name } => act(name, "start"),
         VmCommand::Shutdown { name } => act(name, "shutdown"),
         VmCommand::ForceOff { name } => act(name, "force-off"),
@@ -272,6 +291,11 @@ pub fn vm_cmd(action: VmCommand) -> CmdResult {
             disk: delete_disk,
         })?),
     }
+}
+
+fn guest_words(g: &paritasd::vm_tools::Guest) -> String {
+    let system = g.system.as_ref().map(|s| format!(", {s}"));
+    format!("version {}{}", g.agent, system.unwrap_or_default())
 }
 
 fn print_vms(info: &VmsInfo) {
@@ -298,6 +322,9 @@ fn print_vms(info: &VmsInfo) {
     if let Some(p) = &info.private {
         println!("private    {} (the server is {})", p.subnet, p.gateway);
     }
+    if let Some(percent) = info.tools.fetching {
+        println!("fetching   the guest tools for Windows, {percent}%");
+    }
     if let Some(e) = &info.error {
         println!("error      {e}");
     }
@@ -322,6 +349,24 @@ fn print_vms(info: &VmsInfo) {
             if addresses.is_empty() { "" } else { ", at " },
             addresses.join(", ")
         );
+        for (n, nic) in s.nics.iter().enumerate() {
+            let through = m.through.get(n).filter(|t| !t.is_empty());
+            println!(
+                "  network card {}: {}, {}{}",
+                n + 1,
+                nic.words(),
+                nic.mac,
+                through
+                    .map(|t| format!(", now through {t}"))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(g) = &m.guest {
+            println!("  guest tools: {}", guest_words(g));
+        }
+        if m.tools_disc {
+            println!("  the guest tools' disc is in its CD drive");
+        }
         if let Some(e) = &m.error {
             println!("  failed: {e}");
         }

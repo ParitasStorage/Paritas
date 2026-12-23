@@ -121,6 +121,14 @@ enum SystemCommand {
         /// DNS servers, comma-separated, with --address.
         #[arg(long, requires = "address", value_delimiter = ',')]
         dns: Option<Vec<String>>,
+        /// A VLAN (802.1Q) the server is on, over one of its interfaces:
+        /// enp2s0.20 (with no address of its own there: for machines and
+        /// containers), enp2s0.20=dhcp, or
+        /// enp2s0.20=192.168.20.5/24[,gateway=ADDRESS][,dns=ADDRESS].
+        /// Repeat for more: those given replace the ones there were. "none"
+        /// removes them all.
+        #[arg(long, value_name = "VLAN")]
+        vlan: Vec<String>,
         /// Public keys that may log in as root over SSH: a file in
         /// authorized_keys form ("-" for standard input; an empty file
         /// removes them all).
@@ -952,6 +960,19 @@ fn parse_limits(s: &str) -> Result<(i64, i64), String> {
     Ok((w, c))
 }
 
+/// `text`, its temperatures in the unit chosen on the web page (Settings ›
+/// System), which the server is asked for once.
+pub(crate) fn degrees(text: &str) -> String {
+    static FAHRENHEIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fahrenheit = *FAHRENHEIT.get_or_init(|| {
+        matches!(
+            ask_server(&Request::WebPrefs),
+            Ok(Some(Response::WebPrefs(p))) if p.fahrenheit
+        )
+    });
+    paritasd::units::degrees(text, fahrenheit)
+}
+
 pub(crate) fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::health::DiskHealth) {
     println!(
         "{name}{}: {}",
@@ -970,7 +991,7 @@ pub(crate) fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::h
         ));
     }
     if let Some(t) = h.temperature {
-        facts.push(format!("{t} °C"));
+        facts.push(degrees(&format!("{t} °C")));
     }
     if let Some(hours) = h.power_on_hours {
         facts.push(format!("{hours} hours powered on"));
@@ -993,7 +1014,7 @@ pub(crate) fn print_disk_health(name: &str, disk: Option<&Path>, h: &paritasd::h
         println!("  {}", facts.join(", "));
     }
     for p in &h.problems {
-        println!("  problem: {p}");
+        println!("  problem: {}", degrees(p));
     }
     if let Some(n) = &h.note {
         println!("  note: {n}");
@@ -1849,6 +1870,9 @@ fn serve(
         // For tests: a release list served elsewhere.
         options.releases_url = url;
     }
+    options
+        .notifier
+        .set_fahrenheit(options.prefs.get().fahrenheit);
     paritasd::serve::announce_releases(&options);
     let notifier = options.notifier.clone();
     // A new system that came up after an update keeps its place; the
@@ -3111,6 +3135,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             interface,
             gateway,
             dns,
+            vlan,
             ssh_keys,
         } => {
             let mut settings = info()?.settings;
@@ -3121,15 +3146,21 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
                 settings.timezone = t;
             }
             if dhcp {
-                settings.network = Network::Dhcp;
+                settings.network.main = Network::Dhcp;
             }
             if let (Some(address), Some(interface)) = (address, interface) {
-                settings.network = Network::Static {
+                settings.network.main = Network::Static {
                     interface,
                     address,
                     gateway,
                     dns: dns.unwrap_or_default(),
                 };
+            }
+            if !vlan.is_empty() {
+                let given = vlan.iter().filter(|v| *v != "none");
+                settings.network.vlans = given
+                    .map(|v| system::Vlan::parse(v))
+                    .collect::<Result<_, _>>()?;
             }
             if let Some(path) = ssh_keys {
                 let text = if path == Path::new("-") {
@@ -3164,7 +3195,7 @@ fn print_system(info: &paritasd::system::SystemInfo) {
     }
     println!("host name:  {}", s.hostname);
     println!("time zone:  {}", s.timezone);
-    match &s.network {
+    match &s.network.main {
         Network::Dhcp => println!("network:    DHCP on every wired interface"),
         Network::Static {
             interface,
@@ -3180,6 +3211,28 @@ fn print_system(info: &paritasd::system::SystemInfo) {
                 println!("DNS:        {}", dns.join(", "));
             }
         }
+    }
+    for v in &s.network.vlans {
+        use paritasd::system::VlanAddress;
+        let address = match &v.address {
+            VlanAddress::None => "no address".to_string(),
+            VlanAddress::Dhcp => "DHCP".to_string(),
+            VlanAddress::Static {
+                address,
+                gateway,
+                dns,
+            } => {
+                let mut words = address.clone();
+                if let Some(g) = gateway {
+                    words += &format!(", gateway {g}");
+                }
+                if !dns.is_empty() {
+                    words += &format!(", DNS {}", dns.join(" "));
+                }
+                words
+            }
+        };
+        println!("VLAN {:<6} on {}: {address}", v.id, v.interface);
     }
     if let Some(p) = &info.pending_network {
         let left = if p.until == 0 {
@@ -3637,7 +3690,7 @@ fn print_live(s: &ArrayStatus) {
             .map_or_else(|| "not present".into(), |p| p.display().to_string());
         let mut notes = Vec::new();
         if let Some(h) = &m.health {
-            notes.push(format!("health {}", h.summary()));
+            notes.push(degrees(&format!("health {}", h.summary())));
         }
         if let Some(why) = &m.set_aside {
             notes.push(format!("set aside: {why}"));

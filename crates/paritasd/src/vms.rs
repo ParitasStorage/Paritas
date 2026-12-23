@@ -14,12 +14,15 @@
 //! its screen (VNC, relayed by the web page), and the guest agent, if the
 //! guest runs one.
 //!
-//! A machine can be on the local network, with an address of its own there
-//! (macvtap: the server and the machine cannot reach each other that way),
-//! on a private one behind the server (a bridge with DHCP and NAT, from
-//! which it reaches the server), or both.
+//! Each of a machine's network cards is on the local network, with an
+//! address of its own there (macvtap: the server and the machine cannot
+//! reach each other that way), untagged, on a VLAN or as a trunk; or on a
+//! private one behind the server (a bridge with DHCP and NAT, from which it
+//! reaches the server).
 
 use crate::docker::{Location, Member, Programs};
+pub use crate::vm_nics::{NicModel, VmNetwork, VmNic};
+use crate::vm_tools::{self, Guest, GuestTools};
 use crate::vm_usb::{UsbChoice, UsbPick};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,30 +68,6 @@ pub enum GuestOs {
     Windows,
 }
 
-/// Which networks a machine is on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VmNetwork {
-    /// The local network, with its own address there.
-    #[default]
-    Lan,
-    /// The private one behind the server.
-    Private,
-    /// Both, with a network card each.
-    Both,
-    /// None.
-    None,
-}
-
-impl VmNetwork {
-    fn lan(self) -> bool {
-        matches!(self, VmNetwork::Lan | VmNetwork::Both)
-    }
-    fn private(self) -> bool {
-        matches!(self, VmNetwork::Private | VmNetwork::Both)
-    }
-}
-
 /// What the user chooses of a machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmSpec {
@@ -109,13 +88,9 @@ pub struct VmSpec {
     /// UEFI firmware, rather than a BIOS.
     #[serde(default)]
     pub uefi: bool,
-    /// Its networks.
+    /// Its network cards.
     #[serde(default)]
-    pub network: VmNetwork,
-    /// The server's interface to the local network; one with a link if
-    /// `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface: Option<String>,
+    pub nics: Vec<VmNic>,
     /// Whether it starts with the array.
     #[serde(default)]
     pub autostart: bool,
@@ -134,10 +109,6 @@ pub struct VmConfig {
     pub uuid: String,
     /// Its machine type.
     pub machine: String,
-    /// Its network card on the local network.
-    pub mac_lan: String,
-    /// Its network card on the private one.
-    pub mac_private: String,
 }
 
 /// The settings of all machines.
@@ -157,6 +128,9 @@ pub struct VmSettings {
 /// An address a running machine has.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmAddress {
+    /// Which of its network cards has it.
+    #[serde(default)]
+    pub nic: usize,
     /// `lan` or `private`.
     pub network: String,
     /// The address.
@@ -174,9 +148,11 @@ pub struct VmInfo {
     /// Its addresses, as far as they are known.
     #[serde(default)]
     pub addresses: Vec<VmAddress>,
-    /// The interface it is on the local network through, while running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_interface: Option<String>,
+    /// While running: the server's interface each of its network cards goes
+    /// through, a VLAN's own (`enp2s0.20`) for one on a VLAN; empty for one
+    /// on the private network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<String>,
     /// Where its disk is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_path: Option<String>,
@@ -186,6 +162,12 @@ pub struct VmInfo {
     /// While running: for each of its USB devices, whether it has it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usb_there: Vec<bool>,
+    /// What its guest agent says, if one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
+    /// Whether the guest tools' disc is in its CD drive.
+    #[serde(default)]
+    pub tools_disc: bool,
     /// What is being done to it, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
@@ -243,10 +225,27 @@ pub struct VmsInfo {
     /// The USB devices they can be given.
     #[serde(default)]
     pub usb: Vec<UsbChoice>,
+    /// The guest tools there are for them.
+    #[serde(default)]
+    pub tools: GuestTools,
 }
 
 /// What can be done to a machine.
-pub const ACTIONS: [&str; 6] = ["start", "shutdown", "force-off", "reset", "pause", "resume"];
+pub const ACTIONS: [&str; 8] = [
+    "start",
+    "shutdown",
+    "force-off",
+    "reset",
+    "pause",
+    "resume",
+    INSERT_TOOLS,
+    EJECT_TOOLS,
+];
+/// Puts the guest tools' disc in the CD drive, fetching it first if the
+/// server does not have it.
+pub const INSERT_TOOLS: &str = "insert-tools";
+/// Takes it out, and puts back what the machine's settings say.
+pub const EJECT_TOOLS: &str = "eject-tools";
 
 /// Said where machines are not managed.
 pub const NOT_MANAGED: &str = "virtual machines are run by Paritas on the Paritas OS only: on \
@@ -261,16 +260,21 @@ pub fn socket(name: &str, what: &str) -> PathBuf {
     Path::new(RUN).join(format!("{name}.{what}"))
 }
 
-/// The machine's link of a kind: `t` for its tap on the private bridge,
-/// `l` for its macvtap on the local network. At most 15 characters.
-fn link(config: &VmConfig, kind: char) -> String {
+/// The link of the machine's network card `n`: `pvmt…` for its tap on the
+/// private bridge, `pvml…` for its macvtap on the local network. At most 15
+/// characters.
+fn link(config: &VmConfig, n: usize) -> String {
     let id: String = config.uuid.chars().filter(|c| *c != '-').take(10).collect();
-    format!("pvm{kind}{id}")
+    let kind = match config.spec.nics[n].network {
+        VmNetwork::Lan => 'l',
+        VmNetwork::Private => 't',
+    };
+    format!("pvm{kind}{id}{n}")
 }
 
 impl VmSpec {
     /// Checks what can be checked without the system.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&mut self) -> Result<(), String> {
         crate::docker::check_name(&self.name)
             .map_err(|e| e.replace("a project name", "a virtual machine's name"))?;
         if !(1..=256).contains(&self.cpus) {
@@ -311,14 +315,17 @@ impl VmSpec {
                 return Err(format!("{} is given twice", u.name));
             }
         }
-        if let Some(i) = &self.interface {
-            let ok = !i.is_empty()
-                && i.len() < 16
-                && !i.starts_with('-')
-                && i.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-            if !ok {
-                return Err(format!("{i:?} is not a network interface"));
+        if self.nics.len() > crate::vm_nics::MOST {
+            return Err(format!(
+                "give it at most {} network cards",
+                crate::vm_nics::MOST
+            ));
+        }
+        for n in 0..self.nics.len() {
+            self.nics[n].check()?;
+            let mac = &self.nics[n].mac;
+            if !mac.is_empty() && self.nics[..n].iter().any(|o| o.mac == *mac) {
+                return Err(format!("two network cards have the MAC address {mac}"));
             }
         }
         Ok(())
@@ -456,24 +463,29 @@ fn qemu_args(
     });
     add("-drive", format!("if=none,id=cd0,media=cdrom{disc}"));
     add("-device", "ide-cd,bus=ide.1,drive=cd0,bootindex=2".into());
-    let card = if windows { "e1000e" } else { "virtio-net-pci" };
-    let vhost = if vhost && !windows { ",vhost=on" } else { "" };
-    if s.network.lan() {
-        add("-netdev", format!("tap,id=lan,fd=3{vhost}"));
-        add("-device", format!("{card},netdev=lan,mac={}", c.mac_lan));
-    }
-    if s.network.private() {
-        add(
-            "-netdev",
-            format!(
-                "tap,id=private,ifname={},script=no,downscript=no{vhost}",
-                link(c, 't')
-            ),
-        );
-        add(
-            "-device",
-            format!("{card},netdev=private,mac={}", c.mac_private),
-        );
+    // Those on the local network come open, from descriptor 3 on.
+    let mut open = 3;
+    for (n, nic) in s.nics.iter().enumerate() {
+        let model = nic.model.unwrap_or(if windows {
+            NicModel::Intel
+        } else {
+            NicModel::Virtio
+        });
+        let (card, vhost) = match model {
+            NicModel::Virtio => ("virtio-net-pci", if vhost { ",vhost=on" } else { "" }),
+            NicModel::Intel => ("e1000e", ""),
+        };
+        let end = match nic.network {
+            VmNetwork::Lan => {
+                open += 1;
+                format!("fd={}", open - 1)
+            }
+            VmNetwork::Private => {
+                format!("ifname={},script=no,downscript=no", link(c, n))
+            }
+        };
+        add("-netdev", format!("tap,id=net{n},{end}{vhost}"));
+        add("-device", format!("{card},netdev=net{n},mac={}", nic.mac));
     }
     args.insert(0, "-no-user-config".into());
     args.insert(0, "-nodefaults".into());
@@ -641,6 +653,10 @@ struct Ready {
     slot: usize,
 }
 
+/// What a guest agent said: its machine's addresses, by network card, and
+/// what it is.
+type Said = (Vec<(String, String)>, Option<Guest>);
+
 #[derive(Default)]
 struct State {
     /// The USB devices running machines have: by machine, the node each
@@ -652,11 +668,14 @@ struct State {
     busy: BTreeMap<String, String>,
     failed: BTreeMap<String, String>,
     private: Option<PrivateNetwork>,
-    /// The interface each running machine is on the local network through.
-    on: BTreeMap<String, String>,
-    /// Addresses the guest agents gave, when they were asked, and whether
-    /// one answered.
-    asked: BTreeMap<String, (Instant, Vec<(String, String)>)>,
+    /// The interfaces each running machine's network cards go through.
+    through: BTreeMap<String, Vec<String>>,
+    /// What the guest agents said, and when they were asked: addresses, and
+    /// what one is, if one answered.
+    asked: BTreeMap<String, (Instant, Said)>,
+    /// How much of the guest tools' disc has come, in percent, while it is
+    /// being fetched.
+    fetching: Option<u8>,
 }
 
 type Tell = Box<dyn Fn(&str, &str) + Send>;
@@ -776,7 +795,8 @@ impl Vms {
 
     fn load(&self, name: &str) -> Result<VmConfig, String> {
         crate::docker::check_name(name)?;
-        crate::record::load::<VmConfig>(&self.file(name))
+        crate::record::load::<Value>(&self.file(name))
+            .and_then(|v| serde_json::from_value::<VmConfig>(crate::vm_nics::upgraded(v)).ok())
             .filter(|c| c.spec.name == name)
             .ok_or_else(|| format!("there is no virtual machine {name}"))
     }
@@ -961,7 +981,7 @@ impl Vms {
     /// The machines.
     pub fn info(&self) -> VmsInfo {
         let settings = self.settings();
-        let (ready, error, busy, failed, private, on, given) = {
+        let (ready, error, busy, failed, private, through, given, fetching) = {
             let s = self.state.lock().unwrap();
             (
                 s.ready.clone(),
@@ -969,8 +989,9 @@ impl Vms {
                 s.busy.clone(),
                 s.failed.clone(),
                 s.private.clone(),
-                s.on.clone(),
+                s.through.clone(),
                 s.usb.clone(),
+                s.fetching,
             )
         };
         let (total, free) = self.memory();
@@ -988,6 +1009,12 @@ impl Vms {
             .map(|config| {
                 let name = config.spec.name.clone();
                 let running = ready.is_some() && self.active(&name);
+                let (addresses, guest) = if running {
+                    self.addresses(&config, &leases, &neigh)
+                } else {
+                    Default::default()
+                };
+                let windows = config.spec.os == GuestOs::Windows;
                 let state = match running.then(|| self.monitor(&name, "query-status")) {
                     None => "stopped",
                     Some(Ok(v)) if v["status"] == "paused" => "paused",
@@ -999,12 +1026,18 @@ impl Vms {
                     .map(|r| r.folder.join(&name).join("disk.qcow2"));
                 VmInfo {
                     state: state.into(),
-                    addresses: if running {
-                        self.addresses(&config, &leases, &neigh)
-                    } else {
-                        Vec::new()
-                    },
-                    on_interface: on.get(&name).filter(|_| running).cloned(),
+                    addresses,
+                    guest,
+                    tools_disc: running
+                        && windows
+                        && self
+                            .monitor(&name, "query-block")
+                            .is_ok_and(|b| vm_tools::disc_in(&b)),
+                    through: through
+                        .get(&name)
+                        .filter(|_| running)
+                        .cloned()
+                        .unwrap_or_default(),
                     disk_used: disk.as_ref().and_then(|d| used(&self.programs.host(d))),
                     disk_path: disk.map(|d| d.display().to_string()),
                     usb_there: (0..config.spec.usb.len())
@@ -1041,6 +1074,13 @@ impl Vms {
             private,
             error,
             machines,
+            tools: GuestTools {
+                version: vm_tools::VERSION.into(),
+                bytes: vm_tools::BYTES,
+                have: ready.is_some_and(|r| self.has_tools(&r)),
+                fetching,
+                commands: vm_tools::commands(),
+            },
             usb: if self.config.is_some() {
                 crate::vm_usb::choices(&self.usb_devices())
             } else {
@@ -1049,9 +1089,15 @@ impl Vms {
         }
     }
 
-    /// A running machine's addresses: from its guest agent, asked now and
-    /// then, or for the private network from whom the server has heard of.
-    fn addresses(&self, config: &VmConfig, leases: &str, neigh: &str) -> Vec<VmAddress> {
+    /// A running machine's addresses, and what its guest agent, asked now
+    /// and then, says it is; those on the private network are also known
+    /// from whom the server has heard of.
+    fn addresses(
+        &self,
+        config: &VmConfig,
+        leases: &str,
+        neigh: &str,
+    ) -> (Vec<VmAddress>, Option<Guest>) {
         const AGAIN: Duration = Duration::from_secs(30);
         let name = &config.spec.name;
         let known = {
@@ -1059,19 +1105,24 @@ impl Vms {
             s.asked
                 .get(name)
                 .filter(|(at, _)| at.elapsed() < AGAIN)
-                .map(|(_, a)| a.clone())
+                .map(|(_, said)| said.clone())
         };
-        let from_agent = known.unwrap_or_else(|| {
-            let got = self
-                .programs
-                .ask(
-                    &socket(name, "agent"),
-                    "guest-network-get-interfaces",
-                    false,
-                    Duration::from_millis(400),
-                )
-                .map(|v| agent_addresses(&v))
-                .unwrap_or_default();
+        let (from_agent, guest) = known.unwrap_or_else(|| {
+            let ask = |command: &str| {
+                let wait = Duration::from_millis(400);
+                let socket = socket(name, "agent");
+                self.programs.ask(&socket, command, false, wait)
+            };
+            // Without an agent the first is all that is waited for.
+            let got: Said = match ask("guest-info") {
+                Ok(info) => (
+                    ask("guest-network-get-interfaces")
+                        .map(|v| agent_addresses(&v))
+                        .unwrap_or_default(),
+                    vm_tools::guest(&info, ask("guest-get-osinfo").ok().as_ref()),
+                ),
+                Err(_) => Default::default(),
+            };
             let mut s = self.state.lock().unwrap();
             s.asked.insert(name.clone(), (Instant::now(), got.clone()));
             got
@@ -1082,27 +1133,153 @@ impl Vms {
                 .find(|(m, _)| m == mac)
                 .map(|(_, a)| a.clone())
         };
-        let mut out = Vec::new();
-        let mut add = |network: &str, address: Option<String>| {
-            if let Some(address) = address {
-                out.push(VmAddress {
-                    network: network.into(),
-                    address,
-                });
-            }
-        };
-        if config.spec.network.lan() {
-            add("lan", find(&config.mac_lan));
-        }
-        if config.spec.network.private() {
-            add(
-                "private",
-                find(&config.mac_private)
-                    .or_else(|| leased(leases, &config.mac_private))
-                    .or_else(|| neighbour(neigh, &config.mac_private)),
+        let addresses = config.spec.nics.iter().enumerate().filter_map(|(n, nic)| {
+            let address = find(&nic.mac).or_else(|| match nic.network {
+                VmNetwork::Lan => None,
+                VmNetwork::Private => {
+                    leased(leases, &nic.mac).or_else(|| neighbour(neigh, &nic.mac))
+                }
+            })?;
+            Some(VmAddress {
+                nic: n,
+                network: nic.network.name().into(),
+                address,
+            })
+        });
+        (addresses.collect(), guest)
+    }
+
+    /// The guest tools' disc.
+    fn tools_file(ready: &Ready) -> PathBuf {
+        ready
+            .folder
+            .join(vm_tools::FOLDER)
+            .join(vm_tools::file_name())
+    }
+
+    fn has_tools(&self, ready: &Ready) -> bool {
+        // It gets its name once it is whole and what it should be.
+        self.programs.host(&Vms::tools_file(ready)).is_file()
+    }
+
+    /// Puts the guest tools' disc in a running machine's CD drive, fetching
+    /// it in the background if it is not there.
+    fn insert_tools(self: &Arc<Self>, config: &VmConfig) -> Result<String, String> {
+        let name = &config.spec.name;
+        if config.spec.os != GuestOs::Windows {
+            return Err(
+                "the disc is for Windows: other systems have the guest agent among their own \
+                 packages (qemu-guest-agent)"
+                    .into(),
             );
         }
-        out
+        let ready = self.ready()?;
+        let file = Vms::tools_file(&ready);
+        if self.has_tools(&ready) {
+            self.change_disc(name, Some(&file))?;
+            return Ok(format!(
+                "the guest tools' disc is in {name}'s CD drive: run virtio-win-guest-tools there"
+            ));
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if let Some(percent) = s.fetching {
+                return Err(format!(
+                    "the guest tools are being downloaded already ({percent}%)"
+                ));
+            }
+            s.fetching = Some(0);
+            s.failed.remove(name);
+        }
+        let (me, name) = (Arc::clone(self), name.clone());
+        let answer = format!(
+            "the guest tools are being downloaded ({} MiB), and then go in {name}'s CD drive",
+            vm_tools::BYTES >> 20
+        );
+        std::thread::spawn(move || {
+            let result = me
+                .fetch_tools(&file)
+                .and_then(|()| me.change_disc(&name, Some(&file)));
+            let mut s = me.state.lock().unwrap();
+            s.fetching = None;
+            if let Err(e) = result {
+                s.failed.insert(name, format!("the guest tools: {e}"));
+            }
+        });
+        Ok(answer)
+    }
+
+    fn fetch_tools(&self, file: &Path) -> Result<(), String> {
+        const SPARE: u64 = 1 << 30;
+        let dir = file.parent().expect("in a folder");
+        let host = self.programs.host(dir);
+        let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+        // Older versions, and what was cut short.
+        let _ = std::fs::remove_dir_all(&host);
+        std::fs::create_dir_all(&host).map_err(fail)?;
+        if self
+            .programs
+            .free(dir)
+            .is_some_and(|f| f < vm_tools::BYTES + SPARE)
+        {
+            return Err("there is not enough room for them on the machines' data disk".into());
+        }
+        let part = file.with_extension("part");
+        let result = self
+            .programs
+            .download(vm_tools::URL, &part, vm_tools::BYTES, &|done, _| {
+                // The disk is about to be unmounted, or the machines go.
+                let mut s = self.state.lock().unwrap();
+                s.fetching = Some((done * 100 / vm_tools::BYTES).min(100) as u8);
+                s.ready.is_some() && !self.cancelled()
+            })
+            .and_then(|()| match self.programs.sha256(&part)? {
+                h if h == vm_tools::SHA256 => {
+                    std::fs::rename(self.programs.host(&part), self.programs.host(file))
+                        .map_err(fail)
+                }
+                _ => Err("what came is not the disc expected: it was not used".into()),
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&host);
+        }
+        result
+    }
+
+    /// Changes the disc in a running machine's CD drive, or takes it out.
+    fn change_disc(&self, name: &str, file: Option<&Path>) -> Result<(), String> {
+        let command = match file {
+            Some(f) => serde_json::json!({
+                "execute": "blockdev-change-medium",
+                "arguments": {
+                    "device": "cd0",
+                    "filename": f.display().to_string(),
+                    "format": "raw",
+                    "read-only-mode": "read-only",
+                },
+            }),
+            None => serde_json::json!({"execute": "eject", "arguments": {"device": "cd0"}}),
+        }
+        .to_string();
+        // A system using the disc has the drive locked. It is asked to let
+        // go of it, which Windows does at once.
+        let mut tries = 0;
+        loop {
+            match self.monitor(name, &command) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("locked") => {
+                    tries += 1;
+                    if tries > 5 {
+                        return Err(format!(
+                            "{name} is using the disc in its CD drive: eject it there, and try \
+                             again"
+                        ));
+                    }
+                    std::thread::sleep(self.programs.patience(Duration::from_secs(1)));
+                }
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        }
     }
 
     /// Changes the settings: on or off, and the data disk used (`auto` or
@@ -1217,9 +1394,18 @@ impl Vms {
     /// it. Those not down in time are cut off, which is told.
     pub fn array_stopping(&self) -> Result<(), String> {
         self.stop_all()?;
-        let mut s = self.state.lock().unwrap();
-        s.mount_root = None;
-        s.ready = None;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.mount_root = None;
+            s.ready = None;
+        }
+        // A download, which stops now, has a file open on the data disk.
+        let asked = Instant::now();
+        while self.state.lock().unwrap().fetching.is_some()
+            && asked.elapsed() < Duration::from_secs(35)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         Ok(())
     }
 
@@ -1311,7 +1497,7 @@ impl Vms {
     }
 
     /// Makes a machine (`new`) or changes one that is stopped.
-    pub fn save(&self, spec: VmSpec, new: bool) -> Result<String, String> {
+    pub fn save(&self, mut spec: VmSpec, new: bool) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
         spec.check()?;
         let name = spec.name.clone();
@@ -1337,6 +1523,7 @@ impl Vms {
                 return Err(format!("{iso}: there is no such image"));
             }
         }
+        self.give_macs(&mut spec, old.as_ref().map(|o| &o.spec))?;
         let config = match old {
             Some(old) => {
                 if self.active(&name) || self.state.lock().unwrap().busy.contains_key(&name) {
@@ -1351,8 +1538,6 @@ impl Vms {
                 spec,
                 uuid: new_uuid()?,
                 machine: MACHINE.into(),
-                mac_lan: new_mac()?,
-                mac_private: new_mac()?,
             },
         };
         let dir = ready.folder.join(&name);
@@ -1382,6 +1567,42 @@ impl Vms {
             "{name} {}",
             if new { "is made" } else { "is saved" }
         ))
+    }
+
+    /// Gives each network card without a MAC address one: that of the card
+    /// in its place before, on the same network, or a new one. None is
+    /// another machine's.
+    fn give_macs(&self, spec: &mut VmSpec, old: Option<&VmSpec>) -> Result<(), String> {
+        let others: Vec<(String, String)> = self
+            .all()
+            .into_iter()
+            .filter(|c| c.spec.name != spec.name)
+            .flat_map(|c| {
+                let name = c.spec.name;
+                let macs = c.spec.nics.into_iter().map(|n| n.mac);
+                macs.map(|m| (m, name.clone())).collect::<Vec<_>>()
+            })
+            .collect();
+        for n in 0..spec.nics.len() {
+            let nic = &spec.nics[n];
+            if nic.mac.is_empty() {
+                let before = old
+                    .and_then(|o| o.nics.get(n))
+                    .filter(|o| o.network == nic.network)
+                    .map(|o| o.mac.clone())
+                    .filter(|m| !spec.nics.iter().any(|o| o.mac == *m));
+                spec.nics[n].mac = match before {
+                    Some(mac) => mac,
+                    None => new_mac()?,
+                };
+            } else if let Some((_, name)) = others.iter().find(|(m, _)| *m == nic.mac) {
+                return Err(format!(
+                    "{name} has a network card with the MAC address {} already",
+                    nic.mac
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Makes the machine's disk and UEFI variables, or its disk larger.
@@ -1440,7 +1661,7 @@ impl Vms {
     /// the background.
     pub fn act(self: &Arc<Self>, name: &str, action: &str) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
-        self.load(name)?;
+        let config = self.load(name)?;
         if !ACTIONS.contains(&action) {
             return Err(format!("{action}: not one of {}", ACTIONS.join(", ")));
         }
@@ -1472,6 +1693,12 @@ impl Vms {
             "reset" => monitor("system_reset").map(|_| format!("{name} is starting again")),
             "pause" => monitor("stop").map(|_| format!("{name} is paused")),
             "resume" => monitor("cont").map(|_| format!("{name} goes on")),
+            INSERT_TOOLS => self.insert_tools(&config),
+            EJECT_TOOLS => {
+                let own = config.spec.iso.as_deref().map(Path::new);
+                self.change_disc(name, own)?;
+                Ok(format!("the guest tools' disc is out of {name}'s CD drive"))
+            }
             _ => {
                 {
                     let mut s = self.state.lock().unwrap();
@@ -1575,9 +1802,8 @@ impl Vms {
         let usb = self.usb_nodes(name, spec);
         run("mkdir", &["-p", "-m", "0700", RUN])?;
         // Left by a run that was cut short.
-        let (tap, lan) = (link(&config, 't'), link(&config, 'l'));
-        for l in [&tap, &lan] {
-            let _ = run("ip", &["link", "delete", l]);
+        for n in 0..spec.nics.len() {
+            let _ = run("ip", &["link", "delete", &link(&config, n)]);
         }
         let mut properties: Vec<String> = [
             "Before=paritas.service",
@@ -1609,45 +1835,45 @@ impl Vms {
         for node in usb.iter().flatten() {
             properties.push(format!("DeviceAllow={node} rw"));
         }
-        let mut open = String::new();
-        let mut on = None;
-        if spec.network.private() {
-            self.make_bridge()?;
-            run(
-                "ip",
-                &["tuntap", "add", "dev", &tap, "mode", "tap", "user", "root"],
-            )?;
-            run("ip", &["link", "set", "dev", &tap, "master", BRIDGE, "up"])?;
-            properties.push(format!("ExecStopPost=+-/usr/sbin/ip link delete {tap}"));
-        }
-        if spec.network.lan() {
-            let interface = self.lan_interface(spec)?;
+        // The devices of the cards on the local network, in their order.
+        let mut open: Vec<String> = Vec::new();
+        let mut through: Vec<String> = Vec::new();
+        for (n, nic) in spec.nics.iter().enumerate() {
+            let name = link(&config, n);
+            properties.push(format!("ExecStopPost=+-/usr/sbin/ip link delete {name}"));
+            if nic.network == VmNetwork::Private {
+                self.make_bridge()?;
+                run(
+                    "ip",
+                    &["tuntap", "add", "dev", &name, "mode", "tap", "user", "root"],
+                )?;
+                run("ip", &["link", "set", "dev", &name, "master", BRIDGE, "up"])?;
+                through.push(String::new());
+                continue;
+            }
+            let interface = self.lan_interface(nic)?;
             run(
                 "ip",
                 &[
-                    "link",
-                    "add",
-                    "link",
-                    &interface,
-                    "name",
-                    &lan,
-                    "address",
-                    &config.mac_lan,
-                    "type",
-                    "macvtap",
-                    "mode",
-                    "bridge",
+                    "link", "add", "link", &interface, "name", &name, "address", &nic.mac, "type",
+                    "macvtap", "mode", "bridge",
                 ],
             )
             .map_err(|e| format!("it cannot be on the network through {interface}: {e}"))?;
-            run("ip", &["link", "set", "dev", &lan, "up"])?;
-            let index = run("cat", &[&format!("/sys/class/net/{lan}/ifindex")])?;
-            open = format!("/dev/tap{}", index.trim());
-            // The device appears once udev has seen it.
+            run("ip", &["link", "set", "dev", &name, "up"])?;
+            if nic.trunk {
+                // The interface's own filter drops the tags of VLANs the
+                // server does not know, unless it takes everything.
+                run("ip", &["link", "set", "dev", &interface, "promisc", "on"])?;
+            }
+            let index = run("cat", &[&format!("/sys/class/net/{name}/ifindex")])?;
+            open.push(format!("/dev/tap{}", index.trim()));
+            through.push(interface);
+        }
+        if !open.is_empty() {
+            // The devices appear once udev has seen them.
             let _ = run("udevadm", &["settle", "--timeout=5"]);
             properties.push("DeviceAllow=char-macvtap rw".into());
-            properties.push(format!("ExecStopPost=+-/usr/sbin/ip link delete {lan}"));
-            on = Some(interface);
         }
         let vhost = self.programs.host(Path::new("/dev/vhost-net")).exists();
         let mut args: Vec<String> = vec![
@@ -1662,17 +1888,15 @@ impl Vms {
         args.extend(properties.iter().map(|p| format!("--property={p}")));
         args.push("--".into());
         if !open.is_empty() {
-            // QEMU takes its place on the local network as descriptor 3.
-            args.extend(
-                [
-                    "/bin/sh",
-                    "-c",
-                    r#"tap=$1; shift; exec "$@" 3<>"$tap""#,
-                    "sh",
-                    &open,
-                ]
-                .map(String::from),
-            );
+            // QEMU takes its places on the local network as descriptors, from
+            // 3 on. The paths are of the kernel's making: /dev/tap7.
+            let opened: Vec<String> = open
+                .iter()
+                .enumerate()
+                .map(|(n, tap)| format!(" {}<>{tap}", n + 3))
+                .collect();
+            let script = format!(r#"exec "$@"{}"#, opened.concat());
+            args.extend(["/bin/sh", "-c", &script, "sh"].map(String::from));
         }
         args.push("/usr/bin/qemu-system-x86_64".into());
         args.extend(qemu_args(&config, &dir, kvm, vhost, &usb));
@@ -1729,38 +1953,52 @@ impl Vms {
         let mut s = self.state.lock().unwrap();
         s.asked.remove(name);
         s.usb.insert(name.into(), usb);
-        match on {
-            Some(i) => s.on.insert(name.into(), i),
-            None => s.on.remove(name),
-        };
+        s.through.insert(name.into(), through);
         Ok(format!("{name} is started"))
     }
 
-    /// The interface a machine is on the local network through: the one
-    /// chosen, or the first with a link, those with a router before others.
-    fn lan_interface(&self, spec: &VmSpec) -> Result<String, String> {
-        if let Some(i) = &spec.interface {
-            return Ok(i.clone());
-        }
+    /// The interface of the server's a card on the local network goes
+    /// through: the one chosen, or the one with the way out; for a card on
+    /// a VLAN that VLAN's own over it, made if it is not there.
+    fn lan_interface(&self, nic: &VmNic) -> Result<String, String> {
+        let run = |args: &[&str]| self.programs.run("ip", args);
         let found = crate::system::interfaces_in(
-            &self
-                .programs
-                .run("ip", &["-d", "-j", "address", "show"])
-                .unwrap_or_default(),
+            &run(&["-d", "-j", "address", "show"]).unwrap_or_default(),
         );
-        let gateways = crate::system::gateways_in(
-            &self
-                .programs
-                .run("ip", &["-j", "route", "show", "default"])
-                .unwrap_or_default(),
-        );
-        let up = || found.iter().filter(|i| i.up);
-        up().find(|i| gateways.iter().any(|(d, _)| *d == i.name))
-            .or_else(|| up().next())
-            .map(|i| i.name.clone())
-            .ok_or_else(|| {
-                "no network interface has a link: connect one, or use the private network".into()
-            })
+        let base = match &nic.interface {
+            Some(i) => i.clone(),
+            None => {
+                let gateways = crate::system::gateways_in(
+                    &run(&["-j", "route", "show", "default"]).unwrap_or_default(),
+                );
+                let up = || found.iter().filter(|i| i.up && i.vlan.is_none());
+                up().find(|i| gateways.iter().any(|(d, _)| *d == i.name))
+                    .or_else(|| up().next())
+                    .map(|i| i.name.clone())
+                    .ok_or(
+                        "no network interface has a link: connect one, or use the private network",
+                    )?
+            }
+        };
+        let Some(id) = nic.vlan else {
+            return Ok(base);
+        };
+        if found.iter().any(|i| i.name == base && i.vlan.is_some()) {
+            return Err(format!(
+                "{base} is a VLAN's own interface: choose the one it is over, or no VLAN"
+            ));
+        }
+        let name = crate::system::vlan_name(&base, id);
+        if !found.iter().any(|i| i.name == name) {
+            // Without an address of the server's; it stays until a restart.
+            let id = id.to_string();
+            run(&[
+                "link", "add", "link", &base, "name", &name, "type", "vlan", "id", &id,
+            ])
+            .map_err(|e| format!("VLAN {id} was not made on {base}: {e}"))?;
+            run(&["link", "set", "dev", &name, "up"])?;
+        }
+        Ok(name)
     }
 
     /// Makes the private network, unless it is there: a bridge on which
@@ -1934,6 +2172,11 @@ mod tests {
         obeys: Arc<Mutex<bool>>,
         /// The USB device QEMU says a machine has.
         has: Arc<Mutex<String>>,
+        /// What a download brings, how the CD drive is, and whether a guest
+        /// agent answers.
+        brings: Arc<Mutex<String>>,
+        locked: Arc<Mutex<bool>>,
+        agent: Arc<Mutex<bool>>,
     }
 
     impl Fake {
@@ -2004,13 +2247,64 @@ mod tests {
             if command == "system_powerdown" && *self.obeys.lock().unwrap() {
                 self.units.lock().unwrap().remove(&unit(&name));
             }
-            if command == "guest-network-get-interfaces" {
+            if command.starts_with("guest-") && !*self.agent.lock().unwrap() {
                 return Err("no agent".into());
+            }
+            match command {
+                "guest-info" => return Ok(json!({"version": "10.0"})),
+                "guest-get-osinfo" => return Ok(json!({"pretty-name": "Debian"})),
+                "guest-network-get-interfaces" => return Ok(json!([])),
+                "query-block" => {
+                    let ran = self.ran.lock().unwrap();
+                    let disc = ran
+                        .iter()
+                        .rfind(|r| r.contains("change-medium") || r.contains("eject"));
+                    let file = Path::new("/mnt/disk1/vms/.guest-tools").join(vm_tools::file_name());
+                    let ours = disc.is_some_and(|d| d.contains(vm_tools::FOLDER));
+                    return Ok(json!([{"device": "cd0", "inserted":
+                        {"file": if ours { file.display().to_string() } else { String::new() }}}]));
+                }
+                _ => {}
+            }
+            if (command.contains("change-medium") || command.contains("eject"))
+                && *self.locked.lock().unwrap()
+            {
+                return Err("Device 'cd0' is locked and force was not specified".into());
             }
             if command.contains("qom-get") {
                 return Ok(json!(*self.has.lock().unwrap()));
             }
             Ok(json!({"status": "running"}))
+        }
+        fn download(
+            &self,
+            url: &str,
+            path: &Path,
+            _: u64,
+            go_on: &dyn Fn(u64, u64) -> bool,
+        ) -> Result<(), String> {
+            self.ran.lock().unwrap().push(format!("download {url}"));
+            let brings = self.brings.lock().unwrap().clone();
+            std::fs::write(self.host(path), &brings).unwrap();
+            let endless = brings == "for ever";
+            loop {
+                if !endless {
+                    break;
+                }
+                if !go_on(vm_tools::BYTES / 2, vm_tools::BYTES) {
+                    return Err("stopped".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn sha256(&self, path: &Path) -> Result<String, String> {
+            let text = std::fs::read_to_string(self.host(path)).unwrap();
+            Ok(if text == "the disc" {
+                vm_tools::SHA256.into()
+            } else {
+                "0".into()
+            })
         }
         fn patience(&self, _: Duration) -> Duration {
             Duration::from_millis(30)
@@ -2024,7 +2318,7 @@ mod tests {
             memory_mib: 1024,
             disk_gib: 20,
             uefi: true,
-            network: VmNetwork::Lan,
+            nics: vec![VmNic::on(VmNetwork::Lan)],
             ..VmSpec::default()
         }
     }
@@ -2052,7 +2346,14 @@ mod tests {
         ] {
             assert_eq!(with(&|s| s.iso = Some(iso.into())).is_ok(), ok, "{iso}");
         }
-        assert!(with(&|s| s.interface = Some("-d eth0".into())).is_err());
+        assert!(with(&|s| s.nics[0].interface = Some("-d eth0".into())).is_err());
+        assert!(with(&|s| s.nics = vec![VmNic::default(); 8]).is_ok());
+        assert!(with(&|s| s.nics = vec![VmNic::default(); 9]).is_err());
+        let nic = VmNic {
+            mac: "52:54:00:00:00:01".into(),
+            ..VmNic::default()
+        };
+        assert!(with(&|s| s.nics = vec![nic.clone(); 2]).is_err());
     }
 
     // Paths are the system's.
@@ -2063,9 +2364,8 @@ mod tests {
             spec: spec("web"),
             uuid: "0123abcd-4567-4abc-8def-0123456789ab".into(),
             machine: MACHINE.into(),
-            mac_lan: "52:54:00:00:00:01".into(),
-            mac_private: "52:54:00:00:00:02".into(),
         };
+        c.spec.nics[0].mac = "52:54:00:00:00:01".into();
         let line = |c: &VmConfig, kvm| {
             qemu_args(c, Path::new("/mnt/disk1/vms/web"), kvm, true, &[]).join(" ")
         };
@@ -2075,15 +2375,18 @@ mod tests {
             "-cpu host ",
             "virtio-blk-pci,drive=disk0,bootindex=1",
             "file=/mnt/disk1/vms/web/uefi-vars.fd",
-            "tap,id=lan,fd=3,vhost=on",
-            "mac=52:54:00:00:00:01",
+            "tap,id=net0,fd=3,vhost=on",
+            "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01",
         ] {
             assert!(l.contains(part), "{part} not in {l}");
         }
-        assert!(!l.contains("id=private"), "{l}");
+        assert!(!l.contains("net1"), "{l}");
         c.spec.os = GuestOs::Windows;
         c.spec.uefi = false;
-        c.spec.network = VmNetwork::Private;
+        c.spec.nics = vec![VmNic {
+            mac: "52:54:00:00:00:02".into(),
+            ..VmNic::on(VmNetwork::Private)
+        }];
         c.spec.iso = Some("/mnt/user/isos/a, b.iso".into());
         let l = line(&c, false);
         for part in [
@@ -2091,13 +2394,28 @@ mod tests {
             "base=localtime",
             "ide-hd,bus=ide.0,drive=disk0",
             "file=/mnt/user/isos/a,, b.iso",
-            "ifname=pvmt0123abcd45,",
-            "e1000e,netdev=private,mac=52:54:00:00:00:02",
+            "ifname=pvmt0123abcd450,",
+            "e1000e,netdev=net0,mac=52:54:00:00:00:02",
         ] {
             assert!(l.contains(part), "{part} not in {l}");
         }
         assert!(!l.contains("pflash") && !l.contains("fd=3"), "{l}");
-        assert!(link(&c, 't').len() <= 15);
+        assert!(link(&c, 0).len() <= 15);
+
+        // Several, of either kind and model.
+        let lan = |model: Option<NicModel>| VmNic {
+            model,
+            ..VmNic::default()
+        };
+        c.spec.nics.push(lan(Some(NicModel::Virtio)));
+        c.spec.nics.push(lan(None));
+        let l = line(&c, true);
+        for part in [
+            "tap,id=net1,fd=3,vhost=on -device virtio-net-pci,netdev=net1",
+            "tap,id=net2,fd=4 -device e1000e,netdev=net2",
+        ] {
+            assert!(l.contains(part), "{part} not in {l}");
+        }
     }
 
     #[test]
@@ -2157,6 +2475,9 @@ mod tests {
             units: Arc::default(),
             obeys: Arc::new(Mutex::new(true)),
             has: Arc::default(),
+            brings: Arc::default(),
+            locked: Arc::default(),
+            agent: Arc::default(),
         };
         let vms = Arc::new(Vms::with_programs(
             Some(root.join("vms.json")),
@@ -2193,13 +2514,13 @@ mod tests {
         let line = fake.last("systemd-run");
         assert!(line.contains("--unit=paritas-vm-web.service"), "{line}");
         assert!(
-            line.contains(" sh /dev/tap7 /usr/bin/qemu-system-x86_64 "),
+            line.contains(r#"exec "$@" 3<>/dev/tap7 sh /usr/bin/qemu-system-x86_64 "#),
             "{line}"
         );
         assert!(fake.last("ip link add").contains("link enp2s0 "), "{line}");
         let info = &vms.info().machines[0];
         assert_eq!(info.state, "running");
-        assert_eq!(info.on_interface.as_deref(), Some("enp2s0"));
+        assert_eq!(info.through, ["enp2s0"]);
         assert!(vms.act("web", "start").is_err());
         assert!(
             vms.save(spec("web"), false)
@@ -2229,12 +2550,43 @@ mod tests {
                 .contains("not smaller")
         );
         s.disk_gib = 30;
-        s.network = VmNetwork::Private;
+        s.nics = vec![VmNic::on(VmNetwork::Private)];
         s.autostart = true;
         vms.save(s, false).unwrap();
         assert!(fake.last("qemu-img").contains("resize"));
         assert_eq!(vms.load("web").unwrap().uuid, kept.uuid);
         assert!(vms.set(None, Some("disk2")).unwrap_err().contains("disks"));
+
+        // Several network cards: each keeps its MAC address, and goes where
+        // it is set to, through a VLAN made for it or as a trunk.
+        let mut s = vms.load("web").unwrap().spec;
+        let mac = s.nics[0].mac.clone();
+        s.nics[0].mac.clear();
+        s.nics.push(VmNic::parse("lan,vlan=20").unwrap());
+        s.nics
+            .push(VmNic::parse("lan,interface=enp1s0,trunk").unwrap());
+        vms.save(s, false).unwrap();
+        let s = vms.load("web").unwrap().spec;
+        assert_eq!(s.nics[0].mac, mac);
+        assert!(s.nics[1].mac.starts_with("52:54:00:") && s.nics[1].mac != s.nics[2].mac);
+        let mut twin = spec("twin");
+        twin.nics[0].mac = mac.clone();
+        assert!(vms.save(twin, true).unwrap_err().contains("web has"));
+        vms.act("web", "start").unwrap();
+        assert_eq!(vms.info().machines[0].through, ["", "enp2s0.20", "enp1s0"]);
+        let ran = fake.ran.lock().unwrap().join("\n");
+        for part in [
+            "ip link add link enp2s0 name enp2s0.20 type vlan id 20",
+            "ip link set dev enp1s0 promisc on",
+            "ip link add link enp2s0.20 name pvml",
+        ] {
+            assert!(ran.contains(part), "{part} not in {ran}");
+        }
+        assert!(
+            fake.last("systemd-run")
+                .contains("3<>/dev/tap7 4<>/dev/tap7")
+        );
+        vms.act("web", "force-off").unwrap();
 
         // Started with the array, on the private network, whose addresses
         // are not those of the local one.
@@ -2309,6 +2661,9 @@ mod tests {
             units: Arc::default(),
             obeys: Arc::new(Mutex::new(true)),
             has: Arc::default(),
+            brings: Arc::default(),
+            locked: Arc::default(),
+            agent: Arc::default(),
         };
         let new = || {
             Arc::new(Vms::with_programs(
@@ -2325,7 +2680,7 @@ mod tests {
         assert_eq!(choice.pick.serial.as_deref(), Some("A1"));
         for name in ["home", "other"] {
             let mut s = spec(name);
-            s.network = VmNetwork::None;
+            s.nics = Vec::new();
             s.usb = vec![choice.pick.clone()];
             vms.save(s, true).unwrap();
         }
@@ -2387,6 +2742,125 @@ mod tests {
         assert_eq!(there(&vms)[0], [true]);
         let since = fake.ran.lock().unwrap()[before..].join("\n");
         assert!(!since.contains("device_"), "{since}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The guest tools' disc is fetched once, checked, put in the CD drive
+    /// and taken out; what a guest agent says is shown.
+    #[cfg(unix)]
+    #[test]
+    fn guest_tools() {
+        let root = std::env::temp_dir().join(format!("paritas-vm-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join("mnt");
+        std::fs::create_dir_all(mount.join("disk1")).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(
+            root.join("proc/meminfo"),
+            "MemTotal: 8388608 kB\nMemAvailable: 8388608 kB\n",
+        )
+        .unwrap();
+        let fake = Fake {
+            root: root.clone(),
+            ran: Arc::default(),
+            units: Arc::default(),
+            obeys: Arc::new(Mutex::new(true)),
+            has: Arc::default(),
+            brings: Arc::new(Mutex::new("something else".into())),
+            locked: Arc::default(),
+            agent: Arc::default(),
+        };
+        let vms = Arc::new(Vms::with_programs(
+            Some(root.join("vms.json")),
+            root.join("machines"),
+            Box::new(fake.clone()),
+        ));
+        vms.set(Some(true), None).unwrap();
+        vms.array_started(&mount);
+        for (name, os) in [("office", GuestOs::Windows), ("web", GuestOs::Linux)] {
+            let mut s = spec(name);
+            s.os = os;
+            vms.save(s, true).unwrap();
+        }
+        let machine = |n: usize| vms.info().machines[n].clone();
+        let fetched = || {
+            let wait = Instant::now();
+            while vms.info().tools.fetching.is_some() && wait.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(
+            vms.act("office", INSERT_TOOLS)
+                .unwrap_err()
+                .contains("not running")
+        );
+        for name in ["office", "web"] {
+            vms.act(name, "start").unwrap();
+        }
+        assert!(
+            vms.act("web", INSERT_TOOLS)
+                .unwrap_err()
+                .contains("qemu-guest-agent")
+        );
+
+        // Not what was expected: not used, and not kept.
+        assert!(
+            vms.act("office", INSERT_TOOLS)
+                .unwrap()
+                .contains("downloaded")
+        );
+        fetched();
+        assert!(machine(0).error.unwrap().contains("not the disc expected"));
+        assert!(!vms.info().tools.have && !machine(0).tools_disc);
+        assert!(!mount.join("disk1/vms/.guest-tools").exists());
+
+        // The array stops while it comes.
+        *fake.brings.lock().unwrap() = "for ever".into();
+        vms.act("office", INSERT_TOOLS).unwrap();
+        while vms.info().tools.fetching != Some(50) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            vms.act("office", INSERT_TOOLS)
+                .unwrap_err()
+                .contains("already (50%)")
+        );
+        vms.array_stopping().unwrap();
+        assert!(!mount.join("disk1/vms/.guest-tools").exists());
+
+        // Fetched, put in, and taken out.
+        *fake.brings.lock().unwrap() = "the disc".into();
+        vms.array_started(&mount);
+        vms.act("office", "start").unwrap();
+        vms.act("office", INSERT_TOOLS).unwrap();
+        fetched();
+        let m = machine(0);
+        assert!(m.tools_disc && m.error.is_none(), "{m:?}");
+        assert!(vms.info().tools.have);
+        vms.act("office", EJECT_TOOLS).unwrap();
+        assert!(!machine(0).tools_disc);
+        // The second time it is there already.
+        let before = fake.last("download");
+        fake.ran.lock().unwrap().clear();
+        assert!(!before.is_empty());
+        vms.act("office", INSERT_TOOLS).unwrap();
+        assert!(fake.last("download").is_empty() && machine(0).tools_disc);
+        *fake.locked.lock().unwrap() = true;
+        assert!(
+            vms.act("office", EJECT_TOOLS)
+                .unwrap_err()
+                .contains("eject it there")
+        );
+
+        // An agent answers, once it is asked again.
+        assert_eq!(machine(0).guest, None);
+        *fake.agent.lock().unwrap() = true;
+        vms.state.lock().unwrap().asked.clear();
+        let g = machine(0).guest.unwrap();
+        assert_eq!(
+            (g.agent.as_str(), g.system.as_deref()),
+            ("10.0", Some("Debian"))
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
