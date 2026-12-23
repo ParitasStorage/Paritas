@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
 use paritas_core::engine::plan::WriteMode;
 use paritas_core::format::Uuid;
-use paritas_core::format::superblock::{CopyStatus, MemberState};
+use paritas_core::format::superblock::{CopyStatus, MemberState, Superblock};
 use paritas_core::recovery::Member;
 use paritasd::array::{CreateSpec, check_replacement_disk, create, inspect, is_blank};
 use paritasd::control::{ArrayStatus, DEFAULT_SOCKET, Request, Response};
@@ -1206,6 +1206,9 @@ fn scan(devices: Vec<PathBuf>) -> CmdResult {
                 any = true;
                 let e = superblock.this_member();
                 let mut notes = Vec::new();
+                if replaced(superblock, &probes) {
+                    notes.push("replaced since: not in the array any more".into());
+                }
                 if *copies != CopyStatus::BothCurrent {
                     notes.push(format!("{copies:?}"));
                 }
@@ -1233,6 +1236,24 @@ fn scan(devices: Vec<PathBuf>) -> CmdResult {
         println!("no Paritas disks found");
     }
     Ok(())
+}
+
+/// Whether the disk with `superblock` was replaced: the newest superblock of
+/// its array among `probes` does not name it any more.
+fn replaced(superblock: &Superblock, probes: &[(PathBuf, Probe)]) -> bool {
+    probes
+        .iter()
+        .filter_map(|(_, p)| match p {
+            Probe::Member { superblock: s, .. } if s.array_uuid == superblock.array_uuid => Some(s),
+            _ => None,
+        })
+        .max_by_key(|s| s.generation)
+        .is_some_and(|newest| {
+            !newest
+                .members
+                .iter()
+                .any(|m| m.uuid == superblock.member_uuid)
+        })
 }
 
 fn create_cmd(

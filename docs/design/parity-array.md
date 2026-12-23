@@ -126,7 +126,7 @@ A write to array device *i* at offsets [*X*, *X+L*) proceeds as follows:
 
 **Flush and FUA:** a flush on an array device flushes the underlying data disk and all parity disks (for now, every member disk). A FUA write completes only after the data and parity writes are durable.
 
-**Alignment:** array devices report the largest logical block size of any member (512 bytes or 4 KiB) and a physical block size of at least 4 KiB. (Always reporting 4 KiB was the plan, but filesystems made on 512-byte disks, as when a disk with data is added, may need 512-byte sectors.)
+**Alignment:** array devices report one logical block size, the array's, whichever disks are there, and a physical block size of at least 4 KiB. It is recorded in the superblock: 4 KiB for an array made since 0.9.9, so that disks with blocks of either size can join it. An array made before has none recorded; at its first start with a version that records it, it gets the largest logical block size of its members, since filesystems made on 512-byte devices may not mount on 4 KiB ones. A disk with larger blocks than the array's is refused.
 
 **Serving:** each data slot is served as `/dev/ublkb<slot>`. Each device has several queues (one per CPU, up to 4), and each queue a pool of worker threads that run requests through the parity engine; a worker signals a finished request through an eventfd read queued on the queue's io_uring, and the queue thread completes it. The daemon runs in its own mount namespace, so filesystems mounted from the array devices do not pin them inside the daemon. It refuses to stop while any array device is mounted or held by another block device. The code is `crates/paritasd/src/serve.rs`.
 

@@ -75,7 +75,8 @@ stick, is described in [the OS guide](https://github.com/ParitasStorage/ParitasO
 Lists disks that belong to a Paritas array, one line each: device, array
 UUID, role (parity row or data slot), state as recorded on that disk,
 superblock generation, data region size, and any metadata that needs repair
-(a damaged or out-of-date superblock copy, a damaged primary GPT). Disks that look
+(a damaged or out-of-date superblock copy, a damaged primary GPT). A disk that was
+replaced says so, if a disk of the array as it is now is among those looked at. Disks that look
 like members but cannot be read are listed with the reason. Read-only.
 
 ### `paritas create --parity <DISK>... --data <DISK>... [--region-size <SIZE>] [--force]`

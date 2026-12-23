@@ -411,9 +411,6 @@ can lose files goes to the next milestone, whatever else is in it.
   then. The journal also gets a progress line every 3 seconds, about 1,200
   lines an hour (about 800 for a 58 GB parity disk rebuilt at 25 MB/s on
   the test board); one a minute, plus the start and end, would do.
-- **A replaced disk still calls itself a member in `paritas scan`.** The disk lists say
-  that it *was* disk 2 of this array until it was replaced (2026-12-23), and it can be erased and
-  used. `scan`, which reads disks one by one, still prints what each says of itself.
 - **A member replaced by its by-id path shows that path.** `paritas
   replace P /dev/disk/by-id/usb-…` makes the member's row show the long
   by-id path until the next start, where other rows show `/dev/sdX`; the
