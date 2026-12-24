@@ -916,6 +916,7 @@ which someone writing to the share could have made a link meanwhile.
 - **Docker is a first version.** Docker runs with the array, its data on
   one data disk, and Compose projects are kept with the settings and run
   from the web page or `paritas compose`. Not yet:
+  - Nothing tells when a container's image has a newer version: *Update* has to be tried.
   - No `.env` file or secrets beside a project's Compose file: values go
     in the file itself, which is on the stick and in its backups (root
     only), shown on the web page to whoever is logged in.
@@ -1066,6 +1067,9 @@ which someone writing to the share could have made a link meanwhile.
   shapes such as a 4-bay tower with a 2.5" slot, or a rack front with
   drives in columns, are not drawn. Replacing a disk could also say which
   bay to open, now that the bays are known.
+- **The Dashboard's disk list leaves out the cache** (seen 2026-12-23). The cache's disk is in the
+  Array and Chassis views, but the list below them names the array's disks only, so its
+  temperature and space are not seen there.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).
