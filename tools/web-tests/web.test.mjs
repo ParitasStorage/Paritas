@@ -1238,3 +1238,26 @@ nodeTest('a guide takes a disk out', { timeout: 300000 }, async () => {
   await press('Finish');
   assert.deepEqual(own.errors, []);
 });
+
+test('an array without parity is made only when that is agreed to', async () => {
+  await d.load('dashboard');
+  await d.js(`(() => { const f = window.fetch; window.sent = []; const say = (x) => new Response(JSON.stringify(x), { headers: { 'Content-Type': 'application/json' } });
+    window.fetch = async (u, o) => {
+      if (/\\/api\\/status/.test(u)) return say({ running: false, stopped: { array_uuid: null, members: [], not_found: [], problem: null } });
+      if (/\\/api\\/create/.test(u)) { sent.push(o.body); return say({ done: 'made' }); }
+      return f(u, o);
+    }; })()`);
+  await d.go('storage/assign');
+  await d.until('!document.getElementById("assign-intro-create").hidden && [...(document.querySelector("[data-assign-slot=data0]") || { options: [] }).options].some((o) => o.value)');
+  await d.js('(() => { const s = document.querySelector("[data-assign-slot=data0]"); s.value = [...s.options].find((o) => o.value && !o.disabled).value; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
+  await d.until('/nothing protects/.test(document.getElementById("assign-summary").textContent)');
+  assert.equal(await d.js('document.getElementById("assign-alone-label").hidden'), false);
+  assert.equal(await d.js('document.getElementById("assign-apply").disabled'), true);
+  await d.click('#assign-alone');
+  await d.until('!document.getElementById("assign-apply").disabled');
+  await d.click('#assign-apply');
+  await d.until('sent.length === 1');
+  const asked = JSON.parse(await d.js('sent[0]'));
+  assert.deepEqual([asked.parity, asked.data.length, asked.unprotected], [[], 1, true]);
+  await d.load('dashboard');
+});
