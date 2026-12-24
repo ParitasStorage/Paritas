@@ -1154,6 +1154,10 @@ pub struct DiskDetail {
     /// Its health history, oldest first: kept per disk (by serial number),
     /// so it follows the disk.
     pub history: Vec<crate::health::HealthRecord>,
+    /// Its temperatures in the last three days, or since the server started,
+    /// with their times (Unix seconds), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temperatures: Vec<(u64, i64)>,
     /// Its self-tests.
     pub self_tests: crate::health::SelfTests,
 }

@@ -651,7 +651,14 @@ pub fn history_key(h: &DiskHealth) -> Option<String> {
 pub struct HealthLog {
     dir: Option<std::path::PathBuf>,
     last: std::sync::Mutex<std::collections::BTreeMap<String, HealthRecord>>,
+    /// The temperatures of the last days, with their times: in memory only,
+    /// as so many would wear the stick.
+    warmth: std::sync::Mutex<std::collections::BTreeMap<String, Vec<(u64, i64)>>>,
 }
+
+/// How long temperatures are kept in memory, and how close together.
+const WARMTH_FOR: u64 = 3 * 24 * 3600;
+const WARMTH_EVERY: u64 = 10 * 60;
 
 impl HealthLog {
     /// A history kept in `dir`; kept nowhere if `None`.
@@ -659,6 +666,7 @@ impl HealthLog {
         HealthLog {
             dir,
             last: Default::default(),
+            warmth: Default::default(),
         }
     }
 
@@ -673,6 +681,7 @@ impl HealthLog {
         if matches!(h.state, HealthState::Standby | HealthState::Unavailable) {
             return Ok(false);
         }
+        self.keep_warmth(h);
         let Some((key, file)) = history_key(h).and_then(|k| Some((k.clone(), self.file(&k)?)))
         else {
             return Ok(false);
@@ -692,6 +701,30 @@ impl HealthLog {
         append_record(&file, &new)?;
         last.insert(key, new);
         Ok(true)
+    }
+
+    fn keep_warmth(&self, h: &DiskHealth) {
+        let (Some(key), Some(degrees)) = (history_key(h), h.temperature) else {
+            return;
+        };
+        let mut warmth = self.warmth.lock().unwrap();
+        let of_it = warmth.entry(key).or_default();
+        // A clock put back begins anew.
+        of_it.retain(|(t, _)| *t <= h.checked_at && t + WARMTH_FOR >= h.checked_at);
+        if of_it
+            .last()
+            .is_none_or(|(t, _)| h.checked_at >= t + WARMTH_EVERY)
+        {
+            of_it.push((h.checked_at, degrees));
+        }
+    }
+
+    /// The temperatures of the disk read as `h` in the last three days, or
+    /// since the server started, with their times, oldest first.
+    pub fn warmth(&self, h: &DiskHealth) -> Vec<(u64, i64)> {
+        let warmth = self.warmth.lock().unwrap();
+        let of_it = history_key(h).and_then(|k| warmth.get(&k).cloned());
+        of_it.unwrap_or_default()
     }
 
     /// The history of the disk read as `h`, oldest first.
@@ -1289,6 +1322,42 @@ mod tests {
             "scsi_grown_defect_list": 12
         });
         assert_eq!(assess(&sas, &l).problems, ["12 reallocated sectors"]);
+    }
+
+    #[test]
+    fn temperatures_of_three_days() {
+        let log = HealthLog::new(None);
+        let mut h = DiskHealth {
+            state: HealthState::Ok,
+            serial: Some("A1".into()),
+            ..DiskHealth::default()
+        };
+        // Every 30 minutes for four days, and one asked for in between.
+        for i in 0..4 * 48 {
+            h.checked_at = 1_000_000 + i * 1800;
+            h.temperature = Some(30 + (i % 5) as i64);
+            log.record(&h).unwrap();
+            h.checked_at += 60;
+            h.temperature = Some(99);
+            log.record(&h).unwrap();
+        }
+        let kept = log.warmth(&h);
+        assert_eq!(kept.len(), 3 * 48);
+        assert!(kept.iter().all(|(_, t)| (30..35).contains(t)));
+        assert_eq!(kept.last().unwrap().0 + 60, h.checked_at);
+        // Asleep, it says nothing; another disk has its own.
+        h.state = HealthState::Standby;
+        h.checked_at += 1800;
+        log.record(&h).unwrap();
+        assert_eq!(log.warmth(&h).len(), 3 * 48);
+        h.serial = Some("B2".into());
+        assert!(log.warmth(&h).is_empty());
+        // A clock put back begins anew.
+        h.state = HealthState::Ok;
+        h.serial = Some("A1".into());
+        h.checked_at = 500;
+        log.record(&h).unwrap();
+        assert_eq!(log.warmth(&h), [(500, 99)]);
     }
 
     #[test]

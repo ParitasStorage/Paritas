@@ -2955,6 +2955,24 @@ impl Backend for Demo {
             name,
             disk: m.disk,
             about: m.about,
+            // Warmer in the evening, and while parity was checked.
+            temperatures: health
+                .as_ref()
+                .and_then(|h| Some((h.checked_at, h.temperature?)))
+                .map(|(now, t)| {
+                    (0..144u64)
+                        .map(|i| {
+                            let hour = i / 2 % 24;
+                            let more = match hour {
+                                17..=22 => 3,
+                                9..=16 => 1,
+                                _ => 0,
+                            } + if (60..76).contains(&i) { 4 } else { 0 };
+                            (now - (143 - i) * 1800, t - 2 + more)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             health,
             history,
             self_tests,

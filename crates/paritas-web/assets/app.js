@@ -4761,7 +4761,7 @@ function renderDisk(d) {
   );
 
   renderAttributes((d.health && d.health.attributes) || []);
-  renderHealthCharts(d.history);
+  renderHealthCharts(d.history, d.temperatures || []);
   const history = [...d.history].reverse();
   const shown = diskHistoryAll ? 100 : 10;
   $('disk-history-more').hidden = history.length <= 10;
@@ -4815,13 +4815,21 @@ function renderAttributes(attrs) {
   );
 }
 
-// The health history as two charts, oldest to newest: temperature, and the
-// sectors that are reallocated, pending or unreadable. Each its own axis.
-function renderHealthCharts(history) {
+// The health history as charts, oldest to newest: temperature, of late and
+// over time, and the sectors that are reallocated, pending or unreadable.
+// Each its own axis.
+function renderHealthCharts(history, temperatures) {
   const points = history.filter((r) => r.time);
-  $('disk-charts').hidden = points.length < 2;
+  const late = temperatures.length > 1;
+  $('disk-charts').hidden = points.length < 2 && !late;
+  for (const id of ['chart-temp', 'chart-sectors']) $(id).hidden = points.length < 2;
+  $('chart-warmth').hidden = !late;
+  if (late) {
+    const title = temperatures.length > 1 && temperatures.at(-1)[0] - temperatures[0][0] > 2.5 * 86400 ? 'Temperature, the last three days' : 'Temperature since the server started';
+    lineChart($('chart-warmth'), temperatures.map(([time, degrees]) => ({ time, degrees })), (r) => r.degrees, title, temp);
+  }
   if (points.length < 2) return;
-  lineChart($('chart-temp'), points, (r) => r.temperature, 'Temperature', temp);
+  lineChart($('chart-temp'), points, (r) => r.temperature, 'Temperature, once a day', temp);
   lineChart(
     $('chart-sectors'),
     points,
@@ -4865,7 +4873,9 @@ function lineChart(figure, points, value, title, format, stepped) {
       svg('text', { x: L - 6, y: y(rounded) + 4, 'text-anchor': 'end', class: 'tick' }, format(rounded)),
     );
   }
-  const day = (t) => new Date(t * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  // With the time of day, over a few days only.
+  const short = t1 - t0 < 4 * 86400;
+  const day = (t) => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', ...(short ? { hour: 'numeric', minute: '2-digit' } : {}) });
   chart.append(
     svg('text', { x: L, y: H - 6, class: 'tick' }, day(t0)),
     svg('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'tick' }, day(t1)),

@@ -995,6 +995,10 @@ fn answer_common(
                 about: disk.as_deref().map(crate::control::DiskAbout::of),
                 name,
                 disk,
+                temperatures: health
+                    .as_ref()
+                    .map(|h| options.health_log.warmth(h))
+                    .unwrap_or_default(),
                 health,
                 history,
                 self_tests,

@@ -612,6 +612,7 @@ fn local_detail(member: &str) -> Result<DiskDetail, Box<dyn std::error::Error>> 
         about: Some(paritasd::control::DiskAbout::of(&disk)),
         name,
         history: log.read(&h),
+        temperatures: Vec::new(),
         self_tests: health::self_tests(&disk, false),
         health: Some(h),
         disk: Some(disk),

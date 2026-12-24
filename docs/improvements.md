@@ -347,10 +347,8 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   2026-12-22): not the cache's, nor unassigned ones. All share one interval,
   and only extended tests are scheduled. Not yet seen run on a real disk by
   the schedule: the test board's disks report no self-tests.
-- **Temperatures between health readings are not kept.** The disk page
-  charts temperature and the problem sector counts over time, but a
-  reading is only kept when the state or a count changes, or once a day,
-  so the temperature chart shows one point a day.
+- **Temperatures are kept for three days, in memory.** The disk's page shows them, read every 30
+  minutes, since the last start only; what is kept on the stick is one a day.
 - **Health is only read every 30 minutes.** A disk getting worse is told
   at the next reading, and nothing reads the disks of a stopped array
   unless asked (`paritas health`), so none are told then.
