@@ -80,13 +80,14 @@ replaced says so, if a disk of the array as it is now is among those looked at; 
 to take a member's place (`paritas swap`) says how far it is. Disks that look
 like members but cannot be read are listed with the reason. Read-only.
 
-### `paritas create --parity <DISK>... --data <DISK>... [--region-size <SIZE>] [--force]`
+### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`
 
 Creates a new array. **Destroys everything on the named disks.**
 
 | Option | Meaning |
 | --- | --- |
-| `--parity <DISK>` | A parity disk. Repeat for more; the order gives P, Q, then further rows. At least one. |
+| `--parity <DISK>` | A parity disk. Repeat for more; the order gives P, Q, then further rows. |
+| `--without-parity` | No parity disk: a disk that fails takes its files with it, until one is added (`paritas add --parity`), which may be at any time. For who begins with one disk, or empties an old NAS before its disks are free. Versions before 1.1.0 refuse such an array; with its first parity disk they take it. |
 | `--data <DISK>` | A data disk. Repeat for more; the order gives the slots. One larger than the smallest parity disk is used only as far as that (the rest of it left unpartitioned and unused; the command says how much of it is used). |
 | `--region-size <SIZE>` | Granularity of the dirty bitmap used for crash resync. Default `64M`. Smaller regions mean less to resync after a crash, at the cost of more bitmap writes. |
 | `--force` | Allow disks that are not blank (have a partition table or other data). Without it, such disks are refused. |

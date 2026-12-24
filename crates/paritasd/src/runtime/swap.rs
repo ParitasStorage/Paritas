@@ -136,7 +136,7 @@ impl Array {
     /// destroying what is on that. [`swap_step`](Self::swap_step) does it.
     pub fn start_swap(&self, member: Member, dev: BlockDevice) -> Result<Swap> {
         let path = dev.path().to_path_buf();
-        let (was, smallest_parity) = {
+        let (was, limit) = {
             let state = self.state();
             let name = crate::names::member_name(member);
             let Some(entry) = state.sb.members.iter().find(|e| e.member == member) else {
@@ -153,15 +153,7 @@ impl Array {
                 return Err(Error::State("a disk is being changed already".into()));
             }
             Self::not_a_member(&state, &dev)?;
-            let smallest_parity = state
-                .sb
-                .members
-                .iter()
-                .filter(|e| matches!(e.member, Member::Parity(_)))
-                .map(|e| e.data_region_bytes)
-                .min()
-                .unwrap_or(0);
-            (entry.data_region_bytes, smallest_parity)
+            (entry.data_region_bytes, data_limit(&state.sb))
         };
         if self.has_operations() || self.catching_up().is_some() {
             return Err(Error::State(
@@ -175,7 +167,7 @@ impl Array {
         let bytes = match member {
             Member::Parity(_) => layout.data_bytes,
             // No data disk may be larger than a parity disk.
-            Member::Data(_) => layout.data_bytes.min(smallest_parity),
+            Member::Data(_) => layout.data_bytes.min(limit),
         };
         if layout.data_bytes < was {
             return Err(Error::Invalid(format!(

@@ -30,6 +30,8 @@
   const member = (name) => members().find((m) => m.name === name);
   const device = (name) => running() && running().devices.find((d) => d.name === name);
   const isParity = (m) => m.name.startsWith('parity');
+  const noParity = () => !members().some(isParity);
+  // Any size, without parity.
   const smallestParity = () => Math.min(...members().filter(isParity).map((m) => m.bytes));
   const largestData = () => Math.max(0, ...members().filter((m) => !isParity(m)).map((m) => m.bytes));
   const holds = (d) => d.data_bytes || d.bytes;
@@ -302,9 +304,9 @@
         said: m && `${capitalise(m.name)}: ${m.disk}`,
         body: () => [
           whole || g.started ? null : callout('warn', 'A disk is missing, or something is being done with one. That has to end first: every disk in use, then add another.'),
-          p(parity ? `A second parity disk lets any two disks fail at once. It has to hold at least ${human(largestData())}, as the largest data disk does.` : 'It gives the array more room. Its size does not matter, but no more of it is used than the smallest parity disk holds.'),
+          p(parity ? `${noParity() ? 'A parity disk lets any one disk fail without losing a file.' : 'A second parity disk lets any two disks fail at once.'} It has to hold at least ${human(largestData())}, as the largest data disk does.${noParity() ? ' No data disk can be larger than it later, so take the largest you have.' : ''}` : noParity() ? 'It gives the array more room. There is no parity disk, so its files are not protected.' : 'It gives the array more room. Its size does not matter, but no more of it is used than the smallest parity disk holds.'),
           chooseDisk(id, parity ? largestData() : 0, (x) => {
-            const used = parity ? Math.max(...members().filter(isParity).map((q) => q.bytes)) : smallestParity();
+            const used = noParity() ? Infinity : parity ? Math.max(...members().filter(isParity).map((q) => q.bytes)) : smallestParity();
             return holds(x) > used ? `Of its ${human(holds(x))}, ${human(used)} are used.${parity ? '' : ' To use all of it, move parity to a larger disk first (Move to a Larger Disk).'}` : '';
           }),
           p(el('strong', {}, 'The shares are away for about a minute'), ' while the array stops, takes the disk, and starts again. Save what is open on them first.'),
@@ -322,13 +324,13 @@
     }
     steps.push(
       {
-        title: 'It Is Protected',
+        title: !parity && noParity() ? 'It Is in Use' : 'It Is Protected',
         done: active,
         body: () => [progress(parity ? 'Computing parity' : 'Folding in', m.checkpoint || 0, m.bytes, opTime(m)), p(parity ? 'It is worked out from the data disks. Until that is done, the array survives no more failures than before.' : 'It is brought into parity in the background. It can be used at once, but its own files are protected only when this is done.'), note('It goes on by itself after a restart: this page can be closed.')],
       },
       {
         title: 'All Done',
-        body: () => [p(parity ? 'Any two disks can fail now without losing a file.' : `${capitalise(m.name)} is in the array. Shares that may use all disks put files on it from now on.`)],
+        body: () => [p(parity ? (members().filter(isParity).length > 1 ? 'Any two disks can fail now without losing a file.' : 'Any one disk can fail now without losing a file.') : `${capitalise(m.name)} is in the array. Shares that may use all disks put files on it from now on.`)],
         last: true,
       },
     );
@@ -567,12 +569,14 @@
     ];
   }
 
+  const firstParity = () => hasArray() && (noParity() || (chosen('parity').started && members().filter(isParity).length === 1));
+
   const GUIDES = [
     { id: 'replace', title: 'Replace a Failing Disk', text: 'A disk is missing, or getting worse. Its files stay available while a new one takes its place.', steps: replaceSteps },
     { id: 'add', title: 'Add a Disk', text: 'More room for files: a new data disk beside the others.', steps: () => addSteps(false) },
     { id: 'larger', title: 'Move to a Larger Disk', text: 'A small disk makes way for a larger one, with its files. Parity goes first.', steps: largerSteps },
     { id: 'shrink', title: 'Take a Disk Out', text: 'Fewer disks: one is emptied onto the others, and leaves the array.', steps: shrinkSteps },
-    { id: 'parity', title: 'Add a Second Parity Disk', text: 'So that any two disks can fail at once. Wise from about five data disks on.', steps: () => addSteps(true), not: () => (members().filter(isParity).length > 1 && !chosen('parity').started ? 'There are two parity disks already.' : ''), instead: ['That is the most there can be: any two disks may fail at once. To use larger ones, follow ', link('#/storage/actions/larger', 'Move to a Larger Disk'), '.'] },
+    { id: 'parity', get title() { return firstParity() ? 'Add a Parity Disk' : 'Add a Second Parity Disk'; }, get text() { return firstParity() ? 'So that a disk can fail without losing a file. Nothing protects them now.' : 'So that any two disks can fail at once. Wise from about five data disks on.'; }, steps: () => addSteps(true), not: () => (members().filter(isParity).length > 1 && !chosen('parity').started ? 'There are two parity disks already.' : ''), instead: ['That is the most there can be: any two disks may fail at once. To use larger ones, follow ', link('#/storage/actions/larger', 'Move to a Larger Disk'), '.'] },
     { id: 'cache', title: 'Add a Cache', text: 'An SSD that takes new files quickly, or two that mirror each other.', steps: cacheSteps, not: () => (running() && running().cache && running().cache.config && !chosen('cache').disk ? 'There is a cache already.' : ''), instead: ['It is on ', link('#/storage/cache', 'Storage › Array › Cache'), ', where it can also be mirrored on a second disk, or given up to make another.'] },
   ];
 

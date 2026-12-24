@@ -46,17 +46,16 @@ pub fn write_superblocks(disks: &[(&MemberDisk, Uuid)], sb: &Superblock) -> Resu
 
 /// Creates a new array, destroying the contents of every disk. A data
 /// disk larger than the smallest parity disk is used only as far as that
-/// (see [`unused`]).
+/// (see [`unused`]). Without parity disks, nothing protects the data disks
+/// until one is added.
 ///
 /// The data disks start `active` and empty of any filesystem; the parity
 /// disks start `rebuilding` from zero, so the first start computes parity
 /// (design doc §7.6). Until that finishes, the array is unprotected.
 pub fn create(spec: &CreateSpec) -> Result<Superblock> {
     check_region_size(spec.region_size).map_err(|e| Error::Invalid(e.to_string()))?;
-    if spec.parity.is_empty() || spec.parity.len() > MAX_PARITY {
-        return Err(Error::Invalid(format!(
-            "need 1 to {MAX_PARITY} parity disks"
-        )));
+    if spec.parity.len() > MAX_PARITY {
+        return Err(Error::Invalid(format!("at most {MAX_PARITY} parity disks")));
     }
     if spec.data.is_empty() || spec.data.len() > MAX_DATA_SLOTS {
         return Err(Error::Invalid(format!(
@@ -105,7 +104,7 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         .filter(|(m, ..)| matches!(m, Member::Parity(_)))
         .map(|(.., bytes)| *bytes)
         .min()
-        .unwrap();
+        .unwrap_or(u64::MAX);
     for (member, _, bytes) in planned.iter_mut() {
         if matches!(member, Member::Data(_)) {
             *bytes = (*bytes).min(smallest_parity);
@@ -116,7 +115,7 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         .filter(|(m, ..)| matches!(m, Member::Parity(_)))
         .map(|(.., bytes)| *bytes)
         .max()
-        .unwrap();
+        .unwrap_or(0);
 
     let array_uuid = uuid_v4();
     let mut bitmap = DirtyBitmap::new(array_uuid, spec.region_size, largest_parity)
@@ -568,8 +567,7 @@ mod tests {
         };
         // Same disk twice.
         assert!(create(&spec(vec![path(0)], vec![path(0)])).is_err());
-        // No parity, or no data.
-        assert!(create(&spec(vec![], vec![path(0)])).is_err());
+        // No data.
         assert!(create(&spec(vec![path(0)], vec![])).is_err());
         // Bad region size.
         let mut s = spec(vec![path(1)], vec![path(0)]);

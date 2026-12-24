@@ -50,6 +50,10 @@ pub enum Request {
         /// Erase disks that are not blank.
         #[serde(default)]
         erase: bool,
+        /// Agreed that no parity disk is given: until one is added, a disk
+        /// that fails takes its files with it.
+        #[serde(default)]
+        unprotected: bool,
     },
     /// Accept stale data disks (out of date: marked missing, but found) as
     /// they are, rebuild every parity row from the data, and start the
@@ -1361,7 +1365,26 @@ impl HealthSummary {
         } else {
             (false, "them", "are")
         };
+        let parity = members.iter().any(|m| m.name.starts_with("parity"));
         let mut sum = match spare_redundancy {
+            None if !parity => HealthSummary {
+                tone: "crit".into(),
+                title: format!("{} {is} missing", cap(&list(&missing))),
+                detail: format!(
+                    "The array has no parity disk, so what {} cannot be read; the other disks \
+                     are served. Put {it} back: {} used again as {}.",
+                    if one { "it holds" } else { "they hold" },
+                    if one { "it is" } else { "they are" },
+                    if one { "it is" } else { "they are" }
+                ),
+            },
+            Some(0) if !parity => HealthSummary {
+                tone: "warn".into(),
+                title: "Unprotected: there is no parity disk".into(),
+                detail: "A disk that fails takes its files with it. Add a parity disk, at least \
+                         as large as the largest data disk, to protect them."
+                    .into(),
+            },
             None => {
                 let lost: Vec<&str> = missing
                     .iter()

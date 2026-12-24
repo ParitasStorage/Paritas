@@ -1375,6 +1375,7 @@ impl Backend for Demo {
             member: paritasd::names::parse_member(&format!("disk{}", slot + 1))?,
             data_bytes: bytes,
             unused: whole - bytes,
+            alone: false,
         };
         Ok(added.words(disk, None))
     }

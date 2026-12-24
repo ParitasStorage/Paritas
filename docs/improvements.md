@@ -158,11 +158,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   from at once: 742, 1137 and 1588 MiB with 8, 16 and 24 (0.7.0: 3169 with 24). Of the 55, 32 are the
   buffers of requests; what the rest is, about 20 for each disk even when idle, is not known. Giving buffers back when a disk is
   idle would do more, but libublk took that out again: it raced with the kernel.
-- **An array needs a parity disk from the start** (asked 2026-12-24; planned for 1.1.0). It is made of one parity
-  and one data disk at least, though a parity disk can be added to it later. Starting with
-  data disks alone, clearly said to be unprotected, would let someone begin with one disk, or copy an
-  old NAS over before its disks become parity. The superblock, the dirty bitmap and the page all
-  take a parity disk for granted.
+- **An array without parity is a first version** (2026-12-24, for 1.1.0). It can begin with data disks alone,
+  one or more, and get its parity later. The last parity disk cannot be taken out again (no parity disk can).
+  A change of a data disk (`paritas swap`) that a crash interrupts begins anew, as what was being written is
+  recorded on parity disks only.
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
   is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can

@@ -55,12 +55,14 @@ pub trait Backend: Send + Sync {
         Err("adding a disk is not possible here".into())
     }
     /// Creates an array on unassigned disks and starts it, erasing disks
-    /// that are not blank if `erase`.
+    /// that are not blank if `erase`; without a parity disk only if
+    /// `unprotected`.
     fn create(
         &self,
         _parity: Vec<PathBuf>,
         _data: Vec<PathBuf>,
         _erase: bool,
+        _unprotected: bool,
     ) -> Result<String, String> {
         Err("creating an array is not possible here".into())
     }
@@ -885,11 +887,13 @@ mod socket {
             parity: Vec<PathBuf>,
             data: Vec<PathBuf>,
             erase: bool,
+            unprotected: bool,
         ) -> Result<String, String> {
             self.done(&Request::Create {
                 parity,
                 data,
                 erase,
+                unprotected,
             })
         }
 

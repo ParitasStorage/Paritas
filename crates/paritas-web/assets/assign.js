@@ -85,9 +85,8 @@
     const limit = parity.length ? Math.min(...parity.map(dataBytes)) : 0;
     let problem = null;
     if (!parity.length && !data.length) problem = 'Choose a disk for parity P and for disk 1.';
-    else if (!chosen.parity0) problem = 'Choose a disk for parity P: every array has one.';
     else if (!data.length) problem = 'Choose at least one data disk.';
-    return { parity, data, all, limit, problem };
+    return { parity, data, all, limit, problem, alone: !parity.length && data.length > 0 };
   }
 
   function drawCreate() {
@@ -99,8 +98,8 @@
       const select = picker(`assign-${id}`, `Disk for parity ${PARITY_NAMES[i]}`, chosen[id] || '', taken);
       select.dataset.assignSlot = id;
       const d = byPath(chosen[id]);
-      rows.push(row(`Parity ${PARITY_NAMES[i]}`, select, d ? human(dataBytes(d)) : '—', i === 0 ? 'Required' : 'Optional',
-        null, i === 0 ? null : 'A second parity disk: the array survives any two disks failing.'));
+      rows.push(row(`Parity ${PARITY_NAMES[i]}`, select, d ? human(dataBytes(d)) : '—', i === 0 ? 'Recommended' : 'Optional',
+        null, i === 0 ? (d ? null : 'Protects the other disks: any one of them can fail without losing a file. It has to be the largest.') : 'A second parity disk: the array survives any two disks failing.'));
     }
     const p = plan();
     const dataKeys = Object.keys(chosen).filter((k) => k.startsWith('data') && chosen[k]);
@@ -123,9 +122,13 @@
 
     const capped = p.data.filter((d) => p.limit && dataBytes(d) > p.limit);
     const usableBytes = p.data.reduce((sum, d) => sum + (p.limit ? Math.min(dataBytes(d), p.limit) : dataBytes(d)), 0);
-    $('assign-summary').className = `create-summary ${p.problem ? 'muted' : 'ok'}`;
+    $('assign-alone-label').hidden = !p.alone;
+    if (!p.alone) $('assign-alone').checked = false;
+    $('assign-summary').className = `create-summary ${p.problem ? 'muted' : p.alone ? 'warn-text' : 'ok'}`;
     $('assign-summary').textContent = p.problem
       ? p.problem
+      : p.alone
+      ? `${plural(p.data.length, 'data disk', 'data disks')} and no parity disk: ${human(usableBytes)} for files, which nothing protects.`
       : `${plural(p.data.length, 'data disk', 'data disks')} and ${plural(p.parity.length, 'parity disk', 'parity disks')}: ` +
         `${human(usableBytes)} for files, surviving any ${p.parity.length === 1 ? 'one disk' : 'two disks'} failing.` +
         (capped.length
@@ -142,7 +145,7 @@
     setErase(toErase);
     $('assign-apply').textContent = 'Create array';
     $('assign-apply').hidden = false;
-    $('assign-apply').disabled = busy || !!p.problem || (toErase.length > 0 && !$('assign-erase').checked);
+    $('assign-apply').disabled = busy || !!p.problem || (p.alone && !$('assign-alone').checked) || (toErase.length > 0 && !$('assign-erase').checked);
   }
 
   async function create() {
@@ -156,6 +159,7 @@
       parity: p.parity.map((d) => d.path),
       data: p.data.map((d) => d.path),
       erase: $('assign-erase').checked,
+      ...(p.alone ? { unprotected: $('assign-alone').checked } : {}),
     });
     busy = false;
     if (!ok) {
@@ -178,9 +182,10 @@
     const running = Boolean(lastStatus && lastStatus.running);
     const working = members.filter((m) => m.state !== 'active' && m.state !== 'missing');
     const missing = members.filter((m) => m.state === 'missing' || (s.not_found || []).includes(m.name));
-    const smallestParity = parity.length ? Math.min(...parity.map((m) => m.bytes)) : 0;
+    // Without parity, a disk of any size is used in full.
+    const smallestParity = parity.length ? Math.min(...parity.map((m) => m.bytes)) : Infinity;
     const largestData = data.length ? Math.max(...data.map((m) => m.bytes)) : 0;
-    const largestParity = parity.length ? Math.max(...parity.map((m) => m.bytes)) : 0;
+    const largestParity = parity.length ? Math.max(...parity.map((m) => m.bytes)) : Infinity;
     // Why a disk cannot be added now, if it cannot.
     let blocked = null;
     if (running) blocked = 'Stop the array to add a disk: it starts again by itself.';
@@ -201,7 +206,7 @@
         action.dataset.assignChange = m.name;
         action.title = 'For a larger disk, or because this one is getting worse';
       }
-      const note = m.state === 'missing' && !running ? 'Start the array to replace it (it is emulated from parity meanwhile).' : null;
+      const note = m.state === 'missing' && !running ? (parity.length ? 'Start the array to replace it (it is emulated from parity meanwhile).' : 'Put it back: there is no parity disk to make its files from.') : null;
       const line = row(capitalise(m.name), d, human(m.bytes), stateBadge(m.state), action, note);
       if (pending && pending.role === 'change' && pending.member === m.name) return [line, changeRow(m, parity)];
       if (s.changing && s.changing.member === m.name) return [line, changingRow(s.changing)];
@@ -465,7 +470,7 @@
     } else if (t.dataset.assignNew) {
       pending = t.value ? { role: t.dataset.assignNew, label: t.dataset.assignLabel, disk: t.value } : null;
       $('assign-error').textContent = '';
-    } else if (t.id !== 'assign-erase') {
+    } else if (!['assign-erase', 'assign-alone'].includes(t.id)) {
       return;
     }
     lastKey = '';

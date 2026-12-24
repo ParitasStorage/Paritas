@@ -199,6 +199,8 @@ pub struct Added {
     /// Bytes of the disk left unused beyond it: on a disk larger than the
     /// array can use (a data disk larger than the smallest parity disk).
     pub unused: u64,
+    /// Whether the array has no parity disk, so that nothing protects it.
+    pub alone: bool,
 }
 
 impl Added {
@@ -209,6 +211,9 @@ impl Added {
         let added = self;
         let name = crate::names::member_name(added.member);
         let next = match added.member {
+            paritas_core::recovery::Member::Data(_) if added.alone => format!(
+                "{name} can be formatted and used (nothing protects it until a parity disk is added)"
+            ),
             paritas_core::recovery::Member::Data(_) => format!(
                 "{name} is folded into parity in the background (it can be formatted and used \
              meanwhile)"
@@ -385,12 +390,18 @@ impl DirtyMirror {
         mirror
     }
 
+    // Past the end, where the first parity disk is larger than the data
+    // disks were, no request goes.
     fn set(&self, region: u64) {
-        self.words[(region / 64) as usize].fetch_or(1 << (region % 64), Ordering::SeqCst);
+        if let Some(w) = self.words.get((region / 64) as usize) {
+            w.fetch_or(1 << (region % 64), Ordering::SeqCst);
+        }
     }
 
     fn clear(&self, region: u64) {
-        self.words[(region / 64) as usize].fetch_and(!(1 << (region % 64)), Ordering::SeqCst);
+        if let Some(w) = self.words.get((region / 64) as usize) {
+            w.fetch_and(!(1 << (region % 64)), Ordering::SeqCst);
+        }
     }
 
     /// The dirty regions, as byte ranges.
@@ -792,14 +803,27 @@ fn chunks(range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
         .map(move |s| s..(s + CHUNK).min(range.end))
 }
 
-/// The largest parity data region: what the bitmap covers.
+/// What the bitmap covers: the largest parity data region, or, without
+/// parity, the largest data disk's (it is in memory only then).
 fn covered_bytes(sb: &Superblock) -> u64 {
+    let parity = sb.has_parity();
     sb.members
         .iter()
-        .filter(|m| matches!(m.member, Member::Parity(_)))
+        .filter(|m| matches!(m.member, Member::Parity(_)) == parity)
         .map(|m| m.data_region_bytes)
         .max()
         .unwrap_or(0)
+}
+
+/// How large a data disk's data region can be: the smallest parity disk's,
+/// or any size without parity.
+fn data_limit(sb: &Superblock) -> u64 {
+    sb.members
+        .iter()
+        .filter(|e| matches!(e.member, Member::Parity(_)))
+        .map(|e| e.data_region_bytes)
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 /// A started array, shareable between threads.
@@ -1150,6 +1174,11 @@ impl Array {
         let mut stale = Vec::new();
         for (&member, path) in &assembly.stale {
             let entry = next.members.iter().find(|e| e.member == member).unwrap();
+            // Without parity nothing was written in its place while it was
+            // away: it is as it should be.
+            if !next.has_parity() && entry.state == MemberState::Missing {
+                record.track(entry.uuid);
+            }
             let usable = entry.state == MemberState::Missing && record.tracks(entry.uuid);
             let opened = usable
                 .then(|| -> Result<MemberDisk> {
@@ -1232,6 +1261,8 @@ impl Array {
                 b
             }
             (false, Some(b)) => b,
+            // No parity that could disagree.
+            (false, None) if !next.has_parity() => fresh,
             (false, None) => {
                 bitmap_lost = true;
                 let mut b = fresh;
@@ -1283,7 +1314,10 @@ impl Array {
         let lost = paritas_core::format::lost::choose(&copies, next.array_uuid);
         // A disk's change goes on: before anything is written to the member.
         for (path, f) in &filling {
-            if bitmap_lost || !swap::goes_on(f, &assembly.superblock, &next) {
+            // Without parity, what was written last before a crash is not
+            // known, so neither is what the new disk misses.
+            let unknown = bitmap_lost || (!was_clean && !next.has_parity());
+            if unknown || !swap::goes_on(f, &assembly.superblock, &next) {
                 continue;
             }
             let Some(disk) = disks.get_mut(&f.member).filter(|d| d.twin().is_none()) else {
@@ -2064,7 +2098,7 @@ impl Array {
     /// disk). Its logical block size must not exceed the array's.
     pub fn add_data_disk(&self, dev: BlockDevice) -> Result<Added> {
         let path = dev.path().to_path_buf();
-        let (slot, smallest_parity) = {
+        let (slot, limit) = {
             let state = self.state();
             Self::check_addable(&state, &dev)?;
             let used: Vec<usize> = state
@@ -2079,29 +2113,24 @@ impl Array {
             let slot = (0..paritas_core::coefficients::MAX_DATA_SLOTS)
                 .find(|s| !used.contains(s))
                 .ok_or_else(|| Error::State("the array has no free data slot".into()))?;
-            let smallest_parity = state
-                .sb
-                .members
-                .iter()
-                .filter(|e| matches!(e.member, Member::Parity(_)))
-                .map(|e| e.data_region_bytes)
-                .min()
-                .unwrap_or(0);
-            (slot, smallest_parity)
+            (slot, data_limit(&state.sb))
         };
         self.check_block_size(&dev)?;
         let member = Member::Data(slot);
         let layout = crate::member::Layout::plan(dev.size(), dev.logical_block_size(), Role::Data)
             .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
-        let capped = layout.data_bytes > smallest_parity;
-        let disk =
-            MemberDisk::initialise_sized(dev, Role::Data, capped.then_some(smallest_parity))?;
+        let capped = layout.data_bytes > limit;
+        let disk = MemberDisk::initialise_sized(dev, Role::Data, capped.then_some(limit))?;
         let bytes = disk.layout().data_bytes;
         let mut t = self.tracker();
         {
             let mut state = self.state.write().unwrap();
             start_fold_in(&mut state.sb, slot, uuid_v4(), bytes)
                 .map_err(|e| Error::State(e.to_string()))?;
+            if !state.sb.has_parity() {
+                // Nothing to fold it into.
+                advance(&mut state.sb, member, bytes).map_err(|e| Error::State(e.to_string()))?;
+            }
             state.faults.clear(member);
             state.disks.insert(member, disk);
             state.commit_dropping_failed()?;
@@ -2113,6 +2142,7 @@ impl Array {
             member,
             data_bytes: bytes,
             unused: layout.data_bytes - bytes,
+            alone: !self.superblock().has_parity(),
         })
     }
 
@@ -2155,7 +2185,8 @@ impl Array {
                 .unwrap_or(0);
             (
                 parity.len(),
-                parity.iter().copied().max().unwrap_or(0),
+                // The first one can be of any size.
+                parity.iter().copied().max().unwrap_or(u64::MAX),
                 largest_data,
             )
         };
@@ -2183,6 +2214,16 @@ impl Array {
             let mut state = self.state.write().unwrap();
             start_parity_add(&mut state.sb, row, uuid_v4(), bytes)
                 .map_err(|e| Error::State(e.to_string()))?;
+            if row == 0 {
+                // What it covers, from now on.
+                let covered = covered_bytes(&state.sb);
+                let record = OutOfDate::new(state.sb.array_uuid, self.region_size, covered);
+                *state.record.lock().unwrap() =
+                    record.map_err(|e| Error::Invalid(e.to_string()))?;
+                t.bitmap
+                    .grow(covered)
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+            }
             state.faults.clear(member);
             state.disks.insert(member, disk);
             state.commit_dropping_failed()?;
@@ -2198,6 +2239,7 @@ impl Array {
             member,
             data_bytes: bytes,
             unused: layout.data_bytes - bytes,
+            alone: false,
         })
     }
 
@@ -3163,7 +3205,11 @@ impl Array {
             .filter(|&c| c > first_range.start)
             .min()
             .unwrap_or(u64::MAX);
-        let end = (first_range.start + self.step_bytes()).min(total).min(meet);
+        let mut end = (first_range.start + self.step_bytes()).min(total).min(meet);
+        if entry.state.is_folding() && !state.sb.has_parity() {
+            // No parity to take it out of: done at once.
+            end = total;
+        }
         Some((members, entry.state, first_range.start..end, total))
     }
 
@@ -3296,6 +3342,9 @@ impl Array {
         state_kind: MemberState,
         range: &Range<u64>,
     ) -> Result<()> {
+        if state_kind.is_folding() && !state.sb.has_parity() {
+            return state.flush_all();
+        }
         {
             let view = &state.view;
             for chunk in chunks(range.clone()) {
@@ -4385,6 +4434,166 @@ mod tests {
         array.stop().unwrap();
         assert!(rig.read(3) == model);
         rig.assert_parity();
+    }
+
+    /// An array that begins with data disks alone: used, crashed, short of a
+    /// disk, changed, and then given its first parity disk.
+    #[test]
+    fn an_array_without_parity() {
+        let disks: Vec<TempDisk> = [60, 50, 40, 80, 110]
+            .iter()
+            .map(|&s| TempDisk::new(s * MIB))
+            .collect();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: disks[..3].iter().map(|d| d.path.clone()).collect(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let version = |i: usize| {
+            let m = MemberDisk::open(&disks[i].path, false).unwrap();
+            m.read_superblock().unwrap().0.encode().unwrap()[8]
+        };
+        assert_eq!(version(0), 2, "refused by what knows of parity only");
+        let start = |which: &[usize], allow_lost: bool| {
+            let paths: Vec<PathBuf> = which.iter().map(|&i| disks[i].path.clone()).collect();
+            let options = StartOptions {
+                allow_lost,
+                ..StartOptions::default()
+            };
+            Array::start(probe_all(&paths), &options)
+        };
+        let is = |array: &Array, slot: usize, at: u64, byte: u8| {
+            let mut buf = vec![0u8; 4096];
+            array.read(slot, at, &mut buf).unwrap();
+            assert!(buf.iter().all(|b| *b == byte), "slot {slot} at {at}");
+        };
+
+        let (array, report) = start(&[0, 1, 2], false).unwrap();
+        assert_eq!(report.health.spare_redundancy, Some(0));
+        assert!(!array.has_operations());
+        array.write(0, 0, &[1; 4096], false).unwrap();
+        array.write(1, 25 * MIB, &[2; 4096], true).unwrap();
+        array.write(2, 5 * MIB, &[3; 4096], false).unwrap();
+        array.clean_idle().unwrap();
+
+        // A crash: there is nothing to make agree again.
+        drop(array);
+        let (array, report) = start(&[0, 1, 2], false).unwrap();
+        assert!(!report.was_clean && !report.bitmap_lost && report.dirty_regions == 0);
+        array.stop().unwrap();
+
+        // A disk is not there: not started unasked, and the others go on.
+        let refused = start(&[0, 2], false).unwrap_err().to_string();
+        assert!(refused.contains("disk 2 is unavailable"), "{refused}");
+        let (array, _) = start(&[0, 2], true).unwrap();
+        assert_eq!(array.health().spare_redundancy, None);
+        array.write(0, MIB, &[4; 4096], false).unwrap();
+        assert!(array.write(1, MIB, &[4; 4096], false).is_err());
+        assert!(array.read(1, 25 * MIB, &mut [0; 4096]).is_err());
+        // Found again while it runs: as it was, at once.
+        array.take_back(&disks[1].path).unwrap();
+        while array.catch_up().unwrap().is_some() {}
+        is(&array, 1, 25 * MIB, 2);
+        array.stop().unwrap();
+        // Or at a later start.
+        let (array, _) = start(&[0, 2], true).unwrap();
+        array.stop().unwrap();
+        let (array, report) = start(&[0, 1, 2], false).unwrap();
+        assert_eq!(report.returning.len(), 1);
+        while array.catch_up().unwrap().is_some() {}
+        assert_eq!(array.health().spare_redundancy, Some(0));
+        is(&array, 1, 25 * MIB, 2);
+        is(&array, 0, MIB, 4);
+
+        // One more disk, in use at once, and one less.
+        let added = array
+            .add_data_disk(BlockDevice::open(&disks[3].path, true).unwrap())
+            .unwrap();
+        assert_eq!((added.member, added.unused), (Member::Data(3), 0));
+        assert!(!array.has_operations());
+        array.stop().unwrap();
+        let (array, _) = start(&[0, 1, 2, 3], false).unwrap();
+        array.write(3, 50 * MIB, &[5; 4096], false).unwrap();
+        array.take_out(Member::Data(2)).unwrap();
+        run_to_completion(&array);
+        assert!(array.data_slots().iter().all(|s| s.slot != 2));
+        array.stop().unwrap();
+
+        // The first parity disk: computed, and then it protects.
+        let (array, _) = start(&[0, 1, 3], false).unwrap();
+        let added = array
+            .add_parity_disk(BlockDevice::open(&disks[4].path, true).unwrap())
+            .unwrap();
+        assert_eq!((added.member, added.unused), (Member::Parity(0), 0));
+        assert_eq!(version(0), 1);
+        array.stop().unwrap();
+        let (array, _) = start(&[0, 1, 3, 4], false).unwrap();
+        assert_eq!(array.health().spare_redundancy, Some(0));
+        array.write(1, 3 * MIB, &[6; 4096], false).unwrap();
+        run_to_completion(&array);
+        assert_eq!(array.health().spare_redundancy, Some(1));
+        array.write(3, 2 * MIB, &[7; 4096], false).unwrap();
+        array.stop().unwrap();
+        let raw = |i: usize| {
+            let m = MemberDisk::open(&disks[i].path, false).unwrap();
+            let mut buf = vec![0u8; m.layout().data_bytes as usize];
+            m.read_data(&mut buf, 0).unwrap();
+            buf
+        };
+        let mut left = raw(4);
+        for i in [0, 1, 3] {
+            left.iter_mut().zip(raw(i)).for_each(|(a, b)| *a ^= b);
+        }
+        assert!(left.iter().all(|b| *b == 0), "parity is right");
+        // Each data disk can be missing now.
+        for (without, slot, at, byte) in [(0, 0, MIB, 4), (1, 1, 25 * MIB, 2), (3, 3, 50 * MIB, 5)]
+        {
+            let there: Vec<usize> = [0, 1, 3, 4].into_iter().filter(|i| *i != without).collect();
+            let (array, _) = start(&there, false).unwrap();
+            is(&array, slot, at, byte);
+            array.stop().unwrap();
+            let (array, _) = start(&[0, 1, 3, 4], false).unwrap();
+            array.bring_back(|_, _| {}).unwrap();
+            array.stop().unwrap();
+        }
+    }
+
+    /// The first parity disk works before the next start as well.
+    #[test]
+    fn the_first_parity_disk_without_a_restart() {
+        let disks: Vec<TempDisk> = [60, 50, 110]
+            .iter()
+            .map(|&s| TempDisk::new(s * MIB))
+            .collect();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: disks[..2].iter().map(|d| d.path.clone()).collect(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let paths: Vec<PathBuf> = disks.iter().map(|d| d.path.clone()).collect();
+        let (array, _) = Array::start(probe_all(&paths[..2]), &StartOptions::default()).unwrap();
+        array.write(0, 7 * MIB, &[9; 8192], false).unwrap();
+        array
+            .add_parity_disk(BlockDevice::open(&disks[2].path, true).unwrap())
+            .unwrap();
+        array.write(1, 7 * MIB, &[5; 8192], false).unwrap();
+        run_to_completion(&array);
+        array.write(1, 20 * MIB, &[8; 4096], false).unwrap();
+        // A crash now: what was being written is known, by the new disk.
+        drop(array);
+        let (array, report) = Array::start(probe_all(&paths), &StartOptions::default()).unwrap();
+        assert!(!report.was_clean && !report.bitmap_lost);
+        array.resync(|_, _| {}).unwrap();
+        let check = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(check.mismatched, 0);
+        array.stop().unwrap();
+        let (array, _) = Array::start(probe_all(&paths[1..]), &StartOptions::default()).unwrap();
+        let mut buf = vec![0u8; 8192];
+        array.read(0, 7 * MIB, &mut buf).unwrap();
+        assert!(buf.iter().all(|b| *b == 9));
+        array.stop().unwrap();
     }
 
     /// Parity a crash left in doubt while a disk was missing is made anew as

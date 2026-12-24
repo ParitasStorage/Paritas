@@ -2411,6 +2411,9 @@ impl Shared<'_> {
         match action {
             "start" => {
                 let policy = policy.map(Policy::parse).transpose()?.unwrap_or_default();
+                if !self.array.superblock().has_parity() {
+                    return Err("the array has no parity disk: there is nothing to check".into());
+                }
                 let uuid = self.array.superblock().array_uuid.to_string();
                 checks.start(&uuid, self.array.check_bytes(), policy, false)?;
                 Ok(format!(
@@ -2574,11 +2577,12 @@ impl Shared<'_> {
     /// since the last clean stop was written to elsewhere (see
     /// [`crate::elsewhere`]), so parity is rewritten from the data.
     fn written_elsewhere(&self) {
+        let alone = !self.array.superblock().has_parity();
         let changed = self.options.signatures.changed(
             &self.array.superblock().array_uuid.to_string(),
             &self.devices,
         );
-        if changed.is_empty() {
+        if changed.is_empty() || (alone && self.array.swapping().is_none()) {
             return;
         }
         // What was copied to a new disk is not what is on the old one now.
@@ -2586,6 +2590,9 @@ impl Shared<'_> {
             && changed.contains(&slot)
         {
             self.array.cancel_swap();
+        }
+        if alone {
+            return;
         }
         let names: Vec<String> = changed
             .iter()
@@ -4622,7 +4629,8 @@ impl Idle<'_> {
                 parity,
                 data,
                 erase,
-            } => self.create(parity, data, erase),
+                unprotected,
+            } => self.create(parity, data, erase, unprotected),
             Request::AddDisk {
                 disk,
                 erase,
@@ -4876,6 +4884,7 @@ impl Idle<'_> {
         parity: Vec<PathBuf>,
         data: Vec<PathBuf>,
         erase: bool,
+        unprotected: bool,
     ) -> std::result::Result<String, String> {
         let find = self.find.lock().unwrap().clone();
         if let Some(uuid) = find.stopped_status().array_uuid {
@@ -4886,9 +4895,17 @@ impl Idle<'_> {
         if self.wanted.lock().unwrap().is_some() {
             return Err("the array is starting".into());
         }
-        if parity.is_empty() || data.is_empty() {
-            return Err("choose at least one parity disk and one data disk".into());
+        if data.is_empty() {
+            return Err("choose at least one data disk".into());
         }
+        if parity.is_empty() && !unprotected {
+            return Err(
+                "no parity disk is chosen: without one, a disk that fails takes its \
+                        files with it. Choose one, or say that this is agreed to"
+                    .into(),
+            );
+        }
+        let alone = parity.is_empty();
         // Any name of a disk (/dev/disk/by-id/…) is its /dev name; making
         // each disk a member wipes the start and end of it, so `erase` is
         // the administrator's consent to that for disks that are not blank.
@@ -4914,6 +4931,10 @@ impl Idle<'_> {
         self.stopped.forget();
         self.disks.forget();
         Ok(match self.start(false) {
+            Ok(_) if alone => format!(
+                "array {} created and starting; nothing protects it until a parity disk is added",
+                sb.array_uuid
+            ),
             Ok(_) => format!(
                 "array {} created and starting; parity is computed in the background, \
                  and the array is unprotected until it is done{unused}",
@@ -5918,8 +5939,10 @@ fn check_step(shared: &Shared<'_>) -> bool {
     let array = shared.array;
     let checks = &shared.options.checks;
     let notifier = &shared.options.notifier;
-    let uuid = array.superblock().array_uuid.to_string();
-    if checks.due()
+    let sb = array.superblock();
+    let uuid = sb.array_uuid.to_string();
+    if sb.has_parity()
+        && checks.due()
         && checks
             .start(&uuid, array.check_bytes(), Policy::Report, true)
             .is_ok()

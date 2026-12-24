@@ -348,8 +348,12 @@ enum Command {
     /// Create a new array. Destroys everything on the named disks.
     Create {
         /// A parity disk, in row order (P, then Q, …). Repeat for more.
-        #[arg(long = "parity", required = true)]
+        #[arg(long = "parity", required_unless_present = "without_parity")]
         parity: Vec<PathBuf>,
+        /// Without a parity disk: until one is added (paritas add --parity), a
+        /// disk that fails takes its files with it.
+        #[arg(long, conflicts_with = "parity")]
+        without_parity: bool,
         /// A data disk, in slot order. Repeat for more.
         #[arg(long = "data", required = true)]
         data: Vec<PathBuf>,
@@ -931,6 +935,7 @@ fn main() -> ExitCode {
         Command::Scan { devices } => scan(devices),
         Command::Create {
             parity,
+            without_parity: _,
             data,
             region_size,
             force,
@@ -1433,7 +1438,13 @@ fn create_cmd(
     for (path, whole, used) in paritasd::array::unused(&sb, &data) {
         println!("{}", paritasd::array::unused_words(&path, whole, used));
     }
-    println!("parity will be computed when the array first starts; until then it is unprotected");
+    if sb.has_parity() {
+        println!(
+            "parity will be computed when the array first starts; until then it is unprotected"
+        );
+    } else {
+        println!("nothing protects it until a parity disk is added: paritas add --parity <DISK>");
+    }
     Ok(())
 }
 
@@ -2384,6 +2395,9 @@ fn report_health(array: &Array) {
             "health: data unavailable: more disks are missing than parity can cover \
              (put them back to read what they hold)"
         ),
+        Some(0) if !array.superblock().has_parity() => {
+            println!("health: unprotected: there is no parity disk");
+        }
         Some(0) => println!("health: unprotected: another failure loses data"),
         Some(n) => println!("health: can survive {n} more disk failure(s)"),
     }

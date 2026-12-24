@@ -45,7 +45,7 @@
 //! | `POST /api/add` | `{"disk":"/dev/sdg","erase":false,"parity":false}`: adds a data disk (or, with `parity`, a parity disk) to the stopped array, then starts it. A data disk larger than the smallest parity disk is used as far as that. Logged in. |
 //! | `POST /api/check` | `{"action":"start","policy":"report"}`: starts a parity check while the array is served (`policy`: `report`, `rewrite` or `repair`); `{"action":"pause"}`, `resume`, `cancel`; `{"action":"schedule","every_days":30}` (0: never). Logged in. |
 //! | `POST /api/trust` | `{"members":["disk 2"]}`: accepts out-of-date data disks as they are, rebuilding parity, and starts the stopped array. Logged in. |
-//! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists. Logged in. |
+//! | `POST /api/create` | `{"parity":["/dev/sdb"],"data":["/dev/sdc"],"erase":false}`: creates the array and starts it, while none exists; with no parity disk only if `"unprotected":true` is added. Logged in. |
 //! | `POST /api/stop` | Stops the array (the server keeps running). Logged in. |
 //! | `POST /api/start` | `{"force":false}`: starts the stopped array; `force` starts it with members not found. Logged in. |
 //! | `POST /api/detach` | `{"disk":"/dev/sde"}`: spins a disk not in the array down and detaches it, for hot-swapping. Logged in. |
@@ -1983,6 +1983,7 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give parity and data as lists of disks");
                 };
                 let erase = body["erase"].as_bool().unwrap_or(false);
+                let unprotected = body["unprotected"].as_bool().unwrap_or(false);
                 let list = |v: &[PathBuf]| {
                     v.iter()
                         .map(|p| p.display().to_string())
@@ -2002,7 +2003,7 @@ impl<'a> App<'a> {
                         }
                     ),
                 );
-                Reply::done(self.backend.create(parity, data, erase))
+                Reply::done(self.backend.create(parity, data, erase, unprotected))
             }
             "/api/add" => {
                 let Some(disk) = body["disk"].as_str() else {

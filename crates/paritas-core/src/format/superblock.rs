@@ -47,8 +47,14 @@ pub const SUPERBLOCK_SIZE: usize = 16 * 1024;
 /// Magic bytes at the start of every superblock.
 pub const MAGIC: [u8; 8] = *b"PARITAS\0";
 
-/// The format version this code reads and writes.
+/// The format version of an array with parity.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The format version of an array that has no parity disk (yet). Nothing
+/// else differs: it is there so that a Paritas that knows of parity only
+/// (before 1.1.0) refuses the array rather than misjudge it. With its first
+/// parity disk an array is of [`FORMAT_VERSION`].
+pub const FORMAT_VERSION_ALONE: u32 = 2;
 
 /// Most members an array can have.
 pub const MAX_MEMBERS: usize = MAX_DATA_SLOTS + MAX_PARITY;
@@ -286,6 +292,14 @@ impl Superblock {
         Ok(())
     }
 
+    /// Whether the array has a parity disk, be it missing or not computed
+    /// yet.
+    pub fn has_parity(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| matches!(m.member, Member::Parity(_)))
+    }
+
     /// Encodes one superblock copy, after validating it.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         self.validate()?;
@@ -295,7 +309,11 @@ impl Superblock {
         let mut buf = vec![0u8; SUPERBLOCK_SIZE];
         let mut w = Writer::new(&mut buf);
         w.bytes(&MAGIC);
-        w.u32(FORMAT_VERSION);
+        w.u32(if self.has_parity() {
+            FORMAT_VERSION
+        } else {
+            FORMAT_VERSION_ALONE
+        });
         w.u32(SUPERBLOCK_SIZE as u32);
         w.bytes(&self.array_uuid.0);
         w.bytes(&self.member_uuid.0);
@@ -336,7 +354,7 @@ impl Superblock {
             return Err(FormatError::BadMagic);
         }
         let version = r.u32();
-        if version != FORMAT_VERSION {
+        if ![FORMAT_VERSION, FORMAT_VERSION_ALONE].contains(&version) {
             return Err(FormatError::UnsupportedVersion(version));
         }
         let stored = u32::from_le_bytes(buf[CRC_OFFSET..].try_into().unwrap());
@@ -543,11 +561,20 @@ mod tests {
         bad[0] = b'X';
         assert_eq!(Superblock::decode(&bad), Err(FormatError::BadMagic));
         let mut bad = buf.clone();
-        bad[8] = 2;
+        bad[8] = 3;
         assert_eq!(
             Superblock::decode(&bad),
-            Err(FormatError::UnsupportedVersion(2))
+            Err(FormatError::UnsupportedVersion(3))
         );
+        // Without parity it is of a version of its own.
+        let mut alone = sample();
+        alone
+            .members
+            .retain(|m| matches!(m.member, Member::Data(_)));
+        alone.member_uuid = alone.members[0].uuid;
+        let alone_buf = alone.encode().unwrap();
+        assert_eq!((buf[8], alone_buf[8]), (1, 2));
+        assert_eq!(Superblock::decode(&alone_buf).unwrap(), alone);
         let mut bad = buf;
         bad[48] ^= 1;
         assert!(matches!(

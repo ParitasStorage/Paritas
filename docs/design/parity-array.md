@@ -55,7 +55,7 @@ Fixed size (16 KiB, enough for a full member table of 257 entries), little-endia
 
 | Field | Notes |
 |---|---|
-| `magic`, `format_version` | `PARITAS\0`, version 1. |
+| `magic`, `format_version` | `PARITAS\0`; version 1, or 2 for an array that has no parity disk (§7.7). |
 | `array_uuid` | Same on every member. |
 | `member_uuid` | The disk this copy is stored on. Its role and slot come from its member table entry. |
 | `generation` | Incremented on every array state change (start, stop, member change). Detects stale members. |
@@ -276,6 +276,24 @@ is mounted then.
 The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.
 
 **Accepting out-of-date disks** (`array::trust`; `paritas trust`, control `trust`, *Accept as it is…* on the web page) is the first piece of it: with the array stopped, named data disks that are marked missing but found are made active as they are, and every parity row whose disk is present restarts `rebuilding` from zero. Every data slot must be active afterwards. It is the way back when more disks dropped out at once than parity covers (a hub or controller failure) but the disks are fine.
+
+### 7.7 No parity yet
+
+An array can be made of data disks alone, and be given parity later. It is the same array with zero
+parity rows, and little is special about it:
+
+- **Its superblocks are of format version 2,** the only difference, so that a version that knows arrays with
+  parity only refuses it rather than misjudge it. The first parity disk makes them version 1.
+- **Nothing is recorded of writes.** The dirty-region bitmap and the out-of-date record are kept on parity disks;
+  without any there is nothing that a crash could make disagree. The bitmap is in memory only, and covers the
+  largest data disk.
+- **A missing disk is not emulated:** its files are away, and the array starts without it only if asked
+  (`--force`). Found again, it is active at once and as it is, since nothing was written in its place.
+- **Disks are added and taken out at once,** with nothing to fold.
+- **The first parity disk** (`add_parity_disk`) can be of any size not smaller than the largest data disk, and is
+  used in full. The bitmap grows to its size, and it is computed from zero like any parity disk that is
+  rebuilt: until that is done, nothing is protected.
+- There is nothing to check, so scheduled parity checks are left out.
 
 ## 8. Parity check
 
