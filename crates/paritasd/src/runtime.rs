@@ -102,6 +102,7 @@ use paritas_core::engine::ops::{
 use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
 use paritas_core::format::bitmap::DirtyBitmap;
+use paritas_core::format::filling::Filling;
 use paritas_core::format::lost::Lost;
 use paritas_core::format::outdated::OutOfDate;
 use paritas_core::format::superblock::{MemberState, Superblock};
@@ -257,6 +258,8 @@ pub struct StartReport {
     pub repaired: Vec<(PathBuf, String)>,
     /// Disks that looked like members but could not be used.
     pub unusable: Vec<(PathBuf, Error)>,
+    /// The change of a member's disk that goes on (see [`Swap`]).
+    pub changing: Option<Swap>,
     /// Protection after start.
     pub health: Health,
 }
@@ -546,7 +549,12 @@ impl State {
                 Some((d, e.uuid))
             })
             .collect();
-        write_superblocks(&targets, &self.sb)
+        write_superblocks(&targets, &self.sb)?;
+        // A disk being filled goes with this generation from here on.
+        if let Some(t) = self.disks.values().find_map(MemberDisk::twin) {
+            t.write_record(self.sb.generation);
+        }
+        Ok(())
     }
 
     /// Records a change to the superblock: next generation, written
@@ -792,6 +800,8 @@ pub struct Array {
     slow: Arc<Mutex<BTreeMap<Member, SlowIo>>>,
     /// Operations that could not go on, with why.
     set_aside: Mutex<SetAside>,
+    /// When it was last recorded how far the change of a disk is.
+    swap_recorded: Mutex<std::time::Instant>,
     /// When the array started, and the last file I/O since, in
     /// milliseconds after it plus one (0: none yet): a parity check backs
     /// off while the shares are busy.
@@ -1056,6 +1066,13 @@ impl Array {
         probes: Vec<(PathBuf, Probe)>,
         options: &StartOptions,
     ) -> Result<(Array, StartReport)> {
+        let filling: Vec<(PathBuf, Filling)> = probes
+            .iter()
+            .filter_map(|(path, p)| match p {
+                Probe::Filling(f) => Some((path.clone(), *f)),
+                _ => None,
+            })
+            .collect();
         let (inspection, unusable) = inspect(probes, options.array);
         let inspection = inspection?;
         let assembly = inspection.assembly;
@@ -1234,6 +1251,21 @@ impl Array {
             .flatten()
             .collect();
         let lost = paritas_core::format::lost::choose(&copies, next.array_uuid);
+        // A disk's change goes on: before anything is written to the member.
+        for (path, f) in &filling {
+            if bitmap_lost || !swap::goes_on(f, &assembly.superblock, &next) {
+                continue;
+            }
+            let Some(disk) = disks.get_mut(&f.member).filter(|d| d.twin().is_none()) else {
+                continue;
+            };
+            let dirty = bitmap
+                .dirty_regions()
+                .map(|r| r * region_size..(r + 1) * region_size);
+            if let Err(e) = swap::go_on(disk, path, f, dirty) {
+                eprintln!("paritasd: {}: {e}", path.display());
+            }
+        }
         let state = State {
             view: ArrayView::new(&next),
             sb: next,
@@ -1268,6 +1300,7 @@ impl Array {
             write_errors: Mutex::new(BTreeMap::new()),
             slow,
             set_aside: Mutex::new(SetAside::default()),
+            swap_recorded: Mutex::new(std::time::Instant::now()),
             born: std::time::Instant::now(),
             last_io: AtomicU64::new(0),
             catch_up: Mutex::new(CatchUp::default()),
@@ -1281,6 +1314,7 @@ impl Array {
         }
 
         let report = StartReport {
+            changing: array.swapping(),
             was_clean,
             bitmap_lost,
             dirty_regions: array.dirty_regions(),
@@ -1699,8 +1733,12 @@ impl Array {
 
     /// Clears the bits of regions entirely covered by `range`, which the
     /// caller holds locked and has flushed. Not persisted until the next
-    /// bitmap write.
+    /// bitmap write. Not while a disk being filled lacks something there:
+    /// [`clean_idle`](Self::clean_idle) does it later.
     fn clear_covered(&self, range: &Range<u64>) {
+        if !self.twin_settled(range) {
+            return;
+        }
         let rs = self.region_size;
         let mut t = self.tracker();
         let mut region = range.start.div_ceil(rs);
@@ -2313,6 +2351,19 @@ impl Array {
         if held.is_empty() {
             return Ok(0);
         }
+        // Made durable before a bit is cleared. A disk being filled that
+        // failed may lack some of it: the bits say so until it is given up.
+        self.flush()?;
+        if self.twin_broken() {
+            return Ok(0);
+        }
+        let held: Vec<_> = held
+            .into_iter()
+            .filter(|(r, _)| self.twin_settled(&self.region_range(*r)))
+            .collect();
+        if held.is_empty() {
+            return Ok(0);
+        }
         // Lock order: tracker, then state.
         let mut t = self.tracker();
         for (region, _) in &held {
@@ -2320,10 +2371,7 @@ impl Array {
             self.dirty.clear(*region);
             t.last_write.remove(region);
         }
-        self.tolerant(|state| {
-            state.flush_all()?;
-            self.persist(&mut t, state)
-        })?;
+        self.tolerant(|state| self.persist(&mut t, state))?;
         Ok(held.len())
     }
 
@@ -3216,6 +3264,10 @@ impl Array {
         let rs = self.region_size;
         for &region in &unsynced {
             t.bitmap.mark(region * rs, 1);
+        }
+        // As far as a disk being filled is, the next start goes on.
+        if let Some(twin) = state.disks.values().find_map(MemberDisk::twin) {
+            twin.checkpoint(state.sb.generation);
         }
         loop {
             let r = state.flush_all().and_then(|()| {

@@ -2,6 +2,7 @@
 //! [`crate::runtime::Swap`]): one thread copies, and tells what came of it.
 
 use super::*;
+use crate::change::Change;
 use crate::control::ChangeStatus;
 use crate::notify::{Level, human_bytes};
 use crate::runtime::SwapStep;
@@ -13,6 +14,14 @@ const BUSY_FACTOR: u32 = 2;
 /// Copies as asked, until the array stops.
 pub(super) fn run(shared: &Shared<'_>) {
     let array = shared.array;
+    // First it is seen whether the old disk was written to elsewhere.
+    while !shared.ready.load(Ordering::SeqCst) {
+        if shared.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    shared.take_up_change();
     while !shared.finished.load(Ordering::SeqCst) {
         let Some(was) = array.swapping() else {
             thread::sleep(Duration::from_millis(500));
@@ -37,18 +46,7 @@ pub(super) fn run(shared: &Shared<'_>) {
             thread::sleep((began.elapsed() * BUSY_FACTOR).min(Duration::from_secs(5)));
         }
     }
-    // The array stops: nothing of it is kept, so it has to be begun again.
-    if let Some(swap) = array.cancel_swap() {
-        shared.options.notifier.notify(
-            Level::Warning,
-            format!("{} still has its old disk", capital(swap.member)),
-            format!(
-                "The array was stopped before everything was copied to {}. Start the change again \
-                 (Storage › Assign Disks) once the array runs.",
-                swap.disk.display()
-            ),
-        );
-    }
+    // The array stops: the next start goes on from here.
 }
 
 /// `Disk 2`, `Parity P`.
@@ -58,6 +56,64 @@ fn capital(member: Member) -> String {
 }
 
 impl Shared<'_> {
+    /// Goes on with a change that a stop or a crash cut short, or tells that
+    /// it cannot.
+    fn take_up_change(&self) {
+        let changes = &self.options.changes;
+        let kept = changes.current();
+        if let Some(swap) = self.array.swapping() {
+            eprintln!(
+                "paritasd: {} is copied to {} from where it was: {} of {} are there",
+                member_name(swap.member),
+                swap.disk.display(),
+                human_bytes(swap.done),
+                human_bytes(swap.total)
+            );
+            self.change_goes_on(&swap);
+        } else if let Some(change) = kept.filter(|c| c.array == self.array.uuid()) {
+            changes.set(None);
+            let has = parse_member(&change.member)
+                .ok()
+                .and_then(|m| self.disk_uuid(m));
+            if has.is_some_and(|uuid| uuid != change.old) {
+                // Done, just before the server went down.
+                return;
+            }
+            let name = &change.member;
+            self.options.notifier.notify(
+                Level::Warning,
+                format!("{} still has its old disk", capitalise_first(name)),
+                format!(
+                    "The change to {} could not go on after the array was started: the new disk \
+                     was not found, or the array, or {name}, was written to without it. Nothing \
+                     was lost. Start the change again on Storage › Assign Disks.",
+                    change.disk.display()
+                ),
+            );
+        }
+    }
+
+    /// The UUID of the disk that `member` has.
+    fn disk_uuid(&self, member: Member) -> Option<String> {
+        let sb = self.array.superblock();
+        let entry = sb.members.iter().find(|e| e.member == member)?;
+        Some(entry.uuid.to_string())
+    }
+
+    /// Notes that `swap` is under way, from now on.
+    fn change_goes_on(&self, swap: &crate::runtime::Swap) {
+        *self.change_began.lock().unwrap() = Some((Instant::now(), swap.done));
+        let filling = self.array.swap_uuid().map(|u| u.to_string());
+        let old = self.disk_uuid(swap.member).unwrap_or_default();
+        self.options.changes.set(filling.map(|filling| Change {
+            array: self.array.uuid(),
+            member: member_name(swap.member),
+            old,
+            disk: swap.disk.clone(),
+            filling,
+        }));
+    }
+
     /// Starts changing a member's disk.
     pub(super) fn change_disk(
         &self,
@@ -82,7 +138,7 @@ impl Shared<'_> {
             .array
             .start_swap(member, dev)
             .map_err(|e| e.to_string())?;
-        *self.change_began.lock().unwrap() = Some(Instant::now());
+        self.change_goes_on(&swap);
         let more = if swap.total > swap.was {
             format!(
                 ". It is larger: {} instead of {}",
@@ -104,6 +160,7 @@ impl Shared<'_> {
 
     pub(super) fn cancel_change(&self) -> std::result::Result<String, String> {
         let swap = self.array.cancel_swap().ok_or("no disk is being changed")?;
+        self.options.changes.set(None);
         Ok(format!(
             "cancelled: {} keeps its old disk, and {} is blank",
             member_name(swap.member),
@@ -114,11 +171,12 @@ impl Shared<'_> {
     /// The change under way, for the status.
     pub(super) fn change_status(&self) -> Option<ChangeStatus> {
         let swap = self.array.swapping()?;
-        let took = self.change_began.lock().unwrap().map(|b| b.elapsed());
-        let seconds_left = took
-            .filter(|t| t.as_secs() >= 30 && swap.done > 0)
-            .map(|t| {
-                let rate = swap.done as f64 / t.as_secs_f64();
+        let began = *self.change_began.lock().unwrap();
+        let seconds_left = began
+            .map(|(at, from)| (at.elapsed(), swap.done.saturating_sub(from)))
+            .filter(|(t, copied)| t.as_secs() >= 30 && *copied > 0)
+            .map(|(t, copied)| {
+                let rate = copied as f64 / t.as_secs_f64();
                 ((swap.total - swap.done) as f64 / rate) as u64
             });
         Some(ChangeStatus {
@@ -194,6 +252,8 @@ impl Shared<'_> {
                 )
             }
         };
+        // Told first: the note is on the stick, which may be slow.
         self.options.notifier.notify(level, title, body);
+        self.options.changes.set(None);
     }
 }

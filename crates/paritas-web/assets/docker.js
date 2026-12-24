@@ -21,6 +21,8 @@
   const drawn = {};
   const selected = { containers: new Set(), images: new Set(), networks: new Set(), volumes: new Set() };
   let editing = null;
+  // Whether the variables shown are the stack's own, to be saved with it.
+  let editingEnv = false;
   let logsOf = null;
   let confirming = null;
   let template = null;
@@ -147,6 +149,12 @@
     const tone = state === 'running' ? (unhealthy ? 'warn' : 'ok') : state === 'restarting' || state === 'paused' ? 'warn' : state === 'exited' && status && !/Exited \(0\)/.test(status) ? 'crit' : 'off';
     const label = state === 'running' && unhealthy ? 'Unhealthy' : state === 'running' && /\(healthy\)/.test(status || '') ? 'Healthy' : capitalise(state || 'unknown');
     return el('span', { className: `badge ${tone}`, title: status || '' }, label);
+  }
+
+  // Said beside a stack whose images have newer ones.
+  function newerBadge(p) {
+    if (!p.newer || !p.newer.length) return null;
+    return el('span', { className: 'badge busy', title: `Newer images: ${p.newer.join(', ')}` }, 'Update available');
   }
 
   function stackSummary(p) {
@@ -335,7 +343,7 @@
         const running = p.containers.filter((c) => c.state === 'running').length;
         const ports = joinNodes(p.containers.flatMap((c) => portLinks(c.ports)).filter((n) => n instanceof Node));
         const failed = p.error ? el('span', { className: 'badge crit', title: p.error }, 'Failed') : null;
-        return el('tr', {}, el('td', {}, stackLink(p.name), failed ? ' ' : null, failed), el('td', {}, stackSummary(p)), el('td', {}, p.containers.length ? `${running} of ${p.containers.length}` : '—'), el('td', {}, p.autostart ? 'Yes' : 'No: by hand'), el('td', {}, ...ports));
+        return el('tr', {}, el('td', {}, stackLink(p.name), failed ? ' ' : null, failed, ' ', newerBadge(p)), el('td', {}, stackSummary(p)), el('td', {}, p.containers.length ? `${running} of ${p.containers.length}` : '—'), el('td', {}, p.autostart ? 'Yes' : 'No: by hand'), el('td', {}, ...ports));
       }),
     );
     const none = $('docker-stacks-none');
@@ -366,6 +374,8 @@
     const panel = el('section', { className: 'panel docker-project' }, el('div', { className: 'panel-head' }, el('h2', {}, 'Containers'), stackSummary(p)));
     panel.append(el('p', { className: 'muted' }, p.autostart ? 'Starts with Docker.' : 'Started by hand.', p.folder ? ' Relative paths: ' : '', p.folder ? el('code', {}, p.folder) : ''));
     if (p.error) panel.append(el('p', { className: 'callout crit' }, `Failed: ${p.error}`));
+    if (p.newer && p.newer.length) panel.append(el('p', { className: 'callout info' }, 'Newer images are there for ', ...joinNodes(p.newer.map((i) => el('code', {}, i))), '. ', el('strong', {}, 'Update'), ' downloads them and makes the containers anew; what they keep in folders and volumes stays.'));
+    if (p.variables && p.variables.length) panel.append(el('p', { className: 'muted' }, 'Variables: ', ...joinNodes(p.variables.map((v) => el('code', {}, v)))));
     if (p.containers.length) {
       panel.append(table(th('Name', 'Service', 'Image', 'State', 'Status', 'Ports'), p.containers.map((c) => el('tr', {}, el('td', {}, containerLink(c.name)), el('td', {}, c.service), el('td', { className: 'mono' }, c.image), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, c.status), el('td', {}, ...portLinks(c.ports))))));
     } else {
@@ -405,6 +415,12 @@
     const p = name && info.projects.find((x) => x.name === name);
     $('docker-edit-autostart').checked = p ? p.autostart : true;
     $('docker-edit-compose').value = '';
+    $('docker-edit-env').value = '';
+    // What is there is fetched only when it is looked at: these are passwords.
+    editingEnv = !name;
+    $('docker-edit-env-part').open = false;
+    const names = (p && p.variables) || [];
+    $('docker-edit-env-names').textContent = names.length ? `(${names.join(', ')})` : '';
     $('docker-edit-folder').textContent = `appdata/${name || '<name>'}`;
     $('docker-edit-dialog').showModal();
     if (name) {
@@ -417,6 +433,21 @@
     }
   }
 
+  async function openEnv() {
+    if (!$('docker-edit-env-part').open || editingEnv) return;
+    const name = editing;
+    $('docker-edit-env').disabled = true;
+    const [ok, body] = await getJson(`/api/docker/env?name=${encodeURIComponent(name)}`);
+    if (editing !== name || !$('docker-edit-dialog').open) return;
+    $('docker-edit-env').disabled = !ok;
+    if (ok) {
+      $('docker-edit-env').value = body.env;
+      editingEnv = true;
+    } else {
+      $('docker-edit-error').textContent = capitalise(body.error || 'Cannot read its variables.');
+    }
+  }
+
   async function submitEdit(event) {
     event.preventDefault();
     const name = editing || $('docker-edit-name').value.trim();
@@ -425,7 +456,10 @@
       return;
     }
     $('docker-edit-submit').disabled = true;
-    const [ok, res] = await post('/api/docker/project', { name, compose: $('docker-edit-compose').value, autostart: $('docker-edit-autostart').checked });
+    const project = { name, compose: $('docker-edit-compose').value, autostart: $('docker-edit-autostart').checked };
+    // Those never looked at stay as they are.
+    if (editingEnv) project.env = $('docker-edit-env').value;
+    const [ok, res] = await post('/api/docker/project', project);
     $('docker-edit-submit').disabled = false;
     if (!ok) {
       $('docker-edit-error').textContent = capitalise(res.error || 'Not saved.');
@@ -918,6 +952,8 @@
     $('docker-disk').value = d.location;
     drawLocationNote();
     $('docker-now').textContent = engineWords(d);
+    $('docker-look').checked = d.updates.on;
+    drawUpdates(d);
     for (const input of $('docker-settings').querySelectorAll('input, select, button')) input.disabled = Boolean(d.unavailable);
   }
 
@@ -932,9 +968,30 @@
           : 'Docker’s data goes on this disk, protected by parity like the rest.';
   }
 
+  // What is known of newer images, in words.
+  function drawUpdates(d) {
+    const u = d.updates;
+    const unknown = Object.keys(u.unknown || {});
+    const words = [];
+    if (!u.asked) words.push('Not looked for yet.');
+    else words.push(`Last looked for ${fmtTime(new Date(u.asked * 1000).toISOString())}:`, u.newer.length ? `newer ones for ${u.newer.join(', ')}.` : 'no newer ones.');
+    if (unknown.length) words.push(`Could not be looked up: ${unknown.join(', ')}.`);
+    $('docker-updates-now').textContent = words.join(' ');
+    $('docker-updates-look').disabled = !d.running;
+  }
+
+  async function lookForUpdates() {
+    $('docker-updates-look').disabled = true;
+    $('docker-updates-now').textContent = 'Asking the registries…';
+    const [ok, res] = await post('/api/docker/updates', {});
+    showNotice(ok ? 'ok' : 'crit', capitalise(ok ? res.done : res.error || 'Not done.'));
+    await refresh(true);
+    if (info) drawUpdates(info);
+  }
+
   async function submitSettings(event) {
     event.preventDefault();
-    const payload = { enabled: $('docker-enabled').checked };
+    const payload = { enabled: $('docker-enabled').checked, look_for_updates: $('docker-look').checked };
     if ($('docker-disk').value) payload.location = $('docker-disk').value;
     $('docker-save').disabled = true;
     const [ok, res] = await post('/api/docker', payload);
@@ -1016,6 +1073,8 @@
 
   $('docker-add').addEventListener('click', () => openEdit(null));
   $('docker-edit-form').addEventListener('submit', submitEdit);
+  $('docker-edit-env-part').addEventListener('toggle', openEnv);
+  $('docker-updates-look').addEventListener('click', lookForUpdates);
   $('docker-edit-name').addEventListener('input', () => {
     $('docker-edit-folder').textContent = `appdata/${$('docker-edit-name').value.trim() || '<name>'}`;
   });

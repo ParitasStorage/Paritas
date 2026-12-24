@@ -114,6 +114,10 @@ pub struct ServeOptions {
     pub updater: Arc<crate::update::Updater>,
     /// The data disk being emptied, if one is.
     pub emptying: Arc<crate::empty::Emptying>,
+    /// The change of a member's disk, if one is under way.
+    pub changes: Arc<crate::change::Changes>,
+    /// Tells in time that the web page's certificate ends.
+    pub certificate: Arc<crate::certificate::Watch>,
     /// When each disk tests itself.
     pub self_test_schedule: Arc<crate::self_tests::Schedule>,
     /// What is known of new releases (see [`crate::announce`]).
@@ -176,6 +180,8 @@ impl Default for ServeOptions {
             acks: Arc::default(),
             updater: Arc::default(),
             emptying: Arc::default(),
+            changes: Arc::default(),
+            certificate: Arc::default(),
             self_test_schedule: Arc::default(),
             announcer: Arc::default(),
             spin_down: Arc::default(),
@@ -1145,8 +1151,9 @@ struct Shared<'a> {
     /// folders of theirs (to count them, or to clear a recycle bin).
     sizes: crate::sizes::Sizes,
     walking: AtomicUsize,
-    /// When the change of a member's disk began, if one is under way.
-    change_began: Mutex<Option<Instant>>,
+    /// When the change of a member's disk began, or went on, if one is under
+    /// way, and how much was copied by then.
+    change_began: Mutex<Option<(Instant, u64)>>,
     /// How fast each member's operation goes: which it is, and its pace.
     paces: Mutex<
         BTreeMap<
@@ -1246,6 +1253,7 @@ fn usable_disk(
         DiskContents::Data
         | DiskContents::ThisArray { .. }
         | DiskContents::Replaced { .. }
+        | DiskContents::Filling { .. }
         | DiskContents::OtherArray { .. }
             if !erase =>
         {
@@ -2035,6 +2043,8 @@ impl Shared<'_> {
             | Request::Docker
             | Request::SetDocker { .. }
             | Request::ComposeFile { .. }
+            | Request::ProjectEnv { .. }
+            | Request::LookForImages
             | Request::SaveProject { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
@@ -2341,6 +2351,12 @@ impl Shared<'_> {
         if changed.is_empty() {
             return;
         }
+        // What was copied to a new disk is not what is on the old one now.
+        if let Some(Member::Data(slot)) = self.array.swapping().map(|s| s.member)
+            && changed.contains(&slot)
+        {
+            self.array.cancel_swap();
+        }
         let names: Vec<String> = changed
             .iter()
             .map(|s| member_name(Member::Data(*s)))
@@ -2481,6 +2497,8 @@ impl Shared<'_> {
             .name("paritas-guests".into())
             .spawn(move || {
                 let _turn = turn.lock().unwrap();
+                // Usable at once: Docker may take a while.
+                vms.disks_mounted(&root);
                 docker.array_started(&root);
                 vms.array_started(&root);
             });
@@ -3952,6 +3970,21 @@ pub fn serve(
                 s.spawn(move || recycling::run(shared));
                 s.spawn(move || changing::run(shared));
                 s.spawn(move || {
+                    // Newer container images: a registry may take its time.
+                    let began = Instant::now();
+                    let mut asking = Asking(None);
+                    while !shared.finished.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(500));
+                        if began.elapsed().as_secs() % 60 == 59 && !asking.is_running() {
+                            // Not waited for when the array stops.
+                            let docker = Arc::clone(&shared.options.docker);
+                            asking = Asking(Some(thread::spawn(move || {
+                                docker.watch_updates(now_secs());
+                            })));
+                        }
+                    }
+                });
+                s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
                     while !shared.finished.load(Ordering::SeqCst) {
                         shared.options.vms.watch_usb();
@@ -4416,6 +4449,8 @@ impl Idle<'_> {
             | Request::Docker
             | Request::SetDocker { .. }
             | Request::ComposeFile { .. }
+            | Request::ProjectEnv { .. }
+            | Request::LookForImages
             | Request::SaveProject { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
@@ -5680,15 +5715,28 @@ fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
 /// and services end meanwhile.
 const SHUTDOWN_ASK: Duration = Duration::from_secs(15);
 const SHUTDOWN_KILL: Duration = Duration::from_secs(40);
+/// How long a refused request to end is taken up again if the system turns
+/// out to go down: longer than systemd waits for it.
+const END_REMEMBERED: Duration = Duration::from_secs(10 * 60);
 
 /// Whether the system is being shut down or restarted.
 fn system_stopping() -> bool {
     crate::docker::system_programs()
         .run("systemctl", &["list-jobs", "--no-legend", "--plain"])
+        .inspect_err(|e| eprintln!("paritasd: whether the system goes down is not known: {e}"))
         .is_ok_and(|jobs| {
             jobs.lines()
                 .any(|l| l.contains(" shutdown.target ") || l.contains(" umount.target "))
         })
+}
+
+/// The thread asking the registries, if one was started.
+struct Asking(Option<thread::JoinHandle<()>>);
+
+impl Asking {
+    fn is_running(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| !t.is_finished())
+    }
 }
 
 /// Runs operations and cleaning until a stop is asked for and allowed.
@@ -5698,7 +5746,21 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let mut last_seen = (None, None);
     let mut refused = None::<String>;
     let mut going_down = None::<Instant>;
+    // When ending was refused, and when it was last looked at whether the
+    // system goes down after all: systemd asks only once.
+    let mut end_refused = None::<(Instant, Instant)>;
     loop {
+        if let Some((since, looked)) = &mut end_refused {
+            if since.elapsed() > END_REMEMBERED {
+                end_refused = None;
+            } else if looked.elapsed() > Duration::from_secs(3) {
+                *looked = Instant::now();
+                if system_stopping() {
+                    eprintln!("paritasd: the system goes down: ending after all");
+                    exit.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         if stop.load(Ordering::Relaxed) || exit.load(Ordering::Relaxed) {
             let mut busy: Vec<String> = shared
                 .formatting
@@ -5830,8 +5892,12 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 thread::sleep(Duration::from_secs(2));
                 continue;
             }
+            // In one step: systemd asks twice within moments, by the control
+            // socket and then by a signal, and the second must not be lost.
+            if exit.swap(false, Ordering::SeqCst) {
+                end_refused = Some((Instant::now(), Instant::now()));
+            }
             stop.store(false, Ordering::Relaxed);
-            exit.store(false, Ordering::Relaxed);
         }
         let mut worked = false;
         // Missing disks found again are taken back as soon as they appear.

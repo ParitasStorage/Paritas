@@ -4,6 +4,8 @@
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ResolvesServerCert;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,12 +93,17 @@ fn host_name() -> Option<String> {
 /// `<name>.local`), `localhost`, 127.0.0.1 and ::1. Returns the certificate
 /// and key, PEM-encoded.
 pub fn make_certificate() -> Result<(String, String), String> {
+    make_certificate_for(host_name())
+}
+
+/// The same for a machine named `host`.
+pub fn make_certificate_for(host: Option<String>) -> Result<(String, String), String> {
     let mut names = vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
         "::1".to_owned(),
     ];
-    if let Some(host) = host_name() {
+    if let Some(host) = host {
         names.insert(0, format!("{host}.local"));
         names.insert(0, host);
     }
@@ -112,7 +119,7 @@ pub fn make_certificate() -> Result<(String, String), String> {
 }
 
 /// Writes `contents` to `path`, readable by its owner only.
-fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| fail(dir, "create", e))?;
     }
@@ -154,7 +161,7 @@ pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
     let fingerprint = fingerprint(first.as_ref());
     let trusted = self_signed(first.as_ref()) == Some(false);
     let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| fail(key, "read", e))?;
-    let config = server_config(certs, key_der)
+    let config = fixed_config(certs, key_der)
         .map_err(|e| format!("{} and {}: {e}", cert.display(), key.display()))?;
     Ok(Tls {
         config,
@@ -164,25 +171,20 @@ pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
     })
 }
 
-/// A self-signed certificate kept in memory only (for the demo).
-pub fn in_memory() -> Result<Tls, String> {
-    let (cert_pem, key_pem) = make_certificate()?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| e.to_string())?;
-    let fingerprint = fingerprint(certs[0].as_ref());
-    Ok(Tls {
-        config: server_config(certs, key)?,
-        fingerprint,
-        created: true,
-        trusted: false,
-    })
-}
-
-fn server_config(
+/// Serves this certificate, whatever comes.
+fn fixed_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+) -> Result<Arc<ServerConfig>, String> {
+    let key =
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|e| e.to_string())?;
+    let key = CertifiedKey::new(certs, key);
+    key.keys_match().map_err(|e| e.to_string())?;
+    server_config(Arc::new(SingleCertAndKey::from(key)))
+}
+
+pub(crate) fn server_config(
+    certs: Arc<dyn ResolvesServerCert>,
 ) -> Result<Arc<ServerConfig>, String> {
     let mut config = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -190,8 +192,7 @@ fn server_config(
     .with_safe_default_protocol_versions()
     .map_err(|e| e.to_string())?
     .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| e.to_string())?;
+    .with_cert_resolver(certs);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }

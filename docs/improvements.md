@@ -168,8 +168,9 @@ can lose files goes to the next milestone, whatever else is in it.
   engine allows it for parity.
 - **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
   disks. Not there:
-  - Going on after a restart: the copy begins again, which for a 12 TB disk is a day. The place
-    reached could be kept on the new disk itself, with the dirty regions of the time since.
+  - If the new disk is not there when the array starts (a loose cable), what was copied is of no
+    more use, though only a little changed meanwhile. The array could mark on its own disks what
+    the new one misses, as it does for a member.
   - If the old disk fails before the end, what was copied is thrown away, and a rebuild
     starts from nothing. It could go on from the place reached.
   - Several at once; a whole array moved to larger disks in one go.
@@ -676,11 +677,11 @@ can lose files goes to the next milestone, whatever else is in it.
   by the socket's permissions alone, so `paritas web` runs as root (though
   sandboxed by its unit) just to read status. A separate read-only status
   socket, open to a `paritas` group, would let it run unprivileged.
-- **The web certificate is self-signed.** Browsers warn about it, and
-  users must check its fingerprint by hand, which few will. Getting a
-  trusted certificate (ACME for a domain the user owns, or a local CA the
-  user installs once) would avoid that. It is also not renewed or rotated,
-  and changing the host name leaves it naming the old one.
+- **The web certificate is made here, or brought.** One's own can be used
+  since 2026-12-23, but it has to be fetched and renewed elsewhere. Paritas
+  could get one itself (ACME, with a DNS name the user owns), or be a small
+  authority that the user's computers are told of once. The one it makes
+  keeps the old name when the host name changes.
 - **HTTPS and HTTP share one port.** Plain HTTP to the HTTPS port is
   redirected, which needs a peek at the first byte; there is no separate
   port 80 redirect, so `http://nas/` without the port does not find it.
@@ -818,10 +819,9 @@ can lose files goes to the next milestone, whatever else is in it.
 - **A stick made without Paritas Installer has no password at first.** The
   installer asks for the server's password and puts its hashes on the drive
   (2026-12-21), for the web page and root. A stick made with `paritas-usb`
-  or from the image file has none: the first visitor of the web page, and
-  whoever is first at the console, choose theirs. So does a recovery drive
-  until it has restored the settings. A code shown on the server's screen,
-  asked for by the page, would close that too.
+  or from the image file has none, nor has a recovery drive until it has restored
+  the settings: the web page asks for a code from the server's screen
+  (2026-12-23), but on that screen, whoever is first chooses root's.
 - **The kernel may wake a disk it detaches.** Detaching flushes and stops
   the disk, then the kernel's own removal flushes it again, which on some
   SATA disks spins them back up briefly before the kernel stops them again.
@@ -904,9 +904,6 @@ which someone writing to the share could have made a link meanwhile.
   share may change meanwhile. A link in place of a folder is refused, and the copy is made in a
   folder of root's own, but each step looks the path up again: opening the folders once, and working
   from those (as the file browser does, with `openat2`), would leave no moment between.
-- **The first password is whoever's comes first.** Until it is chosen, anyone on the local network
-  who opens the page can choose it. The page says so; a code shown on the server's screen would
-  close it, at the cost of needing a screen.
 - **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random
   (`PARITAS_HOSTILE_ROUNDS` for longer runs). A fuzzer that follows the code's paths (`cargo fuzz`)
   would get deeper.
@@ -916,10 +913,13 @@ which someone writing to the share could have made a link meanwhile.
 - **Docker is a first version.** Docker runs with the array, its data on
   one data disk, and Compose projects are kept with the settings and run
   from the web page or `paritas compose`. Not yet:
-  - Nothing tells when a container's image has a newer version: *Update* has to be tried.
-  - No `.env` file or secrets beside a project's Compose file: values go
-    in the file itself, which is on the stick and in its backups (root
-    only), shown on the web page to whoever is logged in.
+  - Newer images are told of (added 2026-12-23) by their tag only: not a new version under
+    another tag, not from a registry that asks for a login, and not when a container of no stack
+    was made anew by hand until the next day's look.
+  - A project's variables (`.env`, added 2026-12-23) are on the stick and in
+    its backups as they are, for root only. The templates still put the
+    passwords they make up in the Compose file, and Compose's own
+    `env_file: .env` and `secrets:` need files in the project's folder.
   - Changing Docker's place (a disk, auto's choice, the boot stick)
     starts afresh: images, containers and volumes are not moved, and auto
     moves by itself when its disk is gone.
@@ -966,8 +966,9 @@ which someone writing to the share could have made a link meanwhile.
     Assistant or Windows. Their disks were as fast as the data disk under
     them (USB sticks: 5 MB/s written, so Debian took an hour), so a real
     disk is needed to measure the difference.
-  - No TPM (`swtpm`), which Windows 11's installer asks for, nor Secure
-    Boot.
+  - Secure Boot and a TPM (added 2026-12-23) were tried with the firmware
+    only: Windows 11's installer was not run yet. Windows' disk encryption
+    is tied to that TPM, kept unencrypted beside the machine's disk.
   - USB devices can be given to a machine (added 2026-12-22), but only
     while it is off is the choice made; they were tried with an emulated
     serial adapter, not yet a real Zigbee stick; one at USB 3 speed or that
@@ -1067,9 +1068,8 @@ which someone writing to the share could have made a link meanwhile.
   shapes such as a 4-bay tower with a 2.5" slot, or a rack front with
   drives in columns, are not drawn. Replacing a disk could also say which
   bay to open, now that the bays are known.
-- **The Dashboard's disk list leaves out the cache** (seen 2026-12-23). The cache's disk is in the
-  Array and Chassis views, but the list below them names the array's disks only, so its
-  temperature and space are not seen there.
+- **A long state is cut off in the Dashboard's disk list** (seen 2026-12-23): on a phone,
+  *Missing* reads *Miss* beside a disk with a space bar.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

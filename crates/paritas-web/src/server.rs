@@ -97,6 +97,7 @@ pub struct Web {
     listener: std::net::TcpListener,
     addr: SocketAddr,
     tls: Option<Arc<rustls::ServerConfig>>,
+    certs: Option<Arc<crate::certs::Certs>>,
     redirect: Option<std::net::TcpListener>,
 }
 
@@ -111,8 +112,15 @@ impl Web {
             listener,
             addr,
             tls,
+            certs: None,
             redirect: None,
         })
+    }
+
+    /// Looks now and then whether the administrator's own certificate
+    /// changed.
+    pub fn watch(&mut self, certs: Arc<crate::certs::Certs>) {
+        self.certs = Some(certs);
     }
 
     /// Also listens on `addr` for plain HTTP, answering every request with
@@ -180,7 +188,12 @@ impl Web {
                         }
                     }
                     _ = tick.tick() => {}
-                    _ = reap.tick() => app.reap_consoles(),
+                    _ = reap.tick() => {
+                        app.reap_consoles();
+                        if let Some(certs) = &self.certs {
+                            certs.refresh();
+                        }
+                    }
                 }
             }
             Ok(())

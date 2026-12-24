@@ -6,6 +6,7 @@
 
 use crate::member::MemberDisk;
 use crate::{Error, Result};
+use paritas_core::format::filling::Filling;
 use paritas_core::format::superblock::{CopyStatus, Superblock};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,9 @@ pub enum Probe {
         /// Whether the primary GPT is damaged.
         gpt_needs_repair: bool,
     },
+    /// A disk being filled to take a member's place (see
+    /// [`paritas_core::format::filling`]): no member yet.
+    Filling(Filling),
     /// Looks like a member but cannot be used.
     Unusable(Error),
 }
@@ -43,7 +47,11 @@ pub fn probe(path: &Path) -> Probe {
             copies,
             gpt_needs_repair: disk.gpt_needs_repair(),
         },
-        Err(e) => Probe::Unusable(e),
+        // Only without a superblock: a disk that has one is a member.
+        Err(e) => match disk.read_filling() {
+            Ok(Some(f)) if f.total == disk.layout().data_bytes => Probe::Filling(f),
+            _ => Probe::Unusable(e),
+        },
     }
 }
 
@@ -153,6 +161,9 @@ pub fn inventory(
                     }
                 }
             }
+            Probe::Filling(f) => DiskContents::Filling {
+                member: member_name(f.member),
+            },
             Probe::Unusable(e) => DiskContents::Unreadable { why: e.to_string() },
             Probe::NotMember => match crate::array::is_blank(&path) {
                 Ok(true) => DiskContents::Blank,

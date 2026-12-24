@@ -603,8 +603,10 @@ function markArray(body) {
     return;
   }
   // The page's own verdict, in a word.
-  const [tone] = health(body.status);
-  const word = { crit: 'At risk', warn: 'Degraded', busy: 'Rebuilding' }[tone] || '';
+  const [tone, title] = health(body.status);
+  // Protected, but a disk needs looking at: not degraded.
+  const warned = /^Protected/.test(title) ? 'Attention' : title.split(':')[0];
+  const word = { crit: 'At risk', warn: warned, busy: 'Rebuilding' }[tone] || '';
   setMark('array', word, tone);
   const check = body.status.parity_check || {};
   const run = check.running;
@@ -869,6 +871,7 @@ function showRoute() {
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasUps) window.paritasUps.show();
+  if (window.paritasCertificate) window.paritasCertificate.show();
   if (window.paritasSas) window.paritasSas.show();
   if (window.paritasSums) window.paritasSums.show();
   if (window.paritasTransfer) window.paritasTransfer.show();
@@ -913,6 +916,7 @@ function renderLocks() {
     window.paritasNetwork?.clear();
     window.paritasRemote?.clear();
     window.paritasUps?.clear();
+    window.paritasCertificate?.clear();
     window.paritasSas?.clear();
     window.paritasSums?.clear();
     window.paritasTransfer?.clear();
@@ -1300,6 +1304,7 @@ async function loadSession() {
   window.paritasNetwork?.show();
   window.paritasRemote?.show();
   window.paritasUps?.show();
+  window.paritasCertificate?.show();
   window.paritasSas?.show();
   window.paritasSums?.show();
   window.paritasTransfer?.show();
@@ -1452,7 +1457,7 @@ function showGate(message) {
       'Logging in from the network needs HTTPS: open this page with https://, ' +
       'start the web interface with HTTPS (paritas web --tls on), or reach it through an SSH tunnel.';
   }
-  const field = !$('login-form').hidden ? $('login-password') : !$('setup-form').hidden ? $('setup-password') : null;
+  const field = !$('login-form').hidden ? $('login-password') : !$('setup-form').hidden ? $('setup-code') : null;
   if (field) field.focus();
 }
 
@@ -1490,14 +1495,15 @@ async function submitSetup(event) {
     $('setup-again').focus();
     return;
   }
-  const [ok, body] = await post('/api/setup', { password: $('setup-password').value });
+  const [ok, body] = await post('/api/setup', { code: $('setup-code').value, password: $('setup-password').value });
   $('setup-password').value = '';
   $('setup-again').value = '';
   if (!ok) {
-    $('setup-error').textContent = capitalise(body.error || 'That did not work.');
-    $('setup-password').focus();
+    $('setup-error').textContent = `${capitalise(body.error || 'that did not work')}.`;
+    $(/\bcode\b/.test(body.error || '') ? 'setup-code' : 'setup-password').focus();
     return;
   }
+  $('setup-code').value = '';
   await loadSession();
   showNotice('ok', 'Password set: you are logged in. Next, see Settings › System and Settings › Notification Delivery.');
   refresh();
@@ -1626,11 +1632,11 @@ function renderDashboard() {
 
     const devices = new Map(s.devices.map((d) => [d.name, d]));
     $('dash-disks').replaceChildren(
-      ...s.members.map((m) => {
-        const d = devices.get(m.name);
+      ...bayDisks(s).map((m) => {
+        const d = m.name === 'cache' ? { space: s.cache.space } : devices.get(m.name);
         const h = m.health;
         const info = h ? HEALTH[h.state] || { label: capitalise(h.state), tone: 'off' } : null;
-        const parts = [el('a', { href: diskHref(m.name), className: 'disk-link' }, capitalise(m.name))];
+        const parts = [el('a', { href: memberHref(m), className: 'disk-link' }, capitalise(m.name))];
         const tags = el('span', { className: 'dash-disk-tags' });
         if (STATES[m.state] && m.state !== 'active') tags.append(badge(m.state), ' ');
         if (info) tags.append(el('span', { className: `badge ${info.tone}` }, info.label));
@@ -1767,7 +1773,7 @@ function diskBlock(m, d) {
   const [cond, tone] = diskCondition(m);
   const missing = m.state.startsWith('missing');
   const block = el('a', {
-    href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
+    href: memberHref(m),
     className: `block ${role}${missing ? ' missing' : ''}`,
     title: diskSummary(m, d),
   });
@@ -1810,6 +1816,11 @@ function cacheMember(s) {
     health: c.health || null,
     checkpoint: null,
   };
+}
+
+// The page of a member, or of the cache's disk.
+function memberHref(m) {
+  return m.name === 'cache' ? '#/storage/cache' : diskHref(m.name);
 }
 
 // Every disk with a bay: the array's, and the cache's.
@@ -1867,7 +1878,7 @@ function chassisView(s, devices) {
       const serial = serialOf(m);
       const summary = `${where}: ${diskSummary(m, d)}${serial ? `, serial ${serial}` : ''}`;
       bay = el('a', {
-        href: m.name === 'cache' ? '#/storage/cache' : diskHref(m.name),
+        href: memberHref(m),
         className: `bay ${roleOf(m)}${m.state.startsWith('missing') ? ' missing' : ''}`,
         title: serial ? `Serial number ${serial}\n${capitalise(m.name)}` : `${capitalise(m.name)} (serial number unknown)`,
       });
@@ -2279,6 +2290,9 @@ function diskChoice(disk, member) {
   } else if (c.kind === 'replaced') {
     what = `was ${c.member}, until it was replaced`;
     why = 'it still has data on it';
+  } else if (c.kind === 'filling') {
+    what = `filled in part, to become ${c.member}`;
+    why = 'the change of a disk was cut short on it';
   } else if (c.kind === 'other_array') {
     what = `${c.member} of another array`;
     why = 'it belongs to another array';
@@ -3010,6 +3024,8 @@ function contentsText(c) {
       return [`${capitalise(c.member)} of this array, not in use`, 'warn'];
     case 'replaced':
       return [`Was ${c.member} of this array, until it was replaced`, null];
+    case 'filling':
+      return [`Filled in part, to become ${c.member}`, null];
     case 'other_array':
       return [`${capitalise(c.member)} of another array`, 'warn'];
     case 'data':

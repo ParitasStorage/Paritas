@@ -781,6 +781,11 @@ enum Command {
         #[arg(long)]
         stdin: bool,
     },
+    /// The certificate the web page is served with: show it, or use your own.
+    Certificate {
+        #[command(subcommand)]
+        action: CertificateCommand,
+    },
     /// Show an array's members and health: live from `paritas serve` if it
     /// runs, otherwise as recorded on its disks.
     Status {
@@ -885,6 +890,7 @@ fn main() -> ExitCode {
             password_file,
             stdin,
         } => web_password(&password_file, stdin),
+        Command::Certificate { action } => certificate(action),
         Command::Scan { devices } => scan(devices),
         Command::Create {
             parity,
@@ -1308,6 +1314,17 @@ fn scan(devices: Vec<PathBuf>) -> CmdResult {
                     notes.join(", ")
                 );
             }
+            Probe::Filling(f) => {
+                any = true;
+                println!(
+                    "{:<14} array {}  being filled to become {}: {} of {}",
+                    path.display(),
+                    f.array_uuid,
+                    member_name(f.member),
+                    human(f.reached),
+                    human(f.total)
+                );
+            }
             Probe::Unusable(err) => {
                 any = true;
                 println!("{:<14} unusable: {err}", path.display());
@@ -1447,17 +1464,32 @@ fn start_array(
 
 /// Waits up to `wait` until every member of the array is found, saying
 /// which are being waited for.
-fn wait_for_members(array: Option<Uuid>, devices: &[PathBuf], wait: Duration) -> CmdResult {
+///
+/// The new disk of a change under way (`changes`) is waited for too: without
+/// it, what was copied is of no more use.
+fn wait_for_members(
+    array: Option<Uuid>,
+    devices: &[PathBuf],
+    wait: Duration,
+    changes: Option<&paritasd::change::Changes>,
+) -> CmdResult {
     let started = Instant::now();
     let deadline = started + wait;
     let mut told = false;
     loop {
-        let (inspection, _) = inspect(probe_all(&devices_or_scan(devices.to_vec())?), array);
+        let probes = probe_all(&devices_or_scan(devices.to_vec())?);
+        let awaited = changes.and_then(|c| c.awaited(&probes));
+        let (inspection, _) = inspect(probes, array);
         let missing: Vec<String> = match &inspection {
             // Disks already missing at the last stop (dead, or taken out)
             // are not waited for.
-            Ok(i) if i.newly_missing().is_empty() => return Ok(()),
-            Ok(i) => i.newly_missing().iter().map(|&m| member_name(m)).collect(),
+            Ok(i) if i.newly_missing().is_empty() && awaited.is_none() => return Ok(()),
+            Ok(i) => i
+                .newly_missing()
+                .iter()
+                .map(|&m| member_name(m))
+                .chain(awaited.map(|m| format!("the new disk of {m}")))
+                .collect(),
             // No disk of any array after a while: there is probably none
             // (a new system), so do not wait it out.
             Err(_) if started.elapsed() >= NO_ARRAY_WAIT => {
@@ -1564,7 +1596,7 @@ fn start_found(
         allow_lost,
     };
     if !wait.is_zero() {
-        wait_for_members(options.array, &devices, wait)?;
+        wait_for_members(options.array, &devices, wait, None)?;
     }
     let (started, report) = Array::start(probe_all(&devices_or_scan(devices)?), &options)?;
     let sb = started.superblock();
@@ -2012,6 +2044,12 @@ fn serve(
         emptying: Arc::new(paritasd::empty::Emptying::new(Some(
             state_dir.join("emptying.json"),
         ))),
+        changes: Arc::new(paritasd::change::Changes::new(Some(
+            state_dir.join("disk-change.json"),
+        ))),
+        certificate: Arc::new(paritasd::certificate::Watch::new(Some(
+            state_dir.join("certificate-told.json"),
+        ))),
         self_test_schedule: Arc::new(paritasd::self_tests::Schedule::new(Some(
             state_dir.join("self-tests.json"),
         ))),
@@ -2053,6 +2091,20 @@ fn serve(
         }
     };
     options.docker.set_tell(warn());
+    options
+        .docker
+        .updates
+        .keep_in(state_dir.join("docker-updates.json"));
+    {
+        let notifier = Arc::clone(&options.notifier);
+        options.docker.set_tell_info(move |subject, body| {
+            notifier.notify(
+                paritasd::notify::Level::Info,
+                subject.to_string(),
+                body.to_string(),
+            );
+        });
+    }
     options.vms.set_tell(warn());
     if let Some(why) = paritasd::update::started_from_another() {
         warn()("The system came from another drive", &why);
@@ -2080,6 +2132,23 @@ fn serve(
             });
         });
     }
+    {
+        let (watch, notifier) = (
+            Arc::clone(&options.certificate),
+            Arc::clone(&options.notifier),
+        );
+        std::thread::spawn(move || {
+            loop {
+                let own = Path::new(paritasd::certificate::OWN);
+                if let Some((urgent, subject, body)) = watch.look(own, paritasd::record::now()) {
+                    use paritasd::notify::Level;
+                    let level = if urgent { Level::Warning } else { Level::Info };
+                    notifier.notify(level, subject, body);
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+    }
     if let Some(q) = queues {
         options.queues = q;
     }
@@ -2092,6 +2161,7 @@ fn serve(
         .set_fahrenheit(options.prefs.get().fahrenheit);
     paritasd::serve::announce_releases(&options);
     let notifier = options.notifier.clone();
+    let changes = Arc::clone(&options.changes);
     // A new system that came up after an update keeps its place; the
     // previous one, started because it did not, puts itself back.
     #[cfg(target_os = "linux")]
@@ -2104,7 +2174,7 @@ fn serve(
     }
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
         if first && !wait.is_zero() {
-            wait_for_members(array, devices, wait).map_err(|e| e.to_string())?;
+            wait_for_members(array, devices, wait, Some(&changes)).map_err(|e| e.to_string())?;
         }
         #[cfg(target_os = "linux")]
         if first {
@@ -3796,11 +3866,12 @@ fn web(
         _ => !local,
     };
     let mut trusted = false;
-    let config = if https && demo && cert.is_none() {
-        let loaded = paritas_web::tls::in_memory()?;
-        println!("certificate fingerprint (SHA-256): {}", loaded.fingerprint);
-        println!("  (the demo's self-signed certificate is kept in memory only)");
-        Some(loaded.config)
+    let mut certs = None;
+    let config = if demo && cert.is_none() {
+        println!("(the demo's self-signed certificate is kept in memory only)");
+        let own = paritas_web::certs::Certs::demo()?;
+        certs = Some(own.clone());
+        if https { Some(own.config()?) } else { None }
     } else if https {
         let create = cert.is_none();
         let (cert, key) = paritas_web::tls::paths(cert, key);
@@ -3814,13 +3885,23 @@ fn web(
             // they do not trust, for this host for a year.
             println!("  signed by a certificate authority: browsers are told to use HTTPS only");
             trusted = true;
-        } else {
+        } else if !Path::new(paritasd::certificate::OWN).exists() {
             println!(
                 "  browsers warn about a self-signed certificate: check that the fingerprint \
                  they show matches this one before going on"
             );
         }
-        Some(loaded.config)
+        if create {
+            // The administrator's own may take its place while it runs.
+            let read =
+                |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+            let file = PathBuf::from(paritasd::certificate::OWN);
+            let own = paritas_web::certs::Certs::new(&read(&cert)?, &read(&key)?, Some(file))?;
+            certs = Some(own.clone());
+            Some(own.config()?)
+        } else {
+            Some(loaded.config)
+        }
     } else {
         None
     };
@@ -3834,6 +3915,9 @@ fn web(
             .redirect_from(from)
             .map_err(|e| format!("cannot listen on {from}: {e}"))?;
         println!("plain HTTP on port {} is sent to HTTPS", bound.port());
+    }
+    if let Some(certs) = &certs {
+        server.watch(certs.clone());
     }
     let addr = server.addr();
     let scheme = if https { "https" } else { "http" };
@@ -3869,16 +3953,86 @@ fn web(
         )
     };
     let auth = Auth::new(source);
-    if (local || https) && !demo && !auth.password_set()? {
+    if let Some(code) = auth.setup_code()?.filter(|_| local || https) {
         println!(
-            "no password is set yet: the first visit to the page chooses it (or set one with \
-             `paritas web-password`); until then the page shows nothing else"
+            "no password is set yet: choose it on the page, with the setup code {code} (or set \
+             one with `paritas web-password`); until then the page shows nothing else"
         );
     }
     // The server's threads need the backend for as long as the process runs.
     let backend: &'static dyn Backend = Box::leak(backend);
-    let app = std::sync::Arc::new(App::new(backend, auth, local, https, demo).with_hsts(trusted));
+    let app = App::new(backend, auth, local, https, demo)
+        .with_hsts(trusted)
+        .with_certs(certs);
+    let app = std::sync::Arc::new(app);
     server.run(app, &stop)?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum CertificateCommand {
+    /// Show whom it is for, who signed it, and until when it is good.
+    Show,
+    /// Serve the web page with your own certificate, from now on.
+    Set {
+        /// The certificate, in PEM, with those that lead to its authority
+        /// (often called fullchain.pem).
+        cert: PathBuf,
+        /// Its key, in PEM, if it is in a file of its own.
+        key: Option<PathBuf>,
+    },
+    /// Go back to the certificate Paritas made.
+    Remove,
+}
+
+/// `paritas certificate`: works on the file, which the running web server
+/// looks at every few seconds.
+fn certificate(action: CertificateCommand) -> CmdResult {
+    use paritas_web::{certs, tls};
+    let own = Path::new(paritasd::certificate::OWN);
+    match action {
+        CertificateCommand::Show => {
+            let mine = own.exists();
+            let file = if mine {
+                own
+            } else {
+                Path::new(tls::DEFAULT_CERT)
+            };
+            let c = paritasd::certificate::read_file(file)?;
+            println!(
+                "certificate  {}",
+                if mine { "your own" } else { "made by Paritas" }
+            );
+            println!("for          {}", c.names.join(", "));
+            println!(
+                "signed by    {}",
+                if c.self_signed { "itself" } else { &c.issuer }
+            );
+            println!("fingerprint  {} (SHA-256)", c.fingerprint);
+            let left = c.until - paritasd::record::now() as i64;
+            println!(
+                "good until   {}",
+                match left {
+                    ..=0 => "it has ended".to_string(),
+                    l => format!("{} from now", paritasd::notify::duration(l as u64)),
+                }
+            );
+        }
+        CertificateCommand::Set { cert, key } => {
+            let mut pem = String::new();
+            for file in [Some(cert), key].into_iter().flatten() {
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                pem.push_str(&text);
+                pem.push('\n');
+            }
+            println!("{}", certs::put(own, &pem)?);
+        }
+        CertificateCommand::Remove => {
+            certs::take_away(own)?;
+            println!("the page has the certificate Paritas made: browsers warn about it");
+        }
+    }
     Ok(())
 }
 
@@ -4066,9 +4220,10 @@ fn print_live(s: &ArrayStatus) {
             .seconds_left
             .map(|t| format!(", about {} left", paritasd::notify::duration(t)));
         println!(
-            "changing   {} to {}: {} of {}{}",
+            "changing   {} to {}: {}, {} of {}{}",
             c.member,
             c.disk.display(),
+            progress(Some(c.done), c.total.max(1)),
             human(c.done),
             human(c.total),
             left.unwrap_or_default()

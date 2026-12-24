@@ -21,6 +21,7 @@
 <script src="/network.js" defer></script>
 <script src="/remote.js" defer></script>
 <script src="/ups.js" defer></script>
+<script src="/certificate.js" defer></script>
 <script src="/sas.js" defer></script>
 <script src="/sums.js" defer></script>
 <script src="/transfer.js" defer></script>
@@ -47,8 +48,15 @@
 
     <form id="setup-form" hidden>
       <h1 id="setup-title">Choose the administrator password</h1>
-      <p class="dialog-note">It is asked for to see or change anything here. Until one is
-        chosen, anyone who can open this page could choose it, so choose it now.</p>
+      <p class="dialog-note">It is asked for to see or change anything here.</p>
+      <label for="setup-code">Setup code <span class="muted">(on the server's screen)</span></label>
+      <input type="text" id="setup-code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" required>
+      <details class="dialog-note">
+        <summary>No screen on the server?</summary>
+        <p>Turn the server off, put its boot drive in a computer, and open
+          <code>config/paritas/web-password.code</code> with a text editor. Or log in over SSH
+          and run <code>paritas web-password</code>, which needs no code.</p>
+      </details>
       <label for="setup-password">Password <span class="muted">(at least 8 characters)</span></label>
       <input type="password" id="setup-password" autocomplete="new-password" minlength="8" required>
       <label for="setup-again">The same again</label>
@@ -105,7 +113,7 @@
       <ul class="sub-menu" id="menu-docker">
         <li><a href="#/docker" data-route="docker" data-keywords="docker dashboard engine containers running stopped summary"><span class="side-text">Overview</span></a></li>
         <li><a href="#/docker/templates" data-route="docker/templates" data-keywords="apps applications app store install deploy catalog jellyfin nextcloud"><span class="side-text">Templates</span></a></li>
-        <li><a href="#/docker/stacks" data-route="docker/stacks" data-keywords="compose projects yaml apps applications services up down"><span class="side-text">Stacks</span><span class="mark" id="mark-docker" hidden></span></a></li>
+        <li><a href="#/docker/stacks" data-route="docker/stacks" data-keywords="compose projects yaml apps applications services up down env variables passwords secrets update newer"><span class="side-text">Stacks</span><span class="mark" id="mark-docker" hidden></span></a></li>
         <li><a href="#/docker/containers" data-route="docker/containers" data-keywords="container start stop restart kill pause logs inspect console shell exec"><span class="side-text">Containers</span></a></li>
         <li><a href="#/docker/images" data-route="docker/images" data-keywords="image space size clean up cleanup prune unused old remove"><span class="side-text">Images</span></a></li>
         <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="vlan network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
@@ -135,7 +143,7 @@
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
@@ -1384,6 +1392,24 @@
           <span id="docker-now"></span>
         </div>
       </section>
+      <section class="panel" id="docker-updates-panel">
+        <h2>Newer Images</h2>
+        <div class="field-grid">
+          <span class="field-label">Look for them</span>
+          <div>
+            <label class="confirm"><input type="checkbox" id="docker-look">
+              <span>Every day, and tell me</span></label>
+            <p class="field-note">Each image’s registry, such as Docker Hub, is asked what its tag
+              names now. Nothing is downloaded or changed until you choose <strong>Update</strong>
+              on the stack.</p>
+          </div>
+          <span class="field-label">Now</span>
+          <div>
+            <p class="field-note" id="docker-updates-now"></p>
+            <button type="button" class="button small secondary" id="docker-updates-look">Look Now</button>
+          </div>
+        </div>
+      </section>
       <p class="form-error" id="docker-settings-error" role="alert" hidden></p>
       <div class="form-actions">
         <button type="submit" class="button primary" id="docker-save">Save</button>
@@ -2534,6 +2560,21 @@
         <button type="button" class="button small secondary" id="web-logout-all">Log out everywhere</button>
       </div>
     </section>
+    <section class="panel" id="cert-panel" hidden>
+      <h2>Certificate</h2>
+      <p class="muted">It proves to browsers that they talk to this server. Paritas makes one that no
+        browser knows, so each warns the first time. With one of your own, for a name this server has
+        in your network, they do not.</p>
+      <p class="note" id="cert-fixed" hidden></p>
+      <div id="cert-body">
+        <dl class="fb-dl docker-facts" id="cert-facts"></dl>
+        <p class="callout warn" id="cert-warning" hidden></p>
+        <div class="form-actions">
+          <button type="button" class="button small secondary" id="cert-open">Use Your Own…</button>
+          <button type="button" class="button small danger-outline" id="cert-remove" hidden>Remove Yours</button>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 
@@ -2607,8 +2648,10 @@
         <label for="vm-edit-firmware">Firmware</label>
         <select id="vm-edit-firmware">
           <option value="uefi">UEFI</option>
+          <option value="secure">UEFI with Secure Boot, and a TPM 2.0</option>
           <option value="bios">BIOS, for older systems</option>
         </select>
+        <p class="dialog-note">Windows 11 asks for Secure Boot and a TPM.</p>
       </div>
       <div class="vm-wide">
         <label for="vm-edit-iso">Disc image in its CD drive</label>
@@ -2640,8 +2683,8 @@
           server does not; one plugged in later is handed over then. Disks and hubs cannot be given.</p>
       </fieldset>
     </div>
-    <p class="callout info" id="vm-edit-windows" hidden>Windows 11’s installer asks for a TPM, which machines do not
-      have here yet: Windows 10 and Windows Server install as they are.</p>
+    <p class="callout info" id="vm-edit-windows" hidden>Windows 11 needs the firmware <strong>UEFI with Secure Boot,
+      and a TPM 2.0</strong>, two processors, 4 GiB of memory and a disk of 64 GiB. Older versions install with any.</p>
     <label class="confirm"><input type="checkbox" id="vm-edit-autostart">
       <span>Start it with the array</span></label>
     <p class="form-error" id="vm-edit-error" role="alert"></p>
@@ -2827,6 +2870,14 @@
       paths are taken from <code id="docker-edit-folder">appdata/&lt;name&gt;</code> on Docker’s disk.</p>
     <label for="docker-edit-compose">Compose file (<code>compose.yaml</code>)</label>
     <textarea id="docker-edit-compose" rows="18" spellcheck="false" autocomplete="off" required></textarea>
+    <details id="docker-edit-env-part" class="docker-template-compose">
+      <summary>Variables and passwords (<code>.env</code>) <span class="muted" id="docker-edit-env-names"></span></summary>
+      <label for="docker-edit-env" class="visually-hidden">Variables</label>
+      <textarea id="docker-edit-env" rows="6" spellcheck="false" autocomplete="off" placeholder="DB_PASSWORD=…"></textarea>
+      <p class="dialog-note">One <code>NAME=value</code> a line. The Compose file uses each as
+        <code>${NAME}</code>, so that it can be shown to others without its passwords. They are
+        kept beside it on the boot drive, and are in its backups.</p>
+    </details>
     <label class="confirm"><input type="checkbox" id="docker-edit-autostart" checked>
       <span>Start it with Docker, and now</span></label>
     <p class="form-error" id="docker-edit-error" role="alert"></p>
@@ -3139,6 +3190,27 @@
   </form>
 </dialog>
 
+
+<dialog id="cert-dialog" class="wide" aria-labelledby="cert-title">
+  <form id="cert-form" novalidate autocomplete="off">
+    <h2 id="cert-title">Use Your Own Certificate</h2>
+    <p>From your certificate authority, in PEM: text that begins with <code>-----BEGIN</code>.</p>
+    <label for="cert-text">Certificate <span class="muted">(with those that lead to its authority: often <code>fullchain.pem</code>)</span></label>
+    <input type="file" id="cert-file" accept=".pem,.crt,.cer,.txt" aria-label="Certificate file">
+    <textarea id="cert-text" rows="6" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+    <label for="cert-key">Key <span class="muted">(often <code>privkey.pem</code>)</span></label>
+    <input type="file" id="cert-key-file" accept=".pem,.key,.txt" aria-label="Key file">
+    <textarea id="cert-key" rows="6" spellcheck="false" autocomplete="off" class="secret" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+    <p class="dialog-note">Both are checked first, and used at once. They are kept on the boot drive and in
+      its backups; the key is never shown again. Paritas tells you three weeks before the certificate
+      ends.</p>
+    <p class="form-error" id="cert-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="cert-submit">Use It</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="web-password-dialog" aria-labelledby="web-password-title">
   <form id="web-password-form" novalidate>

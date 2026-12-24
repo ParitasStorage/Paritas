@@ -229,7 +229,7 @@
     $('assign-summary').className = 'create-summary muted';
     $('assign-summary').textContent = [
       blocked && !blocked.startsWith('Stop') ? blocked : '',
-      s.changing ? `The old disk of ${s.changing.member} is used, and the array protected, until the copy is done. If the array stops before that, the change has to be started again.` : '',
+      s.changing ? `The old disk of ${s.changing.member} is used, and the array protected, until the copy is done. After a restart the copy goes on where it was.` : '',
     ].filter(Boolean).join(' ');
     $('assign-stop').hidden = !running || !!working.length || !!missing.length;
     $('assign-slow').hidden = true;

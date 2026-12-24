@@ -44,6 +44,7 @@ const TOOLS: &str = "services:
 
 struct Project {
     compose: String,
+    env: String,
     autostart: bool,
     up: bool,
 }
@@ -67,6 +68,10 @@ struct State {
     /// Whether the array is started: Docker runs with it.
     array: bool,
     projects: BTreeMap<String, Project>,
+    /// Whether newer images are looked for, when last, and those there are.
+    look: bool,
+    looked: u64,
+    newer: BTreeSet<String>,
 }
 
 /// The demo's Docker.
@@ -82,6 +87,7 @@ impl Default for DemoDocker {
     fn default() -> DemoDocker {
         let project = |compose: &str, autostart, up| Project {
             compose: compose.into(),
+            env: String::new(),
             autostart,
             up,
         };
@@ -98,6 +104,9 @@ impl Default for DemoDocker {
             enabled: true,
             location: Location::Auto,
             array: true,
+            look: true,
+            looked: paritasd::record::now() - 5 * 3600,
+            newer: BTreeSet::from(["jellyfin/jellyfin:10.10".into()]),
             projects: BTreeMap::from([
                 ("media".into(), project(MEDIA, true, true)),
                 ("tools".into(), project(TOOLS, false, false)),
@@ -221,10 +230,22 @@ impl DemoDocker {
             running,
             version: running.then(|| "26.1.5".into()),
             error: None,
+            updates: paritasd::docker::UpdatesInfo {
+                on: s.look,
+                asked: s.looked,
+                newer: s.newer.iter().cloned().collect(),
+                unknown: BTreeMap::new(),
+            },
             projects: s
                 .projects
                 .iter()
                 .map(|(name, p)| ProjectInfo {
+                    variables: paritasd::docker::variables(&p.env),
+                    newer: services(&p.compose)
+                        .into_iter()
+                        .map(|(_, image, _)| image)
+                        .filter(|i| p.up && s.newer.contains(i))
+                        .collect(),
                     name: name.clone(),
                     autostart: p.autostart,
                     folder: disk_root
@@ -250,8 +271,36 @@ impl DemoDocker {
         }
     }
 
-    pub fn set(&self, enabled: Option<bool>, disk: Option<String>) -> Result<String, String> {
+    /// Looks for newer images.
+    pub fn look(&self) -> Result<String, String> {
         let mut s = self.0.lock().unwrap();
+        if !Self::running(&s) {
+            return Err("Docker is not running: it runs while the array is started".into());
+        }
+        s.looked = paritasd::record::now();
+        Ok(match s.newer.len() {
+            0 => "no newer images".into(),
+            1 => "1 image has a newer one".into(),
+            n => format!("{n} images have a newer one"),
+        })
+    }
+
+    pub fn env(&self, name: &str) -> Result<String, String> {
+        let s = self.0.lock().unwrap();
+        s.projects
+            .get(name)
+            .map(|p| p.env.clone())
+            .ok_or_else(|| format!("there is no project {name}"))
+    }
+
+    pub fn set(
+        &self,
+        enabled: Option<bool>,
+        disk: Option<String>,
+        look: Option<bool>,
+    ) -> Result<String, String> {
+        let mut s = self.0.lock().unwrap();
+        s.look = look.unwrap_or(s.look);
         if let Some(words) = disk {
             match Location::parse(&words)? {
                 Location::Disk(slot) if slot >= 4 => {
@@ -287,6 +336,7 @@ impl DemoDocker {
         &self,
         name: &str,
         compose: &str,
+        env: Option<&str>,
         autostart: Option<bool>,
     ) -> Result<String, String> {
         check_name(name)?;
@@ -298,10 +348,14 @@ impl DemoDocker {
         let new = !s.projects.contains_key(name);
         let p = s.projects.entry(name.into()).or_insert(Project {
             compose: String::new(),
+            env: String::new(),
             autostart: true,
             up: false,
         });
         p.compose = compose.into();
+        if let Some(env) = env {
+            p.env = env.into();
+        }
         if let Some(a) = autostart {
             p.autostart = a;
         }
@@ -340,6 +394,11 @@ impl DemoDocker {
             "down" => p.up = false,
             "pull" => {}
             _ => p.up = true,
+        }
+        if action == "update" {
+            let used = services(&p.compose).into_iter().map(|(_, image, _)| image);
+            let used: Vec<String> = used.collect();
+            s.newer.retain(|i| !used.contains(i));
         }
         let prefix = format!("{name}-");
         s.held.retain(|c, _| !c.starts_with(&prefix));
@@ -986,9 +1045,9 @@ mod tests {
         assert!(d.info().projects.iter().all(|p| p.containers.is_empty()));
         d.set_array(true);
         assert_eq!(d.info().projects[0].containers.len(), 1, "autostart");
-        assert!(d.save("x", "nope", None).is_err());
+        assert!(d.save("x", "nope", None, None).is_err());
         assert!(
-            d.save("web", "services:\n  app:\n    image: nginx\n", None)
+            d.save("web", "services:\n  app:\n    image: nginx\n", None, None)
                 .unwrap()
                 .contains("bringing it up")
         );

@@ -569,9 +569,21 @@ pub enum Request {
         /// `None`.
         #[serde(default)]
         location: Option<String>,
+        /// Whether newer images are looked for every day; unchanged if
+        /// `None`.
+        #[serde(default)]
+        look_for_updates: Option<bool>,
     },
+    /// Ask the registries now for newer images of the containers (see
+    /// [`crate::docker_updates`]).
+    LookForImages,
     /// A Compose project's file.
     ComposeFile {
+        /// The project.
+        name: String,
+    },
+    /// A Compose project's variables (its `.env`), as they were written.
+    ProjectEnv {
         /// The project.
         name: String,
     },
@@ -581,6 +593,9 @@ pub enum Request {
         name: String,
         /// Its Compose file.
         compose: String,
+        /// The text of its `.env`; none if empty, unchanged if `None`.
+        #[serde(default)]
+        env: Option<String>,
         /// Whether it starts with Docker; unchanged (or yes, for a new
         /// one) if `None`.
         #[serde(default)]
@@ -1692,6 +1707,12 @@ pub enum DiskContents {
     /// has now.
     Replaced {
         /// The member it was, such as `disk 2`.
+        member: String,
+    },
+    /// Filled in part, to take a member's place: the change of that
+    /// member's disk was cut short, or goes on when the array starts.
+    Filling {
+        /// The member, such as `disk 2`.
         member: String,
     },
     /// A member of another array.

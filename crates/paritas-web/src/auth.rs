@@ -15,6 +15,13 @@ pub const DEFAULT_PASSWORD_FILE: &str = "/etc/paritas/web-password";
 /// The shortest password accepted.
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+/// The letters and digits of a setup code: none that are mistaken for
+/// another on a screen (0 and O, 1 and I).
+const CODE_CHARS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// How many of them a setup code has.
+const CODE_LEN: usize = 8;
+
 /// A session ends after this long without a request, at first (see
 /// [`Auth::set_logout_after`]).
 const IDLE: Duration = Duration::from_secs(paritasd::prefs::DEFAULT_LOGOUT_AFTER as u64 * 60);
@@ -82,6 +89,32 @@ pub fn verify_password(hash: &str, password: &str) -> Result<bool, String> {
         .is_ok())
 }
 
+/// Where the setup code is kept: beside the password's file.
+pub fn setup_code_file(password_file: &Path) -> PathBuf {
+    password_file.with_extension("code")
+}
+
+/// A new setup code, such as `K7QF-2MXP`.
+fn new_setup_code() -> String {
+    let mut bytes = [0u8; CODE_LEN];
+    getrandom::fill(&mut bytes).expect("the system has randomness");
+    let mut code: String = bytes
+        .iter()
+        .map(|b| char::from(CODE_CHARS[usize::from(b % 32)]))
+        .collect();
+    code.insert(CODE_LEN / 2, '-');
+    code
+}
+
+/// A setup code as it is compared: however it was typed, in capitals or
+/// not, with or without its dash.
+fn plain_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
 /// Checks a new password against the rules.
 pub fn check_new_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_LEN {
@@ -93,15 +126,36 @@ pub fn check_new_password(password: &str) -> Result<(), String> {
 }
 
 /// Stores `hash` in `path`, readable by its owner only, replacing any
-/// password there.
+/// password there. The setup code, of no use from then on, is removed.
 pub fn write_password_file(path: &Path, hash: &str) -> Result<(), String> {
+    write_secret(path, hash)?;
+    remove_setup_code(path);
+    Ok(())
+}
+
+fn remove_setup_code(password_file: &Path) {
+    let code = setup_code_file(password_file);
+    match std::fs::remove_file(&code) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("{}: remove: {e}", code.display());
+        }
+        _ => {}
+    }
+}
+
+/// Writes a line to `path`, readable by its owner only, whole or not at all.
+fn write_secret(path: &Path, line: &str) -> Result<(), String> {
     // Not over settings a newer version wrote (see its module).
     paritasd::settings_format::check(Path::new(paritasd::system::STICK))?;
     let fail = |what: &str, e: std::io::Error| format!("{}: {what}: {e}", path.display());
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| fail("create its directory", e))?;
     }
-    let tmp = path.with_extension("new");
+    // Named after the whole file: the setup code's is no password being
+    // written, which would be a setting (see `paritasd::stick::configured`).
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    let tmp = path.with_file_name(name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -112,7 +166,7 @@ pub fn write_password_file(path: &Path, hash: &str) -> Result<(), String> {
     {
         use std::io::Write;
         let mut file = options.open(&tmp).map_err(|e| fail("create", e))?;
-        writeln!(file, "{hash}").map_err(|e| fail("write", e))?;
+        writeln!(file, "{line}").map_err(|e| fail("write", e))?;
         file.sync_all().map_err(|e| fail("write", e))?;
     }
     std::fs::rename(&tmp, path).map_err(|e| fail("replace", e))
@@ -168,8 +222,9 @@ pub struct Auth {
     /// Held while a password is checked: one at a time, so that guesses sent
     /// all at once are counted one by one, and take the memory of one.
     checking: Mutex<()>,
-    /// Held while the first password is set, so two cannot race.
-    setting_up: Mutex<()>,
+    /// Held while the first password is set, so two cannot race. The setup
+    /// code, if its file could not be written.
+    setting_up: Mutex<Option<String>>,
     /// How long a session lasts without a request; `None`: until the
     /// server restarts (and no [`LIFETIME`] either).
     idle: Mutex<Option<Duration>>,
@@ -183,7 +238,7 @@ impl Auth {
             sessions: Mutex::new(HashMap::new()),
             failures: Mutex::new(VecDeque::new()),
             checking: Mutex::new(()),
-            setting_up: Mutex::new(()),
+            setting_up: Mutex::new(None),
             idle: Mutex::new(Some(IDLE)),
         }
     }
@@ -220,19 +275,85 @@ impl Auth {
         self.hash().map(|h| h.is_some())
     }
 
-    /// Sets the first password, while none is set, and logs in with it.
-    /// `None` if a password is already set.
-    pub fn set_first_password(&self, password: &str) -> Result<Option<Login>, String> {
+    /// The code asked for with the first password, made if there is none
+    /// yet: whoever can read it (on the server's screen, or its stick) has
+    /// the server at hand, which others on its network do not. `None` once
+    /// a password is set.
+    pub fn setup_code(&self) -> Result<Option<String>, String> {
+        self.setup_code_with(&mut self.setting_up.lock().unwrap())
+    }
+
+    fn setup_code_with(&self, kept: &mut Option<String>) -> Result<Option<String>, String> {
+        let PasswordSource::File(path) = &self.source else {
+            return Ok(None);
+        };
+        if self.hash()?.is_some() {
+            *kept = None;
+            remove_setup_code(path);
+            return Ok(None);
+        }
+        let file = setup_code_file(path);
+        if let Ok(code) = std::fs::read_to_string(&file)
+            && plain_code(&code).len() >= CODE_LEN
+        {
+            return Ok(Some(code.trim().to_owned()));
+        }
+        if let Some(code) = kept {
+            return Ok(Some(code.clone()));
+        }
+        let code = new_setup_code();
+        if let Err(why) = write_secret(&file, &code) {
+            eprintln!("the setup code is not kept: {why}");
+            *kept = Some(code.clone());
+        }
+        Ok(Some(code))
+    }
+
+    /// Sets the first password, while none is set, for someone at `from`
+    /// who gives the setup `code`, and logs in with it. `None` if a
+    /// password is already set. A wrong code counts as a failed login.
+    pub fn set_first_password(
+        &self,
+        from: Option<std::net::IpAddr>,
+        code: &str,
+        password: &str,
+    ) -> Result<Option<Login>, String> {
         let PasswordSource::File(path) = &self.source else {
             return Ok(None);
         };
         check_new_password(password)?;
-        let _setting_up = self.setting_up.lock().unwrap();
-        if self.hash()?.is_some() {
+        let mut kept = self.setting_up.lock().unwrap();
+        let Some(right) = self.setup_code_with(&mut kept)? else {
             return Ok(None);
+        };
+        {
+            let _checking = self.checking.lock().unwrap();
+            let (now, source) = (Instant::now(), source_of(from));
+            if self.too_many(now, source) {
+                return Ok(Some(Login::TooMany));
+            }
+            if !same(&plain_code(code), &plain_code(&right)) {
+                self.failures.lock().unwrap().push_back((now, source));
+                return Ok(Some(Login::Wrong));
+            }
         }
         write_password_file(path, &hash_password(password)?)?;
-        self.login(password).map(Some)
+        *kept = None;
+        self.login_from(from, password).map(Some)
+    }
+
+    /// Whether logins from `source` are refused for now (see
+    /// [`MAX_FAILURES`]).
+    fn too_many(&self, now: Instant, source: Option<[u8; 8]>) -> bool {
+        let mut failures = self.failures.lock().unwrap();
+        while failures
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > FAILURE_WINDOW)
+        {
+            failures.pop_front();
+        }
+        let mine = failures.iter().filter(|(_, s)| *s == source).count();
+        mine >= MAX_FAILURES || (mine > 0 && failures.len() >= MAX_FAILURES_ALL)
     }
 
     /// Tries to log in, from an unknown address.
@@ -249,18 +370,8 @@ impl Auth {
         let _checking = self.checking.lock().unwrap();
         let now = Instant::now();
         let source = source_of(from);
-        {
-            let mut failures = self.failures.lock().unwrap();
-            while failures
-                .front()
-                .is_some_and(|(t, _)| now.duration_since(*t) > FAILURE_WINDOW)
-            {
-                failures.pop_front();
-            }
-            let mine = failures.iter().filter(|(_, s)| *s == source).count();
-            if mine >= MAX_FAILURES || (mine > 0 && failures.len() >= MAX_FAILURES_ALL) {
-                return Ok(Login::TooMany);
-            }
+        if self.too_many(now, source) {
+            return Ok(Login::TooMany);
         }
         let Some(hash) = self.hash()? else {
             return Ok(Login::NoPassword);
@@ -403,6 +514,56 @@ mod tests {
         assert!(verify_password("nonsense", "x").is_err());
         assert!(check_new_password("short").is_err());
         assert!(check_new_password("long enough").is_ok());
+    }
+
+    /// The first password takes the setup code, which goes once it is set.
+    #[test]
+    fn the_first_password_takes_the_code() {
+        let path = std::env::temp_dir().join(format!("paritas-code-{}", std::process::id()));
+        let file = setup_code_file(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&file);
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        let code = a.setup_code().unwrap().unwrap();
+        assert_eq!(plain_code(&code).len(), CODE_LEN, "{code}");
+        // Written by way of a name that is its own: a drive without settings
+        // is one still.
+        std::fs::remove_file(&file).unwrap();
+        let mut tmp = file.clone().into_os_string();
+        tmp.push(".new");
+        std::fs::create_dir_all(&tmp).unwrap();
+        a.setup_code().unwrap().unwrap();
+        assert!(!file.exists(), "it went through {tmp:?}");
+        std::fs::remove_dir(&tmp).unwrap();
+        *a.setting_up.lock().unwrap() = None;
+        let code = a.setup_code().unwrap().unwrap();
+        // The same one from then on, also after a restart.
+        assert_eq!(a.setup_code().unwrap().as_ref(), Some(&code));
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        assert_eq!(a.setup_code().unwrap().as_ref(), Some(&code));
+        let (here, there) = ("192.0.2.7".parse().ok(), "192.0.2.8".parse().ok());
+        assert!(a.set_first_password(here, &code, "short").is_err());
+        for _ in 0..MAX_FAILURES {
+            let r = a.set_first_password(here, "", "long enough").unwrap();
+            assert_eq!(r, Some(Login::Wrong));
+        }
+        // Then not the right one either, from there.
+        let r = a.set_first_password(here, &code, "long enough").unwrap();
+        assert_eq!(r, Some(Login::TooMany));
+        assert!(!a.password_set().unwrap());
+        let typed = format!(" {} ", code.to_lowercase().replace('-', " "));
+        let r = a.set_first_password(there, &typed, "long enough").unwrap();
+        assert!(matches!(r, Some(Login::Ok { .. })), "{r:?}");
+        assert!(!file.exists());
+        assert_eq!(a.setup_code().unwrap(), None);
+        let r = a.set_first_password(there, &code, "other one").unwrap();
+        assert_eq!(r, None);
+        assert!(matches!(a.login("long enough"), Ok(Login::Ok { .. })));
+        // One left behind by a restored backup goes too.
+        std::fs::write(&file, "ABCD-EFGH").unwrap();
+        assert_eq!(a.setup_code().unwrap(), None);
+        assert!(!file.exists());
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Guesses sent all at once are no more than those sent in turn.
@@ -584,24 +745,11 @@ mod tests {
     }
 
     #[test]
-    fn first_password() {
-        let dir = std::env::temp_dir().join(format!("paritas-first-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("web-password");
-        let a = Auth::new(PasswordSource::File(path.clone()));
-        assert!(a.set_first_password("short").is_err());
-        assert!(!path.exists());
-        assert!(matches!(
-            a.set_first_password("first pass"),
-            Ok(Some(Login::Ok { .. }))
-        ));
-        assert!(a.password_set().unwrap());
-        // Only the first: once set, it is changed with the old one known.
-        assert_eq!(a.set_first_password("other pass").unwrap(), None);
-        assert!(matches!(a.login("first pass"), Ok(Login::Ok { .. })));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn the_demo_has_its_password() {
         let demo = Auth::new(PasswordSource::Fixed(hash_password("demo pass").unwrap()));
-        assert_eq!(demo.set_first_password("new demo pass").unwrap(), None);
+        assert_eq!(demo.setup_code().unwrap(), None);
+        let r = demo.set_first_password(None, "", "new demo pass").unwrap();
+        assert_eq!(r, None);
     }
 
     #[test]

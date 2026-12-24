@@ -4,9 +4,16 @@
 //! The new disk becomes the *twin* of the member's: every write to the
 //! member below the place the copy has reached goes to both, and the copy
 //! moves that place on, a range at a time, with the range locked. The old
-//! disk stays the member until the end. Nothing on any disk says that a twin
-//! exists, so a crash, a stop or a new disk that fails leave the array as it
-//! was, and the copy has to begin again.
+//! disk stays the member until the end, and nothing depends on the new one: a
+//! crash, a stop or a new disk that fails leave the array as it was.
+//!
+//! The copy goes on after a restart. A record on the new disk
+//! ([`paritas_core::format::filling`]) says how far it is, written now and
+//! then and with every superblock generation, which it names: an array that
+//! ran without the new disk meanwhile has another. After a crash, the
+//! regions that were being written to are copied again, which the
+//! dirty-region bitmap knows: a bit is cleared only once the new disk, too,
+//! has what was written there.
 //!
 //! At the end the new disk is given the member's place in one commit. It has
 //! everything before that: its own copy of the superblock is written first,
@@ -25,6 +32,50 @@ use crate::member::{Layout, Role};
 /// How much is copied under one lock: writes to the shares wait for no more
 /// than that.
 const RANGE: u64 = if cfg!(test) { 2 << 20 } else { 32 << 20 };
+
+/// How often it is recorded how far the copy is: at most this much of it is
+/// done again after a power cut.
+const RECORD_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+
+/// Whether the copy that `f` tells of can go on: made of the disk that is
+/// the member still, and up to date with the array as it was `found`.
+pub(super) fn goes_on(f: &Filling, found: &Superblock, next: &Superblock) -> bool {
+    f.array_uuid == found.array_uuid
+        && f.generation == found.generation
+        && next.members.iter().any(|e| {
+            e.member == f.member
+                && e.uuid == f.member_uuid
+                && e.state == MemberState::Active
+                && f.total >= e.data_region_bytes
+        })
+}
+
+/// Has the disk at `path` filled on, to take the place of `member`; `dirty`
+/// are the places that a crash left in doubt.
+pub(super) fn go_on(
+    member: &mut MemberDisk,
+    path: &std::path::Path,
+    f: &Filling,
+    dirty: impl Iterator<Item = Range<u64>>,
+) -> Result<()> {
+    let disk = MemberDisk::open(path, true)?;
+    if disk.read_filling()?.as_ref() != Some(f) || disk.layout().data_bytes != f.total {
+        return Err(Error::State("changed since it was scanned".into()));
+    }
+    if disk.device().logical_block_size() > member.device().logical_block_size().max(4096) {
+        return Err(Error::State("its block size is too large".into()));
+    }
+    // Beyond the member's end, and beyond the place reached, nothing was
+    // written to either.
+    let end = f.reached.min(member.layout().data_bytes);
+    let stale = dirty
+        .map(|r| r.start..r.end.min(end))
+        .filter(|r| !r.is_empty())
+        .collect();
+    member.attach_twin(disk, *f, stale);
+    Ok(())
+}
 
 /// How far the change of a disk is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,11 +190,58 @@ impl Array {
             .map_err(|e| Error::Invalid(e.to_string()))?;
         let new = MemberDisk::initialise_sized(dev, role, Some(bytes))?;
         let mut state = self.state.write().unwrap();
-        let Some(disk) = state.disks.get_mut(&member) else {
+        let State { sb, disks, .. } = &mut *state;
+        let entry = sb.members.iter().find(|e| e.member == member);
+        let (Some(disk), Some(entry)) = (disks.get_mut(&member), entry) else {
             return Err(Error::State("the disk failed meanwhile".into()));
         };
-        disk.attach_twin(new);
+        let record = Filling {
+            array_uuid: sb.array_uuid,
+            member,
+            member_uuid: entry.uuid,
+            uuid: uuid_v4(),
+            sequence: 0,
+            generation: sb.generation,
+            reached: 0,
+            total: bytes,
+        };
+        disk.attach_twin(new, record, Vec::new());
+        let twin = disk.twin().expect("just attached");
+        twin.write_record(sb.generation);
+        *self.swap_recorded.lock().unwrap() = std::time::Instant::now();
         Ok(Self::swap_of(&state).expect("just attached"))
+    }
+
+    /// Which filling the change under way is (see
+    /// [`paritas_core::format::filling`]).
+    pub fn swap_uuid(&self) -> Option<Uuid> {
+        let state = self.state();
+        state.disks.values().find_map(|d| Some(d.twin()?.uuid()))
+    }
+
+    /// Records how far the change of a disk is, for a restart to go on from.
+    pub fn record_swap(&self) {
+        let state = self.state();
+        if let Some(t) = state.disks.values().find_map(MemberDisk::twin) {
+            t.checkpoint(state.sb.generation);
+        }
+        *self.swap_recorded.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// Whether the new disk of a change failed: it may lack what was written
+    /// since.
+    pub(super) fn twin_broken(&self) -> bool {
+        let state = self.state();
+        let mut twins = state.disks.values().filter_map(MemberDisk::twin);
+        twins.any(|t| t.failure().is_some())
+    }
+
+    /// Whether a disk being filled has everything the member has in `range`,
+    /// as far as it is filled: a dirty bit there is of no more use to it.
+    pub(super) fn twin_settled(&self, range: &Range<u64>) -> bool {
+        let state = self.state();
+        let mut twins = state.disks.values().filter_map(MemberDisk::twin);
+        !twins.any(|t| t.failure().is_some() || t.is_stale(range))
     }
 
     /// Ends the change of a disk without one: the new disk is left blank.
@@ -155,6 +253,12 @@ impl Array {
         let new = twin.into_disk();
         if let Err(e) = new.wipe() {
             eprintln!("paritasd: {}: {e}", new.path().display());
+            // What it says of itself may be there still, and is not to be
+            // believed: the next generation is not the one it names.
+            let mut state = self.state.write().unwrap();
+            if let Err(e) = state.commit_dropping_failed() {
+                eprintln!("paritasd: {e}");
+            }
         }
         Some(swap)
     }
@@ -168,6 +272,9 @@ impl Array {
         if let Some(why) = self.twin_failed(swap.member) {
             self.cancel_swap();
             return Ok(Some(SwapStep::Ended { swap, why }));
+        }
+        if let Some(step) = self.freshen(&swap) {
+            return Ok(Some(step));
         }
         if swap.done >= swap.total {
             return self.finish_swap(swap).map(Some);
@@ -200,8 +307,19 @@ impl Array {
             }
             Ok(true)
         });
+        drop(_lock);
+        let step = self.copied(swap, copied.map(|_| ()));
+        if step == SwapStep::Copied && self.swap_recorded.lock().unwrap().elapsed() >= RECORD_EVERY
+        {
+            self.record_swap();
+        }
+        Ok(Some(step))
+    }
+
+    /// What copying a range came to.
+    fn copied(&self, swap: Swap, copied: Result<()>) -> SwapStep {
         match copied {
-            Ok(_) => Ok(Some(match self.swapping() {
+            Ok(()) => match self.swapping() {
                 Some(_) => SwapStep::Copied,
                 // Its old disk failed, and the twin went with it.
                 None => SwapStep::Ended {
@@ -211,15 +329,32 @@ impl Array {
                     ),
                     swap,
                 },
-            })),
+            },
             Err(e) => {
                 self.cancel_swap();
-                Ok(Some(SwapStep::Ended {
+                SwapStep::Ended {
                     swap,
                     why: e.to_string(),
-                }))
+                }
             }
         }
+    }
+
+    /// Copies again the next range that a crash left in doubt, if any is
+    /// left.
+    fn freshen(&self, swap: &Swap) -> Option<SwapStep> {
+        let range = self.state().disks.get(&swap.member)?.twin()?.stale()?;
+        let _lock = self.locks.lock(range.clone());
+        let copied = self.tolerant_in(Some(&range), |state| {
+            if let Some(twin) = state.disks.get(&swap.member).and_then(MemberDisk::twin) {
+                Self::copy(state, swap.member, &range)?;
+                if twin.failure().is_none() {
+                    twin.freshened();
+                }
+            }
+            Ok(())
+        });
+        Some(self.copied(swap.clone(), copied))
     }
 
     fn twin_failed(&self, member: Member) -> Option<String> {
@@ -361,7 +496,9 @@ impl Array {
                 }
             }
             new.flush()?;
-            write_superblocks(&[(new, uuid)], &state.sb)
+            write_superblocks(&[(new, uuid)], &state.sb)?;
+            // Of no more use: with a superblock it is a member.
+            new.erase_filling()
         })();
         if let Err(e) = written {
             state.sb = before;
@@ -565,6 +702,148 @@ mod tests {
         assert_eq!(a.health().spare_redundancy, Some(2));
         a.stop().unwrap();
         rig.assert_parity();
+    }
+
+    /// Every path of the rig, and the new disk's.
+    fn with(rig: &Rig, new: &TempDisk) -> Vec<PathBuf> {
+        let mut paths = rig.paths(&[]);
+        paths.push(new.path.clone());
+        paths
+    }
+
+    fn start(paths: &[PathBuf]) -> (Array, StartReport) {
+        Array::start(probe_all(paths), &StartOptions::default()).unwrap()
+    }
+
+    /// Both a stop and a crash: the copy goes on from where it was, and the
+    /// new disk has everything at the end.
+    #[test]
+    fn it_goes_on_after_a_restart() {
+        for (member, i) in [(Member::Parity(0), 0), (Member::Data(0), 2)] {
+            for crash in [false, true] {
+                let mut rig = Rig::new();
+                let new = TempDisk::new(60 * MIB);
+                let mut a = begin(&rig);
+                let s = a.start_swap(member, open(&new)).unwrap();
+                let mut seed = 1;
+                let mut done = 0;
+                // Cut short again and again.
+                loop {
+                    // After a crash, what was in doubt is copied first.
+                    while a.swapping().unwrap().done < done + 6 * MIB {
+                        a.swap_step().unwrap();
+                        scribble(&a, seed * 7919);
+                        a.clean_idle().unwrap();
+                        seed += 1;
+                    }
+                    let now = a.swapping().unwrap();
+                    assert!(now.done > done, "{now:?}");
+                    done = now.done;
+                    if crash {
+                        // Written since the last record, and not flushed.
+                        scribble(&a, seed * 104_729);
+                        drop(a);
+                    } else {
+                        a.stop().unwrap();
+                    }
+                    assert!(matches!(crate::scan::probe(&new.path), Probe::Filling(_)));
+                    let (next, report) = start(&with(&rig, &new));
+                    a = next;
+                    assert_eq!(report.was_clean, !crash);
+                    let on = report.changing.unwrap();
+                    assert_eq!((on.member, on.total, on.was), (member, s.total, s.was));
+                    assert!(on.done == done, "{on:?} after {done}");
+                    if crash {
+                        a.plan_resync(true, false);
+                        while a.catch_up().unwrap().is_some() {}
+                    }
+                    if done >= s.was.min(12 * MIB) {
+                        break;
+                    }
+                }
+                assert!(matches!(finish(&a), SwapStep::Done { .. }));
+                scribble(&a, 5);
+                a.stop().unwrap();
+                rig.disks[i] = new;
+                rig.assert_parity();
+                let (a, report) = rig.start(&[]);
+                assert!(report.was_clean && report.changing.is_none());
+                assert_eq!(a.health().spare_redundancy, Some(2));
+            }
+        }
+    }
+
+    /// Whatever the array did without the new disk, the copy is not used.
+    #[test]
+    fn it_does_not_go_on_without_having_seen_everything() {
+        let rig = Rig::new();
+        let new = TempDisk::new(60 * MIB);
+        let a = begin(&rig);
+        a.start_swap(Member::Data(0), open(&new)).unwrap();
+        for _ in 0..3 {
+            a.swap_step().unwrap();
+        }
+        a.stop().unwrap();
+        // Served once without it.
+        let (a, report) = rig.start(&[]);
+        assert!(report.changing.is_none());
+        a.write(0, 0, &[9; 4096], false).unwrap();
+        a.stop().unwrap();
+        let (a, report) = start(&with(&rig, &new));
+        assert!(report.changing.is_none() && report.unusable.is_empty());
+        // It can be begun again on the same disk.
+        a.start_swap(Member::Data(0), open(&new)).unwrap();
+        a.swap_step().unwrap();
+        // Started without the member's own disk: emulated from here on.
+        a.stop().unwrap();
+        let mut paths = rig.paths(&[2]);
+        paths.push(new.path.clone());
+        let (a, report) = start(&paths);
+        assert!(report.changing.is_none());
+        assert_eq!(report.newly_missing, vec![Member::Data(0)]);
+        a.stop().unwrap();
+        let (a, report) = start(&with(&rig, &new));
+        assert!(report.changing.is_none());
+        drop(a);
+        // Given up, nothing on it says that it was begun.
+        let rig = Rig::new();
+        let a = begin(&rig);
+        a.start_swap(Member::Data(0), open(&new)).unwrap();
+        a.swap_step().unwrap();
+        a.cancel_swap().unwrap();
+        assert!(matches!(crate::scan::probe(&new.path), Probe::NotMember));
+    }
+
+    /// What a new disk that failed did not get stays marked, until the
+    /// change is given up: a crash before that does not go on with it.
+    #[test]
+    fn a_failed_new_disk_keeps_its_places_marked() {
+        let rig = Rig::new();
+        let new = TempDisk::new(60 * MIB);
+        let a = begin(&rig);
+        a.start_swap(Member::Data(0), open(&new)).unwrap();
+        for _ in 0..4 {
+            a.swap_step().unwrap();
+        }
+        while a.dirty_regions() > 0 {
+            a.clean_idle().unwrap();
+        }
+        a.state().disks[&Member::Data(0)]
+            .twin()
+            .unwrap()
+            .fail("no answer".into());
+        a.write(0, MIB, &[5; 4096], true).unwrap();
+        for _ in 0..4 {
+            a.clean_idle().unwrap();
+        }
+        assert_eq!(a.dirty_regions(), 1);
+        drop(a);
+        let (a, report) = start(&with(&rig, &new));
+        assert!(report.changing.is_some());
+        assert!(matches!(finish(&a), SwapStep::Done { .. }));
+        let mut got = [0; 4096];
+        a.read(0, MIB, &mut got).unwrap();
+        assert_eq!(got, [5; 4096]);
     }
 
     #[test]

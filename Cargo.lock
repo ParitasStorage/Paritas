@@ -1449,6 +1449,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "x509-parser",
  "zip",
 ]
 

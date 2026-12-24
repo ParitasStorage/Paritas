@@ -557,7 +557,13 @@ const DEMO_PREVIOUS: &str = "0.0.9";
 impl Demo {
     /// A demo array with disk 3 missing.
     pub fn new() -> Demo {
-        Demo::default()
+        let demo = Demo::default();
+        // Made at these times however late the page asks: a backup keeps its
+        // name.
+        let now = paritasd::notify::now();
+        demo.state.lock().unwrap().stick_backups =
+            vec![now - 6 * 3600, now - 30 * 3600 - 600, now - 4 * 86_400];
+        demo
     }
 
     /// The disks outside the array; `cache`: the one the cache is on.
@@ -1963,8 +1969,21 @@ impl Backend for Demo {
         )
     }
 
-    fn set_docker(&self, enabled: Option<bool>, disk: Option<String>) -> Result<String, String> {
-        self.docker.set(enabled, disk)
+    fn set_docker(
+        &self,
+        enabled: Option<bool>,
+        disk: Option<String>,
+        look_for_updates: Option<bool>,
+    ) -> Result<String, String> {
+        self.docker.set(enabled, disk, look_for_updates)
+    }
+
+    fn look_for_images(&self) -> Result<String, String> {
+        self.docker.look()
+    }
+
+    fn project_env(&self, name: &str) -> Result<String, String> {
+        self.docker.env(name)
     }
 
     fn compose_file(&self, name: &str) -> Result<String, String> {
@@ -1975,9 +1994,10 @@ impl Backend for Demo {
         &self,
         name: &str,
         compose: &str,
+        env: Option<&str>,
         autostart: Option<bool>,
     ) -> Result<String, String> {
-        self.docker.save(name, compose, autostart)
+        self.docker.save(name, compose, env, autostart)
     }
 
     fn remove_project(&self, name: &str) -> Result<String, String> {
@@ -2378,10 +2398,8 @@ impl Backend for Demo {
 
     fn stick(&self) -> Result<paritasd::stick::StickStatus, String> {
         use paritasd::stick::{BACKUP_DIR, Backup, StickStatus};
-        let now = paritasd::notify::now();
         let state = self.state.lock().unwrap();
         let mut times: Vec<u64> = state.stick_backups.clone();
-        times.extend([now - 6 * 3600, now - 30 * 3600 - 600, now - 4 * 86_400]);
         times.sort_unstable_by(|a, b| b.cmp(a));
         Ok(StickStatus {
             present: true,

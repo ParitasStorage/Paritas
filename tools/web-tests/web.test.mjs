@@ -1,9 +1,12 @@
 // The web page in a real browser, showing the demo (see README.md). The
 // tests go in order, on one demo, each leaving it as the next expects.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, afterEach, before, test as nodeTest } from 'node:test';
-import { Demo, sleep } from './browser.mjs';
+import { Demo, freePort, paritas, sleep } from './browser.mjs';
 
 const test = (name, run) => nodeTest(name, { timeout: 120000 }, run);
 
@@ -27,6 +30,42 @@ test('scripts insert text only, never HTML', () => {
       // Two draw the page's own icons, from its own code.
       .replace(/\.innerHTML = (t\.icon|ICONS\[kind\] \|\| ICONS\.file);/g, '');
     assert.doesNotMatch(code, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(/, f);
+  }
+});
+
+// First, as its login takes the place of the demo's: a cookie is the host's,
+// whatever the port.
+test('a new server takes the code from its screen, then a password', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paritas-setup-'));
+  const port = await freePort();
+  const server = spawn(paritas(), ['web', '--listen', `127.0.0.1:${port}`, '--password-file', join(dir, 'web-password')], { stdio: 'ignore' });
+  const demo = d.url;
+  try {
+    d.url = `http://127.0.0.1:${port}/`;
+    await d.until(async () => (await fetch(d.url).catch(() => null))?.ok, 'the server answers');
+    const file = join(dir, 'web-password.code');
+    const code = readFileSync(file, 'utf8').trim();
+    assert.match(code, /^[2-9A-Z]{4}-[2-9A-Z]{4}$/);
+    await d.load();
+    await d.until('!document.getElementById("setup-form").hidden');
+    assert.equal(await d.js('document.activeElement.id'), 'setup-code');
+    const send = async (typed) => {
+      await d.set('setup-code', typed);
+      await d.set('setup-password', 'long enough');
+      await d.set('setup-again', 'long enough');
+      await d.js('document.getElementById("setup-form").requestSubmit()');
+    };
+    await send('WRNG-CDEF');
+    await d.until('/not the code/i.test(document.getElementById("setup-error").innerText)');
+    await send(code.toLowerCase());
+    await d.until('!document.body.classList.contains("gated")', 'logged in');
+    assert.equal(existsSync(file), false);
+  } finally {
+    d.url = demo;
+    server.kill();
+    await sleep(300);
+    rmSync(dir, { recursive: true, force: true });
+    await d.load();
   }
 });
 
@@ -64,6 +103,13 @@ test('the tools are together, and open at their old addresses', async () => {
   await d.until('/File Explorer/.test(document.title)');
   assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
   assert.equal(await d.js('document.querySelector("[data-group=tools] .group-button").getAttribute("aria-expanded")'), 'true');
+});
+
+test('the menu says in a word how the array is', async () => {
+  assert.equal(await d.js('document.querySelector("#menu a[data-route=storage] .mark").textContent'), 'Degraded');
+  // Whole again, but with a disk that has pending sectors.
+  await d.js('markArray({ running: true, status: { ...lastStatus.status, summary: { tone: "warn", title: "Protected: can survive 2 more disk failures", detail: "" } } })');
+  assert.equal(await d.js('document.querySelector("#menu a[data-route=storage] .mark").textContent'), 'Attention');
 });
 
 test('each disk of the array shows its connection and serial number', async () => {
@@ -442,6 +488,74 @@ test('a stack from a template, and its containers', async () => {
   await d.until('/from-test/.test(document.querySelector(\'[data-page="docker/stacks"]\').innerText)');
 });
 
+test('the page is served with a certificate of your own', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paritas-cert-'));
+  const names = 'subjectAltName=DNS:nas.example.com,DNS:*.lan.example';
+  const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '90', '-subj', '/CN=nas.example.com', '-addext', names, '-keyout', join(dir, 'key'), '-out', join(dir, 'cert')], { env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+  const [cert, key] = made.status === 0 ? ['cert', 'key'].map((f) => readFileSync(join(dir, f), 'utf8')) : [];
+  rmSync(dir, { recursive: true, force: true });
+  if (!cert) return t.skip('no openssl to make one with');
+  await d.go('settings/system');
+  await d.until('/Made by Paritas/.test(document.getElementById("cert-facts").innerText)');
+  await d.click('#cert-open');
+  await d.set('cert-text', 'nonsense');
+  await d.js('document.getElementById("cert-form").requestSubmit()');
+  await d.until('/No certificate in it/.test(document.getElementById("cert-error").innerText)');
+  await d.set('cert-text', cert);
+  await d.js('document.getElementById("cert-form").requestSubmit()');
+  await d.until('/No key in it/.test(document.getElementById("cert-error").innerText)');
+  await d.set('cert-key', key);
+  await d.js('document.getElementById("cert-form").requestSubmit()');
+  await d.until('/Your own/.test(document.getElementById("cert-facts").innerText)');
+  const facts = await d.text('#cert-facts');
+  assert.match(facts, /nas\.example\.com, \*\.lan\.example/);
+  assert.match(facts, /Signed by\s+Itself/);
+  assert.match(await d.text('#cert-warning'), /signed by itself/);
+  // The key is gone from the page.
+  assert.equal(await d.js('document.getElementById("cert-key").value'), '');
+  await d.click('#cert-remove');
+  await d.until('/Made by Paritas/.test(document.getElementById("cert-facts").innerText)');
+});
+
+test('newer images are told of, and got by an update', async () => {
+  await d.go('docker/stacks');
+  await d.until('/Update available/.test(document.getElementById("docker-stacks").innerText)');
+  await d.go('docker/stacks/media');
+  await d.until('/Newer images are there for\\s+jellyfin/.test(document.getElementById("docker-stack").innerText)');
+  await d.js('[...document.querySelectorAll("#docker-stack button")].find((b) => b.textContent === "Update").click()');
+  await d.until('!/Newer images/.test(document.getElementById("docker-stack").innerText)');
+  await d.go('docker/settings');
+  await d.until('/no newer ones/.test(document.getElementById("docker-updates-now").innerText)');
+  await d.click('#docker-updates-look');
+  await d.until('/No newer images/.test(document.body.innerText)');
+});
+
+test('a stack has its variables beside its Compose file', async () => {
+  const edit = async () => {
+    await d.go('docker/stacks/media');
+    await d.until('document.getElementById("docker-stack-title").textContent === "media"');
+    await d.js('[...document.querySelectorAll("#docker-stack button")].find((b) => b.textContent === "Edit…").click()');
+    await d.until('/jellyfin/.test(document.getElementById("docker-edit-compose").value)');
+  };
+  await edit();
+  await d.js('document.getElementById("docker-edit-env-part").open = true');
+  await d.until('!document.getElementById("docker-edit-env").disabled');
+  await sleep(200);
+  await d.set('docker-edit-env', 'DB_PASSWORD=not shown\nTZ=UTC');
+  await d.js('document.getElementById("docker-edit-form").requestSubmit()');
+  await d.until('/Variables: DB_PASSWORD, TZ/.test(document.getElementById("docker-stack").innerText)');
+  assert.doesNotMatch(await d.text('#docker-stack'), /not shown/);
+  // Saved again without looking at them, they stay.
+  await edit();
+  assert.equal(await d.js('document.getElementById("docker-edit-env").value'), '');
+  await d.js('document.getElementById("docker-edit-form").requestSubmit()');
+  await d.until('!document.getElementById("docker-edit-dialog").open');
+  await edit();
+  await d.js('document.getElementById("docker-edit-env-part").open = true');
+  await d.until('/^DB_PASSWORD=not shown/.test(document.getElementById("docker-edit-env").value)');
+  await d.js('document.getElementById("docker-edit-dialog").close()');
+});
+
 test('a virtual machine is made, started and typed into', async () => {
   await d.go('vms');
   await d.until('!document.getElementById("vm-add").hidden');
@@ -496,6 +610,10 @@ test('the array view shows the cache too, beside the array', async () => {
   assert.equal(await d.js('document.querySelector("#disk-view .block.cache").getAttribute("href")'), '#/storage/cache');
   assert.equal(await d.js('document.querySelector(".array-outline .block.cache")'), null);
   assert.match(await d.text('#disk-legend'), /Cache/);
+  // And the list below it, with how full it is.
+  const row = await d.js('[...document.querySelectorAll("#dash-disks li")].map((li) => li.innerText).find((t) => /^Cache/.test(t)) || ""');
+  assert.match(row, /%/);
+  assert.equal(await d.js('[...document.querySelectorAll("#dash-disks a")].at(-1).getAttribute("href")'), '#/storage/cache');
 });
 
 test('a disk is put outside the chassis, and that is kept', async () => {

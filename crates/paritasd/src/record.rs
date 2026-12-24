@@ -53,6 +53,13 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// The time, in seconds since 1970.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Reads the record at `path`: `None` if there is none, or none that
 /// parses. If `path` is there but broken (cut short by a power cut, or
 /// emptied by the repair after one), its copy `NAME.tmp` is read.

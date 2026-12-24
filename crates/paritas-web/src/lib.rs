@@ -31,9 +31,12 @@
 //! | `GET /api/status` | `{"running":true,"status":{…}}` (an [`ArrayStatus`]), or `{"running":false,"stopped":{…}}` (a [`StoppedStatus`](paritasd::control::StoppedStatus), `null` if no server runs). Logged in. |
 //! | `GET /api/session` | `{"logged_in":…,"csrf":…,"password_set":…,"login_allowed":…,"tls":…,"demo":…}`: the only answer without a login besides the page itself, saying nothing about the system. |
 //! | `POST /api/login` | `{"password":"…"}`: logs in, setting the session cookie. |
-//! | `POST /api/setup` | `{"password":"…"}`: sets the first password while none is set, and logs in (409 once one is set). HTTPS or localhost only. |
+//! | `POST /api/setup` | `{"code":"…","password":"…"}`: sets the first password while none is set, given the setup code from the server's screen, and logs in (409 once one is set). HTTPS or localhost only. |
 //! | `POST /api/logout` | Ends the session. |
 //! | `POST /api/logout/all` | Ends every login, this one too. Logged in. |
+//! | `GET /api/certificate` | `{"https":true,"certificate":{"own":…,"names":[…],"issuer":…,"self_signed":…,"from":…,"until":…,"fingerprint":…,"problem":…}}`: what the page is served with; `null` where it cannot be changed here. Logged in. |
+//! | `POST /api/certificate` | `{"pem":"…"}`: the administrator's own certificate, those leading to its authority, and its key; served at once. Never given back. Logged in. |
+//! | `POST /api/certificate/remove` | Serves the one Paritas made again. Logged in. |
 //! | `POST /api/password` | `{"current":"…","new":"…"}`: changes the web password; every other login ends. Logged in. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
@@ -76,7 +79,9 @@
 //! | `POST /api/docker` | `{"enabled":true,"location":"auto"}` (either; `location` is `auto`, `usb` or a data disk, `disk2`): turns Docker on or off, or moves its data. Logged in. |
 //! | `GET /api/docker/compose?name=<p>` | `{"name":…,"compose":"…"}`: a project's Compose file. Logged in. |
 //! | `GET /api/docker/logs?name=<p>&lines=<n>` | `{"name":…,"logs":"…"}`: its containers' logs, the last `n` lines of each (200). Logged in. |
-//! | `POST /api/docker/project` | `{"name":"web","compose":"services: …","autostart":true}`: adds or changes a project, checked by Compose. Logged in. |
+//! | `GET /api/docker/env?name=<p>` | `{"name":…,"env":"…"}`: a project's variables (its `.env`), as they were written. Logged in. |
+//! | `POST /api/docker/project` | `{"name":"web","compose":"services: …","env":"PASSWORD=…","autostart":true}`: adds or changes a project, checked by Compose; without `env`, its variables stay as they are. Logged in. |
+//! | `POST /api/docker/updates` | Asks the registries now for newer images of the containers. Logged in. |
 //! | `POST /api/docker/project/remove` | `{"name":"web"}`: takes it down and removes it (volumes and folder kept). Logged in. |
 //! | `POST /api/docker/project/action` | `{"name":"web","action":"up"}` (`down`, `restart`, `pull`, `update`): in the background. Logged in. |
 //! | `GET /api/docker/objects` | `{"objects":{"containers":[…],"networks":[…],"volumes":[…]}}` ([`DockerObjects`](paritasd::docker_objects::DockerObjects)): every container, network and volume. Logged in. |
@@ -149,6 +154,7 @@ use std::path::{Path, PathBuf};
 
 pub mod auth;
 pub mod backend;
+pub mod certs;
 pub mod consoles;
 pub mod demo;
 mod demo_cache;
@@ -181,6 +187,7 @@ const VMS_JS: &str = include_str!("../assets/vms.js");
 const NETWORK_JS: &str = include_str!("../assets/network.js");
 const REMOTE_JS: &str = include_str!("../assets/remote.js");
 const UPS_JS: &str = include_str!("../assets/ups.js");
+const CERTIFICATE_JS: &str = include_str!("../assets/certificate.js");
 const SAS_JS: &str = include_str!("../assets/sas.js");
 const SUMS_JS: &str = include_str!("../assets/sums.js");
 const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
@@ -204,7 +211,7 @@ pub(crate) const CSRF_HEADER: &str = "X-Paritas-CSRF";
 pub(crate) const BACKGROUND_HEADER: &str = "X-Paritas-Background";
 
 /// Largest request body accepted.
-pub(crate) const MAX_BODY: u64 = 16 << 10;
+pub(crate) const MAX_BODY: u64 = 64 << 10;
 
 /// Where a release zip is uploaded: its body is streamed to a file, not
 /// read whole (see [`App::upload_allowed`]).
@@ -530,6 +537,9 @@ pub struct App<'a> {
     /// Browsers are told to use HTTPS only (HSTS): with a certificate they
     /// trust, never a self-signed one, which they could no longer accept.
     pub(crate) hsts: bool,
+    /// The certificate it is served with, if that can be changed here: not
+    /// without HTTPS, nor with one given at the start.
+    certs: Option<std::sync::Arc<certs::Certs>>,
 }
 
 /// The `Strict-Transport-Security` header sent with [`App::with_hsts`]: a
@@ -560,7 +570,14 @@ impl<'a> App<'a> {
             demo,
             consoles: consoles::Consoles::default(),
             hsts: false,
+            certs: None,
         }
+    }
+
+    /// Lets the certificate be changed on the page.
+    pub fn with_certs(mut self, certs: Option<std::sync::Arc<certs::Certs>>) -> App<'a> {
+        self.certs = certs;
+        self
     }
 
     /// Tells browsers to use HTTPS only (see [`HSTS`]): for a certificate
@@ -602,6 +619,7 @@ impl<'a> App<'a> {
             "/network.js" => Reply::new(200, "text/javascript; charset=utf-8", NETWORK_JS),
             "/remote.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTE_JS),
             "/ups.js" => Reply::new(200, "text/javascript; charset=utf-8", UPS_JS),
+            "/certificate.js" => Reply::new(200, "text/javascript; charset=utf-8", CERTIFICATE_JS),
             "/sas.js" => Reply::new(200, "text/javascript; charset=utf-8", SAS_JS),
             "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
@@ -630,6 +648,16 @@ impl<'a> App<'a> {
                 Err(why) => Reply::error(502, &why),
             },
             "/api/session" => self.session_info(req),
+            "/api/certificate" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => Reply::json(
+                    200,
+                    json!({
+                        "https": self.tls || self.demo,
+                        "certificate": self.certs.as_ref().map(|c| c.status()),
+                    }),
+                ),
+            },
             "/api/disks" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.disks() {
@@ -845,29 +873,36 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 },
             },
-            "/api/docker/compose" | "/api/docker/logs" => match self.logged_in(req) {
-                None => Reply::error(401, "log in first"),
-                Some(_) => {
-                    let q = query(req.url);
-                    let Some(name) = param(&q, "name") else {
-                        return Reply::error(400, "give name");
-                    };
-                    if path == "/api/docker/compose" {
-                        match self.backend.compose_file(name) {
-                            Ok(t) => Reply::json(200, json!({ "name": name, "compose": t })),
-                            Err(why) => Reply::error(409, &why),
-                        }
-                    } else {
-                        let lines = param(&q, "lines")
-                            .and_then(|l| l.parse().ok())
-                            .unwrap_or(200);
-                        match self.backend.project_logs(name, lines) {
-                            Ok(t) => Reply::json(200, json!({ "name": name, "logs": t })),
-                            Err(why) => Reply::error(409, &why),
+            "/api/docker/compose" | "/api/docker/env" | "/api/docker/logs" => {
+                match self.logged_in(req) {
+                    None => Reply::error(401, "log in first"),
+                    Some(_) => {
+                        let q = query(req.url);
+                        let Some(name) = param(&q, "name") else {
+                            return Reply::error(400, "give name");
+                        };
+                        if path == "/api/docker/compose" {
+                            match self.backend.compose_file(name) {
+                                Ok(t) => Reply::json(200, json!({ "name": name, "compose": t })),
+                                Err(why) => Reply::error(409, &why),
+                            }
+                        } else if path == "/api/docker/env" {
+                            match self.backend.project_env(name) {
+                                Ok(t) => Reply::json(200, json!({ "name": name, "env": t })),
+                                Err(why) => Reply::error(409, &why),
+                            }
+                        } else {
+                            let lines = param(&q, "lines")
+                                .and_then(|l| l.parse().ok())
+                                .unwrap_or(200);
+                            match self.backend.project_logs(name, lines) {
+                                Ok(t) => Reply::json(200, json!({ "name": name, "logs": t })),
+                                Err(why) => Reply::error(409, &why),
+                            }
                         }
                     }
                 }
-            },
+            }
             "/api/console" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => {
@@ -1010,6 +1045,7 @@ impl<'a> App<'a> {
             | "/api/logout"
             | "/api/logout/all"
             | "/api/password"
+            | "/api/certificate/remove"
             | "/api/replace"
             | "/api/create"
             | "/api/add"
@@ -1041,6 +1077,7 @@ impl<'a> App<'a> {
             | "/api/system/network/revert"
             | "/api/docker/project"
             | "/api/docker/project/remove"
+            | "/api/docker/updates"
             | "/api/docker/project/action"
             | "/api/docker/container/action"
             | "/api/docker/network"
@@ -1554,6 +1591,8 @@ impl<'a> App<'a> {
             "/api/logout"
                 | "/api/logout/all"
                 | "/api/password"
+                | "/api/certificate"
+                | "/api/certificate/remove"
                 | "/api/replace"
                 | "/api/create"
                 | "/api/add"
@@ -1588,6 +1627,7 @@ impl<'a> App<'a> {
                 | "/api/vms"
                 | "/api/docker/project"
                 | "/api/docker/project/remove"
+                | "/api/docker/updates"
                 | "/api/docker/project/action"
                 | "/api/docker/container/action"
                 | "/api/docker/network"
@@ -1711,6 +1751,24 @@ impl<'a> App<'a> {
                     Ok(Login::NoPassword) => Reply::error(409, "no password is set"),
                     Err(why) => Reply::error(409, &why),
                 }
+            }
+            "/api/certificate" | "/api/certificate/remove" => {
+                let Some(certs) = &self.certs else {
+                    return Reply::error(
+                        409,
+                        "the certificate was given when the web server was started, or it \
+                         serves without HTTPS: it cannot be changed here",
+                    );
+                };
+                if path.ends_with("remove") {
+                    log(req, "remove the web page's own certificate");
+                    return Reply::done(certs.remove());
+                }
+                let Some(pem) = body["pem"].as_str() else {
+                    return Reply::error(400, "give pem: the certificate and its key");
+                };
+                log(req, "set the web page's own certificate");
+                Reply::done(certs.set(pem))
             }
             "/api/replace" => {
                 let (Some(member), Some(disk)) = (body["member"].as_str(), body["disk"].as_str())
@@ -2151,14 +2209,15 @@ impl<'a> App<'a> {
             "/api/docker" => {
                 let enabled = body["enabled"].as_bool();
                 let location = body["location"].as_str().map(str::to_string);
-                if enabled.is_none() && location.is_none() {
-                    return Reply::error(400, "give enabled or location");
+                if enabled.is_none() && location.is_none() && body["look_for_updates"].is_null() {
+                    return Reply::error(400, "give enabled, location or look_for_updates");
                 }
                 log(
                     req,
                     &format!("change Docker: on {enabled:?}, data on {location:?}"),
                 );
-                Reply::done(self.backend.set_docker(enabled, location))
+                let look = body["look_for_updates"].as_bool();
+                Reply::done(self.backend.set_docker(enabled, location, look))
             }
             "/api/cache" => {
                 let Some(disk) = body["disk"].as_str() else {
@@ -2237,10 +2296,16 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give name and compose");
                 };
                 log(req, &format!("save the Compose project {name}"));
-                Reply::done(
-                    self.backend
-                        .save_project(name, compose, body["autostart"].as_bool()),
-                )
+                Reply::done(self.backend.save_project(
+                    name,
+                    compose,
+                    body["env"].as_str(),
+                    body["autostart"].as_bool(),
+                ))
+            }
+            "/api/docker/updates" => {
+                log(req, "look for newer images");
+                Reply::done(self.backend.look_for_images())
             }
             "/api/docker/project/remove" => {
                 let Some(name) = body["name"].as_str() else {
@@ -2494,8 +2559,8 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Sets the first password, while none is set: as TrueNAS and others
-    /// do, the first visit (over HTTPS, or on this machine) chooses it.
+    /// Sets the first password, while none is set, for whoever has the setup
+    /// code from the server's screen (over HTTPS, or on this machine).
     fn setup(&self, req: &HttpRequest, body: &Value) -> Reply {
         if !self.logins_allowed() {
             return Reply::error(
@@ -2503,10 +2568,15 @@ impl<'a> App<'a> {
                 "setting the password from the network needs HTTPS: start paritas web with --tls on",
             );
         }
-        let Some(password) = body["password"].as_str() else {
-            return Reply::error(400, "give the password");
+        let (Some(password), Some(code)) = (body["password"].as_str(), body["code"].as_str())
+        else {
+            return Reply::error(
+                400,
+                "give the password, and the code on the server's screen",
+            );
         };
-        match self.auth.set_first_password(password) {
+        let from = req.remote.map(|r| r.ip());
+        match self.auth.set_first_password(from, code, password) {
             Ok(Some(Login::Ok { session, csrf })) => {
                 log(req, "set the first web password, and logged in");
                 Reply::json(
@@ -2515,7 +2585,17 @@ impl<'a> App<'a> {
                 )
                 .with_cookie(cookie(&session, 12 * 60 * 60, self.tls))
             }
-            Ok(Some(_)) => Reply::error(500, "the password was set, but logging in failed"),
+            Ok(Some(Login::Wrong)) => {
+                log(req, "wrong setup code");
+                Reply::error(403, "that is not the code on the server's screen")
+            }
+            Ok(Some(Login::TooMany)) => {
+                log(req, "setup refused: too many failures");
+                Reply::error(429, "too many failed attempts; wait a minute")
+            }
+            Ok(Some(Login::NoPassword)) => {
+                Reply::error(500, "the password was set, but logging in failed")
+            }
             Ok(None) => Reply::error(409, "a password is already set: log in with it"),
             Err(why) if why.starts_with("the password") => Reply::error(400, &why),
             Err(why) => Reply::error(500, &why),

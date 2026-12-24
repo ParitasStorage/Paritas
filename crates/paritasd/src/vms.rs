@@ -48,6 +48,15 @@ pub const BRIDGE: &str = "pvm0";
 const MACHINE: &str = "pc-q35-10.0";
 const OVMF_CODE: &str = "/usr/share/OVMF/OVMF_CODE_4M.fd";
 const OVMF_VARS: &str = "/usr/share/OVMF/OVMF_VARS_4M.fd";
+/// The firmware with Secure Boot, and its settings with Microsoft's keys,
+/// which Windows and most of Linux are signed for.
+const OVMF_CODE_SECURE: &str = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd";
+const OVMF_VARS_SECURE: &str = "/usr/share/OVMF/OVMF_VARS_4M.ms.fd";
+/// The program that is a machine's TPM.
+const SWTPM: &str = "/usr/bin/swtpm";
+/// What a machine's TPM keeps, in its folder: with it goes what the guest
+/// locked with it, such as a disk's encryption.
+const TPM: &str = "tpm";
 /// Memory left to the system, which runs from it, when one is started.
 const KEEP_FREE: u64 = 512 << 20;
 /// How long a machine has to shut down when asked.
@@ -89,6 +98,10 @@ pub struct VmSpec {
     /// UEFI firmware, rather than a BIOS.
     #[serde(default)]
     pub uefi: bool,
+    /// Secure Boot and a TPM 2.0, both of which Windows 11 asks for. With
+    /// UEFI only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
     /// Its network cards.
     #[serde(default)]
     pub nics: Vec<VmNic>,
@@ -312,6 +325,9 @@ impl VmSpec {
                 ));
             }
         }
+        if self.secure && !self.uefi {
+            return Err("Secure Boot and a TPM need UEFI firmware, not a BIOS".into());
+        }
         if self.usb.len() > crate::vm_usb::MOST {
             return Err(format!(
                 "give it at most {} USB devices",
@@ -348,6 +364,15 @@ impl VmSpec {
             }
         }
         Ok(())
+    }
+}
+
+/// The machine's UEFI settings, in its folder: each firmware has its own.
+fn uefi_vars(spec: &VmSpec) -> &'static str {
+    if spec.secure {
+        "uefi-vars-secure.fd"
+    } else {
+        "uefi-vars.fd"
     }
 }
 
@@ -413,7 +438,13 @@ fn qemu_args(
     add("-uuid", c.uuid.clone());
     add(
         "-machine",
-        format!("{},accel={}", c.machine, if kvm { "kvm" } else { "tcg" }),
+        format!(
+            "{},accel={}{}",
+            c.machine,
+            if kvm { "kvm" } else { "tcg" },
+            // For firmware whose settings only it may write.
+            if s.secure { ",smm=on" } else { "" }
+        ),
     );
     add("-cpu", cpu.into());
     add("-smp", format!("{0},sockets=1,cores={0},threads=1", s.cpus));
@@ -452,14 +483,29 @@ fn qemu_args(
         "virtserialport,chardev=agent,name=org.qemu.guest_agent.0".into(),
     );
     if s.uefi {
+        let code = if s.secure {
+            add(
+                "-global",
+                "driver=cfi.pflash01,property=secure,value=on".into(),
+            );
+            add("-global", "ICH9-LPC.disable_s3=1".into());
+            OVMF_CODE_SECURE
+        } else {
+            OVMF_CODE
+        };
         add(
             "-drive",
-            format!("if=pflash,unit=0,format=raw,readonly=on,file={OVMF_CODE}"),
+            format!("if=pflash,unit=0,format=raw,readonly=on,file={code}"),
         );
         add(
             "-drive",
-            format!("if=pflash,unit=1,format=raw,file={}", file("uefi-vars.fd")),
+            format!("if=pflash,unit=1,format=raw,file={}", file(uefi_vars(s))),
         );
+    }
+    if s.secure {
+        add("-chardev", format!("socket,id=tpm,path={}", at("tpm")));
+        add("-tpmdev", "emulator,id=tpm0,chardev=tpm".into());
+        add("-device", "tpm-crb,tpmdev=tpm0".into());
     }
     if s.disk_gib > 0 {
         add(
@@ -1511,17 +1557,31 @@ impl Vms {
         })
     }
 
-    /// The array is started, its disks mounted under `mount_root`: starts
-    /// the machines set to.
-    pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+    /// The array's disks are mounted under `mount_root`: machines can be made,
+    /// changed and started. Those that start by themselves do so in
+    /// [`array_started`](Self::array_started).
+    pub fn disks_mounted(&self, mount_root: &Path) {
         if self.cancelled() {
             return;
         }
         self.state.lock().unwrap().mount_root = Some(mount_root.to_path_buf());
+        if self.config.is_some() && self.settings().enabled {
+            // Why not is kept, and told by `array_started`.
+            let _ = self.make_ready();
+        }
+    }
+
+    /// The array is started, its disks mounted under `mount_root`: starts
+    /// the machines set to.
+    pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+        self.disks_mounted(mount_root);
+        if self.cancelled() {
+            return;
+        }
         if self.config.is_none() || !self.settings().enabled {
             return;
         }
-        if let Err(e) = self.make_ready() {
+        if let Err(e) = self.ready() {
             self.tell("Virtual machines cannot run", &e);
             return;
         }
@@ -1794,11 +1854,23 @@ impl Vms {
             }
             .map_err(|e| format!("its disk was not made: {e}"))?;
         }
-        let vars = dir.join("uefi-vars.fd");
-        if config.spec.uefi && !self.programs.host(&vars).is_file() {
+        let spec = &config.spec;
+        let vars = dir.join(uefi_vars(spec));
+        if spec.uefi && !self.programs.host(&vars).is_file() {
+            let from = if spec.secure {
+                OVMF_VARS_SECURE
+            } else {
+                OVMF_VARS
+            };
             self.programs
-                .run("cp", &[OVMF_VARS, &vars.display().to_string()])
+                .run("cp", &[from, &vars.display().to_string()])
                 .map_err(|e| format!("its UEFI settings were not made: {e}"))?;
+        }
+        if spec.secure {
+            let tpm = dir.join(TPM).display().to_string();
+            self.programs
+                .run("mkdir", &["-p", "-m", "0700", &tpm])
+                .map_err(|e| format!("its TPM was not made: {e}"))?;
         }
         Ok(())
     }
@@ -1955,7 +2027,7 @@ impl Vms {
         let kvm = self.kvm();
         for (needed, file) in [
             (spec.disk_gib > 0, "disk.qcow2"),
-            (spec.uefi, "uefi-vars.fd"),
+            (spec.uefi, uefi_vars(spec)),
         ] {
             let path = dir.join(file);
             if needed && !self.programs.host(&path).is_file() {
@@ -2077,7 +2149,20 @@ impl Vms {
         ];
         args.extend(properties.iter().map(|p| format!("--property={p}")));
         args.push("--".into());
-        if !open.is_empty() {
+        // Its TPM runs beside it, there before QEMU asks for it, and ends
+        // with it.
+        let tpm = if spec.secure {
+            let _ = run("rm", &["-f", &socket(name, "tpm").display().to_string()]);
+            format!(
+                "{SWTPM} socket --tpm2 --daemon --terminate --tpmstate dir={},mode=0600 \
+                 --ctrl type=unixio,path={},mode=0600 && ",
+                dir.join(TPM).display(),
+                socket(name, "tpm").display()
+            )
+        } else {
+            String::new()
+        };
+        if !open.is_empty() || !tpm.is_empty() {
             // QEMU takes its places on the local network as descriptors, from
             // 3 on. The paths are of the kernel's making: /dev/tap7.
             let opened: Vec<String> = open
@@ -2085,7 +2170,7 @@ impl Vms {
                 .enumerate()
                 .map(|(n, tap)| format!(" {}<>{tap}", n + 3))
                 .collect();
-            let script = format!(r#"exec "$@"{}"#, opened.concat());
+            let script = format!(r#"{tpm}exec "$@"{}"#, opened.concat());
             args.extend(["/bin/sh", "-c", &script, "sh"].map(String::from));
         }
         args.push("/usr/bin/qemu-system-x86_64".into());
@@ -2136,7 +2221,7 @@ impl Vms {
             .unwrap_or_default();
             let why = said
                 .lines()
-                .rfind(|l| l.contains("qemu-system"))
+                .rfind(|l| l.contains("qemu-system") || l.contains("swtpm"))
                 .unwrap_or(&e);
             return Err(format!("{name} did not start: {why}"));
         }
@@ -2558,6 +2643,8 @@ mod tests {
         assert!(with(&|s| s.cpus = 0).is_err());
         assert!(with(&|s| s.memory_mib = 10).is_err());
         assert!(with(&|s| s.disk_gib = 0).is_err(), "nothing to start");
+        assert!(with(&|s| s.secure = true).is_ok());
+        assert!(with(&|s| (s.secure, s.uefi) = (true, false)).is_err());
         for (iso, ok) in [
             ("/mnt/user/isos/a, b.iso", true),
             ("/etc/shadow", false),
@@ -2601,7 +2688,22 @@ mod tests {
         ] {
             assert!(l.contains(part), "{part} not in {l}");
         }
-        assert!(!l.contains("net1"), "{l}");
+        assert!(
+            !l.contains("net1") && !l.contains("tpm") && !l.contains("smm"),
+            "{l}"
+        );
+        c.spec.secure = true;
+        let l = line(&c, true);
+        for part in [
+            "accel=kvm,smm=on",
+            "readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+            "file=/mnt/disk1/vms/web/uefi-vars-secure.fd",
+            "path=/run/paritas/vms/web.tpm",
+            "tpm-crb,tpmdev=tpm0",
+        ] {
+            assert!(l.contains(part), "{part} not in {l}");
+        }
+        c.spec.secure = false;
         c.spec.os = GuestOs::Windows;
         c.spec.uefi = false;
         c.spec.nics = vec![VmNic {

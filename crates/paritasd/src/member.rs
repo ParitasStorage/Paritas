@@ -10,6 +10,7 @@ use crate::gpt::{self, Geometry, Partition};
 use crate::random::uuid_v4;
 use crate::{Error, Result};
 use paritas_core::format::bitmap::{self, DirtyBitmap};
+use paritas_core::format::filling::{self, Filling};
 use paritas_core::format::outdated::{self, OutOfDate};
 use paritas_core::format::superblock::{CopyStatus, SUPERBLOCK_SIZE, Superblock, choose_copy};
 use paritas_core::format::{
@@ -19,6 +20,8 @@ use paritas_core::format::{
     SUPERBLOCK_B_OFFSET, Uuid,
 };
 use paritas_core::recovery::Member;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::Path;
 
 /// Whether a disk holds data or parity.
@@ -175,6 +178,11 @@ pub struct Twin {
     disk: Box<MemberDisk>,
     reached: std::sync::atomic::AtomicU64,
     failed: std::sync::Mutex<Option<String>>,
+    /// What the record on it says (see [`paritas_core::format::filling`]).
+    record: std::sync::Mutex<Filling>,
+    /// Below the place reached, where it may lack what was being written
+    /// when the server went down: to be copied again.
+    stale: std::sync::Mutex<VecDeque<Range<u64>>>,
 }
 
 impl Twin {
@@ -207,6 +215,53 @@ impl Twin {
     /// Notes why it cannot be used.
     pub fn fail(&self, why: String) {
         self.failed.lock().unwrap().get_or_insert(why);
+    }
+
+    /// The first range to copy again, if any is left.
+    pub fn stale(&self) -> Option<Range<u64>> {
+        self.stale.lock().unwrap().front().cloned()
+    }
+
+    /// Whether some of `range` is to be copied again.
+    pub fn is_stale(&self, range: &Range<u64>) -> bool {
+        let stale = self.stale.lock().unwrap();
+        stale
+            .iter()
+            .any(|r| r.start < range.end && range.start < r.end)
+    }
+
+    /// Notes that the first of them was copied again.
+    pub fn freshened(&self) {
+        self.stale.lock().unwrap().pop_front();
+    }
+
+    /// Which filling it is.
+    pub fn uuid(&self) -> Uuid {
+        self.record.lock().unwrap().uuid
+    }
+
+    /// Makes what it holds durable, and records how far that is: what a
+    /// restart goes on from.
+    pub fn checkpoint(&self, generation: u64) {
+        // Before the flush: nothing copied after it is counted.
+        let whole = self.stale().map_or(u64::MAX, |r| r.start);
+        let reached = self.reached().min(whole);
+        self.flush();
+        self.record.lock().unwrap().reached = reached;
+        self.write_record(generation);
+    }
+
+    /// Writes the record, as far as it was made durable last, for the
+    /// superblock `generation`. Not if the disk failed: it may lack
+    /// something then.
+    pub fn write_record(&self, generation: u64) {
+        let mut record = self.record.lock().unwrap();
+        record.generation = generation;
+        let (slot, bytes) = record.encode_next();
+        self.try_to(|d| {
+            d.write_filling(slot, &bytes)?;
+            d.dev.flush()
+        });
     }
 
     fn try_to(&self, op: impl FnOnce(&MemberDisk) -> Result<()>) {
@@ -410,12 +465,15 @@ impl MemberDisk {
         self.dev.flush()
     }
 
-    /// Has `disk` filled, from its start, to take this one's place.
-    pub fn attach_twin(&mut self, disk: MemberDisk) {
+    /// Has `disk` filled to take this one's place, from where `record` says,
+    /// and `stale` copied again.
+    pub fn attach_twin(&mut self, disk: MemberDisk, record: Filling, stale: Vec<Range<u64>>) {
         self.twin = Some(Twin {
             disk: Box::new(disk),
-            reached: std::sync::atomic::AtomicU64::new(0),
+            reached: std::sync::atomic::AtomicU64::new(record.reached),
             failed: std::sync::Mutex::new(None),
+            record: std::sync::Mutex::new(record),
+            stale: std::sync::Mutex::new(stale.into()),
         });
     }
 
@@ -577,6 +635,37 @@ impl MemberDisk {
             &padded,
             self.layout.metadata_offset + lost::SLOT_OFFSETS[slot],
         )
+    }
+
+    /// The record of a disk being filled to take a member's place, if this
+    /// is one.
+    pub fn read_filling(&self) -> Result<Option<Filling>> {
+        let mut slots = [
+            vec![0u8; filling::SLOT_BYTES as usize],
+            vec![0u8; filling::SLOT_BYTES as usize],
+        ];
+        for (slot, buf) in slots.iter_mut().enumerate() {
+            self.dev.read_at(
+                buf,
+                self.layout.metadata_offset + filling::SLOT_OFFSETS[slot],
+            )?;
+        }
+        Ok(filling::choose(&slots))
+    }
+
+    /// Writes that record to a slot, as returned by
+    /// [`Filling::encode_next`]. Not durable until [`flush`](Self::flush).
+    fn write_filling(&self, slot: usize, bytes: &[u8]) -> Result<()> {
+        self.dev.write_at(
+            bytes,
+            self.layout.metadata_offset + filling::SLOT_OFFSETS[slot],
+        )
+    }
+
+    /// Erases that record: the disk becomes the member.
+    pub fn erase_filling(&self) -> Result<()> {
+        let zeros = vec![0u8; filling::SLOT_BYTES as usize];
+        (0..2).try_for_each(|slot| self.write_filling(slot, &zeros))
     }
 
     /// Makes completed writes durable.

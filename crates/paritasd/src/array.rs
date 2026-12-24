@@ -286,7 +286,7 @@ pub fn inspect(
     let mut needs_repair = Vec::new();
     for (path, probe) in probes {
         match probe {
-            Probe::NotMember => {}
+            Probe::NotMember | Probe::Filling(_) => {}
             Probe::Unusable(e) => unusable.push((path, e)),
             Probe::Member {
                 superblock,

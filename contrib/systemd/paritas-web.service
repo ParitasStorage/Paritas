@@ -1,7 +1,7 @@
 # Serves the Paritas web interface on http://localhost:8080/. It shows
 # nothing about the system until you log in: set its password with
 # `paritas web-password` (or choose it on the page, from localhost or over
-# HTTPS). It shows the array as "not running" while paritas.service is
+# HTTPS, with the setup code in this unit's journal). It shows the array as "not running" while paritas.service is
 # stopped.
 #
 # By default it listens on localhost only: reach it through an SSH tunnel

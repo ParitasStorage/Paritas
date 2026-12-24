@@ -106,6 +106,7 @@ impl Default for DemoVms {
                     VmSpec {
                         name: "windows".into(),
                         os: GuestOs::Windows,
+                        secure: true,
                         cpus: 4,
                         memory_mib: 8192,
                         disk_gib: 120,

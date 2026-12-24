@@ -118,6 +118,10 @@ pub struct Hardware {
     /// Start it with a BIOS (true) rather than UEFI (false, the default).
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     bios: Option<bool>,
+    /// Give it Secure Boot and a TPM 2.0, which Windows 11 asks for (true),
+    /// or not (false, the default). With UEFI only.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    secure: Option<bool>,
     /// A network card: lan (the local network; the default) or private (one
     /// behind the server), then, after commas, any of interface=NAME (the
     /// server's to go through), vlan=ID, trunk (every VLAN, tagged),
@@ -177,6 +181,7 @@ impl Hardware {
         spec.memory_mib = self.memory.unwrap_or(spec.memory_mib);
         spec.disk_gib = self.disk.unwrap_or(spec.disk_gib);
         spec.uefi = self.bios.map_or(spec.uefi, |b| !b);
+        spec.secure = self.secure.unwrap_or(spec.secure);
         spec.autostart = self.autostart.unwrap_or(spec.autostart);
         if let Some(iso) = self.iso {
             spec.iso = Some(iso).filter(|i| i != "none");

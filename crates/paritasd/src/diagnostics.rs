@@ -36,6 +36,7 @@ pub const SAFE_KEYS: &[&str] = &[
     "error",
     "filesystem",
     "image",
+    "newer",
     "installed",
     "kind",
     "level",
@@ -70,7 +71,7 @@ pub const SAFE_KEYS: &[&str] = &[
 ];
 
 /// Keys left out altogether (long lists that say nothing about a problem).
-pub const DROPPED_KEYS: &[&str] = &["timezones"];
+pub const DROPPED_KEYS: &[&str] = &["timezones", "variables"];
 
 /// Values that are never personal, kept under any key and never hidden in
 /// the text: words every server has.

@@ -25,6 +25,16 @@ pub enum DockerCommand {
     },
     /// Stop Docker and its containers, and no longer start it.
     Disable,
+    /// Look for newer images of the containers now, and list them. Paritas
+    /// does so every day, and tells of new ones once.
+    Updates {
+        /// Look for them every day (the default).
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Do not look for them by itself.
+        #[arg(long)]
+        off: bool,
+    },
     /// List the images: what each takes, and the containers using it.
     Images,
     /// Remove the images updates left behind, which have no name any more
@@ -50,6 +60,11 @@ pub enum ComposeCommand {
         /// The project.
         name: String,
     },
+    /// Print a project's variables (its .env), passwords and all.
+    Env {
+        /// The project.
+        name: String,
+    },
     /// Add a project, or replace its Compose file (checked by Compose
     /// first); brought up at once if Docker runs and it starts with Docker.
     Set {
@@ -57,6 +72,11 @@ pub enum ComposeCommand {
         name: String,
         /// Its Compose file (- reads standard input).
         file: PathBuf,
+        /// A file of NAME=value lines for where the Compose file says
+        /// ${NAME}, such as its passwords; an empty one removes them.
+        /// Kept as they are if not given.
+        #[arg(long, value_name = "FILE")]
+        env: Option<PathBuf>,
         /// Do not start it with Docker (nor now).
         #[arg(long, conflicts_with = "autostart")]
         manual: bool,
@@ -143,11 +163,32 @@ pub fn docker_cmd(action: DockerCommand) -> CmdResult {
         DockerCommand::Enable { on } => done(ask(Request::SetDocker {
             enabled: Some(true),
             location: on,
+            look_for_updates: None,
         })?),
         DockerCommand::Disable => done(ask(Request::SetDocker {
             enabled: Some(false),
             location: None,
+            look_for_updates: None,
         })?),
+        DockerCommand::Updates { on, off } if on || off => done(ask(Request::SetDocker {
+            enabled: None,
+            location: None,
+            look_for_updates: Some(on),
+        })?),
+        DockerCommand::Updates { .. } => {
+            done(ask(Request::LookForImages)?)?;
+            let updates = info()?.updates;
+            for name in &updates.newer {
+                println!("  {name}");
+            }
+            for (name, why) in &updates.unknown {
+                println!("  {name}: not looked up: {why}");
+            }
+            if !updates.newer.is_empty() {
+                println!("to use a stack's: paritas compose update NAME");
+            }
+            Ok(())
+        }
         DockerCommand::Images => {
             for line in image_lines(&images()?) {
                 println!("{line}");
@@ -230,9 +271,11 @@ pub fn compose_cmd(action: ComposeCommand) -> CmdResult {
             Ok(())
         }
         ComposeCommand::Show { name } => text(Request::ComposeFile { name }),
+        ComposeCommand::Env { name } => text(Request::ProjectEnv { name }),
         ComposeCommand::Set {
             name,
             file,
+            env,
             manual,
             autostart,
         } => {
@@ -241,6 +284,9 @@ pub fn compose_cmd(action: ComposeCommand) -> CmdResult {
             } else {
                 std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?
             };
+            let env = env
+                .map(|f| std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display())))
+                .transpose()?;
             let autostart = if manual {
                 Some(false)
             } else {
@@ -249,6 +295,7 @@ pub fn compose_cmd(action: ComposeCommand) -> CmdResult {
             done(ask(Request::SaveProject {
                 name,
                 compose,
+                env,
                 autostart,
             })?)
         }
@@ -323,6 +370,9 @@ fn print_projects(info: &DockerInfo) {
         }
         if let Some(b) = &p.busy {
             line.push_str(&format!(", {b} under way"));
+        }
+        if !p.newer.is_empty() {
+            line.push_str(", newer images are there");
         }
         println!("{line}");
         if let Some(e) = &p.error {

@@ -1815,3 +1815,7 @@ pre.diag-text { max-height: 70vh; }
 #sums-files li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 #sums-files .mono { overflow-wrap: anywhere; }
 #sums-panel .field-grid { margin-top: 12px; }
+
+/* What is said of a stack above its containers, and of the certificate. */
+.docker-project .callout { margin: 0.6rem 0 0.8rem; }
+#cert-facts { margin-top: 0.8rem; }

@@ -76,7 +76,8 @@ Lists disks that belong to a Paritas array, one line each: device, array
 UUID, role (parity row or data slot), state as recorded on that disk,
 superblock generation, data region size, and any metadata that needs repair
 (a damaged or out-of-date superblock copy, a damaged primary GPT). A disk that was
-replaced says so, if a disk of the array as it is now is among those looked at. Disks that look
+replaced says so, if a disk of the array as it is now is among those looked at; one being filled
+to take a member's place (`paritas swap`) says how far it is. Disks that look
 like members but cannot be read are listed with the reason. Read-only.
 
 ### `paritas create --parity <DISK>... --data <DISK>... [--region-size <SIZE>] [--force]`
@@ -425,9 +426,13 @@ notification says when it is done.
   grown (XFS, ext4 and Btrfs).
 - Afterwards the old disk can be taken out. A data disk has its files still, on an
   ordinary partition; a parity disk is blank.
-- **Until it is done nothing depends on the new disk:** if it fails, the array stops, or
-  the power goes, the old disk is the member as before, and the change has to be started
-  again. `--cancel` does the same.
+- **Until it is done nothing depends on the new disk:** if it fails, the old disk is the
+  member as before. `--cancel` ends the change, and leaves the new disk blank.
+- **It goes on after a restart**, or a power cut, from where it was: at most the last half
+  minute is copied again, and what was being written then. At boot the server waits for the
+  new disk as it does for the array's. If the array ran without it meanwhile, or the old disk
+  was written to elsewhere, what was copied cannot be used: a notification says so, and the
+  change has to be started again.
 - A *missing* disk is replaced instead (`paritas replace`), as there is nothing to copy.
 
 The web page has it on **Storage › Assign Disks**, as *Change…* beside each disk.
@@ -600,12 +605,15 @@ says so, and picks the array up once it starts. Needs root, to reach the control
 `--socket` under General).
 
 Paritas Installer sets a new server's password as it makes its drive.
-While no password is set, the first visit (over HTTPS, or on localhost)
-offers to choose it, as TrueNAS and others do, and logs in with it; once
-set, it is changed on Settings › System, given the current one, or with
-`paritas web-password`. Choose it as soon as
-the server is on the network: until then, anyone who can reach the page
-could.
+While no password is set, the page (over HTTPS, or on localhost) offers to
+choose it, given the **setup code**, and logs in with it: eight letters and
+digits that only someone at the server can read, so that nobody else on the
+network can choose it first. Paritas OS shows the code on the server's own
+screen; it is also in the file `web-password.code` beside the password's
+(`config/paritas/` on the boot stick), and in the web server's log. It stays
+the same until a password is set, and is then gone. Wrong codes count as
+failed logins. Once set, the password is changed on Settings › System, given
+the current one, or with `paritas web-password`, which needs no code.
 
 Logged in, it can also:
 
@@ -822,7 +830,7 @@ and `/api/`, stay in degrees Celsius.
 | `--listen <ADDRESS:PORT>` | Where to listen. Default `127.0.0.1:8080`, reachable from this machine only. For the network, such as `0.0.0.0:8443`. Nothing is shown to anyone who can reach the address until they log in. Listening on localhost, requests must name `localhost` (or `127.0.0.1`, `[::1]`) as their host. |
 | `--tls auto\|on\|off` | HTTPS. `auto` (the default) is on unless listening on localhost. With `off` on the network, nobody can log in from there, so the page shows nothing. |
 | `--cert <PATH>`, `--key <PATH>` | Your own certificate (with its chain) and private key, PEM, instead of the self-signed one. Both or neither. |
-| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page asks the first visit (on localhost or over HTTPS) to choose one, and shows nothing until then. |
+| `--password-file <PATH>` | Where the password's hash is. Default `/etc/paritas/web-password`. Without one, the page asks (on localhost or over HTTPS) for the setup code, kept beside it in `web-password.code`, to choose one, and shows nothing until then. |
 | `--redirect <ADDRESS:PORT>` | Also listen for plain HTTP here, such as `[::]:80`, and send every request to the same page over HTTPS. Needs HTTPS. Plain HTTP sent to the HTTPS port itself is always redirected. |
 | `--demo` | Show a made-up array with a missing disk and some spares, instead of the real one; its password is `demo`. With HTTPS, its self-signed certificate is kept in memory only. Replacing and stopping work on the made-up array; restart to start over. Works without root and on any OS. |
 
@@ -837,8 +845,33 @@ or with `--stdin` reads one line from standard input. It must have at least
 8 characters. Stored as an argon2id hash in `--password-file` (default
 `/etc/paritas/web-password`), readable by root only. Every login to the
 web page ends. Takes effect at once,
-without restarting `paritas web`; sessions already logged in stay logged
-in.
+without restarting `paritas web`.
+
+### `paritas certificate show | set <CERT> [KEY] | remove`
+
+The certificate the web page is served with over HTTPS. Paritas makes one
+itself, which browsers do not know and warn about. One of your own, from an
+authority your browsers trust and for a name the server has in your network,
+takes its place.
+
+- **`show`** says whose it is, the names it is for, who signed it, its
+  fingerprint, and how long it is good.
+- **`set <CERT> [KEY]`** checks and uses your own: PEM files, the first with the
+  certificates that lead to the authority too (often `fullchain.pem`), the
+  second with the key, unless both are in one. Refused if the key belongs to
+  another certificate or has a password, or the certificate has ended.
+- **`remove`** goes back to the one Paritas made.
+
+A running `paritas web` takes a change up within seconds, without a restart,
+so a script that renews certificates can use `set` over SSH. Yours is kept
+in `/var/lib/paritas/web-own.pem`, readable by root only, and is in the
+settings' backups. If it cannot be used, the page is served with the one
+Paritas made, and says why. Its end is told 21 days, 7 days and a day before.
+Browsers are not told to insist on HTTPS (HSTS) for it: they would refuse
+the page once it ended.
+
+Not with `paritas web --cert`, which is given its certificate when it starts.
+Also on the web page, on **Settings › System**.
 
 ### `paritas lost [--checked <DISK>]`
 
@@ -1370,7 +1403,7 @@ running, and otherwise changes the system directly.
   first: users see only the shares they are given. Also on the web page's
   **Users**.
 
-### `paritas docker show | enable [--on auto|usb|<DISK>] | disable | images | prune [--all] [--yes]`
+### `paritas docker show | enable [--on auto|usb|<DISK>] | disable | updates [--on | --off] | images | prune [--all] [--yes]`
 
 Docker, on the Paritas OS (elsewhere, use the system's own Docker: these
 commands then say so). Docker runs while the array is started. Its
@@ -1411,6 +1444,14 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   started again where it was, and the setting is not changed. Also on the web
   page, as **Data on**: *Auto*, *Boot USB* or a disk.
 - **`disable`** stops it and its containers, and no longer starts it.
+- **`updates`** asks the images' registries (Docker Hub and the like) which
+  containers have a newer image, and lists them. Paritas does so by itself
+  once a day, and tells of each newer image once; `--off` stops that, `--on`
+  starts it again. Nothing is downloaded or changed: `paritas compose update`
+  does that. What is compared is what the image's tag names now: `10` or
+  `latest` move on, but a new version under another tag is not told of, nor
+  are images made here or named by their digest. A registry that asks for a
+  login is not looked up.
 - **`images`** lists the images: the size of each, the containers using it,
   or what it takes alone if none does, and what they take together.
 - **`prune`** removes the images that lost their name to a newer one, which
@@ -1421,7 +1462,7 @@ size (Docker's `local` log driver). Needs `paritas serve`.
 
 Also on the web page's **Docker › Docker Settings**.
 
-### `paritas compose list | show <NAME> | set <NAME> <FILE> [--manual | --autostart] | up | down | restart | pull | update | logs <NAME> [--lines <N>] | remove <NAME>`
+### `paritas compose list | show <NAME> | env <NAME> | set <NAME> <FILE> [--env <FILE>] [--manual | --autostart] | up | down | restart | pull | update | logs <NAME> [--lines <N>] | remove <NAME>`
 
 Docker Compose projects. A project is a Compose file, kept with the
 settings on the USB stick (`/etc/paritas/compose/<name>/compose.yaml`),
@@ -1434,12 +1475,19 @@ digits, `-` and `_`. Needs `paritas serve`.
 
 - **`list`** shows each project, how many of its containers run, and
   each container's service, image, status and published ports.
-- **`show <NAME>`** prints its Compose file.
+- **`show <NAME>`** prints its Compose file, and **`env <NAME>`** its
+  variables, passwords and all.
 - **`set <NAME> <FILE>`** adds a project or replaces its Compose file
   (`-` reads standard input), once `docker compose config` accepts it;
   if Docker runs and the project starts with Docker, it is brought up at
   once. A new project starts with Docker; **`--manual`** makes it start
-  only by hand, **`--autostart`** again with Docker.
+  only by hand, **`--autostart`** again with Docker. **`--env <FILE>`** gives
+  its variables: `NAME=value` lines, used where the Compose file says
+  `${NAME}`, so that passwords need not be in it. They are kept beside it
+  (`.env`, readable by root only), stay as they are if `--env` is not given,
+  and go with an empty file. A `.env` in the project's folder in `appdata` is
+  read too, before it. (Compose's own `env_file: .env` means the one in that
+  folder.)
 - **`up`**, **`down`**, **`restart`**, **`pull`**, **`update <NAME>`**:
   `docker compose up -d` (create and start its containers), `down` (stop
   and remove its containers and networks; volumes are kept), `restart`,
@@ -1469,7 +1517,9 @@ On the web page, Docker's pages follow Portainer's (logged in):
   for one), with their state, containers and published ports, and
   **Add Stack…** (a Compose file pasted). Each leads to its own page
   (**Docker › Stacks › media**): its containers, *Start*, *Restart*,
-  *Update*, *Stop*, its logs, *Edit…* (its Compose file) and *Remove…*.
+  *Update*, *Stop*, its logs, *Edit…* (its Compose file, and its variables,
+  which are fetched only when that part is opened) and *Remove…*. One whose
+  images have newer ones says so.
 - **Docker › Containers**: every container, of a stack or not, with its
   state, stack, image, creation time and published ports (linked to the
   server's address), filtered by words. Ticked ones can be started,
@@ -1523,7 +1573,9 @@ like the rest, which takes space as it is filled.
   an Intel network card, which it has drivers for), `--cpus` (2),
   `--memory` in MiB (2048), `--disk` in GiB (32; it can be made larger
   later, never smaller; 0 for none), `--iso` (a disc image in a share, by
-  full path; `none` takes it out), `--bios` (rather than UEFI),
+  full path; `none` takes it out), `--bios` (rather than UEFI), `--secure`
+  (Secure Boot and a TPM 2.0, both of which Windows 11 asks for; its TPM is
+  kept with its disk, and `--secure false` takes both away),
   `--network`, `--usb`, `--pci` (below) and `--autostart` (start it with
   the array).
   The disk is tried first, then the CD: a new machine starts its installer.

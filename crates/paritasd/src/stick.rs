@@ -349,8 +349,9 @@ pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>
 
 /// Files of the stick that the system rewrites by itself as it runs (the
 /// notification history and the state last told of, health readings,
-/// parity check records, the clock stamp, the logs kept): backed up with the rest, but no reason for a new
-/// backup.
+/// parity check records, what was last heard of new releases and images, what
+/// is under way, the clock stamp, the logs kept): backed up with the rest,
+/// but no reason for a new backup.
 fn is_record(name: &str) -> bool {
     if name.starts_with("config/logs/") {
         return true;
@@ -364,6 +365,13 @@ fn is_record(name: &str) -> bool {
             "notifications.json",
             "notified-state.json",
             "parity-checks.json",
+            "releases.json",
+            "docker-updates.json",
+            "filesystems.json",
+            "suspect.json",
+            "emptying.json",
+            "disk-change.json",
+            "certificate-told.json",
             "clock",
         ]
         .contains(&state)
@@ -552,10 +560,13 @@ pub fn read_backup(tar: &[u8]) -> Result<Vec<Entry<'_>>, String> {
 /// stick has none (what the system makes as it first starts does not
 /// count: the SSH host keys, the web certificate, Samba's databases).
 pub fn configured(config: &Path) -> bool {
+    // The code to set the page up with is there because nothing is set yet.
+    let is_set =
+        |f: &(String, PathBuf, bool)| !f.2 && !f.0.starts_with("paritas/web-password.code");
     let has_files = |rel: &str| {
         let mut found = Vec::new();
         let dir = config.join(rel);
-        dir.is_dir() && walk(&dir, Path::new(rel), &mut found).is_ok() && found.iter().any(|f| !f.2)
+        dir.is_dir() && walk(&dir, Path::new(rel), &mut found).is_ok() && found.iter().any(is_set)
     };
     ["paritas", "users", "network"].into_iter().any(has_files)
         || ["hostname", "timezone"]
@@ -1172,9 +1183,11 @@ mod tests {
         fs::write(new.join("state/web-cert.pem"), "new cert").unwrap();
         fs::create_dir_all(new.join("samba")).unwrap();
         fs::write(new.join("samba/secrets.tdb"), "made by smbd").unwrap();
+        fs::create_dir_all(new.join("paritas")).unwrap();
+        fs::write(new.join("paritas/web-password.code"), "ABCD-EFGH").unwrap();
         assert!(
             !configured(&new),
-            "keys, a certificate and Samba's files are not settings"
+            "keys, a certificate, Samba's files and the setup code are not settings"
         );
 
         let r = restore(&tar, &new).unwrap();
@@ -1190,7 +1203,7 @@ mod tests {
         );
         // The new stick's own settings that the backup lacks go; its
         // records stay.
-        assert_eq!(r.removed, 3);
+        assert_eq!(r.removed, 4);
         assert!(!new.join("samba/secrets.tdb").exists());
         assert!(!new.join("ssh/ssh_host_ed25519_key").exists());
         assert!(!new.join("state/web-cert.pem").exists());

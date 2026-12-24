@@ -278,7 +278,7 @@ is for tests or other platforms only.
 | windows_x86_64_msvc | 0.52.6 | crates.io | MIT OR Apache-2.0 | windows-targets | normal | cfg(all(any(target_arch = "x86_64", target_arch = "arm64ec"), target_env = "msvc", not(windows_raw_dylib))) | yes |
 | wit-bindgen | 0.46.0 | crates.io | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | wasip2 | normal | all | yes |
 | writeable | 0.6.4 | crates.io | Unicode-3.0 | icu_locale_core, icu_provider | normal | all | yes |
-| x509-parser | 0.18.1 | crates.io | MIT OR Apache-2.0 | rcgen | normal | all | yes |
+| x509-parser | 0.18.1 | crates.io | MIT OR Apache-2.0 | paritasd, rcgen | normal | all | yes |
 | yasna | 0.5.2 | crates.io | MIT OR Apache-2.0 | rcgen | normal | all | yes |
 | yoke | 0.8.4 | crates.io | Unicode-3.0 | icu_collections, icu_provider, zerotrie, zerovec | normal | all | yes |
 | yoke-derive | 0.8.4 | crates.io | Unicode-3.0 | yoke | normal | all | yes |
@@ -732,6 +732,62 @@ paritas-cli v0.1.0
 |   |   |   |   `-- log v0.4.35
 |   |   |   |-- utf8-zero v0.8.1
 |   |   |   `-- webpki-roots v1.0.12 (*)
+|   |   |-- x509-parser v0.18.1
+|   |   |   |-- asn1-rs v0.7.2
+|   |   |   |   |-- asn1-rs-derive v0.6.0 (proc-macro)
+|   |   |   |   |   |-- proc-macro2 v1.0.107 (*)
+|   |   |   |   |   |-- quote v1.0.47 (*)
+|   |   |   |   |   |-- syn v2.0.119 (*)
+|   |   |   |   |   `-- synstructure v0.13.2
+|   |   |   |   |       |-- proc-macro2 v1.0.107 (*)
+|   |   |   |   |       |-- quote v1.0.47 (*)
+|   |   |   |   |       `-- syn v2.0.119 (*)
+|   |   |   |   |-- asn1-rs-impl v0.2.0 (proc-macro)
+|   |   |   |   |   |-- proc-macro2 v1.0.107 (*)
+|   |   |   |   |   |-- quote v1.0.47 (*)
+|   |   |   |   |   `-- syn v2.0.119 (*)
+|   |   |   |   |-- displaydoc v0.2.7 (proc-macro) (*)
+|   |   |   |   |-- nom v7.1.3
+|   |   |   |   |   |-- memchr v2.8.4
+|   |   |   |   |   `-- minimal-lexical v0.2.1
+|   |   |   |   |-- num-traits v0.2.19
+|   |   |   |   |   [build-dependencies]
+|   |   |   |   |   `-- autocfg v1.5.1
+|   |   |   |   |-- rusticata-macros v4.1.0
+|   |   |   |   |   `-- nom v7.1.3 (*)
+|   |   |   |   |-- thiserror v2.0.21
+|   |   |   |   |   `-- thiserror-impl v2.0.21 (proc-macro)
+|   |   |   |   |       |-- proc-macro2 v1.0.107 (*)
+|   |   |   |   |       |-- quote v1.0.47 (*)
+|   |   |   |   |       `-- syn v3.0.10 (*)
+|   |   |   |   `-- time v0.3.47
+|   |   |   |       |-- deranged v0.5.9
+|   |   |   |       |   `-- powerfmt v0.2.1
+|   |   |   |       |-- itoa v1.0.19
+|   |   |   |       |-- num-conv v0.2.2
+|   |   |   |       |-- powerfmt v0.2.1
+|   |   |   |       |-- time-core v0.1.8
+|   |   |   |       `-- time-macros v0.2.27 (proc-macro)
+|   |   |   |           |-- num-conv v0.2.2
+|   |   |   |           `-- time-core v0.1.8
+|   |   |   |-- data-encoding v2.11.1
+|   |   |   |-- der-parser v10.0.0
+|   |   |   |   |-- asn1-rs v0.7.2 (*)
+|   |   |   |   |-- displaydoc v0.2.7 (proc-macro) (*)
+|   |   |   |   |-- nom v7.1.3 (*)
+|   |   |   |   |-- num-bigint v0.4.8
+|   |   |   |   |   |-- num-integer v0.1.47
+|   |   |   |   |   |   `-- num-traits v0.2.19 (*)
+|   |   |   |   |   `-- num-traits v0.2.19 (*)
+|   |   |   |   |-- num-traits v0.2.19 (*)
+|   |   |   |   `-- rusticata-macros v4.1.0 (*)
+|   |   |   |-- lazy_static v1.5.1
+|   |   |   |-- nom v7.1.3 (*)
+|   |   |   |-- oid-registry v0.8.1
+|   |   |   |   `-- asn1-rs v0.7.2 (*)
+|   |   |   |-- rusticata-macros v4.1.0 (*)
+|   |   |   |-- thiserror v2.0.21 (*)
+|   |   |   `-- time v0.3.47 (*)
 |   |   `-- zip v9.10.1
 |   |       |-- constant_time_eq v0.6.2
 |   |       |   [build-dependencies]
@@ -758,12 +814,7 @@ paritas-cli v0.1.0
 |   |   |-- pem v3.0.6
 |   |   |   `-- base64 v0.22.1
 |   |   |-- rustls-pki-types v1.16.0 (*)
-|   |   |-- time v0.3.47
-|   |   |   |-- deranged v0.5.9
-|   |   |   |   `-- powerfmt v0.2.1
-|   |   |   |-- num-conv v0.2.2
-|   |   |   |-- powerfmt v0.2.1
-|   |   |   `-- time-core v0.1.8
+|   |   |-- time v0.3.47 (*)
 |   |   `-- yasna v0.5.2
 |   |       `-- time v0.3.47 (*)
 |   |-- rustls v0.23.49 (*)

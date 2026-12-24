@@ -145,7 +145,7 @@
       ['Disk', m.disk_gib ? `${m.disk_gib} GiB${m.disk_used ? `, ${human(m.disk_used)} used` : ''}` : 'None'],
       ['Disk file', m.disk_path ? el('code', {}, m.disk_path) : null],
       ['CD drive', m.tools_disc ? 'The guest tools’ disc' : m.iso ? el('code', {}, m.iso) : 'Empty'],
-      ['Firmware', m.uefi ? 'UEFI' : 'BIOS'],
+      ['Firmware', m.secure ? 'UEFI with Secure Boot, and a TPM 2.0' : m.uefi ? 'UEFI' : 'BIOS'],
       ['Hardware for', m.os === 'windows' ? 'Windows' : 'Linux'],
       [m.nics.length > 1 ? 'Network cards' : 'Network card', m.nics.length ? el('span', {}, ...m.nics.flatMap((c, i) => [i ? el('br') : null, nicWords(c, (m.through || [])[i]), ' ', el('code', {}, c.mac)]).filter(Boolean)) : 'None'],
       ['Addresses', m.addresses.length ? el('span', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ')) : m.state === 'stopped' || !m.nics.length ? null : 'Not known: on the local network, they show once it has guest tools'],
@@ -356,7 +356,7 @@
     $('vm-edit-disk').value = m ? m.disk_gib : 32;
     $('vm-edit-disk').min = m ? m.disk_gib : 0;
     $('vm-edit-iso').value = (m && m.iso) || '';
-    $('vm-edit-firmware').value = m && !m.uefi ? 'bios' : 'uefi';
+    $('vm-edit-firmware').value = m && m.secure ? 'secure' : m && !m.uefi ? 'bios' : 'uefi';
     $('vm-edit-nics').replaceChildren(...(m ? m.nics : [{}]).map(nicRow));
     $('vm-edit-autostart').checked = Boolean(m && m.autostart);
     $('vm-edit-submit').textContent = m ? 'Save' : 'Add';
@@ -380,6 +380,18 @@
     $('vm-edit-windows').hidden = $('vm-edit-os').value !== 'windows';
   }
 
+  // A new machine for Windows gets what Windows 11's installer asks for, as
+  // far as nothing else was chosen.
+  function chooseOs() {
+    if (!editing) {
+      const windows = $('vm-edit-os').value === 'windows';
+      for (const [id, linux, win] of [['vm-edit-memory', '2', '4'], ['vm-edit-disk', '32', '64'], ['vm-edit-firmware', 'uefi', 'secure']]) {
+        if ($(id).value === (windows ? linux : win)) $(id).value = windows ? win : linux;
+      }
+    }
+    syncEdit();
+  }
+
   async function submitEdit(event) {
     event.preventDefault();
     const name = editing || $('vm-edit-name').value.trim();
@@ -395,7 +407,8 @@
       cpus: Math.round(number('vm-edit-cpus')),
       memory_mib: Math.round(number('vm-edit-memory') * 1024),
       disk_gib: Math.round(number('vm-edit-disk') || 0),
-      uefi: $('vm-edit-firmware').value === 'uefi',
+      uefi: $('vm-edit-firmware').value !== 'bios',
+      secure: $('vm-edit-firmware').value === 'secure',
       nics: [...$('vm-edit-nics').children].map((r) => r.nic()),
       autostart: $('vm-edit-autostart').checked,
       usb: [...$('vm-edit-usb').querySelectorAll('input:checked')].map((b) => b.pick),
@@ -870,7 +883,7 @@
     syncEdit();
     row.querySelector('select').focus();
   });
-  $('vm-edit-os').addEventListener('change', syncEdit);
+  $('vm-edit-os').addEventListener('change', chooseOs);
   $('vm-remove-form').addEventListener('submit', submitRemove);
   $('vm-settings').addEventListener('submit', submitSettings);
   $('vm-settings').addEventListener('input', () => {

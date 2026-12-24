@@ -31,8 +31,22 @@ pub const DATA_DIR: &str = ".paritas/docker";
 pub const APPDATA: &str = "appdata";
 /// A project's Compose file.
 pub const COMPOSE_FILE: &str = "compose.yaml";
+/// A project's variables, beside it: `NAME=value` lines, used where the
+/// Compose file says `${NAME}`.
+pub const ENV_FILE: &str = ".env";
 /// The largest Compose file taken.
 pub const MAX_COMPOSE: usize = 256 * 1024;
+/// The names of the variables in the text of an [`ENV_FILE`].
+pub fn variables(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .map(|(name, _)| name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// The engine's settings file, written at each start.
 pub const DAEMON_JSON: &str = "/etc/docker/daemon.json";
 /// The boot stick, as mounted by the Paritas OS.
@@ -105,6 +119,9 @@ pub struct DockerConfig {
     /// Projects not started with Docker.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub manual: BTreeSet<String>,
+    /// Whether the registries are not asked for newer images.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_update_checks: bool,
 }
 
 /// Docker as the server sees it.
@@ -134,6 +151,24 @@ pub struct DockerInfo {
     pub error: Option<String>,
     /// The Compose projects, by name.
     pub projects: Vec<ProjectInfo>,
+    /// Newer images for the containers.
+    #[serde(default)]
+    pub updates: UpdatesInfo,
+}
+
+/// What is known of newer images (see [`crate::docker_updates`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesInfo {
+    /// Whether they are looked for every day.
+    pub on: bool,
+    /// When they were last looked for, in seconds since 1970; 0 for never.
+    pub asked: u64,
+    /// The images that have a newer one, as the containers name them.
+    #[serde(default)]
+    pub newer: Vec<String>,
+    /// Those that could not be looked up, and why.
+    #[serde(default)]
+    pub unknown: BTreeMap<String, String>,
 }
 
 /// A Compose project.
@@ -148,6 +183,12 @@ pub struct ProjectInfo {
     pub folder: Option<String>,
     /// Its containers.
     pub containers: Vec<Container>,
+    /// The names of the variables in its [`ENV_FILE`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<String>,
+    /// Those of its images that have a newer one: *update* gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub newer: Vec<String>,
     /// What is being done to it (`up`, `pull`…), if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
@@ -482,6 +523,10 @@ pub struct Docker {
     /// Told when a project fails in the background, or the engine does not
     /// start: (subject, body).
     tell: Mutex<Option<Tell>>,
+    /// Told of newer images, which are no failure.
+    tell_info: Mutex<Option<Tell>>,
+    /// What is known of newer images.
+    pub updates: crate::docker_updates::Updates,
     state: Mutex<State>,
     /// Set while the array is being stopped: what is starting gives up.
     /// systemd starts nothing ordered after the server while that is being
@@ -517,7 +562,16 @@ pub fn answer(
     };
     Ok(match req {
         Request::Docker => Response::Docker(docker.info()),
-        Request::SetDocker { enabled, location } => done(docker.set(enabled, location.as_deref())),
+        Request::SetDocker {
+            enabled,
+            location,
+            look_for_updates,
+        } => done(docker.set(enabled, location.as_deref(), look_for_updates)),
+        Request::LookForImages => done(docker.look_for_updates(crate::record::now())),
+        Request::ProjectEnv { name } => match docker.env_text(&name) {
+            Ok(t) => Response::Text(t),
+            Err(e) => Response::Error(e),
+        },
         Request::ComposeFile { name } => match docker.compose_text(&name) {
             Ok(t) => Response::Text(t),
             Err(e) => Response::Error(e),
@@ -525,8 +579,9 @@ pub fn answer(
         Request::SaveProject {
             name,
             compose,
+            env,
             autostart,
-        } => done(docker.save_project(&name, &compose, autostart)),
+        } => done(docker.save_project(&name, &compose, env.as_deref(), autostart)),
         Request::RemoveProject { name } => done(docker.remove_project(&name)),
         Request::ProjectAction { name, action } => done(docker.act(&name, &action)),
         Request::ProjectLogs { name, lines } => match docker.logs(&name, lines.unwrap_or(200)) {
@@ -584,6 +639,8 @@ impl Docker {
             projects,
             programs,
             tell: Mutex::new(None),
+            tell_info: Mutex::new(None),
+            updates: Default::default(),
             state: Mutex::new(State::default()),
             cancelled: Default::default(),
         }
@@ -599,6 +656,27 @@ impl Docker {
         if let Some(tell) = &*self.tell.lock().unwrap() {
             tell(subject, body);
         }
+    }
+
+    /// Has what is no failure told by `tell`: (subject, body).
+    pub fn set_tell_info(&self, tell: impl Fn(&str, &str) + Send + 'static) {
+        *self.tell_info.lock().unwrap() = Some(Box::new(tell));
+    }
+
+    pub(crate) fn tell_info(&self, subject: &str, body: &str) {
+        if let Some(tell) = &*self.tell_info.lock().unwrap() {
+            tell(subject, body);
+        }
+    }
+
+    /// As if the engine had been started.
+    #[cfg(test)]
+    pub(crate) fn run_for_test(&self) {
+        self.state.lock().unwrap().running = Some(Running {
+            root: PathBuf::from("/mnt/disk1"),
+            slot: Some(0),
+            stick: false,
+        });
     }
 
     fn config_file(&self) -> Result<&Path, String> {
@@ -623,6 +701,21 @@ impl Docker {
 
     fn project_file(&self, name: &str) -> PathBuf {
         self.projects.join(name).join(COMPOSE_FILE)
+    }
+
+    fn env_file(&self, name: &str) -> PathBuf {
+        self.projects.join(name).join(ENV_FILE)
+    }
+
+    /// A project's variables, as they were written; empty without any.
+    pub fn env_text(&self, name: &str) -> Result<String, String> {
+        self.compose_text(name)?;
+        let file = self.env_file(name);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        }
     }
 
     /// The projects' names, in order.
@@ -661,6 +754,16 @@ impl Docker {
         let mut all: Vec<String> = vec!["compose".into(), "--project-name".into(), name.into()];
         if let Some(folder) = &folder {
             all.extend(["--project-directory".into(), folder.display().to_string()]);
+        }
+        let env = self.env_file(name);
+        if env.is_file() {
+            // Named, Compose reads no other: one put in the project's folder
+            // by hand goes first.
+            let own = folder.map(|f| f.join(ENV_FILE));
+            let own = own.filter(|f| self.programs.host(f).is_file());
+            for f in own.iter().chain([&env]) {
+                all.extend(["--env-file".into(), f.display().to_string()]);
+            }
         }
         all.extend(["-f".into(), file.display().to_string()]);
         all.extend(args.iter().map(|a| a.to_string()));
@@ -734,7 +837,14 @@ impl Docker {
             )
         };
         info.error = error;
-        let mut containers = BTreeMap::new();
+        let found = self.updates.found();
+        info.updates = UpdatesInfo {
+            on: !config.no_update_checks,
+            asked: found.asked,
+            newer: found.newer.keys().cloned().collect(),
+            unknown: found.unknown.clone(),
+        };
+        let mut containers: BTreeMap<String, Vec<Container>> = BTreeMap::new();
         if let Some(r) = &running {
             if let Some(slot) = r.slot {
                 info.disk = Some(crate::names::member_name(Member::Data(slot)));
@@ -756,6 +866,15 @@ impl Docker {
             .project_names()
             .into_iter()
             .map(|name| ProjectInfo {
+                variables: variables(&self.env_text(&name).unwrap_or_default()),
+                newer: containers
+                    .get(&name)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| found.containers.get(&c.name).cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
                 autostart: !config.manual.contains(&name),
                 folder: running
                     .as_ref()
@@ -775,10 +894,14 @@ impl Docker {
         self: &Arc<Self>,
         enabled: Option<bool>,
         location: Option<&str>,
+        look_for_updates: Option<bool>,
     ) -> Result<String, String> {
         self.config_file()?;
         let before = self.config();
         let mut config = before.clone();
+        if let Some(on) = look_for_updates {
+            config.no_update_checks = !on;
+        }
         if let Some(location) = location {
             let new = Location::parse(location)?;
             if new != config.location {
@@ -790,6 +913,17 @@ impl Docker {
             config.enabled = enabled;
         }
         self.save_config(&config)?;
+        if (config.enabled, config.location) == (before.enabled, before.location) {
+            // Nothing the engine has to be started again for, unless it is
+            // not running as it should be.
+            if config.no_update_checks != before.no_update_checks {
+                return Ok(if config.no_update_checks {
+                    "newer images are not looked for".into()
+                } else {
+                    "newer images are looked for every day".into()
+                });
+            }
+        }
         let started = self.state.lock().unwrap().mount_root.is_some();
         if !started {
             return Ok(if config.enabled {
@@ -847,7 +981,7 @@ impl Docker {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -1044,16 +1178,18 @@ impl Docker {
 
     /// Saves project `name`'s Compose file, once Compose accepts it, and
     /// whether it starts with Docker; brought up at once if Docker runs
-    /// and it does.
+    /// and it does. `env` is the text of its [`ENV_FILE`]: none if empty, as
+    /// it is if `None`.
     pub fn save_project(
         self: &Arc<Self>,
         name: &str,
         compose: &str,
+        env: Option<&str>,
         autostart: Option<bool>,
     ) -> Result<String, String> {
         self.config_file()?;
         check_name(name)?;
-        if compose.len() > MAX_COMPOSE {
+        if compose.len().max(env.map_or(0, str::len)) > MAX_COMPOSE {
             return Err(format!(
                 "a Compose file is at most {} KiB",
                 MAX_COMPOSE / 1024
@@ -1069,25 +1205,51 @@ impl Docker {
         let new = !file.is_file();
         // Checked as it would be used, beside the one it replaces.
         let trial = self.projects.join(name).join(".compose.yaml.new");
+        let trial_env = self.projects.join(name).join(".env.new");
+        // What `save` leaves beside each.
+        let tidy = || {
+            for f in [&trial, &trial_env] {
+                let _ = std::fs::remove_file(f);
+                let _ = std::fs::remove_file(crate::record::tmp_of(f));
+            }
+        };
         crate::record::save(&trial, compose.as_bytes())
             .map_err(|e| format!("{}: {e}", trial.display()))?;
-        let checked = self.docker(&[
-            "compose",
-            "--project-name",
-            name,
-            "-f",
-            &trial.display().to_string(),
-            "config",
-            "--quiet",
-        ]);
-        if let Err(e) = checked {
-            let _ = std::fs::remove_file(&trial);
+        let mut args = vec!["compose", "--project-name", name];
+        let env_file = self.env_file(name);
+        let used_env = match env {
+            Some(text) if !text.trim().is_empty() => {
+                if let Err(e) = crate::record::save(&trial_env, text.as_bytes()) {
+                    tidy();
+                    return Err(format!("{}: {e}", trial_env.display()));
+                }
+                Some(trial_env.display().to_string())
+            }
+            Some(_) => None,
+            None => env_file.is_file().then(|| env_file.display().to_string()),
+        };
+        if let Some(f) = &used_env {
+            args.extend(["--env-file", f]);
+        }
+        let trial_path = trial.display().to_string();
+        args.extend(["-f", &trial_path, "config", "--quiet"]);
+        if let Err(e) = self.docker(&args) {
+            tidy();
             if new {
                 let _ = std::fs::remove_dir_all(self.projects.join(name));
             }
             return Err(format!("Compose does not take this file: {e}"));
         }
+        // The variables first: the file that asks for them comes after.
+        if trial_env.is_file() {
+            std::fs::rename(&trial_env, &env_file)
+                .map_err(|e| format!("{}: {e}", env_file.display()))?;
+        }
         std::fs::rename(&trial, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if env.is_some_and(|t| t.trim().is_empty()) && env_file.is_file() {
+            std::fs::remove_file(&env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
+        }
+        tidy();
         let mut config = self.config();
         let autostart = autostart.unwrap_or(!config.manual.contains(name));
         let changed = if autostart {
@@ -1179,6 +1341,11 @@ impl Docker {
                 .and_then(|_| self.compose(name, &up))
                 .inspect(|_| self.clear_replaced()),
         }
+        .inspect(|_| {
+            if ["up", "update"].contains(&action) {
+                self.settle_updates();
+            }
+        })
         .map(drop)
     }
 
@@ -1362,7 +1529,7 @@ not json"#;
                 .contains("Docker is off")
         );
         assert!(docker.objects().is_err());
-        docker.set(Some(true), None).unwrap();
+        docker.set(Some(true), None, None).unwrap();
         let mount_root = dir.join("mnt");
         mounts
             .lock()
@@ -1487,13 +1654,15 @@ not json"#;
         ));
         assert!(
             Arc::new(Docker::default())
-                .set(Some(true), None)
+                .set(Some(true), None, None)
                 .unwrap_err()
                 .contains("Paritas OS")
         );
 
         // Projects are kept and checked without the engine.
-        let err = docker.save_project("web", "nonsense", None).unwrap_err();
+        let err = docker
+            .save_project("web", "nonsense", Some("A=1"), None)
+            .unwrap_err();
         assert!(err.contains("services must be a mapping"), "{err}");
         assert!(docker.project_names().is_empty());
         assert!(
@@ -1501,8 +1670,29 @@ not json"#;
             "nothing left of a refused one"
         );
         let yaml = "services:\n  app:\n    image: nginx\n";
-        assert_eq!(docker.save_project("web", yaml, None).unwrap(), "web added");
-        docker.save_project("tools", yaml, Some(false)).unwrap();
+        let env = "# for the app\nexport PASSWORD=x=y\n TOKEN = z\n";
+        let added = docker.save_project("web", yaml, Some(env), None);
+        assert_eq!(added.unwrap(), "web added");
+        // Kept beside it, checked with it, and as it was unless given.
+        let env_file = dir.join("compose/web/.env");
+        assert_eq!(docker.env_text("web").unwrap(), env);
+        assert_eq!(docker.info().projects[0].variables, ["PASSWORD", "TOKEN"]);
+        docker.save_project("web", yaml, None, None).unwrap();
+        assert_eq!(docker.env_text("web").unwrap(), env);
+        let last = ran.lock().unwrap().last().unwrap().clone();
+        assert!(
+            last.contains("--env-file ") && last.contains(".env -f "),
+            "{last}"
+        );
+        docker.save_project("web", yaml, Some(" \n"), None).unwrap();
+        assert!(!env_file.exists() && docker.env_text("web").unwrap().is_empty());
+        let left: Vec<_> = std::fs::read_dir(dir.join("compose/web"))
+            .unwrap()
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        docker
+            .save_project("tools", yaml, None, Some(false))
+            .unwrap();
         assert_eq!(docker.project_names(), ["tools", "web"]);
         assert_eq!(docker.compose_text("web").unwrap(), yaml);
         assert!(
@@ -1514,10 +1704,10 @@ not json"#;
 
         // On, while the array is stopped: kept for its start, on a disk
         // chosen then (auto, the default).
-        assert!(docker.set(Some(true), Some("parity")).is_err());
+        assert!(docker.set(Some(true), Some("parity"), None).is_err());
         assert!(
             docker
-                .set(Some(true), None)
+                .set(Some(true), None, None)
                 .unwrap()
                 .contains("starts with the array")
         );
@@ -1585,7 +1775,7 @@ not json"#;
             .lock()
             .unwrap()
             .insert(PathBuf::from(STICK_ROOT), 1 << 30);
-        let e = docker.set(None, Some("usb")).unwrap_err();
+        let e = docker.set(None, Some("usb"), None).unwrap_err();
         assert!(e.contains("stays where it was (auto)"), "{e}");
         wait();
         let info = docker.info();
@@ -1600,7 +1790,12 @@ not json"#;
             .lock()
             .unwrap()
             .insert(PathBuf::from(STICK_ROOT), 14 << 30);
-        assert!(docker.set(None, Some("usb")).unwrap().contains("started"));
+        assert!(
+            docker
+                .set(None, Some("usb"), None)
+                .unwrap()
+                .contains("started")
+        );
         wait();
         let info = docker.info();
         assert_eq!(
@@ -1634,7 +1829,10 @@ not json"#;
         );
 
         // Off: nothing runs; the settings are kept.
-        assert_eq!(docker.set(Some(false), None).unwrap(), "Docker is off");
+        assert_eq!(
+            docker.set(Some(false), None, None).unwrap(),
+            "Docker is off"
+        );
         let config = docker.config();
         assert_eq!((config.enabled, config.location), (false, Location::Stick));
         assert!(config.manual.contains("tools"));

@@ -9,10 +9,12 @@
 //!    | 0 | 16 KiB | Superblock, copy A |
 //!    | 16 KiB | 16 KiB | Lost-bytes record, slot 0 |
 //!    | 32 KiB | 960 KiB | Out-of-date record, slot 0 (parity disks only) |
+//!    | 992 KiB | 4 KiB | Filling record, slot 0 (a disk that is to become a member only) |
 //!    | 1 MiB | 7 MiB | Dirty-region bitmap, slot 0 (parity disks only) |
 //!    | 8 MiB | 7 MiB | Dirty-region bitmap, slot 1 (parity disks only) |
 //!    | 15 MiB | 960 KiB | Out-of-date record, slot 1 (parity disks only) |
 //!    | 15 MiB + 960 KiB | 16 KiB | Lost-bytes record, slot 1 |
+//!    | 15 MiB + 976 KiB | 4 KiB | Filling record, slot 1 |
 //!    | 16 MiB − 16 KiB | 16 KiB | Superblock, copy B |
 //!
 //! 2. **Data region**: the rest of the disk. On a data disk it holds the
@@ -22,6 +24,7 @@
 
 pub mod bitmap;
 pub mod crc32c;
+pub mod filling;
 pub mod lost;
 pub mod outdated;
 pub mod superblock;
@@ -258,7 +261,11 @@ mod tests {
         assert!(SUPERBLOCK_A_OFFSET + superblock::SUPERBLOCK_SIZE as u64 <= lost[0]);
         assert!(lost[0] + lost::SLOT_BYTES <= SLOT_OFFSETS[0]);
         assert!(SLOT_OFFSETS[1] + SLOT_BYTES <= lost[1]);
-        assert!(lost[1] + lost::SLOT_BYTES <= SUPERBLOCK_B_OFFSET);
+        let filling = filling::SLOT_OFFSETS;
+        assert!(SLOT_OFFSETS[0] + SLOT_BYTES <= filling[0]);
+        assert!(filling[0] + filling::SLOT_BYTES <= BITMAP_SLOT_OFFSETS[0]);
+        assert!(lost[1] + lost::SLOT_BYTES <= filling[1]);
+        assert!(filling[1] + filling::SLOT_BYTES <= SUPERBLOCK_B_OFFSET);
         assert_eq!(
             SUPERBLOCK_B_OFFSET + superblock::SUPERBLOCK_SIZE as u64,
             METADATA_PARTITION_BYTES
@@ -271,6 +278,8 @@ mod tests {
             BITMAP_SLOT_OFFSETS[1],
             lost[0],
             lost[1],
+            filling[0],
+            filling[1],
         ] {
             assert_eq!(off % 4096, 0);
         }

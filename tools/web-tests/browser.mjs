@@ -20,7 +20,7 @@ function browserPath() {
   return found;
 }
 
-function freePort() {
+export function freePort() {
   return new Promise((done, fail) => {
     const s = createServer();
     s.on('error', fail);
@@ -31,21 +31,36 @@ function freePort() {
   });
 }
 
+/// The program tested.
+export function paritas() {
+  const exe = process.env.PARITAS_BIN || join(ROOT, 'target/debug', process.platform === 'win32' ? 'paritas.exe' : 'paritas');
+  if (!existsSync(exe)) throw new Error(`${exe} is not there: cargo build -p paritas-cli`);
+  return exe;
+}
+
 /// The demo and a page showing it. `errors` collects what went wrong in
 /// the page's scripts.
 export class Demo {
   static async open() {
     const d = new Demo();
-    const exe = process.env.PARITAS_BIN || join(ROOT, 'target/debug', process.platform === 'win32' ? 'paritas.exe' : 'paritas');
-    if (!existsSync(exe)) throw new Error(`${exe} is not there: cargo build -p paritas-cli`);
+    const exe = paritas();
     const port = await freePort();
     d.url = `http://127.0.0.1:${port}/`;
     d.server = spawn(exe, ['web', '--demo', '--listen', `127.0.0.1:${port}`], { stdio: 'ignore' });
     d.profile = mkdtempSync(join(tmpdir(), 'paritas-web-tests-'));
     d.browser = spawn(browserPath(), ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', ...(process.env.CI ? ['--no-sandbox'] : []), '--remote-debugging-port=0', `--user-data-dir=${d.profile}`, 'about:blank'], { stdio: 'ignore' });
     const portFile = join(d.profile, 'DevToolsActivePort');
-    await d.until(() => existsSync(portFile) && readFileSync(portFile, 'utf8').includes('\n'), 'the browser starts', 30000);
-    const debug = readFileSync(portFile, 'utf8').split('\n')[0];
+    // Locked while the browser writes it, on Windows.
+    const written = () => {
+      try {
+        return readFileSync(portFile, 'utf8');
+      } catch {
+        return '';
+      }
+    };
+    let ports = '';
+    await d.until(() => (ports = written()).includes('\n'), 'the browser starts', 30000);
+    const debug = ports.split('\n')[0];
     await d.until(async () => (await fetch(d.url).catch(() => null))?.ok, 'the demo answers');
     const pages = await (await fetch(`http://127.0.0.1:${debug}/json`)).json();
     d.socket = new WebSocket(pages.find((p) => p.type === 'page').webSocketDebuggerUrl);

@@ -602,13 +602,9 @@ fn no_password_set() {
     let path = std::env::temp_dir().join(format!("paritas-nopw-{}", std::process::id()));
     // Left by an earlier run with the same process id, perhaps.
     let _ = std::fs::remove_file(&path);
-    let app = App::new(
-        &demo,
-        Auth::new(PasswordSource::File(path)),
-        true,
-        false,
-        false,
-    );
+    let auth = Auth::new(PasswordSource::File(path));
+    let code = auth.setup_code().unwrap().unwrap();
+    let app = App::new(&demo, auth, true, false, false);
     assert_eq!(
         json(&app.respond(&get("/api/session")))["password_set"],
         false
@@ -621,11 +617,21 @@ fn no_password_set() {
             .unwrap()
             .contains("paritas web-password")
     );
-    // The first visit chooses it, and is logged in.
+    // Whoever has the code from the server's screen chooses it, and is
+    // logged in.
     assert_eq!(app.respond(&get("/api/setup")).status, 405);
-    let r = app.respond(&post("/api/setup", r#"{"password":"short"}"#));
-    assert_eq!(r.status, 400, "{:?}", json(&r));
     let r = app.respond(&post("/api/setup", r#"{"password":"first password"}"#));
+    assert_eq!(r.status, 400, "{:?}", json(&r));
+    let setup = |code: &str, password: &str| -> Reply {
+        let body = json!({ "code": code, "password": password }).to_string();
+        app.respond(&post("/api/setup", Box::leak(body.into_boxed_str())))
+    };
+    let r = setup(&code, "short");
+    assert_eq!(r.status, 400, "{:?}", json(&r));
+    let r = setup("ABCD-EFGH", "first password");
+    assert_eq!(r.status, 403, "{:?}", json(&r));
+    assert!(r.set_cookie.is_none());
+    let r = setup(&code, "first password");
     assert_eq!(r.status, 200, "{:?}", json(&r));
     let pair = r.set_cookie.clone().unwrap();
     let pair = pair.split(';').next().unwrap();
@@ -639,8 +645,7 @@ fn no_password_set() {
     assert_eq!(session["password_set"], true);
     assert_eq!(session["csrf"], csrf.as_str());
     // Only once: then it is a login.
-    let r = app.respond(&post("/api/setup", r#"{"password":"other password"}"#));
-    assert_eq!(r.status, 409);
+    assert_eq!(setup(&code, "other password").status, 409);
     let r = app.respond(&post("/api/login", r#"{"password":"first password"}"#));
     assert_eq!(r.status, 200);
 }

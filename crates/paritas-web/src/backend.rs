@@ -279,7 +279,16 @@ pub trait Backend: Send + Sync {
         &self,
         _enabled: Option<bool>,
         _location: Option<String>,
+        _look_for_updates: Option<bool>,
     ) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Looks for newer images of the containers now.
+    fn look_for_images(&self) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// A Compose project's variables, as they were written.
+    fn project_env(&self, _name: &str) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
     /// A Compose project's file.
@@ -291,6 +300,7 @@ pub trait Backend: Send + Sync {
         &self,
         _name: &str,
         _compose: &str,
+        _env: Option<&str>,
         _autostart: Option<bool>,
     ) -> Result<String, String> {
         Err(DOCKER_HERE.into())
@@ -1149,8 +1159,13 @@ mod socket {
             &self,
             enabled: Option<bool>,
             location: Option<String>,
+            look_for_updates: Option<bool>,
         ) -> Result<String, String> {
-            self.done(&Request::SetDocker { enabled, location })
+            self.done(&Request::SetDocker {
+                enabled,
+                location,
+                look_for_updates,
+            })
         }
 
         fn set_cache(
@@ -1210,15 +1225,25 @@ mod socket {
             self.text(&Request::ComposeFile { name: name.into() })
         }
 
+        fn project_env(&self, name: &str) -> Result<String, String> {
+            self.text(&Request::ProjectEnv { name: name.into() })
+        }
+
+        fn look_for_images(&self) -> Result<String, String> {
+            self.done(&Request::LookForImages)
+        }
+
         fn save_project(
             &self,
             name: &str,
             compose: &str,
+            env: Option<&str>,
             autostart: Option<bool>,
         ) -> Result<String, String> {
             self.done(&Request::SaveProject {
                 name: name.into(),
                 compose: compose.into(),
+                env: env.map(str::to_string),
                 autostart,
             })
         }

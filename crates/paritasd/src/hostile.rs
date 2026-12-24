@@ -184,6 +184,22 @@ fn hostile_disks_reports() {
 }
 
 #[test]
+fn hostile_certificates() {
+    use x509_parser::pem::Pem;
+    let pem = crate::certificate::tests::CERT.as_bytes();
+    let (_, whole) = x509_parser::pem::parse_x509_pem(pem).unwrap();
+    assert!(crate::certificate::read(&whole.contents).is_ok());
+    try_all(&[&whole.contents, pem], |bytes| {
+        let _ = crate::certificate::read(bytes);
+        for pem in Pem::iter_from_buffer(bytes) {
+            if pem.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
 fn hostile_hardware_reports() {
     use crate::hardware::*;
     let lspci = "Slot:\t00:1f.2\nClass:\tSATA controller [0106]\nVendor:\tIntel [8086]\n\
