@@ -4357,6 +4357,12 @@ mod tests {
         );
         assert_eq!(array.returning_members(), vec![Member::Data(1)]);
         assert!(!array.data_slots()[1].present, "emulated until back");
+        let state = || {
+            crate::control::ArrayStatus::of(&array, &[]).members[1]
+                .state
+                .clone()
+        };
+        assert_eq!(state(), crate::control::COMING_BACK);
         assert_eq!(array.catch_up().unwrap(), Some(CatchUpEvent::Step));
         // Written again where it was just brought up to date, and elsewhere.
         array.write(1, 5 * MIB, &[0x55; 4096], false).unwrap();
@@ -4373,6 +4379,7 @@ mod tests {
         assert!(back.left.is_empty());
         assert!(array.data_slots()[1].present);
         assert_eq!(array.catch_up().unwrap(), None);
+        assert_eq!(state(), "active");
         assert_eq!(array.take_back(&rig.disks[3].path).ok().flatten(), None);
         let model = read_slot(&array, 1, rig.read(3).len());
         array.stop().unwrap();

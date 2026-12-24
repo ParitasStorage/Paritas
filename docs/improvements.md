@@ -166,8 +166,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
   is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can
-  be used in full only by changing it again. The rebuild could take the new size as well: the
-  engine allows it for parity.
+  be used in full only by changing it again. The rebuild could take the new size as well, as it does
+  for parity: past the old size a disk counts as zeros in parity. But if the new disk then fails before
+  it is done, one of the old size would no longer do, so the size should change at the end only, as it
+  does when a disk in use is changed.
 - **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
   disks. Not there:
   - If the new disk is not there when the array starts (a loose cable), what was copied is of no
@@ -181,11 +183,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   again, even when the disk is too large (the generation goes up by two,
   and the members' partition tables are read again). The size and slot
   checks could use the superblock the server already read.
-- **A missing member's row lags its catch-up.** When a missing disk comes
-  back while served, the health line says it "is back and being brought
-  up to date", while its row still says `not present … missing` until the
-  catch-up ends (seconds for a short absence, longer after many writes).
-  The row should say what the health line says.
 - **Disks are added only with the array stopped.** Adding a data disk stops
   the shares while the array restarts (as in Unraid); serving a new slot
   while running would avoid that. Taking one out does not stop it (added

@@ -4238,6 +4238,7 @@ fn state_words(state: &str) -> &str {
         "foldingin" => "folding in",
         "foldingout" => "folding out",
         "missingfoldingin" => "missing (folding in)",
+        paritasd::control::COMING_BACK => "back, being brought up to date",
         "missingfoldingout" => "missing (folding out)",
         other => other,
     }

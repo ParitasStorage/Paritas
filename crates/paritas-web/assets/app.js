@@ -11,6 +11,8 @@ const STATES = {
   rebuilding: { label: 'Rebuilding', tone: 'busy' },
   foldingin: { label: 'Folding in', tone: 'busy' },
   foldingout: { label: 'Being taken out', tone: 'busy' },
+  // Found again: nothing to replace.
+  missingback: { label: 'Coming Back', tone: 'busy' },
   missingfoldingin: { label: 'Missing (folding in)', tone: 'crit' },
   missingfoldingout: { label: 'Missing, being taken out', tone: 'busy' },
 };
