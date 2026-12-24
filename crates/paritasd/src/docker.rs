@@ -412,6 +412,26 @@ pub(crate) fn port_taken(said: &str) -> Option<String> {
     ))
 }
 
+/// Whether what Docker said while downloading is likely to pass by itself:
+/// a registry that is busy, or a connection that was lost.
+fn passes(said: &str) -> bool {
+    [
+        "toomanyrequests",
+        "TLS handshake timeout",
+        "i/o timeout",
+        "connection reset by peer",
+        "unexpected EOF",
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "504 Gateway",
+        "request canceled while waiting for connection",
+    ]
+    .iter()
+    .any(|w| said.contains(w))
+        // Its limit for who is not logged in, which lasts for hours.
+        && !said.contains("pull rate limit")
+}
+
 /// Why a project is not started that names shares there are none of.
 pub fn no_such_shares(names: &[String]) -> String {
     let list = |f: fn(&String) -> String| names.iter().map(f).collect::<Vec<_>>().join(", ");
@@ -1060,8 +1080,33 @@ impl Docker {
     }
 
     /// The same for what downloads images: how far that is is kept for
-    /// [`Docker::info`].
+    /// [`Docker::info`]. A registry that is busy, or a connection that is
+    /// lost, is tried again a few times; what came already is kept.
     fn compose_told(&self, name: &str, args: &[&str]) -> Result<(), String> {
+        for seconds in [5, 20, 60] {
+            let Err(e) = self.compose_once(name, args) else {
+                return Ok(());
+            };
+            if !passes(&e) || self.cancelled() {
+                return Err(e);
+            }
+            eprintln!("paritasd: Docker project {name}: {e}; trying again in {seconds} seconds");
+            let words = "waiting for the registry, to try again".to_string();
+            let mut state = self.state.lock().unwrap();
+            state.progress.insert(name.to_string(), words);
+            drop(state);
+            let asked = std::time::Instant::now();
+            let wait = self
+                .programs
+                .patience(std::time::Duration::from_secs(seconds));
+            while asked.elapsed() < wait && !self.cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(100).min(wait));
+            }
+        }
+        self.compose_once(name, args)
+    }
+
+    fn compose_once(&self, name: &str, args: &[&str]) -> Result<(), String> {
         let mut all = self.compose_args(name, args);
         all.splice(1..1, ["--progress".to_string(), "plain".to_string()]);
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -1798,14 +1843,24 @@ mod tests {
         mounts: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
         /// How long the engine takes to start.
         starts_in: std::time::Duration,
+        /// What the next downloads fail with.
+        troubles: Arc<Mutex<Vec<String>>>,
     }
 
     impl Programs for Fake {
+        fn patience(&self, usual: std::time::Duration) -> std::time::Duration {
+            usual / 500
+        }
         fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
             let line = format!("{program} {}", args.join(" "));
             self.ran.lock().unwrap().push(line.clone());
             if line.starts_with("systemctl start") {
                 std::thread::sleep(self.starts_in);
+            }
+            if line.ends_with(" pull") {
+                if let Some(e) = self.troubles.lock().unwrap().pop() {
+                    return Err(e);
+                }
             }
             if line.contains("config --quiet") {
                 let file = args[args.iter().position(|a| *a == "-f").unwrap() + 1];
@@ -1913,6 +1968,35 @@ mod tests {
             "c":{"volumes":[{"type":"bind","source":"/mnt/disk1/appdata/web/c","target":"/c"}]}}}"#;
         let own = Path::new("/mnt/disk1/appdata/web");
         assert_eq!(owned_folders(config, own), [(own.join("data"), 1000, 100)]);
+    }
+
+    /// Found on 2026-12-24: a registry that was busy for a moment left a
+    /// project without its images.
+    #[test]
+    fn a_busy_registry_is_asked_again() {
+        let fake = Fake::default();
+        let (ran, troubles) = (fake.ran.clone(), fake.troubles.clone());
+        let docker = Docker::with_programs(None, PathBuf::from("/compose"), Box::new(fake));
+        let pull = |said: &[&str]| {
+            ran.lock().unwrap().clear();
+            *troubles.lock().unwrap() = said.iter().rev().map(|s| s.to_string()).collect();
+            let done = docker.compose_told("web", &["pull"]);
+            (done, ran.lock().unwrap().len())
+        };
+        let busy = "docker: Error response from daemon: toomanyrequests: retry-after: 351.369µs";
+        assert_eq!(pull(&[]), (Ok(()), 1));
+        assert_eq!(
+            pull(&[busy, "docker: net/http: TLS handshake timeout"]),
+            (Ok(()), 3)
+        );
+        assert_eq!(pull(&[busy; 9]), (Err(busy.into()), 4));
+        assert_eq!(docker.info().projects.len(), 0);
+        for lasting in [
+            "docker: manifest unknown",
+            "toomanyrequests: You have reached your unauthenticated pull rate limit",
+        ] {
+            assert_eq!(pull(&[lasting; 9]), (Err(lasting.into()), 1));
+        }
     }
 
     /// Found on 2026-12-24: moved in the seconds in which the array started
