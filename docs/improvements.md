@@ -1040,13 +1040,9 @@ which someone writing to the share could have made a link meanwhile.
 
 ## System settings and the stick
 
-- **The clock is not written to the hardware clock.** Setting it from the
-  web page sets the system clock, and at boot it is moved forward to the
-  newest settings file on the stick or the release's build time; the
-  board's own clock (RTC) is left wrong, and
-  the time lost while the server was off is not regained. Writing the RTC
-  (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
-  the LAN, or the browser at each visit), would keep it right.
+- **A clock set by hand drifts.** Without internet the time is set on the web page, and kept by the
+  board's own clock while the server is off (since 2026-12-24). An NTP server on the local network
+  can be named in the settings; taking the time from the browser at each visit would do without one.
 - **Finding a setting knows only labelled ones.** *Find a page* also
   lists the settings on the pages (each field's label and each panel's
   heading) and opens one, scrolled to and highlighted; a setting with no
