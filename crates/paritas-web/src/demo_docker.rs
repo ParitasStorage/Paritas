@@ -242,6 +242,7 @@ impl DemoDocker {
                 }
             }),
             running,
+            timezone: Some("Europe/Amsterdam".into()),
             version: running.then(|| "26.1.5".into()),
             error: None,
             updates: paritasd::docker::UpdatesInfo {

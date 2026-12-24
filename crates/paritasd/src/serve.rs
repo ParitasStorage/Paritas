@@ -3640,6 +3640,9 @@ impl Shared<'_> {
             check_replacement_disk(disk, self.array.superblock().array_uuid, member)
                 .map_err(|e| e.to_string())?;
         }
+        // Named by its device from now on, as after a start, however it was
+        // named here (/dev/disk/by-id/…).
+        let disk = &std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
         let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
         // Rebuilt from parity in doubt there: kept and told (see
         // crate::suspect), as nothing could tell later.

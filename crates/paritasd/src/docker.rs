@@ -153,6 +153,9 @@ pub struct DockerInfo {
     /// The engine's version, while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The server's time zone, for new projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Why the engine did not start, if it did not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1179,6 +1182,10 @@ impl Docker {
         let mut info = DockerInfo {
             unavailable: self.config.is_none().then(|| NOT_MANAGED.to_string()),
             enabled: config.enabled,
+            timezone: std::fs::read_to_string(self.programs.host(Path::new("/etc/timezone")))
+                .ok()
+                .map(|z| z.trim().to_string())
+                .filter(|z| !z.is_empty() && crate::system::check_timezone_name(z).is_ok()),
             location: config.location.value(),
             disk: match config.location {
                 Location::Disk(slot) => Some(slot),

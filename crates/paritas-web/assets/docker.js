@@ -346,6 +346,8 @@
       const chosen = f.options[Number(values[f.key])].text;
       text = text.replace(`{{${f.key}}}\n`, chosen ? `${chosen}\n` : '');
     }
+    // The server's own, where a template names one.
+    if (info && info.timezone) text = text.replaceAll('Etc/UTC', info.timezone);
     $('docker-template-compose').value = text.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => (secrets.has(k) ? `\${${k}}` : values[k] ?? ''));
     $('docker-template-secrets').hidden = !secrets.size;
   }

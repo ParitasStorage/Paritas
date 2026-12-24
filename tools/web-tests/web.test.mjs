@@ -876,6 +876,9 @@ test('a template has a choice for graphics, and leaves out what is not chosen', 
   await d.set('docker-template-field-GPU', '1');
   assert.match(await compose(), /\n    devices:\n      - \/dev\/dri:\/dev\/dri\n    restart/);
   await d.js('document.getElementById("docker-template-dialog").close()');
+  await open('n8n');
+  assert.match(await compose(), /\n      TZ: Europe\/Amsterdam\n/);
+  await d.js('document.getElementById("docker-template-dialog").close()');
   await open('Ollama with Open WebUI');
   assert.match(await compose(), /  ollama:\n    image: ollama\/ollama:latest\n    volumes/);
   // The demo's server has graphics, but none of AMD's that compute.

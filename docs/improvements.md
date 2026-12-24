@@ -411,10 +411,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   fifth of the disks' time, at full speed otherwise. Neither the share
   nor the window can be set, and a check cannot be kept to quiet hours.
   How much file I/O it still costs on the board is to be measured.
-- **A member replaced by its by-id path shows that path.** `paritas
-  replace P /dev/disk/by-id/usb-…` makes the member's row show the long
-  by-id path until the next start, where other rows show `/dev/sdX`; the
-  path should be resolved, as at a start.
 - **A check's estimate is not in its notifications.** `paritas status`,
   Storage › Settings and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
@@ -580,9 +576,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   meanwhile) can only end the download early: the browser may keep a
   truncated zip as if whole. Leaving the item out, with a note of it in
   the zip, would be kinder.
-- **An image written to a disk is not read back.** *Write to a disk…*
-  writes and flushes it, but does not compare the disk with the image
-  afterwards, as some USB writers do.
 - **The demo does not make zips, fetch URLs or write images.** These
   answer with an error in `paritas web --demo`, so the page's handling of
   them is tried on the dev VM only.
@@ -856,8 +849,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   check for a stop request between chunks.
 - **Resync cannot be interrupted.** After an unclean stop with a lost bitmap,
   resync covers the whole array and cannot be stopped part-way.
-- **`scan` and `status` need root.** Run as a normal user, every disk is
-  reported as unusable (permission denied). Say "run as root" instead.
 - **States between two looks are not notified.** The server compares the
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
@@ -897,7 +888,6 @@ which someone writing to the share could have made a link meanwhile.
   its container toolkit, as an optional package. Intel and AMD graphics are given by `/dev/dri`.
 - **One template for virtual machines** (2026-12-24), Home Assistant OS. A machine whose download was
   cut short, as by a restart, has to be removed and made anew.
-- **The stacks' time zone is UTC** where they name one, not the server's.
 - **Docker is a first version.** Docker runs with the array, its data on
   one data disk, and Compose projects are kept with the settings and run
   from the web page or `paritas compose`. Not yet:
