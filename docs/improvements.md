@@ -620,9 +620,9 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   Explorer (10 minutes to undo it), by containers or on the Console does not go there, nor what is
   overwritten. Samba deletes for good what it cannot move there, and tells only its log: none is
   known to be left (folders kept together was one), but a warning would be better.
-- **A failed mount is tried once.** A filesystem that fails to mount at
-  start (or after formatting) stays unmounted, with the error in status,
-  until the server restarts.
+- **A failed mount is told of late.** A filesystem that does not mount at the start is tried again after
+  20 seconds, a minute, 5 and 20 minutes, and then every hour, and told of (Alert) once it failed three
+  times. It cannot be tried at once from the page: checking the filesystem does that too, but takes longer.
 - **Fixed mount points and options.** Disks are mounted at
   `<root>/disk<N>` with `noatime` only. Per-disk options are not
   supported; for encrypted disks, see the next entry.

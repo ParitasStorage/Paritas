@@ -34,6 +34,7 @@ mod counting;
 mod emptying;
 mod fsck;
 mod mirroring;
+mod mounting;
 mod recycling;
 
 use crate::array::check_replacement_disk;
@@ -4254,6 +4255,7 @@ pub fn serve(
                 s.spawn(move || transfer_when_due(shared));
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || mirroring::run(shared));
+                s.spawn(move || mounting::run(shared));
                 s.spawn(move || checksums::run(shared));
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
