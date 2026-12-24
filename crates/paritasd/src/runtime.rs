@@ -851,6 +851,10 @@ struct CatchUp {
     given_up: Vec<(Member, u64)>,
     /// The resync under way.
     resync: Option<ResyncRun>,
+    /// The superblock generation when parity last stayed in doubt though all
+    /// data could be read, for a read error: it is not tried again while it
+    /// is the same.
+    still_doubted: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -2513,6 +2517,25 @@ impl Array {
         });
     }
 
+    /// Plans a resync of where parity is in doubt, now that every data disk
+    /// can be read again: one came back, or was rebuilt, while the array was
+    /// served. Returns whether there is anything to do.
+    pub fn plan_doubted(&self) -> bool {
+        if self.parity_in_doubt() == 0
+            || self.has_operations()
+            || self.catching_up().is_some()
+            || !self.health().unavailable_data.is_empty()
+        {
+            return false;
+        }
+        let generation = self.state().sb.generation;
+        if self.catch_up.lock().unwrap().still_doubted == Some(generation) {
+            return false;
+        }
+        self.plan_resync(false, false);
+        true
+    }
+
     /// Does the next piece of what is left to catch up on, while the array
     /// is served: first bringing back members whose disks were found again
     /// (one record unit at a time), then the resync planned by
@@ -2614,20 +2637,20 @@ impl Array {
                     let mut t = self.tracker();
                     self.tolerant(|state| self.persist(&mut t, state))?;
                 }
-                let run = self
-                    .catch_up
-                    .lock()
-                    .unwrap()
-                    .resync
-                    .take()
-                    .unwrap_or_default();
+                let doubted_after = self.parity_in_doubt();
+                let readable = self.health().unavailable_data.is_empty();
+                let generation = self.state().sb.generation;
+                let mut cu = self.catch_up.lock().unwrap();
+                cu.still_doubted = (doubted_after > 0 && readable).then_some(generation);
+                let run = cu.resync.take().unwrap_or_default();
+                drop(cu);
                 Ok(Some(CatchUpEvent::Resynced(Resynced {
                     found: run.found,
                     unclean: run.unclean,
                     bitmap_lost: run.bitmap_lost,
                     dirty_regions: run.dirty_regions,
                     doubted_before: run.doubted_before,
-                    doubted_after: self.parity_in_doubt(),
+                    doubted_after,
                 })))
             }
         }
@@ -4354,6 +4377,41 @@ mod tests {
         let model = read_slot(&array, 1, rig.read(3).len());
         array.stop().unwrap();
         assert!(rig.read(3) == model);
+        rig.assert_parity();
+    }
+
+    /// Parity a crash left in doubt while a disk was missing is made anew as
+    /// soon as that disk is back, without a restart.
+    #[test]
+    fn parity_in_doubt_is_made_anew_while_running() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 5 * MIB + 8192);
+        let (array, _) = rig.start(&[3]);
+        array.resync(|_, _| {}).unwrap();
+        assert!(array.parity_in_doubt() > 0);
+        assert!(!array.plan_doubted(), "a data disk is missing");
+        array.take_back(&rig.disks[3].path).unwrap();
+        assert!(!array.plan_doubted(), "it is being brought back");
+        while array.catch_up().unwrap().is_some() {}
+        assert!(array.parity_in_doubt() > 0);
+        assert!(array.plan_doubted());
+        let done = loop {
+            match array.catch_up().unwrap() {
+                Some(CatchUpEvent::Resynced(done)) => break done,
+                Some(CatchUpEvent::Step) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(done.doubted_before > 0 && done.doubted_after == 0 && !done.unclean);
+        assert_eq!(array.parity_in_doubt(), 0);
+        assert!(!array.plan_doubted(), "nothing is left");
+        array.stop().unwrap();
         rig.assert_parity();
     }
 

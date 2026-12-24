@@ -6239,7 +6239,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         tell_doubtful(shared);
         // What the start, or a disk coming back, left to do comes first:
         // until it is done, no operation step or check runs.
-        let catching_up = array.catching_up().is_some();
+        let catching_up = array.catching_up().is_some() || array.plan_doubted();
         if catching_up {
             catch_up_step(shared, events);
         }

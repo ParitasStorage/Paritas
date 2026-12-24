@@ -138,10 +138,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   parity disk is present (or with 16 already tracked), and any missing
   disk after software that does not keep the record ran the array, is
   out of date everywhere and must be rebuilt in full or accepted.
-- **Parity in doubt is recomputed only at a start.** After a crash while
+- **Parity in doubt after a crash.** After a crash while
   a data disk is missing, the places parity could not be recomputed are
   kept (the parity disks' entries in the out-of-date record) and
-  recomputed at the first start with every data disk back. A disk
+  recomputed as soon as every data disk is back (without a restart since 2026-12-24). A disk
   replaced meanwhile is rebuilt from that parity: those places are kept
   and told (`paritas lost` lists the files there, until `--checked`). Not
   yet:
@@ -150,8 +150,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
     kept), nor is a replacement rebuilt by `paritas replace` without the
     server. The web page shows how much is in doubt, but cannot list the
     files or mark them checked.
-  - A parity check that corrects parity there, or a disk brought back
-    while served, does not clear them; they wait for the next start.
   - With two parity disks and one data disk missing, P and Q could be
     compared to tell whether parity there is actually torn, rather than
     treating all of it as in doubt.

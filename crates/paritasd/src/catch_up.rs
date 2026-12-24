@@ -102,6 +102,18 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
         ));
     }
     let left = done.doubted_after;
+    if done.doubted_before > 0 && left == 0 {
+        notices.push((
+            Level::Info,
+            "Parity is no longer in doubt".to_string(),
+            format!(
+                "Where a crash had left it in doubt while a disk was missing ({}), it was made \
+                 anew from the data: {} byte(s) corrected.",
+                human_bytes(done.doubted_before),
+                done.found.mismatched
+            ),
+        ));
+    }
     let unavailable = array.health().unavailable_data;
     if left > 0 && !unavailable.is_empty() {
         let missing: Vec<String> = unavailable
