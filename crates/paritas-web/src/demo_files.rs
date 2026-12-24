@@ -59,6 +59,11 @@ impl Default for DemoFiles {
                     ("photos/2024/harbour.jpg", Node::File(5_400_000)),
                     ("photos/2024/garden.jpg", Node::File(4_900_000)),
                     ("readme.txt", Node::File(1_200)),
+                    (".recycle", Node::Dir),
+                    (".recycle/photos", Node::Dir),
+                    (".recycle/photos/2024", Node::Dir),
+                    (".recycle/photos/2024/lake.jpg", Node::File(6_100_000)),
+                    (".recycle/notes.txt", Node::File(800)),
                 ][..],
             ),
             (
@@ -310,6 +315,46 @@ impl DemoFiles {
             }],
         );
         Ok(message)
+    }
+
+    /// Undoes job `id`.
+    /// Puts `items` of share `share`'s recycle bin back.
+    pub fn put_back(&self, share: &str, items: &[String]) -> Result<String, String> {
+        let place = format!("share/{share}");
+        let bin = format!("{}/", paritasd::exports::BIN);
+        let mut tree = self.tree.lock().unwrap();
+        let mut back = 0;
+        for item in items {
+            if !item.starts_with(&bin) {
+                return Err(format!("{item} is not in the recycle bin"));
+            }
+            let under = format!("{item}/");
+            let found: Vec<(String, (Node, i64))> = tree
+                .iter()
+                .filter(|((p, path), _)| *p == place && (path == item || path.starts_with(&under)))
+                .map(|((_, path), node)| (path.clone(), *node))
+                .collect();
+            for (path, node) in found {
+                let to = path[bin.len()..].to_string();
+                back += u32::from(node.0 != Node::Dir);
+                tree.remove(&(place.clone(), path));
+                tree.entry((place.clone(), to)).or_insert(node);
+            }
+        }
+        Ok(format!("{back} file(s) put back"))
+    }
+
+    /// Empties share `share`'s recycle bin.
+    pub fn empty_bin(&self, share: &str) -> Result<String, String> {
+        let place = format!("share/{share}");
+        let bin = format!("{}/", paritasd::exports::BIN);
+        let mut tree = self.tree.lock().unwrap();
+        let before = tree.len();
+        tree.retain(|(p, path), _| *p != place || !path.starts_with(&bin));
+        Ok(format!(
+            "the recycle bin of {share} is empty: {} given back",
+            before - tree.len()
+        ))
     }
 
     /// Undoes job `id`.
@@ -585,10 +630,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_bin_gives_back() {
+        let f = DemoFiles::default();
+        assert!(f.put_back("media", &["films".into()]).is_err());
+        let back = f.put_back("media", &[".recycle/photos".into()]).unwrap();
+        assert!(back.starts_with("1 file"), "{back}");
+        let year = f.list("share/media", "photos/2024").unwrap();
+        assert!(year.iter().any(|e| e.name == "lake.jpg") && year.len() == 3);
+        f.empty_bin("media").unwrap();
+        assert!(f.list("share/media", ".recycle").unwrap().is_empty());
+    }
+
+    #[test]
     fn a_made_up_tree() {
         let f = DemoFiles::default();
         let top = f.list("share/media", "").unwrap();
-        assert_eq!(top[0].name, "films");
+        assert_eq!(top[0].name, ".recycle");
+        assert_eq!(top[1].name, "films");
         assert_eq!(top.last().unwrap().name, "readme.txt");
         f.make_folder("share/media", "", "new").unwrap();
         assert!(f.make_folder("share/media", "", "new").is_err());

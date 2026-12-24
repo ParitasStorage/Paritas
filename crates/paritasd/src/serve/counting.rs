@@ -16,9 +16,9 @@ pub(super) fn run(shared: &Shared<'_>) {
             thread::sleep(Duration::from_millis(300));
             continue;
         };
-        shared.sizes_busy.store(true, Ordering::SeqCst);
+        shared.walking.fetch_add(1, Ordering::SeqCst);
         let size = shared.count_share(&share);
-        shared.sizes_busy.store(false, Ordering::SeqCst);
+        shared.walking.fetch_sub(1, Ordering::SeqCst);
         sizes.end(&share, size);
     }
 }

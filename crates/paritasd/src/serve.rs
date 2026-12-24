@@ -32,6 +32,8 @@ mod changing;
 mod checksums;
 mod counting;
 mod emptying;
+mod fsck;
+mod recycling;
 
 use crate::array::check_replacement_disk;
 use crate::control::{
@@ -53,7 +55,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -858,11 +860,27 @@ fn answer_common(
                 Err(e) => Response::Error(e),
             });
         }
-        Request::RestoreStick { path } => {
-            return Ok(match restore_stick(&path) {
+        Request::RestoreStick { path, parts } => {
+            let when = if !parts.is_empty() && parts.iter().all(|p| p.used_at_once()) {
+                ""
+            } else {
+                ": restart the system to use them"
+            };
+            return Ok(match restore_stick(&path, &parts) {
                 Ok(r) => Response::Done(format!(
-                    "the stick's settings were restored from {} ({} file(s) written, {} \
-                     removed): restart the system to use them",
+                    "{} were restored from {} ({} file(s) written, {} removed){when}",
+                    match &parts[..] {
+                        [] => "the stick's settings".to_string(),
+                        some => format!(
+                            "the settings for {}",
+                            crate::names::list(
+                                &some
+                                    .iter()
+                                    .map(|p| p.name().to_string())
+                                    .collect::<Vec<_>>()
+                            )
+                        ),
+                    },
                     path.display(),
                     r.written,
                     r.removed
@@ -1121,10 +1139,12 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
-    /// What the shares hold, as last counted, and whether a folder is being
-    /// gone through.
+    /// Checks and repairs of filesystems, by data slot: one may be under way.
+    fs_checks: Mutex<BTreeMap<usize, crate::fscheck::FsCheck>>,
+    /// What the shares hold, as last counted, and how many are going through
+    /// folders of theirs (to count them, or to clear a recycle bin).
     sizes: crate::sizes::Sizes,
-    sizes_busy: AtomicBool,
+    walking: AtomicUsize,
     /// When the change of a member's disk began, if one is under way.
     change_began: Mutex<Option<Instant>>,
     /// How fast each member's operation goes: which it is, and its pace.
@@ -1884,8 +1904,17 @@ impl Shared<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        let shares_back = matches!(
+            &req,
+            Request::RestoreStick { parts, .. } if parts.contains(&crate::stick::Part::Shares)
+        );
         let req = match answer_common(self.options, &|| self.array.devices(), req) {
-            Ok(answer) => return answer,
+            Ok(answer) => {
+                if shares_back {
+                    self.sync_shares_quietly();
+                }
+                return answer;
+            }
             Err(req) => *req,
         };
         if !req.only_reads() {
@@ -1978,6 +2007,17 @@ impl Shared<'_> {
             Request::Detach { disk } => self.detach(&disk),
             Request::SpinDownNow { disks } => self.spin_down_now(&disks),
             Request::MeasureShares { shares } => self.measure_shares(shares),
+            Request::EmptyRecycleBin { share } => self.empty_bin(&share),
+            Request::RenameShare { name, to } => self.rename_share(&name, &to),
+            Request::CheckFilesystem {
+                member,
+                repair,
+                drop_log,
+            } => self.check_filesystem(&member, repair, drop_log),
+            Request::PutBackRecycled { share, items } => match &self.mount_root {
+                Some(root) => crate::files::put_back_recycled(root, &share, &items),
+                None => Err("the shares are not mounted".into()),
+            },
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -2202,11 +2242,13 @@ impl Shared<'_> {
         status.spin_down_minutes = self.options.spin_down.settings().minutes;
         status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
+        let checks = self.fs_checks.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
             device.pending = !filesystems.contains_key(slot);
             let state = filesystems.get(slot).cloned().unwrap_or_default();
             device.filesystem = state.contents;
             device.mount_error = state.error;
+            device.fs_check = checks.get(slot).cloned();
             device.mount_point = crate::fs::mount_points(&device_name(&device.path))
                 .into_iter()
                 .next();
@@ -2555,7 +2597,6 @@ impl Shared<'_> {
             && !self.leaving.lock().unwrap().contains(&slot)
     }
 
-    /// The data disks mounted at their mount points, with those points.
     /// Counts a step of an operation into its members' pace.
     fn measure(&self, step: &crate::runtime::StepReport) {
         let mut paces = self.paces.lock().unwrap();
@@ -2585,6 +2626,7 @@ impl Shared<'_> {
         out
     }
 
+    /// The data disks mounted at their mount points, with those points.
     fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
         let Some(root) = &self.mount_root else {
             return Vec::new();
@@ -3073,6 +3115,148 @@ impl Shared<'_> {
         } else {
             format!("share {name} removed")
         };
+        eprintln!("paritasd: {message}");
+        Ok(message)
+    }
+
+    /// Gives share `name` the name `to`: unmounted, its folder renamed on
+    /// each disk, and shared again. All folders have the old name again if one
+    /// cannot be renamed.
+    fn rename_share(&self, name: &str, to: &str) -> std::result::Result<String, String> {
+        crate::shares::check_name(name)?;
+        crate::shares::check_name(to)?;
+        if name == to {
+            return Err(format!("the share's name is {name} already"));
+        }
+        if self.options.mover.is_running() || self.mover_wanted.load(Ordering::SeqCst) {
+            return Err("the cache's mover is running: stop it, or wait for it, first".into());
+        }
+        if self
+            .emptying()
+            .is_some_and(|s| s.phase == crate::empty::Phase::Moving)
+        {
+            return Err("a disk is being emptied: that has to end first".into());
+        }
+        if let Some((slot, _)) = self.fs_check_running() {
+            return Err(format!(
+                "{} is being checked, and its folder has to be renamed too: that has to end first",
+                member_name(Member::Data(slot))
+            ));
+        }
+        let shares = self.share_configs()?;
+        if !shares.iter().any(|(c, _)| c.name == name) {
+            return Err(format!("there is no share {name}"));
+        }
+        // Samba tells no difference between upper and lower case.
+        if let Some((c, _)) = shares
+            .iter()
+            .find(|(c, _)| c.name.eq_ignore_ascii_case(to) && c.name != name)
+        {
+            return Err(format!("there is a share {} already", c.name));
+        }
+        // A disk that is not there now would keep the old name, and its files
+        // would come back as another share.
+        let mounted = self.mounted_disks();
+        let away: Vec<String> = {
+            let states = self.filesystems.lock().unwrap();
+            self.devices
+                .iter()
+                .filter(|(slot, _)| {
+                    !mounted.iter().any(|(s, _)| s == slot)
+                        && states
+                            .get(slot)
+                            .is_none_or(|s| s.contents.is_some() || s.error.is_some())
+                })
+                .map(|(slot, _)| member_name(Member::Data(*slot)))
+                .collect()
+        };
+        if !away.is_empty() {
+            return Err(format!(
+                "{} is not mounted, and may have files of the share: that has to be put right first",
+                crate::names::list(&away)
+            ));
+        }
+        if self.cache_config().is_some() && self.cache_point().is_none() {
+            return Err(
+                "the cache is not mounted, and may have files of the share: that has to be put \
+                 right first"
+                    .into(),
+            );
+        }
+        let places: Vec<PathBuf> = self
+            .cache_point()
+            .into_iter()
+            .chain(mounted.into_iter().map(|(_, d)| d))
+            .map(|d| crate::shares::host_path(&d))
+            .collect();
+        if let Some(taken) = places
+            .iter()
+            .find(|d| d.join(to).symlink_metadata().is_ok())
+        {
+            // The same name in other letters is this share's own folder only
+            // on a filesystem that tells no difference: none here does.
+            return Err(format!("{} is there already", taken.join(to).display()));
+        }
+        // No longer shared, then unmounted: as it was if someone uses it.
+        let old = SharesFile::load(&self.shares_file)?;
+        let mut file = old.clone();
+        file.remove(name);
+        file.save(&self.shares_file)?;
+        let back = |why: String| {
+            if let Err(e) = old.save(&self.shares_file) {
+                eprintln!("paritasd: {e}");
+            }
+            self.sync_shares_quietly();
+            Err(why)
+        };
+        if let Err(e) = self.apply_exports(true) {
+            eprintln!("paritasd: network sharing: {e}");
+        }
+        {
+            let _guard = self.share_errors.lock().unwrap();
+            if let Some(point) = self.user_root().map(|r| r.join(name)) {
+                if crate::shares::is_mount_point(&point) {
+                    if let Err(why) = unmount_busy(&point) {
+                        drop(_guard);
+                        return back(why);
+                    }
+                }
+                let _ = std::fs::remove_dir(crate::shares::host_path(&point));
+            }
+        }
+        let mut done: Vec<&PathBuf> = Vec::new();
+        for place in &places {
+            if !place.join(name).is_dir() {
+                continue;
+            }
+            if let Err(e) = std::fs::rename(place.join(name), place.join(to)) {
+                for d in done {
+                    if let Err(e) = std::fs::rename(d.join(to), d.join(name)) {
+                        eprintln!("paritasd: {}: {e}", d.join(to).display());
+                    }
+                }
+                return back(format!("{}: {e}", place.join(name).display()));
+            }
+            done.push(place);
+        }
+        let mut file = old.clone();
+        if let Some(mut config) = old.get(name).cloned() {
+            file.remove(name);
+            config.name = to.into();
+            file.put(config);
+        }
+        if file.user_shares.as_deref() == Some(name) {
+            file.user_shares = Some(to.into());
+        }
+        // The folders have their new names: without this, the share has its
+        // files and the default settings.
+        let kept = file.save(&self.shares_file);
+        self.sync_shares_quietly();
+        kept?;
+        let message = format!(
+            "share {name} is {to} now: computers that use it have to open it by that name, and what \
+             names /mnt/user/{name} on this server (Docker projects, machines) has to be changed"
+        );
         eprintln!("paritasd: {message}");
         Ok(message)
     }
@@ -3723,7 +3907,8 @@ pub fn serve(
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
             sizes: crate::sizes::Sizes::default(),
-            sizes_busy: AtomicBool::new(false),
+            fs_checks: Mutex::default(),
+            walking: AtomicUsize::new(0),
             change_began: Mutex::default(),
             paces: Mutex::default(),
             ready: AtomicBool::new(false),
@@ -3763,6 +3948,8 @@ pub fn serve(
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || checksums::run(shared));
                 s.spawn(move || counting::run(shared));
+                s.spawn(move || fsck::run(shared));
+                s.spawn(move || recycling::run(shared));
                 s.spawn(move || changing::run(shared));
                 s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
@@ -4150,7 +4337,11 @@ impl Idle<'_> {
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
-            Request::MeasureShares { .. } => Err(crate::control::ARRAY_STOPPED.into()),
+            Request::MeasureShares { .. }
+            | Request::EmptyRecycleBin { .. }
+            | Request::RenameShare { .. }
+            | Request::CheckFilesystem { .. }
+            | Request::PutBackRecycled { .. } => Err(crate::control::ARRAY_STOPPED.into()),
             Request::SpinDownNow { .. } => {
                 Err("the array is stopped: start it to spin its disks down".into())
             }
@@ -5207,7 +5398,10 @@ const MAX_BACKUP: u64 = 64 << 20;
 
 /// Puts a backup's settings on the stick (see [`crate::stick::restore`]).
 /// `path` is as the system sees it.
-fn restore_stick(path: &Path) -> std::result::Result<crate::stick::Restored, String> {
+fn restore_stick(
+    path: &Path,
+    parts: &[crate::stick::Part],
+) -> std::result::Result<crate::stick::Restored, String> {
     use crate::stick::in_system;
     if !Path::new(crate::system::RELEASE).exists() {
         return Err("this system did not start from a Paritas USB stick".into());
@@ -5227,7 +5421,7 @@ fn restore_stick(path: &Path) -> std::result::Result<crate::stick::Restored, Str
         ));
     }
     let data = std::fs::read(&seen).map_err(|e| format!("{}: {e}", path.display()))?;
-    crate::stick::restore(&data, &in_system(Path::new(crate::system::STICK)))
+    crate::stick::restore_parts(&data, &in_system(Path::new(crate::system::STICK)), parts)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -5513,6 +5707,19 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 .map(|slot| format!("{} is being formatted", member_name(Member::Data(slot))))
                 .into_iter()
                 .collect();
+            // A look at a filesystem is cut short; a repair is let end.
+            let asked = Instant::now();
+            while let Some((slot, repair)) = shared.fs_check_running() {
+                if repair || asked.elapsed() > Duration::from_secs(20) {
+                    busy.push(format!(
+                        "the filesystem on {} is being {}",
+                        member_name(Member::Data(slot)),
+                        if repair { "repaired" } else { "checked" }
+                    ));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
             // The mover stops after the file it is moving.
             if busy.is_empty() && shared.options.mover.is_running() {
                 shared.options.mover.stop();
@@ -5529,7 +5736,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             // for between two pieces.
             let asked = Instant::now();
             while shared.sums_busy.load(Ordering::SeqCst)
-                || shared.sizes_busy.load(Ordering::SeqCst)
+                || shared.walking.load(Ordering::SeqCst) > 0
             {
                 if asked.elapsed() > Duration::from_secs(60) {
                     busy.push("a file is being compared with its checksum".into());

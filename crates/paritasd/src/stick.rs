@@ -380,6 +380,102 @@ fn settings(tar: &[u8]) -> Vec<(String, &[u8])> {
         .collect()
 }
 
+/// A part of the settings, which can be restored without the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Part {
+    /// The shares and their settings; not the cache, which is a disk.
+    Shares,
+    /// The users of the shares, with their passwords.
+    Users,
+    /// Where notifications are sent, and when.
+    Notifications,
+    /// Docker's settings and projects, virtual machines and packages.
+    Apps,
+    /// The web page's password and preferences.
+    Web,
+    /// The host's name, time, network, SSH keys and root's password.
+    System,
+}
+
+impl Part {
+    /// Every part.
+    pub const ALL: [Part; 6] = [
+        Part::Shares,
+        Part::Users,
+        Part::Notifications,
+        Part::Apps,
+        Part::Web,
+        Part::System,
+    ];
+
+    /// Its name, as given to `--only`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Shares => "shares",
+            Part::Users => "users",
+            Part::Notifications => "notifications",
+            Part::Apps => "apps",
+            Part::Web => "web",
+            Part::System => "system",
+        }
+    }
+
+    /// The part named `name`.
+    pub fn parse(name: &str) -> Result<Part, String> {
+        Part::ALL
+            .into_iter()
+            .find(|p| p.name() == name)
+            .ok_or_else(|| {
+                format!(
+                    "{name:?} is not a part of the settings: use {}",
+                    Part::ALL.map(Part::name).join(", ")
+                )
+            })
+    }
+
+    /// Whether the settings file `name` (as in a backup) belongs to it.
+    fn covers(self, name: &str) -> bool {
+        let Some(name) = name.strip_prefix("config/") else {
+            return false;
+        };
+        match self {
+            Part::Shares => name == "paritas/shares.json",
+            Part::Users => {
+                ["users/passwd", "users/shadow"].contains(&name) || name.starts_with("samba/")
+            }
+            Part::Notifications => name == "paritas/notify.json",
+            Part::Apps => {
+                [
+                    "paritas/docker.json",
+                    "paritas/vms.json",
+                    "paritas/packages.json",
+                ]
+                .contains(&name)
+                    || name.starts_with("paritas/compose/")
+                    || name.starts_with("paritas/vms/")
+            }
+            Part::Web => ["paritas/web-password", "state/web-ui.json"].contains(&name),
+            Part::System => {
+                [
+                    "hostname",
+                    "timezone",
+                    "timeservers",
+                    "users/root",
+                    "ssh/authorized_keys",
+                ]
+                .contains(&name)
+                    || name.starts_with("network/")
+            }
+        }
+    }
+
+    /// Whether the running system uses it as soon as it is restored.
+    pub fn used_at_once(self) -> bool {
+        matches!(self, Part::Shares | Part::Notifications)
+    }
+}
+
 /// A file or folder in a backup.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -483,7 +579,20 @@ pub struct Restored {
 /// not in the backup (see [`is_record`]) are kept. The system uses the
 /// settings fully only once restarted.
 pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
-    let entries = read_backup(tar)?;
+    restore_parts(tar, config, &[])
+}
+
+/// [`restore`], but of `parts` only: the other settings stay as they are. All
+/// of them if none is named.
+pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restored, String> {
+    let wanted = |name: &str| parts.is_empty() || parts.iter().any(|p| p.covers(name));
+    let mut entries = read_backup(tar)?;
+    if let Some(none) = parts
+        .iter()
+        .find(|p| !entries.iter().any(|e| !e.dir && p.covers(&e.name)))
+    {
+        return Err(format!("the backup holds no {} settings", none.name()));
+    }
     if !entries.iter().any(|e| !e.dir) {
         return Err("the backup holds no settings".into());
     }
@@ -493,7 +602,20 @@ pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
             .filter(|e| !e.dir)
             .map(|e| (e.name.trim_start_matches("config/"), e.data)),
     )?;
+    entries.retain(|e| wanted(&e.name) || (parts.is_empty() && e.dir));
     let at = |name: &str| config.join(name.trim_start_matches("config/"));
+    // The cache in a backup's shares may be another disk than the one there
+    // is now.
+    let shares = parts
+        .contains(&Part::Shares)
+        .then(|| {
+            entries
+                .iter()
+                .find(|e| Part::Shares.covers(&e.name))
+                .map(|e| shares_without_cache(e.data, &at(&e.name)))
+        })
+        .flatten()
+        .transpose()?;
     let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     let mut done = Restored::default();
     for e in &entries {
@@ -510,7 +632,11 @@ pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
         {
             use io::Write;
             let mut f = fs::File::create(&tmp).map_err(|x| err(&tmp, x))?;
-            f.write_all(e.data).map_err(|x| err(&tmp, x))?;
+            let data = match &shares {
+                Some(merged) if Part::Shares.covers(&e.name) => merged.as_slice(),
+                _ => e.data,
+            };
+            f.write_all(data).map_err(|x| err(&tmp, x))?;
             f.sync_all().map_err(|x| err(&tmp, x))?;
         }
         fs::rename(&tmp, &path).map_err(|x| err(&path, x))?;
@@ -525,7 +651,7 @@ pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
     walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
     for (name, path, dir) in found {
         let name = name.replace('\\', "/");
-        if !dir && !kept.contains(name.as_str()) && !is_record(&name) {
+        if !dir && wanted(&name) && !kept.contains(name.as_str()) && !is_record(&name) {
             match fs::remove_file(&path) {
                 Ok(()) => done.removed += 1,
                 Err(x) if x.kind() == io::ErrorKind::NotFound => {}
@@ -534,6 +660,14 @@ pub fn restore(tar: &[u8], config: &Path) -> Result<Restored, String> {
         }
     }
     Ok(done)
+}
+
+/// The shares file `backup` with the cache of the one at `now`.
+fn shares_without_cache(backup: &[u8], now: &Path) -> Result<Vec<u8>, String> {
+    let mut shares: crate::shares::SharesFile = serde_json::from_slice(backup)
+        .map_err(|e| format!("the backup's shares cannot be read: {e}"))?;
+    shares.cache = crate::shares::SharesFile::load(now)?.cache;
+    serde_json::to_vec_pretty(&shares).map_err(|e| e.to_string())
 }
 
 /// The mount points of data disks under `mount_root` (`disk1`, `disk2`,
@@ -955,6 +1089,61 @@ mod tests {
         );
         assert_eq!(list[1].time, 900);
         assert!(list[1].copies.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restores_parts_of_a_backup() {
+        let root = temp("parts");
+        let old = root.join("old");
+        for d in ["paritas/compose/web", "users", "samba", "state"] {
+            fs::create_dir_all(old.join(d)).unwrap();
+        }
+        let shares = |name: &str, cache: &str| {
+            format!(
+                r#"{{"shares":[{{"name":"{name}"}}],"cache":{{"uuid":"{cache}","filesystem":"xfs"}}}}"#
+            )
+        };
+        fs::write(old.join("hostname"), "tower\n").unwrap();
+        fs::write(old.join("paritas/shares.json"), shares("media", "old-disk")).unwrap();
+        fs::write(old.join("paritas/compose/web/compose.yaml"), "a").unwrap();
+        fs::write(old.join("users/passwd"), "alice:x").unwrap();
+        fs::write(old.join("samba/passdb.tdb"), "alice's").unwrap();
+        let tar = archive(&old, "config").unwrap();
+
+        let new = root.join("new");
+        for d in ["paritas", "users", "samba"] {
+            fs::create_dir_all(new.join(d)).unwrap();
+        }
+        fs::write(new.join("hostname"), "other\n").unwrap();
+        fs::write(new.join("paritas/shares.json"), shares("found", "new-disk")).unwrap();
+        fs::write(new.join("paritas/ups.json"), "ups").unwrap();
+        fs::write(new.join("users/passwd"), "bob:x").unwrap();
+        fs::write(new.join("samba/secrets.tdb"), "made by smbd").unwrap();
+
+        let read = |p: &str| fs::read_to_string(new.join(p)).unwrap();
+        let r = restore_parts(&tar, &new, &[Part::Shares]).unwrap();
+        assert_eq!((r.written, r.removed), (1, 0));
+        let file = crate::shares::SharesFile::load(&new.join("paritas/shares.json")).unwrap();
+        assert_eq!(file.shares[0].name, "media");
+        assert_eq!(file.cache.unwrap().uuid, "new-disk", "the cache stays");
+        assert_eq!(read("hostname"), "other\n");
+        assert_eq!(read("users/passwd"), "bob:x");
+
+        restore_parts(&tar, &new, &[Part::Users, Part::Apps]).unwrap();
+        assert_eq!(read("users/passwd"), "alice:x");
+        assert_eq!(read("samba/passdb.tdb"), "alice's");
+        assert!(!new.join("samba/secrets.tdb").exists());
+        assert_eq!(read("paritas/compose/web/compose.yaml"), "a");
+        assert_eq!(read("hostname"), "other\n");
+        assert_eq!(read("paritas/ups.json"), "ups");
+
+        let none = restore_parts(&tar, &new, &[Part::Notifications]).unwrap_err();
+        assert!(none.contains("no notifications"), "{none}");
+        assert!(Part::parse("cache").is_err());
+        for p in Part::ALL {
+            assert_eq!(Part::parse(p.name()), Ok(p));
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

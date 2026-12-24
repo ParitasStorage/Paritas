@@ -32,7 +32,7 @@ pub enum Allocation {
     /// The first disk, in disk order, with more than the share's minimum
     /// free space: fills one disk before the next.
     FillUp,
-    /// The disk with the smallest share of its space used: disks fill
+    /// Any disk, the likelier the more free space it has: disks fill
     /// evenly, in proportion to their sizes.
     LeastUsed,
 }
@@ -70,8 +70,8 @@ impl Allocation {
             (Allocation::MostFree, true) => "epmfs",
             (Allocation::FillUp, false) => "ff",
             (Allocation::FillUp, true) => "epff",
-            (Allocation::LeastUsed, false) => "lup",
-            (Allocation::LeastUsed, true) => "eplup",
+            (Allocation::LeastUsed, false) => "pfrd",
+            (Allocation::LeastUsed, true) => "eppfrd",
         }
     }
 }
@@ -294,13 +294,21 @@ pub fn create_policy(config: &ShareConfig, cache_first: bool) -> &'static str {
     }
 }
 
+/// Whether a file renamed into another folder stays on its disk even if folders
+/// are kept together and the other one is on another disk. Samba needs it
+/// for a recycle bin: a file it cannot move there it deletes for good.
+fn renames_stay(config: &ShareConfig) -> bool {
+    config.smb.recycles()
+}
+
 /// The mergerfs mount options for a share.
 pub fn mount_options(config: &ShareConfig, cache_first: bool) -> String {
     format!(
         "category.create={},minfreespace={},moveonenospc=true,cache.files=off,\
-         dropcacheonclose=true,noforget,inodecalc=path-hash,fsname=share:{}",
+         dropcacheonclose=true,noforget,inodecalc=path-hash,ignorepponrename={},fsname=share:{}",
         create_policy(config, cache_first),
         config.min_free,
+        renames_stay(config),
         config.name.replace([' ', ','], "_"),
     )
 }
@@ -478,7 +486,16 @@ mod sys {
             "category.create",
             create_policy(config, cache_first(config, branches)),
         )?;
-        set(point, "minfreespace", &config.min_free.to_string())
+        set(point, "minfreespace", &config.min_free.to_string())?;
+        set(
+            point,
+            "ignorepponrename",
+            if renames_stay(config) {
+                "true"
+            } else {
+                "false"
+            },
+        )
     }
 }
 
@@ -551,8 +568,9 @@ mod tests {
         let options = mount_options(&config, false);
         assert_eq!(
             options,
-            "category.create=eplup,minfreespace=1073741824,moveonenospc=true,cache.files=off,\
-             dropcacheonclose=true,noforget,inodecalc=path-hash,fsname=share:My__Films"
+            "category.create=eppfrd,minfreespace=1073741824,moveonenospc=true,cache.files=off,\
+             dropcacheonclose=true,noforget,inodecalc=path-hash,ignorepponrename=false,\
+             fsname=share:My__Films"
         );
     }
 

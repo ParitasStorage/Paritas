@@ -100,6 +100,10 @@
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
+//! | `POST /api/share/rename` | `{"name":"media","to":"films"}`: gives a share another name. Logged in. |
+//! | `POST /api/disk/fscheck` | `{"member":"disk 2","repair":false,"drop_log":false}`: checks its filesystem in the background, or repairs it. Logged in. |
+//! | `POST /api/share/bin/restore` | `{"share":"media","items":[".recycle/films/a.mkv"]}`: puts them back where they were deleted. Logged in. |
+//! | `POST /api/share/bin/empty` | `{"share":"media"}`: deletes all in its recycle bin for good. Logged in. |
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
@@ -182,6 +186,7 @@ const SUMS_JS: &str = include_str!("../assets/sums.js");
 const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
+const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
@@ -447,6 +452,14 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The parts of the settings named.
+fn parts_of(names: Vec<&str>) -> Result<Vec<paritasd::stick::Part>, String> {
+    names
+        .into_iter()
+        .map(paritasd::stick::Part::parse)
+        .collect()
+}
+
 /// Seconds since 1970.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -597,6 +610,7 @@ impl<'a> App<'a> {
             }
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
             "/empty.js" => Reply::new(200, "text/javascript; charset=utf-8", EMPTY_JS),
+            "/fscheck.js" => Reply::new(200, "text/javascript; charset=utf-8", FSCHECK_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
@@ -1485,6 +1499,12 @@ impl<'a> App<'a> {
     /// Restores the stick's settings from an uploaded backup, `data`, once
     /// [`App::upload_checks`] let it in.
     pub(crate) fn stick_uploaded(&self, req: &HttpRequest, data: &[u8]) -> Reply {
+        let q = query(req.url);
+        let named = param(&q, "parts").unwrap_or("");
+        let parts = match parts_of(named.split(',').filter(|p| !p.is_empty()).collect()) {
+            Ok(parts) => parts,
+            Err(e) => return Reply::error(400, &e),
+        };
         log(req, "restore the stick's settings from an uploaded backup");
         let Some(dir) = self.backend.upload_dir() else {
             return Reply::error(400, "settings are restored on the Paritas OS only");
@@ -1496,7 +1516,7 @@ impl<'a> App<'a> {
             .and_then(|()| paritasd::record::save(&file, data))
             .map_err(|e| format!("the upload could not be kept: {e}"));
         let reply = match written {
-            Ok(()) => Reply::done(self.backend.restore_stick(&file)),
+            Ok(()) => Reply::done(self.backend.restore_stick(&file, parts)),
             Err(e) => Reply::error(500, &e),
         };
         let _ = std::fs::remove_file(paritasd::record::tmp_of(&file));
@@ -1617,6 +1637,10 @@ impl<'a> App<'a> {
                 | "/api/spindown"
                 | "/api/spindown/now"
                 | "/api/shares/measure"
+                | "/api/share/rename"
+                | "/api/disk/fscheck"
+                | "/api/share/bin/restore"
+                | "/api/share/bin/empty"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -1816,6 +1840,29 @@ impl<'a> App<'a> {
                 log(req, &format!("save share {:?}", config.name));
                 Reply::done(self.backend.save_share(config))
             }
+            "/api/share/rename" => {
+                let (Some(name), Some(to)) = (body["name"].as_str(), body["to"].as_str()) else {
+                    return Reply::error(400, "give name and to");
+                };
+                log(req, &format!("rename share {name:?} to {to:?}"));
+                Reply::done(self.backend.rename_share(name, to))
+            }
+            "/api/disk/fscheck" => {
+                let Some(member) = body["member"].as_str() else {
+                    return Reply::error(400, "give member");
+                };
+                let repair = body["repair"].as_bool().unwrap_or(false);
+                let drop_log = body["drop_log"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "{} the filesystem on {member}{}",
+                        if repair { "repair" } else { "check" },
+                        if drop_log { ", without its log" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.check_filesystem(member, repair, drop_log))
+            }
             "/api/share/remove" => {
                 let Some(name) = body["name"].as_str() else {
                     return Reply::error(400, "give name");
@@ -1987,8 +2034,18 @@ impl<'a> App<'a> {
                 if !listed {
                     return Reply::error(400, "not a backup of the stick on the array");
                 }
+                let names = body["parts"]
+                    .as_array()
+                    .map_or(vec![], |a| a.iter().filter_map(|p| p.as_str()).collect());
+                let parts = match parts_of(names) {
+                    Ok(parts) => parts,
+                    Err(e) => return Reply::error(400, &e),
+                };
                 log(req, &format!("restore the stick's settings from {path}"));
-                Reply::done(self.backend.restore_stick(std::path::Path::new(path)))
+                Reply::done(
+                    self.backend
+                        .restore_stick(std::path::Path::new(path), parts),
+                )
             }
             "/api/system/restart" => {
                 log(req, "restart the system");
@@ -2026,6 +2083,31 @@ impl<'a> App<'a> {
                 };
                 log(req, "set when disks spin down");
                 Reply::done(self.backend.set_spin_down(disks, minutes))
+            }
+            "/api/share/bin/restore" | "/api/share/bin/empty" => {
+                let Some(share) = body["share"].as_str() else {
+                    return Reply::error(400, "give share");
+                };
+                if path.ends_with("/empty") {
+                    log(req, &format!("empty the recycle bin of share {share}"));
+                    return Reply::done(self.backend.empty_recycle_bin(share));
+                }
+                let items: Vec<String> = body["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    return Reply::error(400, "give items");
+                }
+                log(
+                    req,
+                    &format!("put {} item(s) back in share {share}", items.len()),
+                );
+                Reply::done(self.backend.put_back_recycled(share, items))
             }
             "/api/shares/measure" => {
                 let shares: Vec<String> = body["shares"]

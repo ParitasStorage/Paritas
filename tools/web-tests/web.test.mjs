@@ -563,6 +563,58 @@ test('quiet hours and the daily summary are kept', async () => {
   await d.click('#notify-reset');
 });
 
+test('a share keeps what is deleted, and gives it back', async () => {
+  await d.go('shares');
+  await d.until('/recycle bin, 30 days/.test(document.getElementById("shares").innerText)');
+  await d.js('[...document.querySelectorAll("#shares a")].find((a) => /recycle bin/.test(a.innerText)).click()');
+  await d.until('/lake|photos/.test(document.getElementById("fb-list").innerText) && !document.getElementById("fb-empty-bin").hidden');
+  await d.js('[...document.querySelectorAll("#fb-list input[type=checkbox]")].at(-1).click()');
+  await d.until('!document.querySelector("[data-fb-act=putback]").hidden');
+  await d.click('[data-fb-act="putback"]');
+  await d.until('/put back/.test(document.body.innerText)');
+  await d.click('#fb-empty-bin');
+  await d.until('!/notes|photos/.test(document.getElementById("fb-list").innerText)', 'the bin is empty');
+  assert.match(d.asked, /for good/);
+});
+
+test('a share is renamed', async () => {
+  await d.go('shares');
+  await d.click('[data-share-edit="backup"]');
+  await d.set('share-name', 'copies');
+  await d.click('#share-submit');
+  await d.until('/copies/.test(document.getElementById("shares").innerText) && !document.getElementById("share-dialog").open');
+  assert.match(d.asked, /Rename the share backup to copies/);
+  await d.click('[data-share-edit="copies"]');
+  await d.set('share-name', 'backup');
+  await d.click('#share-submit');
+  await d.until('/backup/.test(document.getElementById("shares").innerText)');
+});
+
+test('a filesystem is checked, and says how it is', async () => {
+  await d.go('disk/disk1');
+  await d.until('!document.getElementById("fscheck-panel").hidden');
+  assert.doesNotMatch(await d.text('#fscheck-body'), /Repair/);
+  await d.js('[...document.querySelectorAll("#fscheck-body button")].find((b) => b.innerText === "Check").click()');
+  await d.until('/Being checked/.test(document.getElementById("fscheck-body").innerText)');
+  await d.until('/is in order/.test(document.getElementById("fscheck-body").innerText)', 'checked', 15000);
+  assert.match(d.asked, /Nothing is changed/);
+});
+
+test('only some of a backup is restored', async () => {
+  await d.go('settings/boot');
+  await d.until('[...document.querySelectorAll("li button")].some((b) => b.innerText === "Restore")');
+  await d.js('[...document.querySelectorAll("li button")].find((b) => b.innerText === "Restore").click()');
+  await d.until('document.getElementById("restore-dialog").open');
+  assert.match(await d.text('#restore-warning'), /Every setting/);
+  await d.click('[name="restore-what"][value="some"]');
+  assert.equal(await d.js('document.getElementById("restore-submit").disabled'), true);
+  await d.click('#restore-parts [value="shares"]');
+  assert.match(await d.text('#restore-warning'), /used at once.*need those users/s);
+  await d.js('document.getElementById("restore-form").requestSubmit()');
+  await d.until('!document.getElementById("restore-dialog").open');
+  assert.equal(await d.js('document.getElementById("stick-restored").hidden'), true);
+});
+
 test('what each share holds is counted when asked', async () => {
   await d.go('shares');
   await d.until('document.querySelectorAll("#shares tr").length > 1');

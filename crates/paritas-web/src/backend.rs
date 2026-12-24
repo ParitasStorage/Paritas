@@ -575,7 +575,11 @@ pub trait Backend: Send + Sync {
         Err("needs Linux".into())
     }
     /// Puts the settings of a backup on the array on the stick.
-    fn restore_stick(&self, _path: &std::path::Path) -> Result<String, String> {
+    fn restore_stick(
+        &self,
+        _path: &std::path::Path,
+        _parts: Vec<paritasd::stick::Part>,
+    ) -> Result<String, String> {
         Err("needs Linux".into())
     }
     /// Restarts the system (the Paritas OS only).
@@ -607,6 +611,29 @@ pub trait Backend: Send + Sync {
     /// Sets how long disks stay idle before they spin down (see
     /// [`Request::SetSpinDown`]).
     fn set_spin_down(&self, _disks: Vec<String>, _minutes: Option<u32>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Checks or repairs a data disk's filesystem (see
+    /// [`Request::CheckFilesystem`]).
+    fn check_filesystem(
+        &self,
+        _member: &str,
+        _repair: bool,
+        _drop_log: bool,
+    ) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Gives a share another name.
+    fn rename_share(&self, _name: &str, _to: &str) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Puts things in a share's recycle bin back (see
+    /// [`Request::PutBackRecycled`]).
+    fn put_back_recycled(&self, _share: &str, _items: Vec<String>) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
+    /// Empties a share's recycle bin.
+    fn empty_recycle_bin(&self, _share: &str) -> Result<String, String> {
         Err("needs Linux".into())
     }
     /// Has what shares hold counted (see [`Request::MeasureShares`]).
@@ -1612,9 +1639,34 @@ mod socket {
             self.done(&Request::BackupStick)
         }
 
-        fn restore_stick(&self, path: &std::path::Path) -> Result<String, String> {
+        fn check_filesystem(
+            &self,
+            member: &str,
+            repair: bool,
+            drop_log: bool,
+        ) -> Result<String, String> {
+            self.done(&Request::CheckFilesystem {
+                member: member.into(),
+                repair,
+                drop_log,
+            })
+        }
+
+        fn rename_share(&self, name: &str, to: &str) -> Result<String, String> {
+            self.done(&Request::RenameShare {
+                name: name.into(),
+                to: to.into(),
+            })
+        }
+
+        fn restore_stick(
+            &self,
+            path: &std::path::Path,
+            parts: Vec<paritasd::stick::Part>,
+        ) -> Result<String, String> {
             self.done(&Request::RestoreStick {
                 path: path.to_path_buf(),
+                parts,
             })
         }
 
@@ -1677,6 +1729,19 @@ mod socket {
             minutes: Option<u32>,
         ) -> Result<String, String> {
             self.done(&Request::SetSpinDown { disks, minutes })
+        }
+
+        fn put_back_recycled(&self, share: &str, items: Vec<String>) -> Result<String, String> {
+            self.done(&Request::PutBackRecycled {
+                share: share.into(),
+                items,
+            })
+        }
+
+        fn empty_recycle_bin(&self, share: &str) -> Result<String, String> {
+            self.done(&Request::EmptyRecycleBin {
+                share: share.into(),
+            })
         }
 
         fn measure_shares(&self, shares: Vec<String>) -> Result<String, String> {

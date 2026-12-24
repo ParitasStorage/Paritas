@@ -375,6 +375,9 @@ pub enum Request {
     RestoreStick {
         /// The backup, a tar archive, as the system sees it.
         path: PathBuf,
+        /// Only these parts; all settings if none is named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<crate::stick::Part>,
     },
     /// Sets how long disks stay idle before they spin down: for all disks
     /// if `disks` is empty (`minutes` must be given), else for each of
@@ -384,6 +387,38 @@ pub enum Request {
         disks: Vec<String>,
         /// Minutes.
         minutes: Option<u32>,
+    },
+    /// Check a data disk's filesystem in the background, or repair it. The disk
+    /// is unmounted meanwhile, and its files are not in the shares.
+    CheckFilesystem {
+        /// The data disk's name.
+        member: String,
+        /// Repair what is wrong, rather than only look.
+        #[serde(default)]
+        repair: bool,
+        /// With `repair`, for XFS: throw away the changes in its log that
+        /// cannot be put in effect.
+        #[serde(default)]
+        drop_log: bool,
+    },
+    /// Give a share another name: its folder on each disk, and its settings.
+    RenameShare {
+        /// Its name.
+        name: String,
+        /// The new one.
+        to: String,
+    },
+    /// Put things in a share's recycle bin back where they were deleted.
+    PutBackRecycled {
+        /// The share.
+        share: String,
+        /// Their paths in the share, in its bin (`.recycle/films/a.mkv`).
+        items: Vec<String>,
+    },
+    /// Delete everything in a share's recycle bin for good.
+    EmptyRecycleBin {
+        /// The share.
+        share: String,
     },
     /// Count what shares hold, in the background: the shares' status then
     /// has it. Reads every folder, and spins their disks up.
@@ -1598,6 +1633,10 @@ pub struct DeviceStatus {
     /// Why it is not mounted, if mounting it failed.
     #[serde(default)]
     pub mount_error: Option<String>,
+    /// The check or repair of its filesystem under way, or the last one since
+    /// the array started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_check: Option<crate::fscheck::FsCheck>,
     /// Whether the server has yet to look at what is on it (just after a
     /// start): `filesystem` is then unknown, not empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1748,6 +1787,7 @@ impl ArrayStatus {
                     mount_point: None,
                     space: None,
                     mount_error: None,
+                    fs_check: None,
                     pending: false,
                 })
             })

@@ -1266,6 +1266,27 @@ mod linux_tests {
         d.join("share")
     }
 
+    /// [`move_one`], tried again for a moment while the file is in use: a test
+    /// beside this one that starts a program has this one's files open in it
+    /// until the program runs.
+    fn move_soon(
+        from: &Path,
+        to: &Path,
+        rel: &Path,
+        link_to: Option<&Path>,
+        verify: bool,
+    ) -> std::io::Result<Moved> {
+        for _ in 0..50 {
+            match move_one(from, to, rel, link_to, verify, &|| false)? {
+                Moved::Skipped(why) if why.ends_with(": in use") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return Ok(other),
+            }
+        }
+        Ok(Moved::Skipped("in use for long".into()))
+    }
+
     #[test]
     fn moving_files() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1355,7 +1376,7 @@ mod linux_tests {
         let before = std::fs::read(from.join("disk.img")).unwrap();
         let size = tree(&from).0[0].1;
         assert!(size < 1 << 20, "counted as {size}");
-        let moved = move_one(&from, &to, Path::new("disk.img"), None, true, &|| false).unwrap();
+        let moved = move_soon(&from, &to, Path::new("disk.img"), None, true).unwrap();
         assert_eq!(moved, Moved::Done(64 << 20));
         assert!(std::fs::read(to.join("disk.img")).unwrap() == before);
         let blocks = std::fs::metadata(to.join("disk.img")).unwrap().blocks();

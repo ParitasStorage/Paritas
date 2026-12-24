@@ -184,7 +184,7 @@ impl Shared<'_> {
         })
     }
 
-    fn sync_shares_quietly(&self) {
+    pub(super) fn sync_shares_quietly(&self) {
         self.sync_shares(&mut |e| {
             if let Event::Error(e) = e {
                 eprintln!("paritasd: {e}");
@@ -283,7 +283,7 @@ impl Shared<'_> {
     /// What of Docker and the virtual machines is on `disk`, mounted at
     /// `top`: they hold their files open, and have ways of their own to
     /// move them.
-    fn guests_on(&self, disk: &str, top: &Path) -> Vec<String> {
+    pub(super) fn guests_on(&self, disk: &str, top: &Path) -> Vec<String> {
         let mut found = Vec::new();
         let docker = self.options.docker.info();
         let has_docker = top.join(crate::docker::DATA_DIR).is_dir();

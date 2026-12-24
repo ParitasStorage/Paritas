@@ -76,6 +76,8 @@ struct State {
     found_removed: bool,
     /// The shares counted, and since when.
     counted: std::collections::BTreeMap<String, Instant>,
+    /// The filesystems checked (or repaired), by disk, and since when.
+    fs_checks: std::collections::BTreeMap<String, (bool, Instant)>,
     /// Members whose health counts were acknowledged.
     acked: std::collections::BTreeSet<String>,
     /// Backups of the stick made in the demo (times).
@@ -344,6 +346,7 @@ fn initial_system() -> SystemSettings {
     SystemSettings {
         hostname: "paritas".into(),
         timezone: "UTC".into(),
+        time_servers: vec![],
         network: Networks::default(),
         ssh_keys: vec![],
     }
@@ -470,6 +473,7 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
                 smb: SmbExport {
                     security: SmbSecurity::Secure,
                     write: vec!["alice".into(), "bob".into()],
+                    recycle_days: 30,
                     ..SmbExport::default()
                 },
                 nfs: NfsExport {
@@ -1079,6 +1083,7 @@ impl Backend for Demo {
                     }),
                     filesystem,
                     mount_error: None,
+                    fs_check: None,
                     pending: false,
                 }
             })
@@ -1093,6 +1098,7 @@ impl Backend for Demo {
                 space: None,
                 filesystem: None,
                 mount_error: None,
+                fs_check: None,
                 pending: false,
             });
         }
@@ -1186,6 +1192,42 @@ impl Backend for Demo {
                     }
                     .into();
                     m.checkpoint = Some((m.bytes as f64 * part) as u64);
+                }
+            }
+            for d in &mut s.devices {
+                let Some((repair, at)) = state.fs_checks.get(&d.name) else {
+                    continue;
+                };
+                let done = at.elapsed() >= COUNTING;
+                let filesystem = d.filesystem.clone().unwrap_or_default();
+                let outcome = if *repair {
+                    paritasd::fscheck::Outcome::Repaired
+                } else {
+                    paritasd::fscheck::Outcome::Clean
+                };
+                let now = paritasd::notify::now();
+                d.fs_check = Some(paritasd::fscheck::FsCheck {
+                    message: if done {
+                        paritasd::fscheck::words(outcome, &d.name, &filesystem, *repair)
+                    } else {
+                        String::new()
+                    },
+                    filesystem,
+                    repair: *repair,
+                    drop_log: false,
+                    started: now - at.elapsed().as_secs(),
+                    ended: done.then_some(now),
+                    outcome: done.then_some(outcome),
+                    said: [
+                        "Phase 1 - find and verify superblock...",
+                        "Phase 2 - using internal log",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                });
+                if !done {
+                    d.mount_point = None;
+                    d.space = None;
                 }
             }
             for m in &mut s.members {
@@ -2380,7 +2422,59 @@ impl Backend for Demo {
         ))
     }
 
-    fn restore_stick(&self, path: &std::path::Path) -> Result<String, String> {
+    fn check_filesystem(
+        &self,
+        member: &str,
+        repair: bool,
+        _drop_log: bool,
+    ) -> Result<String, String> {
+        let status = self.status()?.ok_or(paritasd::control::ARRAY_STOPPED)?;
+        let device = status
+            .devices
+            .iter()
+            .find(|d| d.name == member)
+            .ok_or_else(|| format!("{member} is not served"))?;
+        if device.filesystem.is_none() {
+            return Err(format!("no filesystem was found on {member}"));
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .fs_checks
+            .insert(member.into(), (repair, Instant::now()));
+        Ok(format!(
+            "the filesystem on {member} is being {}; its files are not in the shares until that \
+             is done",
+            if repair { "repaired" } else { "checked" }
+        ))
+    }
+
+    fn rename_share(&self, name: &str, to: &str) -> Result<String, String> {
+        paritasd::shares::check_name(to)?;
+        let mut state = self.state.lock().unwrap();
+        let shares = state.shares.get_or_insert_with(initial_shares);
+        if shares.iter().any(|(c, _)| c.name == to) {
+            return Err(format!("there is a share {to} already"));
+        }
+        let Some((config, _)) = shares.iter_mut().find(|(c, _)| c.name == name) else {
+            return Err(format!("there is no share {name}"));
+        };
+        config.name = to.into();
+        Ok(format!("share {name} is {to} now"))
+    }
+
+    fn restore_stick(
+        &self,
+        path: &std::path::Path,
+        parts: Vec<paritasd::stick::Part>,
+    ) -> Result<String, String> {
+        if !parts.is_empty() {
+            let names: Vec<&str> = parts.iter().map(|p| p.name()).collect();
+            return Ok(format!(
+                "the settings for {} were restored from {} (demo: nothing was changed)",
+                names.join(" and "),
+                path.display()
+            ));
+        }
         Ok(format!(
             "the stick's settings were restored from {} (demo: nothing was changed): restart \
              the system to use them",
@@ -2546,6 +2640,14 @@ impl Backend for Demo {
              2026-12-17T08:00:04+0000 paritas[812]: The array started\n"
                 .into(),
         )
+    }
+
+    fn put_back_recycled(&self, share: &str, items: Vec<String>) -> Result<String, String> {
+        self.files.put_back(share, &items)
+    }
+
+    fn empty_recycle_bin(&self, share: &str) -> Result<String, String> {
+        self.files.empty_bin(share)
     }
 
     fn measure_shares(&self, shares: Vec<String>) -> Result<String, String> {

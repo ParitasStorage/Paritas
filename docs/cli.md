@@ -1106,7 +1106,28 @@ type the disk's name to confirm; `--yes` skips that, and is needed without
 a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
 
-### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | remove <NAME> [--delete-files]`
+### `paritas fsck <DISK> [--repair [--drop-log]]`
+
+Checks the filesystem of a data disk, such as `disk2`, and waits for it, showing
+the last lines the filesystem's own tool said (`xfs_repair`, `e2fsck`, `btrfs
+check`). Nothing is changed without `--repair`. Needs `paritas serve`.
+
+The disk is unmounted meanwhile, and mounted again after it: its files are not
+in the shares, which go on with the other disks. Refused while something on the
+disk is in use, or Docker or a machine keeps its data there. It works on the
+array's device, so what a repair writes is in parity too. It may use half of the
+memory that is free.
+
+| Option | Meaning |
+| --- | --- |
+| `--repair` | Repair what is damaged. What cannot be kept is removed, or moved to `lost+found` at the top of the disk. XFS changes that are still in its log are put in effect first, by mounting it. Not for Btrfs, whose developers advise against it: copy its files and format it. |
+| `--drop-log` | For XFS, when a repair says that its log cannot be put in effect: repair it without. The last files written before it failed may be lost or incomplete. |
+
+A notification tells how it ended. The web page has it on each disk's page,
+under *Filesystem*, with *Repair* when something is wrong. Stopping the array cuts a
+check short, and waits for a repair.
+
+### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -1122,6 +1143,14 @@ too, with the default settings, until it is given settings with `set`.
 filesystem, so a file written there by mistake does not fill the system
 disk (and is lost at stop).
 
+- **`rename`** gives a share another name: its folder on the cache and each disk,
+  and its settings. It is not shared for a moment, so whoever uses it is cut off, and
+  opens it by its new name. Refused while a file of it is in use on the server, or a disk is not mounted. Docker
+  projects and machines that name `/mnt/user/<name>` have to be changed by hand.
+- **`bin`** is for a share's recycle bin (see `--recycle`), the folder `.recycle`
+  at its top: `--restore .recycle/films/a.mkv` puts a file or folder back where it was
+  deleted, unless something has its name there again; `--empty` deletes all of it for
+  good.
 - **`size`** counts what the shares named hold, or every share: their files
   and the room these take, in all and on each disk, and waits for it. Every
   folder is looked at, one disk after another, giving way to other use of the
@@ -1144,7 +1173,7 @@ disk (and is lost at stop).
 | --- | --- |
 | `--allocation most-free` (default) | Each new file or folder goes to the disk with the most free space. |
 | `--allocation fill-up` | To the first disk, in disk order, with more than `--min-free` free: fills one disk before using the next. |
-| `--allocation least-used` | To the disk with the smallest part of its space used: disks fill evenly in proportion to their sizes. (Unraid's "high-water" has no equivalent yet.) |
+| `--allocation least-used` | To any disk, the likelier the more free space it has: disks fill evenly, in proportion to their sizes. (Unraid's "high-water" has no equivalent yet.) |
 | `--keep-together yes\|no` | Put a new file or folder only on a disk that already holds its parent folder, so that a folder's contents stay on one disk (Unraid's split level, at every level). Default no. |
 | `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
 | `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
@@ -1153,6 +1182,7 @@ disk (and is lost at stop).
 | `--smb-hidden yes\|no` | Leave it out of the list of shares clients browse (it can still be opened by name). |
 | `--smb-read <USERS>` | The users who may read it, such as `alice,bob` (private shares); `""` for none. Users come from `paritas user`. |
 | `--smb-write <USERS>` | The users who may write to it (secure and private shares); `""` for none. |
+| `--recycle <DAYS>\|off` | Keep what is deleted over SMB in the share's recycle bin for this many days, at most 365. Samba moves it there, in the folders it was in. It goes on taking room. Not kept: what is overwritten, what is deleted over NFS or by programs on the server, and temporary files (`*.tmp`, `~$*`, `.DS_Store`, …). Cleared once a day; a disk that is spun down is woken for it once a week at most. While it is on, a file renamed into another folder stays on its disk, even if folders are kept together. |
 | `--nfs <HOSTS>` | Share it over NFS with these clients, such as `192.168.1.0/24`, `pc.lan` or `*`, comma or space separated; `off` to stop. Every client's files are made as `nobody` in the `users` group. |
 | `--nfs-read-only yes\|no` | NFS clients only read. |
 
@@ -1719,7 +1749,7 @@ There are:
 
 Also on the web page's **Packages** page.
 
-### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--only <PARTS>] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -1747,6 +1777,7 @@ would drop what the newer version put in it.
   | --- | --- |
   | `--hostname <NAME>` | The host name: letters, digits and `-`, up to 63. The server is also found as `<name>.local`. |
   | `--timezone <ZONE>` | The time zone, such as `Europe/London` or `UTC`. |
+  | `--time-servers <SERVERS>` | The time servers the clock is set by: up to 4 names or addresses, separated by commas or spaces, for a network without internet access. Only these are asked. `default` goes back to the usual ones. |
   | `--dhcp` | Get an address by DHCP on every wired interface (the default). |
   | `--address <ADDR/PREFIX> --interface <NAME>` | A fixed address on one interface, such as `--address 192.168.1.10/24 --interface enp2s0`; other interfaces keep DHCP. With `--gateway <IP>` and `--dns <IP,IP>`. |
   | `--vlan <VLAN>` | A VLAN (802.1Q) over an interface, whose port on the switch must be a trunk: `enp2s0.20` (no address of the server's there), `enp2s0.20=dhcp`, or `enp2s0.20=192.168.20.5/24`, then, after commas, `gateway=<IP>` (used only if the untagged network has none) and `dns=<IP>`. Repeat it for more; those given replace the ones there were; `none` removes them all. Machines and containers can use VLANs that are not listed here. |
@@ -1844,7 +1875,8 @@ would drop what the newer version put in it.
   `--to <FILE>`, writes the archive to that file instead (`-` for standard
   output), without the server: to keep a copy off the array.
 
-- **`restore [FILE] [--yes]`** puts a backup's settings on the stick:
+- **`restore [FILE] [--only <PARTS>] [--yes]`** puts a backup's settings on the
+  stick, or with `--only`, some of them (below):
   the newest backup on the array's disks, or `FILE` (one made by
   `backup`, by `backup --to`, or downloaded from the web page). Every
   setting on the stick is replaced by the backup's (its files are
@@ -1862,6 +1894,18 @@ would drop what the newer version put in it.
   the stick with `paritas-usb write --config` from a backup unpacked
   (`tar -xf stick-….tar` gives a `config` folder).
 
+  `--only shares,users` restores these parts, and leaves the rest as it is:
+
+  | Part | What it has |
+  | --- | --- |
+  | `shares` | The shares and their settings, but not which disk is the cache. Used at once. |
+  | `users` | The users of the shares, with their passwords. |
+  | `notifications` | Where notifications are sent, and when. Used at once. |
+  | `apps` | Docker's settings and projects, virtual machines, packages. |
+  | `web` | The web page's password and preferences. |
+  | `system` | Host name, time zone and servers, network, SSH keys, root's password. |
+
+  The other parts are used from the next restart on.
 - **`update`** shows the version running, the one that starts next if an
   update was installed, the previous version kept on the stick, the
   stick's free space, the last update made, and the releases published on

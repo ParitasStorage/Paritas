@@ -14,6 +14,7 @@
 <script src="/docker.js" defer></script>
 <script src="/cache.js" defer></script>
 <script src="/empty.js" defer></script>
+<script src="/fscheck.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
 <script src="/vms.js" defer></script>
@@ -89,7 +90,7 @@
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
       </ul>
     </li>
-    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network size used space count files"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
+    <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network size used space count files recycle bin trash deleted restore undelete"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
     <li class="group" data-group="tools">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-tools" title="Tools"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg><span class="side-text">Tools</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-tools-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-tools">
@@ -882,6 +883,7 @@
         <div class="fb-bar">
           <ol class="fb-path" id="fb-path" aria-label="Location"></ol>
           <div class="fb-tools">
+            <button type="button" class="button small danger" id="fb-empty-bin" hidden>Empty the Bin…</button>
             <button type="button" class="button small secondary" id="fb-new-folder">New folder</button>
             <button type="button" class="button small secondary" id="fb-upload" aria-haspopup="menu">Upload ▾</button>
             <button type="button" class="button small secondary" id="fb-view" aria-haspopup="menu" title="View options">View ▾</button>
@@ -889,6 +891,7 @@
         </div>
         <div class="fb-selbar" id="fb-selbar" hidden>
           <span id="fb-selcount"></span>
+          <button type="button" class="button small primary" data-fb-act="putback" hidden>Put Back</button>
           <button type="button" class="button small secondary" data-fb-act="download">Download</button>
           <button type="button" class="button small secondary" data-fb-act="rename">Rename</button>
           <button type="button" class="button small secondary" data-fb-act="copy">Copy to…</button>
@@ -1044,6 +1047,10 @@
         <p class="note">A short test takes minutes; an extended one reads the whole
           disk and takes hours. The disk keeps working meanwhile, a little slower.
           A notification tells how each ends.</p>
+      </section>
+      <section class="panel" id="fscheck-panel" hidden>
+        <h2>Filesystem</h2>
+        <div id="fscheck-body" class="stack"></div>
       </section>
       <section class="panel" id="empty-panel" hidden>
         <h2>Empty This Disk</h2>
@@ -2451,6 +2458,12 @@
           </div>
           <label for="system-timezone">Time zone</label>
           <select id="system-timezone"></select>
+          <label for="system-timeservers">Time servers</label>
+          <div>
+            <input type="text" id="system-timeservers" autocomplete="off" spellcheck="false" placeholder="the usual ones, on the internet">
+            <p class="field-note">Names or addresses, separated by spaces: for a network without internet
+              access, such as your router’s address. Only these are asked then.</p>
+          </div>
           <span class="field-label" id="system-clock-label" hidden>Clock</span>
           <span id="system-clock" hidden></span>
         </div>
@@ -3000,9 +3013,18 @@
   <form id="restore-form">
     <h2 id="restore-title">Restore the stick’s settings?</h2>
     <p id="restore-intro"></p>
-    <p class="callout warn">Every setting on the stick is replaced by the backup’s: shares, users and their
-      passwords, the web password, network, notifications. Anything changed since it was made is lost.
-      The system uses them once it restarts.</p>
+    <label class="confirm"><input type="radio" name="restore-what" value="all" checked> <span>Everything</span></label>
+    <label class="confirm"><input type="radio" name="restore-what" value="some"> <span>Only some of it</span></label>
+    <fieldset id="restore-parts" hidden>
+      <legend>Restore</legend>
+      <label class="confirm"><input type="checkbox" value="shares"> <span>Shares and their settings, but not the cache disk</span></label>
+      <label class="confirm"><input type="checkbox" value="users"> <span>Users of the shares, with their passwords</span></label>
+      <label class="confirm"><input type="checkbox" value="notifications"> <span>Notifications: where and when they are sent</span></label>
+      <label class="confirm"><input type="checkbox" value="apps"> <span>Docker projects, virtual machines and packages</span></label>
+      <label class="confirm"><input type="checkbox" value="web"> <span>This page’s password and preferences</span></label>
+      <label class="confirm"><input type="checkbox" value="system"> <span>Host name, time, network, SSH keys, root’s password</span></label>
+    </fieldset>
+    <p class="callout warn" id="restore-warning"></p>
     <p class="form-error" id="restore-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
@@ -3074,6 +3096,19 @@
         <tbody id="share-access"></tbody>
       </table>
       <p class="dialog-note" id="share-nousers" hidden>No users yet: add them in the Users panel.</p>
+    </div>
+    <div id="share-recycle-field" hidden>
+      <label for="share-recycle">Recycle bin</label>
+      <select id="share-recycle">
+        <option value="0">Off: what is deleted is gone</option>
+        <option value="7">Keep what is deleted for 7 days</option>
+        <option value="30">Keep what is deleted for 30 days</option>
+        <option value="90">Keep what is deleted for 90 days</option>
+        <option value="365">Keep what is deleted for a year</option>
+      </select>
+      <p class="dialog-note">For what is deleted over SMB, by anyone who may write to the share. It
+        goes on taking room until then. What is overwritten, or deleted over NFS or by programs on the
+        server, is not kept.</p>
     </div>
     <label for="share-nfs">NFS clients (such as <code>192.168.1.0/24</code>; empty: not shared)</label>
     <input type="text" id="share-nfs" autocomplete="off" spellcheck="false">

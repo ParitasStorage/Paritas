@@ -85,6 +85,28 @@ pub struct SmbExport {
     /// Users who may write to it (secure and private shares).
     #[serde(default)]
     pub write: Vec<String>,
+    /// How many days what is deleted over SMB is kept in the share's recycle
+    /// bin ([`BIN`]); 0: it is deleted at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub recycle_days: u32,
+}
+
+/// The folder at the top of a share that has what was deleted over SMB, in the
+/// folders it was in.
+pub const BIN: &str = ".recycle";
+
+/// The most days [`SmbExport::recycle_days`] may be.
+pub const MAX_RECYCLE_DAYS: u32 = 365;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl SmbExport {
+    /// Whether what is deleted over SMB goes to the recycle bin.
+    pub fn recycles(&self) -> bool {
+        self.recycle_days > 0 && self.security != SmbSecurity::Off
+    }
 }
 
 /// A share's NFS settings.
@@ -124,6 +146,11 @@ pub fn check_user_name(name: &str) -> Result<(), String> {
 pub fn check(config: &ShareConfig) -> Result<(), String> {
     for user in config.smb.read.iter().chain(&config.smb.write) {
         check_user_name(user)?;
+    }
+    if config.smb.recycle_days > MAX_RECYCLE_DAYS {
+        return Err(format!(
+            "what is deleted is kept for at most {MAX_RECYCLE_DAYS} days"
+        ));
     }
     if config.smb.security == SmbSecurity::Private
         && config.smb.read.is_empty()
@@ -191,6 +218,16 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
             "  force group = users\n  create mask = 0664\n  force create mode = 0664\n  \
              directory mask = 2775\n  force directory mode = 2775\n  veto files = /.mergerfs/\n",
         );
+        if smb.recycles() {
+            // The time of deletion is kept as the time of last access, which
+            // nothing else changes here (the disks are mounted noatime).
+            out.push_str(&format!(
+                "  vfs objects = recycle\n  recycle:repository = {BIN}\n  \
+                 recycle:keeptree = yes\n  recycle:versions = yes\n  recycle:touch = yes\n  \
+                 recycle:directory_mode = 2775\n  recycle:subdir_mode = 2775\n  \
+                 recycle:exclude = *.tmp|~$*|.~lock.*|.DS_Store|Thumbs.db\n"
+            ));
+        }
     }
     // Each user's own share: listed only to them, theirs only.
     for (user, folder) in own {
@@ -394,11 +431,16 @@ mod tests {
                     hidden: true,
                     read: users(&["bob", "alice"]),
                     write: users(&["alice"]),
+                    recycle_days: 30,
                 },
                 NfsExport::default(),
             ),
         ];
         let conf = smb_conf(&shares, &[]);
+        // Only the share that asks for it has a recycle bin.
+        assert_eq!(conf.matches("vfs objects = recycle").count(), 1);
+        let docs = &conf[conf.find("[My Docs]").unwrap()..];
+        assert!(docs.contains("recycle:repository = .recycle"), "{docs}");
         assert!(!conf.contains("[off]"));
         assert!(
             !conf.contains("[homes]"),

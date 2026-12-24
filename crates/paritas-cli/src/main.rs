@@ -109,6 +109,10 @@ enum SystemCommand {
         /// The time zone, such as Europe/London or UTC.
         #[arg(long)]
         timezone: Option<String>,
+        /// The time servers its clock is set by: names or addresses, comma or
+        /// space separated, or "default" for the usual ones.
+        #[arg(long, value_name = "SERVERS")]
+        time_servers: Option<String>,
         /// Get an address by DHCP on every wired interface (the default).
         #[arg(long, conflicts_with_all = ["address", "interface", "gateway", "dns"])]
         dhcp: bool,
@@ -184,6 +188,12 @@ enum SystemCommand {
     Restore {
         /// The backup (a tar archive); the newest on the array if not given.
         file: Option<PathBuf>,
+        /// Restore only these parts, comma-separated: shares (not the cache),
+        /// users, notifications, apps (Docker projects, machines, packages),
+        /// web (the page's password and preferences), system (name, time,
+        /// network, SSH keys, root's password).
+        #[arg(long, value_name = "PARTS", value_delimiter = ',')]
+        only: Vec<String>,
         /// Do not ask to confirm.
         #[arg(long)]
         yes: bool,
@@ -268,6 +278,10 @@ enum ShareCommand {
         /// Users who may write to it over SMB ("" for none).
         #[arg(long, value_name = "USERS")]
         smb_write: Option<String>,
+        /// Keep what is deleted over SMB in the share's recycle bin for this
+        /// many days (at most 365), or "off": deleted at once.
+        #[arg(long, value_name = "DAYS")]
+        recycle: Option<String>,
         /// Share it over NFS with these clients, such as 192.168.1.0/24 (space
         /// or comma separated), or "off".
         #[arg(long, value_name = "HOSTS")]
@@ -275,6 +289,27 @@ enum ShareCommand {
         /// NFS clients only read (yes or no).
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new(), value_name = "yes|no")]
         nfs_read_only: Option<bool>,
+    },
+    /// Give a share another name. Whoever uses it is cut off, and opens it by
+    /// its new name.
+    Rename {
+        /// Its name.
+        name: String,
+        /// The new one.
+        to: String,
+    },
+    /// A share's recycle bin: what was deleted over SMB, if it is kept (see
+    /// set --recycle). It is the folder .recycle at the top of the share.
+    Bin {
+        /// The share's name.
+        name: String,
+        /// Put these back where they were: paths in the share, such as
+        /// .recycle/films/a.mkv.
+        #[arg(long, value_name = "PATH", num_args = 1.., conflicts_with = "empty")]
+        restore: Vec<String>,
+        /// Delete all of it for good.
+        #[arg(long)]
+        empty: bool,
     },
     /// Remove an empty share: its folder on each disk, and its settings.
     Remove {
@@ -513,6 +548,22 @@ enum Command {
         /// Do not ask to confirm.
         #[arg(long)]
         yes: bool,
+    },
+    /// Check a data disk's filesystem, and wait for it: nothing is changed.
+    /// The disk is unmounted meanwhile, and its files are not in the shares.
+    /// Needs `paritas serve` running.
+    Fsck {
+        /// The data disk, such as disk2.
+        disk: String,
+        /// Repair what is damaged. What cannot be kept is removed, or moved
+        /// to the folder lost+found. Not for Btrfs.
+        #[arg(long)]
+        repair: bool,
+        /// For XFS, if a repair says that its log is in the way: repair it
+        /// without the changes in the log. The last files written before it
+        /// failed may be lost.
+        #[arg(long, requires = "repair")]
+        drop_log: bool,
     },
     /// User shares: folders spanning the data disks, seen as one at
     /// /mnt/user/<share>. Needs `paritas serve` running.
@@ -778,6 +829,11 @@ fn main() -> ExitCode {
             filesystem,
             yes,
         } => format_cmd(&disk, &filesystem, yes),
+        Command::Fsck {
+            disk,
+            repair,
+            drop_log,
+        } => fsck_cmd(&disk, repair, drop_log),
         Command::Share { action } => share_cmd(action),
         Command::User { action } => user_cmd(action),
         Command::System { action } => system_cmd(action),
@@ -2393,6 +2449,46 @@ fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
     }
 }
 
+/// Has a disk's filesystem checked or repaired, and waits for it.
+fn fsck_cmd(disk: &str, repair: bool, drop_log: bool) -> CmdResult {
+    use paritasd::fscheck::Outcome;
+    let member = member_name(parse_member(disk)?);
+    match ask_server(&Request::CheckFilesystem {
+        member: member.clone(),
+        repair,
+        drop_log,
+    })? {
+        Some(Response::Done(said)) => println!("{said}"),
+        Some(other) => return done(other),
+        None => return Err("this needs the array served: start `paritas serve` first".into()),
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let ServerState::Running(s) = server_state()? else {
+            return Err("the array stopped".into());
+        };
+        let check = s
+            .devices
+            .into_iter()
+            .find(|d| d.name == member)
+            .and_then(|d| d.fs_check)
+            .ok_or("the server does not know of it any more")?;
+        if check.ended.is_none() {
+            continue;
+        }
+        for line in &check.said {
+            println!("  {line}");
+        }
+        return match check.outcome {
+            Some(Outcome::Clean | Outcome::Repaired) => {
+                println!("{}", check.message);
+                Ok(())
+            }
+            _ => Err(check.message.into()),
+        };
+    }
+}
+
 fn list_shares() -> Result<Vec<paritasd::shares::ShareStatus>, Box<dyn std::error::Error>> {
     match ask_server(&Request::Shares)? {
         Some(Response::Shares(s)) => Ok(s),
@@ -2404,6 +2500,31 @@ fn list_shares() -> Result<Vec<paritasd::shares::ShareStatus>, Box<dyn std::erro
 fn share_cmd(action: ShareCommand) -> CmdResult {
     use paritasd::shares::{Allocation, ShareConfig};
     match action {
+        ShareCommand::Rename { name, to } => {
+            let answer = ask_server(&Request::RenameShare { name, to })?;
+            done(answer.ok_or("shares need the array served")?)
+        }
+        ShareCommand::Bin {
+            name,
+            restore,
+            empty,
+        } => {
+            let request = if empty {
+                Request::EmptyRecycleBin { share: name }
+            } else if !restore.is_empty() {
+                Request::PutBackRecycled {
+                    share: name,
+                    items: restore,
+                }
+            } else {
+                return Err(
+                    "say what to do: --restore PATH... or --empty. What is in it is in the \
+                     share's folder .recycle"
+                        .into(),
+                );
+            };
+            done(ask_server(&request)?.ok_or("shares need the array served")?)
+        }
         ShareCommand::Size { names } => {
             match ask_server(&Request::MeasureShares {
                 shares: names.clone(),
@@ -2535,6 +2656,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             smb_hidden,
             smb_read,
             smb_write,
+            recycle,
             nfs,
             nfs_read_only,
         } => {
@@ -2596,6 +2718,14 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             }
             if let Some(w) = smb_write {
                 config.smb.write = users(&w);
+            }
+            if let Some(r) = recycle {
+                config.smb.recycle_days = match r.trim() {
+                    "off" => 0,
+                    days => days
+                        .parse()
+                        .map_err(|_| format!("{days:?} is not a number of days, nor off"))?,
+                };
             }
             if let Some(n) = nfs {
                 config.nfs.hosts = if n.trim() == "off" {
@@ -3139,7 +3269,7 @@ impl IfEmptyThen for str {
     }
 }
 
-fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
+fn restore_stick(file: Option<PathBuf>, parts: Vec<paritasd::stick::Part>, yes: bool) -> CmdResult {
     use paritasd::system;
     let (path, about) = match file {
         Some(f) => {
@@ -3166,9 +3296,13 @@ fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
             return Err("not asking without a terminal: pass --yes to restore".into());
         }
         print!(
-            "This replaces every setting on the USB stick with those of {}{about}: \
-             shares, users and passwords, network, notifications. They are used once the \
-             system restarts.\nType restore to go on: ",
+            "This replaces {} on the USB stick with those of {}{about}.\nType restore to go on: ",
+            if parts.is_empty() {
+                "every setting (shares, users and passwords, network, notifications)".to_string()
+            } else {
+                let names: Vec<&str> = parts.iter().map(|p| p.name()).collect();
+                format!("the settings for {}", names.join(", "))
+            },
             path.display()
         );
         std::io::stdout().flush()?;
@@ -3178,7 +3312,10 @@ fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
             return Err("not restored".into());
         }
     }
-    match ask_server(&Request::RestoreStick { path: path.clone() })? {
+    match ask_server(&Request::RestoreStick {
+        path: path.clone(),
+        parts: parts.clone(),
+    })? {
         Some(r) => done(r),
         None => {
             // No server: done here, as the system sees the stick.
@@ -3186,7 +3323,7 @@ fn restore_stick(file: Option<PathBuf>, yes: bool) -> CmdResult {
                 return Err("this system did not start from a Paritas USB stick".into());
             }
             let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let r = paritasd::stick::restore(&data, Path::new(system::STICK))
+            let r = paritasd::stick::restore_parts(&data, Path::new(system::STICK), &parts)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             println!(
                 "the stick's settings were restored from {} ({} file(s) written, {} removed): \
@@ -3274,7 +3411,13 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             }
             return Ok(());
         }
-        SystemCommand::Restore { file, yes } => return restore_stick(file, yes),
+        SystemCommand::Restore { file, only, yes } => {
+            let parts = only
+                .iter()
+                .map(|p| paritasd::stick::Part::parse(p.trim()))
+                .collect::<Result<Vec<_>, _>>()?;
+            return restore_stick(file, parts, yes);
+        }
         SystemCommand::Update { action } => return update(action),
         SystemCommand::Backup { to: None } => {
             return match ask_server(&Request::BackupStick)? {
@@ -3289,6 +3432,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
         SystemCommand::Set {
             hostname,
             timezone,
+            time_servers,
             dhcp,
             address,
             interface,
@@ -3300,6 +3444,16 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             let mut settings = info()?.settings;
             if let Some(h) = hostname {
                 settings.hostname = h;
+            }
+            if let Some(t) = time_servers {
+                settings.time_servers = match t.trim() {
+                    "default" | "" => Vec::new(),
+                    list => list
+                        .split([',', ' '])
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                };
             }
             if let Some(t) = timezone {
                 settings.timezone = t;
@@ -3354,6 +3508,9 @@ fn print_system(info: &paritasd::system::SystemInfo) {
     }
     println!("host name:  {}", s.hostname);
     println!("time zone:  {}", s.timezone);
+    if !s.time_servers.is_empty() {
+        println!("time from:  {}", s.time_servers.join(", "));
+    }
     match &s.network.main {
         Network::Dhcp => println!("network:    DHCP on every wired interface"),
         Network::Static {

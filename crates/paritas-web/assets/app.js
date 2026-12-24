@@ -861,6 +861,7 @@ function showRoute() {
   if (isDockerPage() && window.paritasDocker) window.paritasDocker.show();
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasEmpty) window.paritasEmpty.render(route === 'disk');
+  if (window.paritasFsCheck) window.paritasFsCheck.render(route === 'disk');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
   if (window.paritasVms) window.paritasVms.show();
@@ -1186,6 +1187,7 @@ function render(body) {
   renderSpin(false);
   if (window.paritasCache) window.paritasCache.render(false);
   if (window.paritasEmpty) window.paritasEmpty.render(false);
+  if (window.paritasFsCheck) window.paritasFsCheck.render(route === 'disk');
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
@@ -2535,6 +2537,10 @@ function renderShares(body) {
       if (c.smb.security !== 'off') net.push(`SMB ${c.smb.security}${c.smb.hidden ? ', hidden' : ''}`);
       if (c.nfs.hosts.trim()) net.push(`NFS ${c.nfs.hosts}${c.nfs.read_only ? ' (read-only)' : ''}`);
       const network = el('td', { className: net.length ? 'wrap' : 'wrap muted' }, net.join('; ') || 'Not shared');
+      if (c.smb.recycle_days && c.smb.security !== 'off') {
+        const bin = `recycle bin, ${c.smb.recycle_days} days`;
+        network.append(el('div', { className: 'small-text' }, session.logged_in ? el('a', { href: `#/files/${encodeURIComponent(`share/${c.name}`)}/.recycle` }, bin) : bin));
+      }
       for (const w of s.warnings || []) network.append(el('div', { className: 'crit-text small-text' }, w));
       let place;
       if (s.space) {
@@ -2644,6 +2650,11 @@ function openShare(name) {
         smb: { security: 'off', hidden: false, read: [], write: [] },
         nfs: { hosts: '', read_only: false },
       };
+  const keep = String(c.smb.recycle_days || 0);
+  if (![...$('share-recycle').options].some((o) => o.value === keep)) {
+    $('share-recycle').append(el('option', { value: keep }, `Keep what is deleted for ${keep} days`));
+  }
+  $('share-recycle').value = keep;
   $('share-smb').value = c.smb.security;
   $('share-hidden').checked = c.smb.hidden;
   $('share-nfs').value = c.nfs.hosts;
@@ -2669,7 +2680,7 @@ function openShare(name) {
   $('share-title').textContent = share ? `Share ${name}` : 'New share';
   $('share-submit').textContent = share ? 'Save' : 'Create';
   $('share-name').value = c.name;
-  $('share-name').disabled = Boolean(share);
+  $('share-name').disabled = false;
   $('share-allocation').value = c.allocation;
   // Offered once there is a cache, or kept as set without one.
   $('share-cache').value = c.cache || 'no';
@@ -2694,6 +2705,7 @@ function openShare(name) {
 function syncSmb() {
   const security = $('share-smb').value;
   $('share-smb-more').hidden = security === 'off' || security === 'public';
+  $('share-recycle-field').hidden = security === 'off';
   $('share-access-table').hidden = !lastUsers.length;
   $('share-nousers').hidden = Boolean(lastUsers.length);
   // A secure share's readers are everyone: only writing is chosen.
@@ -2711,7 +2723,8 @@ function syncDiskPicks() {
 
 async function submitShare(event) {
   event.preventDefault();
-  const name = editingShare || $('share-name').value.trim();
+  const name = $('share-name').value.trim();
+  const renamed = editingShare && editingShare !== name;
   const gib = Number($('share-minfree').value || 0);
   if (!(gib >= 0)) {
     $('share-error').textContent = 'Give the space to leave free in GiB, such as 10.';
@@ -2737,10 +2750,21 @@ async function submitShare(event) {
       hidden: $('share-hidden').checked,
       read: access.filter((p) => p.value === 'read').map((p) => p.dataset.user),
       write: access.filter((p) => p.value === 'write').map((p) => p.dataset.user),
+      recycle_days: Number($('share-recycle').value),
     },
     nfs: { hosts: $('share-nfs').value.trim(), read_only: $('share-nfs-ro').checked },
   };
+  if (renamed && !window.confirm(`Rename the share ${editingShare} to ${name}? Whoever uses it is cut off, and opens it by its new name. Docker projects and machines that name /mnt/user/${editingShare} have to be changed.`)) return;
   $('share-submit').disabled = true;
+  if (renamed) {
+    const [done, said] = await post('/api/share/rename', { name: editingShare, to: name });
+    if (!done) {
+      $('share-submit').disabled = false;
+      $('share-error').textContent = capitalise(said.error || 'The share could not be renamed.');
+      return;
+    }
+    editingShare = name;
+  }
   const [ok, body] = await post('/api/share', config);
   $('share-submit').disabled = false;
   if (!ok) {
@@ -3566,49 +3590,71 @@ function renderStick(s) {
   );
 }
 
+// What a restore replaces, as chosen.
+function restoreParts() {
+  if ($('restore-form').querySelector('[name="restore-what"]:checked').value === 'all') return [];
+  return [...$('restore-parts').querySelectorAll('input:checked')].map((b) => b.value);
+}
+
+function syncRestore() {
+  const some = $('restore-form').querySelector('[name="restore-what"]:checked').value === 'some';
+  $('restore-parts').hidden = !some;
+  const parts = restoreParts();
+  const now = some && parts.length && parts.every((p) => ['shares', 'notifications'].includes(p));
+  $('restore-submit').disabled = some && !parts.length;
+  $('restore-warning').textContent = some
+    ? `What you choose is replaced by the backup’s, the rest stays as it is. ${now ? 'It is used at once.' : 'The system uses it once it restarts.'}${parts.includes('shares') && !parts.includes('users') ? ' Shares for certain users need those users: restore them too, or add them again.' : ''}`
+    : 'Every setting on the stick is replaced by the backup’s: shares, users and their passwords, the web password, network, notifications. Anything changed since it was made is lost. The system uses them once it restarts.';
+}
+$('restore-form').addEventListener('change', syncRestore);
+
+// The file chosen to be sent, if it is not a backup on the array.
+let restoreFile = null;
+
 function askRestore(backup) {
-  $('restore-intro').textContent = `The backup made ${new Date(backup.time * 1000).toLocaleString()} (${backup.path}).`;
+  restoreFile = backup.file || null;
+  $('restore-form').reset();
+  syncRestore();
+  $('restore-intro').textContent = restoreFile ? `The backup ${restoreFile.name}.` : `The backup made ${new Date(backup.time * 1000).toLocaleString()} (${backup.path}).`;
   $('restore-error').textContent = '';
-  $('restore-form').dataset.path = backup.path;
+  $('restore-form').dataset.path = backup.path || '';
   $('restore-dialog').showModal();
 }
 
 $('restore-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   $('restore-submit').disabled = true;
-  const [ok, body] = await post('/api/stick/restore', { path: $('restore-form').dataset.path });
+  const parts = restoreParts();
+  const [ok, body] = restoreFile ? await sendBackup(restoreFile, parts) : await post('/api/stick/restore', { path: $('restore-form').dataset.path, parts });
   $('restore-submit').disabled = false;
   if (!ok) {
     $('restore-error').textContent = capitalise(body.error || 'The settings could not be restored.');
     return;
   }
   $('restore-dialog').close();
-  $('stick-restored').hidden = false;
+  if (/restart the system/.test(body.done)) $('stick-restored').hidden = false;
   showNotice('ok', capitalise(body.done));
   refreshStick();
+  lastSharesKey = '';
+  refreshShares();
 });
 
 // A backup downloaded before, sent back.
 $('stick-upload').addEventListener('click', () => $('stick-file').click());
-$('stick-file').addEventListener('change', async () => {
+$('stick-file').addEventListener('change', () => {
   const file = $('stick-file').files[0];
   $('stick-file').value = '';
-  if (!file) return;
-  if (!window.confirm(`Restore the settings from ${file.name}? Every setting on the stick is replaced by the backup’s: shares, users and their passwords, the web password, network, notifications. The system uses them once it restarts.`)) return;
-  $('stick-upload').disabled = true;
-  let ok = false;
-  let body = {};
-  try {
-    const response = await fetch('/api/stick/upload', { method: 'POST', headers: { 'Content-Type': 'application/x-tar', 'X-Paritas-CSRF': session.csrf || '' }, body: file });
-    ok = response.ok;
-    body = await response.json().catch(() => ({}));
-  } catch {
-    body = { error: 'the upload did not get through' };
-  }
-  $('stick-upload').disabled = false;
-  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
-  if (ok) $('stick-restored').hidden = false;
+  if (file) askRestore({ file });
 });
+
+async function sendBackup(file, parts) {
+  try {
+    const response = await fetch(`/api/stick/upload?parts=${parts.join(',')}`, { method: 'POST', headers: { 'Content-Type': 'application/x-tar', 'X-Paritas-CSRF': session.csrf || '' }, body: file });
+    return [response.ok, await response.json().catch(() => ({}))];
+  } catch {
+    return [false, { error: 'the upload did not get through' }];
+  }
+}
 
 $('stick-restart').addEventListener('click', async () => {
   if (!window.confirm('Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.')) return;
@@ -3674,7 +3720,7 @@ function renderSystem(info) {
 }
 
 function systemFields() {
-  return ['system-hostname', 'system-timezone', 'system-keys'].map($);
+  return ['system-hostname', 'system-timezone', 'system-timeservers', 'system-keys'].map($);
 }
 
 // The settings as saved, in the form's terms.
@@ -3682,6 +3728,7 @@ function systemSettingsOf(s) {
   return {
     hostname: s.hostname,
     timezone: s.timezone,
+    time_servers: s.time_servers || [],
     network: {
       ...(s.network.mode === 'static'
         ? { mode: 'static', interface: s.network.interface, address: s.network.address, gateway: s.network.gateway || null, dns: s.network.dns }
@@ -3701,6 +3748,7 @@ function systemForm() {
   return {
     hostname: $('system-hostname').value.trim(),
     timezone: $('system-timezone').value,
+    time_servers: $('system-timeservers').value.split(/[\s,]+/).filter(Boolean),
     // Changed on Settings › Network.
     network: lastSystem ? systemSettingsOf(lastSystem.settings).network : { mode: 'dhcp', vlans: [] },
     ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
@@ -3752,6 +3800,7 @@ function fillSystem(info) {
   const zones = info.timezones.includes(s.timezone) ? info.timezones : [s.timezone, ...info.timezones];
   $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
   $('system-timezone').value = s.timezone;
+  $('system-timeservers').value = (s.time_servers || []).join(' ');
   $('system-keys').value = s.ssh_keys.join('\n');
   $('system-error').textContent = '';
 }

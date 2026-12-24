@@ -1818,6 +1818,142 @@ mod sys {
         Ok(())
     }
 
+    /// Clears the recycle bin of a share's folder on one disk, `folder`: of
+    /// what was deleted before `before` (seconds since 1970), or of all, its
+    /// folders too. As long as `go` says to go on. Gives how many files went,
+    /// and the room they took.
+    ///
+    /// Works from open folders down, never by path: users of the share may
+    /// change them meanwhile, and this runs as root.
+    pub fn clear_bin(
+        folder: &Path,
+        before: Option<i64>,
+        go: &dyn Fn() -> bool,
+    ) -> io::Result<(u64, u64)> {
+        let c = cstr(folder)?;
+        // SAFETY: AT_FDCWD is never closed; the string is valid.
+        let here = unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) };
+        let folder = open_in(here, &c, libc::O_DIRECTORY | libc::O_RDONLY, 0)?;
+        let name = CString::new(crate::exports::BIN).expect("no NUL in it");
+        let bin = match open_in(folder.as_fd(), &name, libc::O_DIRECTORY | libc::O_RDONLY, 0) {
+            Ok(bin) => bin,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e),
+        };
+        let mut gone = (0, 0);
+        clear_folder(bin.as_fd(), before, go, &mut gone)?;
+        Ok(gone)
+    }
+
+    fn clear_folder(
+        dir: BorrowedFd,
+        before: Option<i64>,
+        go: &dyn Fn() -> bool,
+        gone: &mut (u64, u64),
+    ) -> io::Result<()> {
+        for name in names(dir)? {
+            if !go() {
+                return Ok(());
+            }
+            let st = match stat_in(dir, &name) {
+                Ok(st) => st,
+                // Put back meanwhile.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if kind_of(st.st_mode) == EntryKind::Dir {
+                let sub = open_in(dir, &name, libc::O_DIRECTORY | libc::O_RDONLY, 0)?;
+                clear_folder(sub.as_fd(), before, go, gone)?;
+                // Empty folders stay unless all goes: Samba may be about to
+                // move a file into one, and deletes what it cannot move.
+                if before.is_none() {
+                    // SAFETY: a C string, an open descriptor. One that is not
+                    // empty (again) stays.
+                    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+                }
+                continue;
+            }
+            if before.is_some_and(|t| st.st_atime >= t) {
+                continue;
+            }
+            // SAFETY: as above.
+            match check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) }) {
+                Ok(_) => {
+                    gone.0 += 1;
+                    if st.st_nlink == 1 {
+                        gone.1 += st.st_blocks as u64 * 512;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts `items` (paths in share `share`, in its recycle bin) back where
+    /// they were deleted; a folder with all that is in it. What has a file of
+    /// its name there again stays in the bin, and is named.
+    pub fn put_back_recycled(
+        mount_root: &Path,
+        share: &str,
+        items: &[String],
+    ) -> Result<String, String> {
+        let p = open_place(mount_root, &format!("share/{share}"))?;
+        let (mut done, mut left) = (0, Vec::new());
+        for item in items {
+            let rel = check_path(item)?;
+            let to = rel
+                .strip_prefix(crate::exports::BIN)
+                .ok()
+                .filter(|to| !to.as_os_str().is_empty())
+                .ok_or_else(|| format!("{item} is not in the recycle bin"))?;
+            put_back_item(&p, &rel, to, &mut done, &mut left)?;
+        }
+        let back = match done {
+            1 => "1 file put back".to_string(),
+            n => format!("{n} files put back"),
+        };
+        match left.len() {
+            0 => Ok(back),
+            n => Err(format!(
+                "{back}; {n} stayed in the recycle bin, as there is something of that name: {}",
+                left.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+
+    fn put_back_item(
+        p: &Place,
+        rel: &Path,
+        to: &Path,
+        done: &mut u64,
+        left: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let kind = kind_beneath(p.fd.as_fd(), rel)
+            .ok_or_else(|| format!("{}: not found (moved or removed?)", rel.display()))?;
+        let (dir, name) = p.parent(rel)?;
+        if kind == EntryKind::Dir {
+            for n in names(p.dir(rel)?.as_fd()).map_err(|e| p.err(rel, e))? {
+                let n = Path::new(OsStr::from_bytes(n.as_bytes())).to_path_buf();
+                put_back_item(p, &rel.join(&n), &to.join(&n), done, left)?;
+            }
+            // SAFETY: a C string, an open descriptor. Not if something stayed.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+            return Ok(());
+        }
+        let folder = make_dirs(p, to.parent().unwrap_or(Path::new("")))?;
+        let new = cstr(Path::new(to.file_name().unwrap_or_default())).map_err(|e| p.err(to, e))?;
+        match rename_noreplace(dir.as_fd(), &name, folder.as_fd(), &new) {
+            Ok(()) => *done += 1,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                left.push(to.display().to_string());
+            }
+            Err(e) => return Err(p.err(rel, e)),
+        }
+        Ok(())
+    }
+
     /// Starts a copy, move or deletion in the background, after checking
     /// it: every item is there, and (unless asked otherwise) no name is
     /// taken where they go. Returns what was started.
@@ -2867,6 +3003,56 @@ mod tests {
         assert_eq!(mode(&dir.join("share/file")), 0o664);
         chmod_at(&dir.join("share"), 0o2775).unwrap();
         assert_eq!(mode(&dir.join("share")), 0o2775);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bin is cleared by when things were deleted, and links in it are
+    /// removed, not followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bin_is_cleared_by_age() {
+        let dir = std::env::temp_dir().join(format!("paritas-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let share = dir.join("media");
+        std::fs::create_dir_all(&share).unwrap();
+        assert_eq!(clear_bin(&share, None, &|| true).unwrap(), (0, 0), "no bin");
+        std::fs::create_dir_all(share.join(".recycle/films/old")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        let day = 86_400;
+        let t = now() as i64;
+        let put = |rel: &str, days: i64| {
+            let path = share.join(rel);
+            std::fs::write(&path, "x").unwrap();
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let at = libc::timespec {
+                tv_sec: t - days * day,
+                tv_nsec: 0,
+            };
+            // SAFETY: a valid C string and two times.
+            let r = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [at, at].as_ptr(), 0) };
+            assert_eq!(r, 0);
+        };
+        put(".recycle/films/old/a", 40);
+        put(".recycle/films/b", 10);
+        put("kept", 400);
+        std::fs::write(dir.join("outside/c"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), share.join(".recycle/link")).unwrap();
+        let (files, _) = clear_bin(&share, Some(t - 30 * day), &|| true).unwrap();
+        assert_eq!(files, 1);
+        assert!(!share.join(".recycle/films/old/a").exists());
+        assert!(share.join(".recycle/films/old").is_dir(), "folders stay");
+        assert!(share.join(".recycle/films/b").exists());
+        clear_bin(&share, None, &|| true).unwrap();
+        assert_eq!(
+            std::fs::read_dir(share.join(".recycle")).unwrap().count(),
+            0
+        );
+        assert!(share.join("kept").exists() && dir.join("outside/c").exists());
+        // A bin that is a link is not one.
+        std::fs::remove_dir(share.join(".recycle")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), share.join(".recycle")).unwrap();
+        assert!(clear_bin(&share, None, &|| true).is_err());
+        assert!(dir.join("outside/c").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

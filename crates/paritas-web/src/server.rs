@@ -588,10 +588,14 @@ async fn stick_upload(
         header("Cookie"),
         header(crate::CSRF_HEADER),
     );
+    let url = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| STICK_UPLOAD_PATH.to_owned(), |p| p.as_str().to_owned());
     let ask = move |app: &App<'static>, data: Option<&[u8]>| {
         let req = HttpRequest {
             method: "POST",
-            url: STICK_UPLOAD_PATH,
+            url: &url,
             host: host.as_deref(),
             origin: origin.as_deref(),
             cookie: cookie.as_deref(),

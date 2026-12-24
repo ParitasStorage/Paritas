@@ -594,8 +594,6 @@ can lose files goes to the next milestone, whatever else is in it.
   until then the dead mount gives I/O errors. Only ext4 has been mounted
   so (on the dev VM); FAT, exFAT and NTFS (ntfs3, the kernel's own driver,
   whose owners and permissions are made up) are untried, on the board too.
-- **Shares cannot be renamed** from Paritas; rename the folder on each
-  disk with the array served, then restart.
 - **mergerfs runs with `cache.files=off`.** Safe, but reads and writes go
   through FUSE without the page cache; `cache.files=auto-full` and FUSE
   passthrough (mergerfs 2.40 and kernel 6.9 have it) would be faster, and
@@ -608,11 +606,16 @@ can lose files goes to the next milestone, whatever else is in it.
   does not recognise counts as empty and can be formatted, which is why
   formatting asks to type the disk's name. Checking for data beyond
   signatures (non-zero blocks at the start and end) would catch more.
-- **No erasing, checking or repairing from Paritas.** A device holding a
-  filesystem must be erased with `wipefs` before formatting, and a
-  filesystem that fails to mount must be checked by hand (`xfs_repair`,
-  `btrfs check`, `e2fsck`) with the array served. The web page could offer
-  both, with the array in a maintenance mode where nothing is mounted.
+- **No erasing from Paritas.** A device holding a filesystem must be erased with `wipefs`
+  before it is formatted anew. (Checking and repairing one was added 2026-12-23: the disk's
+  page, `paritas fsck`.)
+- **A filesystem is checked with its disk away.** Its files are not in the shares meanwhile, hours
+  on a large disk. XFS can look at itself while mounted (`xfs_scrub`), which would do for a look
+  every so often; Btrfs has its scrub, which also compares checksums. Neither is used yet.
+- **The recycle bin is for SMB only** (added 2026-12-23). What is deleted over NFS, in the File
+  Explorer (10 minutes to undo it), by containers or on the Console does not go there, nor what is
+  overwritten. Samba deletes for good what it cannot move there, and tells only its log: none is
+  known to be left (folders kept together was one), but a warning would be better.
 - **A failed mount is tried once.** A filesystem that fails to mount at
   start (or after formatting) stays unmounted, with the error in status,
   until the server restarts.
@@ -1085,18 +1088,13 @@ which someone writing to the share could have made a link meanwhile.
   clients that cached the old NetBIOS name, and Windows' network browsing,
   can take minutes to catch up; avahi (`<name>.local`) is restarted at
   once.
-- **No time servers setting.** The clock is set by `systemd-timesyncd`
-  from Debian's NTP pool; a local time server cannot be chosen from the
-  page.
 - **Stick backups stay on the server.** They are on every data disk now,
   but a fire, a theft or a lost array takes them all. Sending one off the
   server (by email, or to a share of another machine) would keep one
   safe; a downloaded copy is the only one today.
-- **Restoring needs a restart, and replaces everything.** The settings
-  are put on the stick and used at the next start; until then the
-  running system has a mix (the web password and shares change at once).
-  A restore cannot pick parts of a backup (only the users, or only the
-  shares).
+- **Restoring most settings needs a restart.** Shares and notifications restored by themselves are
+  used at once (2026-12-23); users, Docker, the network and the rest are put on the stick and used
+  at the next start.
 - **A release is held in memory while it is installed.** A download or
   an upload (about 440 MB) is kept in `/var/cache`, in the RAM that holds
   the whole system, until it is on the stick: a server with 2 GB has room,

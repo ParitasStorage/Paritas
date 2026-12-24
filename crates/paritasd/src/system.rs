@@ -190,6 +190,9 @@ pub struct SystemSettings {
     pub hostname: String,
     /// The time zone, such as `Europe/London` or `UTC`.
     pub timezone: String,
+    /// The time servers its clock is set by; Debian's if none is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_servers: Vec<String>,
     /// How it gets its address, and its VLANs.
     pub network: Networks,
     /// Public keys that may log in as root over SSH, one per entry.
@@ -254,6 +257,41 @@ pub struct SystemInfo {
 
 /// The earliest and latest times the clock may be set to: from 2025 to 2100.
 pub const CLOCK_RANGE: std::ops::RangeInclusive<u64> = 1_735_689_600..=4_102_444_800;
+
+/// Where systemd-timesyncd is told of the time servers chosen. The stick's
+/// `timeservers` has them, one per line, for the next start.
+pub const TIMESYNC: &str = "/etc/systemd/timesyncd.conf.d/paritas.conf";
+
+/// The most time servers that can be chosen.
+pub const MAX_TIME_SERVERS: usize = 4;
+
+/// The settings of systemd-timesyncd for `servers`: these only, or the usual
+/// ones if there is none.
+pub fn timesync_conf(servers: &[String]) -> String {
+    if servers.is_empty() {
+        return "[Time]\n".into();
+    }
+    format!("[Time]\nNTP={}\nFallbackNTP=\n", servers.join(" "))
+}
+
+/// Checks a time server: a host name or an address.
+pub fn check_time_server(server: &str) -> Result<(), String> {
+    let name = |s: &str| {
+        s.len() <= 253
+            && s.split('.').all(|part| {
+                (1..=63).contains(&part.len())
+                    && !part.starts_with('-')
+                    && !part.ends_with('-')
+                    && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    };
+    if server.parse::<std::net::IpAddr>().is_ok() || name(server) {
+        return Ok(());
+    }
+    Err(format!(
+        "{server:?} is not a time server: give its name, such as pool.ntp.org, or its address"
+    ))
+}
 
 /// Refusal off the Paritas OS.
 pub const NOT_MANAGED: &str =
@@ -385,6 +423,20 @@ pub fn check(settings: &mut SystemSettings) -> Result<(), String> {
     settings.timezone = settings.timezone.trim().to_string();
     check_hostname(&settings.hostname)?;
     check_timezone_name(&settings.timezone)?;
+    settings.time_servers = settings
+        .time_servers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if settings.time_servers.len() > MAX_TIME_SERVERS {
+        return Err(format!(
+            "at most {MAX_TIME_SERVERS} time servers can be named"
+        ));
+    }
+    for server in &settings.time_servers {
+        check_time_server(server)?;
+    }
     if let Network::Static {
         interface,
         address,
@@ -914,6 +966,12 @@ mod sys {
             settings: SystemSettings {
                 hostname,
                 timezone: timezone(),
+                time_servers: read(&stick("timeservers"))
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect(),
                 network,
                 ssh_keys,
             },
@@ -1165,6 +1223,21 @@ mod sys {
             changed.push(format!("time zone {}", new.timezone));
         }
 
+        if new.time_servers != old.time_servers {
+            let text: String = new.time_servers.iter().map(|s| format!("{s}\n")).collect();
+            write(&stick("timeservers"), &text, 0o644)?;
+            let conf = host(TIMESYNC);
+            if let Some(dir) = conf.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            write(&conf, &timesync_conf(&new.time_servers), 0o644)?;
+            let _ = host_run("systemctl", &["try-restart", "systemd-timesyncd.service"]);
+            changed.push(match new.time_servers.len() {
+                0 => "the usual time servers".to_string(),
+                _ => format!("time servers {}", new.time_servers.join(", ")),
+            });
+        }
+
         if new.ssh_keys != old.ssh_keys {
             let text: String = new.ssh_keys.iter().map(|k| format!("{k}\n")).collect();
             write(&stick("ssh/authorized_keys"), &text, 0o600)?;
@@ -1274,10 +1347,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn time_servers() {
+        let mut s = settings();
+        check(&mut s).unwrap();
+        assert_eq!(s.time_servers, ["pool.ntp.org", "192.0.2.1"]);
+        assert_eq!(
+            timesync_conf(&s.time_servers),
+            "[Time]\nNTP=pool.ntp.org 192.0.2.1\nFallbackNTP=\n"
+        );
+        assert_eq!(timesync_conf(&[]), "[Time]\n");
+        for good in ["router", "ntp1.example.com", "2001:db8::1"] {
+            assert!(check_time_server(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "a b",
+            "x\nNTP=y",
+            "-a.example",
+            "a..b",
+            "a/b",
+            "192.0.2.1:123",
+        ] {
+            assert!(check_time_server(bad).is_err(), "{bad:?}");
+        }
+        s.time_servers = vec!["a".into(); 5];
+        assert!(check(&mut s).is_err());
+    }
+
     fn settings() -> SystemSettings {
         SystemSettings {
             hostname: " tower ".into(),
             timezone: "Europe/London".into(),
+            time_servers: vec![" pool.ntp.org ".into(), "".into(), "192.0.2.1".into()],
             network: main(Network::Static {
                 interface: "enp2s0".into(),
                 address: "192.168.1.10/24".into(),

@@ -34,6 +34,7 @@ pub mod error;
 pub mod exports;
 pub mod files;
 pub mod fs;
+pub mod fscheck;
 pub mod gpt;
 pub mod hardware;
 pub mod health;

@@ -273,6 +273,9 @@
     const diskTop = isDiskTop(place, path);
     $('fb-new-folder').disabled = !r || diskTop;
     $('fb-upload').disabled = !r || diskTop;
+    $('fb-empty-bin').hidden = !inBin();
+    $('fb-new-folder').hidden = inBin();
+    $('fb-upload').hidden = inBin();
     renderNote(r);
     if (view.mode === 'list') renderRows(list);
     else renderTiles(list);
@@ -283,9 +286,31 @@
   // there but through the Shares page.
   const isDiskTop = (pl, p) => (pl || '').startsWith('disk/') && !p;
 
+  // A share's recycle bin: what was deleted over SMB.
+  const BIN = '.recycle';
+  const inBin = () => (place || '').startsWith('share/') && (path === BIN || path.startsWith(`${BIN}/`));
+
+  async function putBack(sel) {
+    const [ok, body] = await post('/api/share/bin/restore', { share: place.slice('share/'.length), items: sel.map((e) => join(path, e.name)) });
+    showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+    refresh();
+  }
+
+  async function emptyBin() {
+    const share = place.slice('share/'.length);
+    if (!window.confirm(`Delete everything in the recycle bin of ${share} for good? It cannot be got back.`)) return;
+    const [ok, body] = await post('/api/share/bin/empty', { share });
+    showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+    go(place, BIN);
+    refresh();
+  }
+
   function renderNote(r) {
     const note = $('fb-note');
     let text = '';
+    if (inBin()) {
+      text = 'What was deleted over the network, in the folders it was in. Put Back returns it there. It goes for good after the days set for the share.';
+    }
     if (r && place.startsWith('disk/')) {
       text = path
         ? `This is ${r.label} itself, not the share: what is put here goes on this disk, whatever the share's choice of disks and minimum free space. A name another disk has in the same folder is refused, as the share would show only one of them.`
@@ -660,7 +685,8 @@
     $('fb-selbar').hidden = !sel.length;
     $('fb-selcount').textContent = sel.length === 1 ? sel[0].name : `${sel.length} selected`;
     const bar = $('fb-selbar');
-    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1;
+    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin();
+    bar.querySelector('[data-fb-act="putback"]').hidden = !inBin();
     bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file' || e.kind === 'dir');
     renderDetails();
   }
@@ -1842,12 +1868,14 @@
     selected = new Set();
     marks();
   });
+  $('fb-empty-bin').addEventListener('click', emptyBin);
   $('fb-details-close').addEventListener('click', () => setDetails(false));
   $('fb-transfers-clear').addEventListener('click', clearFinished);
   $('fb-selbar').addEventListener('click', (ev) => {
     const act = ev.target.closest('[data-fb-act]')?.dataset.fbAct;
     const sel = chosen();
     if (act === 'download') download(sel);
+    else if (act === 'putback') putBack(sel);
     else if (act === 'rename' && sel.length === 1) openName('rename', sel[0]);
     else if (act === 'copy' || act === 'move') openChoose(act);
     else if (act === 'delete') askDelete();
