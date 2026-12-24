@@ -158,8 +158,8 @@ Starts the array, then:
    that come back* above); after an unclean stop, resynchronises parity in
    the regions the dirty bitmap marks (all of them if the bitmap was lost).
    Where a data disk is missing, parity there cannot be recomputed: those
-   places are kept as *parity in doubt*, recomputed at the first start
-   that has every data disk back, with a warning (and a notification)
+   places are kept as *parity in doubt*, recomputed as soon as
+   every data disk is back, with a warning (and a notification)
    until then, since the missing disk's data there, read from parity, may
    be wrong. A disk rebuilt meanwhile (replacing the missing one) gets its
    data there from that parity: `paritas serve` keeps those places, told
