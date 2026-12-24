@@ -13,6 +13,17 @@ files first, then what cannot be changed once the beta (0.9.9) is out, then what
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
+Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in order:
+
+1. *Corrections trust parity*, *Filesystems are found by `blkid`*, *The mover and emptying a disk go
+   by names*, *Health does not mention a disk being folded in*: files.
+2. *Users are system accounts* (a number is never given twice): cannot be changed later.
+3. *USB bridges vary*, *The Hardware pages are read, not watched*, *The diagnostics report's
+   redaction is by rule, not by understanding*, *A slow flash stick is warned about as if it were
+   failing*, *A disk that refuses to spin down is told about at every start*, *A public share asks
+   Windows for a user*, *A long state is cut off in the Dashboard's disk list*, and TRIM (*The cache
+   is a first version*): the first week on hardware nobody has tried.
+
 ## Performance
 
 - **Measuring on real disks.** On the development VM, parity builds are
@@ -101,10 +112,13 @@ can lose files goes to the next milestone, whatever else is in it.
   `fsmap` (XFS and ext4), not on Btrfs (`btrfs inspect-internal
   logical-resolve` could), and the web page shows only how much is lost,
   not which files.
-- **Corrections trust parity.** An unreadable block is rebuilt from parity.
-  In a region still waiting for its resync after a crash, parity may be
-  stale and the rebuilt block wrong (the same risk as design doc §5). Only
-  the unreadable blocks are rewritten, so readable data is never put at risk.
+- **Corrections trust parity.** An unreadable block is rebuilt from parity, and
+  written back. In a region still waiting for its resync after a crash, parity may be
+  stale and the rebuilt block wrong (the same risk as design doc §5), and nothing says
+  so: `correct` does not ask whether parity is in doubt there. Only
+  the unreadable blocks are rewritten, so readable data is never put at risk. At the least, such a
+  block should be recorded as in doubt (`paritas lost` lists those, with their files) and told; or
+  be read as an error until the region is resynced, when the other disks agree.
 - **Stop checks only mounts, holders and exclusive opens.** A process that
   has an array device open without `O_EXCL` (`dd`, a VM's disk image) is not
   detected, and its I/O fails when the devices stop. Check open handles
@@ -262,7 +276,7 @@ can lose files goes to the next milestone, whatever else is in it.
   (their health, notifications and checks), and failover, a standby
   serving the replica at the primary's address when it stops answering
   (with fencing, and only as current as the last replication). The
-  servers must agree on time (*No time servers setting*).
+  servers must agree on time.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).
@@ -314,9 +328,7 @@ can lose files goes to the next milestone, whatever else is in it.
   the new part first, as when a disk is changed.
 - **Assign Disks offers two parity disks** (added 2026-12-21). The format
   and `paritas add --parity` take up to six parity rows; the page, like
-  Unraid, stops at Q. Taking a disk out of the array (folding it out) and
-  moving parity to a larger disk are not on the page either: the format
-  has the fold-out state, but no command uses it yet.
+  Unraid, stops at Q.
 - **The boot stick is hidden from the disk lists by its mount at /boot**
   (added 2026-12-21). On the Paritas OS that is the stick; on a Debian
   system with a separate `/boot` partition, the system disk is hidden
@@ -355,8 +367,9 @@ can lose files goes to the next milestone, whatever else is in it.
 - **Health is only read every 30 minutes.** A disk getting worse is told
   at the next reading, and nothing reads the disks of a stopped array
   unless asked (`paritas health`), so none are told then.
-- **Health limits are global.** Temperature limits are per kind of disk
-  (hard disk, SSD), not per disk, and the attributes watched are fixed.
+- **No settings of one disk's own.** Temperature limits are per kind of disk
+  (hard disk, SSD), the attributes watched are fixed, and the spin-down delay is
+  the same for all; Unraid has each per disk.
 - **Disks outside the array are watched while it runs only** (since
   2026-12-22, with the array's own): not while it is stopped, and their
   health has no history.
@@ -455,16 +468,17 @@ can lose files goes to the next milestone, whatever else is in it.
 - **SMB permissions are share-wide.** Access is per share and per user, as
   on Unraid; there are no groups of users, per-folder permissions or ACLs,
   and no SMB settings beyond these (signing, encryption, macOS Time
-  Machine, recycle bin). Samba's global settings are left to the system's
+  Machine). Samba's global settings are left to the system's
   `smb.conf`, which must include Paritas's file by hand.
 - **NFS has no per-user access.** Every client is squashed to
   `nobody:users`; access is by client address only, without Kerberos.
   NFS clients with `root_squash` off, or other export options, cannot be
   set.
 - **Users are system accounts.** Each Paritas user takes a uid in
-  `/etc/passwd`, and their files keep that uid after they are removed (a
-  new user may get it). A separate uid range, or Samba-only accounts mapped
-  to one uid, would avoid that. Passwords pass through the control socket
+  `/etc/passwd`, and their files keep that uid after they are removed: `useradd` takes
+  the next above the highest there is, so a new user gets the last one's, and with it their files.
+  A range of Paritas's own, and the highest uid ever given kept with the settings, would end that;
+  once others have users it is hard to change. Passwords pass through the control socket
   and `smbpasswd` on standard input (never on a command line), and are not
   checked for strength.
 - **Network sharing needs Samba and the NFS server set up by hand** off
@@ -555,9 +569,8 @@ can lose files goes to the next milestone, whatever else is in it.
   Each tool is a package in the image (some tens of MB, so perhaps an
   add-on), run in the background with progress, cancellable, and
   explained on the page in plain words, as most users reach it after a
-  mistake. Prevention would come first and is cheaper: a recycle bin for
-  SMB shares (Samba's `vfs_recycle`, emptied after N days) and snapshots
-  (Btrfs disks) would make most of these recoveries unnecessary.
+  mistake. Prevention is cheaper: the recycle bin is there (0.5.0), and
+  snapshots (*No Share Snapshots*) would make most of these recoveries unnecessary.
 - **A share's size is counted, not known.** *Count sizes* and `paritas share
   size` walk its folders (2026-12-23), and the count is forgotten when the array
   stops. XFS project quotas could give it at once, at the cost of setting them up
@@ -605,8 +618,10 @@ can lose files goes to the next milestone, whatever else is in it.
 
 - **Filesystems are found by `blkid`.** A device whose contents `blkid`
   does not recognise counts as empty and can be formatted, which is why
-  formatting asks to type the disk's name. Checking for data beyond
-  signatures (non-zero blocks at the start and end) would catch more.
+  formatting asks to type the disk's name. A filesystem whose first blocks are damaged is one of
+  those, and could still be repaired. Checking for data beyond
+  signatures (non-zero blocks at the start and end), and saying *has data that is not known* rather
+  than *empty*, would catch more.
 - **No erasing from Paritas.** A device holding a filesystem must be erased with `wipefs`
   before it is formatted anew. (Checking and repairing one was added 2026-12-23: the disk's
   page, `paritas fsck`.)
@@ -682,9 +697,6 @@ can lose files goes to the next milestone, whatever else is in it.
   could get one itself (ACME, with a DNS name the user owns), or be a small
   authority that the user's computers are told of once. The one it makes
   keeps the old name when the host name changes.
-- **HTTPS and HTTP share one port.** Plain HTTP to the HTTPS port is
-  redirected, which needs a peek at the first byte; there is no separate
-  port 80 redirect, so `http://nas/` without the port does not find it.
 - **The Console is a first version** (added 2026-12-21). Its terminal is
   Paritas' own, with no mouse in programs (`htop`, `mc`), no reflow of
   long lines when the window changes size, no links or images, and
@@ -841,16 +853,12 @@ can lose files goes to the next milestone, whatever else is in it.
   devices built on it, but not the mount point of a mounted partition.
 - **The web interface polls.** Every open page asks for status every 2
   seconds, and each request opens a connection to the control socket. Fine
-  for a few viewers; events (server-sent events fed by the control API)
-  would be cheaper and more immediate.
+  for a few viewers; events (failures, progress, a rebuild done), which the control API does not
+  have either, would be cheaper and more immediate.
 - **The web page is tested in the demo only** (added 2026-12-21).
   `tools/web-tests` opens every page in a browser, at two sizes, and tries
-  the main ones. Not tried there: the file browser, making and changing the
-  array, users and shares, touch, Firefox and Safari.
-- **The control API has no events.** A client sees progress only by asking
-  for status again; the web UI will want a stream of events (failures,
-  progress, rebuild done). Requests that take time (none yet) would also
-  need to report progress.
+  the main ones. Not tried there: uploads, making an array, adding users, touch, Firefox and
+  Safari.
 - **Two status views.** `status` shows the live state while `serve` runs
   and the on-disk state otherwise, in slightly different layouts (the live
   one lacks the clean-stop line and adds devices and dirty regions).
@@ -872,9 +880,6 @@ can lose files goes to the next milestone, whatever else is in it.
   resync covers the whole array and cannot be stopped part-way.
 - **`scan` and `status` need root.** Run as a normal user, every disk is
   reported as unusable (permission denied). Say "run as root" instead.
-- **No per-disk settings.** A disk's page shows its full SMART attribute
-  table, but not settings of its own as Unraid has (spin-down delay,
-  temperature limits); the limits are the same for every disk.
 - **States between two looks are not notified.** The server compares the
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
