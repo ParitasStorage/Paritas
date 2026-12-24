@@ -122,13 +122,17 @@ function fsCell(device) {
   } else if (device.filesystem) {
     cell.append(el('span', {}, device.filesystem), el('span', { className: 'muted' }, ', not mounted'));
   } else {
-    cell.append(el('span', { className: 'muted' }, 'No filesystem'));
+    cell.append(
+      device.unknown_data
+        ? el('span', { className: 'warn-text' }, 'Data that is not known')
+        : el('span', { className: 'muted' }, 'No filesystem'),
+    );
     if (session.logged_in) {
       const button = el('button', { type: 'button', className: 'button small' }, 'Format…');
       button.dataset.format = device.name;
       cell.append(' ', button);
     } else {
-      cell.append(el('div', { className: 'muted small-text' }, `paritas format ${cliName(device.name)}`));
+      cell.append(el('div', { className: 'muted small-text' }, `paritas format ${cliName(device.name)}${device.unknown_data ? ' --erase' : ''}`));
     }
   }
   if (device.mount_error) cell.append(el('div', { className: 'crit-text' }, device.mount_error));
@@ -1472,11 +1476,15 @@ function openLogin(message) {
 
 async function submitLogin(event) {
   event.preventDefault();
-  const [ok, body] = await post('/api/login', { password: $('login-password').value });
-  $('login-password').value = '';
+  const asked = !$('login-code-row').hidden;
+  const [ok, body] = await post('/api/login', { password: $('login-password').value, ...(asked ? { code: $('login-code').value } : {}) });
+  // The password stays while its code is typed.
+  $('login-code').value = '';
+  $('login-code-row').hidden = ok || !body.code_needed;
+  if (ok || !body.code_needed) $('login-password').value = '';
   if (!ok) {
-    $('login-error').textContent = `${capitalise(body.error || 'could not log in')}.`;
-    $('login-password').focus();
+    $('login-error').textContent = body.code_needed && !asked ? '' : `${capitalise(body.error || 'could not log in')}.`;
+    $(body.code_needed ? 'login-code' : 'login-password').focus();
     return;
   }
   $('login-error').textContent = '';
@@ -1560,6 +1568,7 @@ async function refreshDashboard(force) {
     dashStick = stick.ok ? (await stick.json()).stick : null;
     dashNotify = notify.ok ? (await notify.json()).notify : null;
     dashPrefs = prefs.ok ? (await prefs.json()).prefs : { getting_started_hidden: false, skipped_steps: [] };
+    syncConsoleMenu();
     dashSystem = system.ok ? (await system.json()).system : null;
     if (dashSystem) $('side-host').textContent = dashSystem.hostname;
     if (dashSystem) dashSystem.readAt = Date.now();
@@ -2076,6 +2085,7 @@ async function readPrefs() {
     const response = await fetch('/api/prefs', { cache: 'no-store' });
     if (!response.ok) return false;
     dashPrefs = (await response.json()).prefs;
+    syncConsoleMenu();
     return true;
   } catch {
     return false;
@@ -2110,6 +2120,128 @@ $('web-password-form').addEventListener('submit', async (event) => {
   showNotice('ok', capitalise(body.done));
 });
 
+// ----- The Console, on or off -----
+
+async function switchConsole(off, password) {
+  const [ok, body] = await post('/api/console/switch', { off, ...(password ? { password } : {}) });
+  if (ok) {
+    if (dashPrefs) dashPrefs.console_off = off;
+    renderWebLogin();
+    syncConsoleMenu();
+    showNotice('ok', capitalise(body.done));
+  }
+  return [ok, body];
+}
+
+// Its page is not in the menu while it is off.
+function syncConsoleMenu() {
+  const off = Boolean(dashPrefs && dashPrefs.console_off);
+  for (const a of document.querySelectorAll('#menu a[data-route="console"]')) a.closest('li').hidden = off;
+}
+
+$('console-switch').addEventListener('click', async () => {
+  if (dashPrefs && dashPrefs.console_off) {
+    $('console-switch-form').reset();
+    $('console-switch-error').textContent = '';
+    $('console-switch-dialog').showModal();
+    return;
+  }
+  if (!window.confirm('Turn the Console off? Those open are closed, here and in containers. Turning it on again takes your password.')) return;
+  const [ok, body] = await switchConsole(true);
+  if (!ok) showNotice('crit', capitalise(body.error || 'That did not work.'));
+});
+
+$('console-switch-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const [ok, body] = await switchConsole(false, $('console-switch-password').value);
+  if (ok) $('console-switch-dialog').close();
+  else $('console-switch-error').textContent = capitalise(body.error || 'That did not work.');
+});
+
+// ----- Two-step login -----
+
+let twoStepSecret = '';
+
+// A QR code's rows, drawn with the light border it needs.
+function qrPicture(rows) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const n = rows.length + 8;
+  svg.setAttribute('viewBox', `0 0 ${n} ${n}`);
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'QR code for the authenticator app');
+  const path = document.createElementNS(ns, 'path');
+  const parts = [];
+  rows.forEach((row, y) => [...row].forEach((c, x) => c === '1' && parts.push(`M${x + 4} ${y + 4}h1v1h-1z`)));
+  path.setAttribute('d', parts.join(''));
+  path.setAttribute('fill', '#000');
+  svg.append(path);
+  return svg;
+}
+
+$('two-step-open').addEventListener('click', async () => {
+  const on = !session.two_step;
+  $('two-step-form').reset();
+  $('two-step-error').textContent = '';
+  $('two-step-setup').hidden = !on;
+  $('two-step-off-words').hidden = on;
+  $('two-step-title').textContent = on ? 'Two-Step Login' : 'Turn Two-Step Login Off';
+  $('two-step-submit').textContent = on ? 'Turn On' : 'Turn Off';
+  if (on) {
+    const [ok, body] = await post('/api/two-step/new', {});
+    if (!ok) {
+      showNotice('crit', capitalise(body.error || 'That did not work.'));
+      return;
+    }
+    twoStepSecret = body.secret;
+    $('two-step-qr').replaceChildren(qrPicture(body.qr));
+    $('two-step-secret').textContent = body.secret.replace(/(.{4})(?=.)/g, '$1 ');
+  }
+  $('two-step-dialog').showModal();
+});
+
+$('two-step-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const on = !session.two_step;
+  const password = $('two-step-password').value;
+  const code = $('two-step-code').value.trim();
+  const problem = on && !code ? 'Type the code that the app shows.' : !password ? 'Give your password.' : '';
+  $('two-step-error').textContent = problem;
+  if (problem) return;
+  $('two-step-submit').disabled = true;
+  const [ok, body] = await post(`/api/two-step/${on ? 'on' : 'off'}`, on ? { password, secret: twoStepSecret, code } : { password });
+  $('two-step-submit').disabled = false;
+  if (!ok) {
+    $('two-step-error').textContent = capitalise(body.error || 'That did not work.');
+    return;
+  }
+  twoStepSecret = '';
+  $('two-step-qr').replaceChildren();
+  $('two-step-secret').textContent = '';
+  $('two-step-dialog').close();
+  session.two_step = on;
+  renderWebLogin();
+  showNotice('ok', capitalise(body.done));
+  if (on) {
+    $('two-step-codes').textContent = body.codes.join('\n');
+    $('two-step-codes-dialog').showModal();
+  }
+});
+
+$('two-step-codes-dialog').addEventListener('close', () => {
+  $('two-step-codes').textContent = '';
+});
+
+$('two-step-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('two-step-codes').textContent);
+    showNotice('ok', 'Copied.');
+  } catch {
+    window.getSelection().selectAllChildren($('two-step-codes'));
+  }
+});
+
 $('web-logout-all').addEventListener('click', async () => {
   if (!window.confirm('Log out every browser, this one too? Their Consoles end with them.')) return;
   await post('/api/logout/all');
@@ -2127,6 +2259,9 @@ function renderWebLogin() {
   const never = minutes === '0';
   $('web-logout-note').hidden = never;
   $('web-logout-never').hidden = !never;
+  const off = Boolean(dashPrefs && dashPrefs.console_off);
+  $('console-switch').textContent = off ? 'Turn the Console on…' : 'Turn the Console off';
+  $('two-step-open').textContent = session.two_step ? 'Turn two-step login off…' : 'Turn two-step login on…';
   $('web-login-panel').hidden = false;
 }
 
@@ -2555,6 +2690,7 @@ function renderShares(body) {
         const bin = `recycle bin, ${c.smb.recycle_days} days`;
         network.append(el('div', { className: 'small-text' }, session.logged_in ? el('a', { href: `#/files/${encodeURIComponent(`share/${c.name}`)}/.recycle` }, bin) : bin));
       }
+      if (c.smb.time_machine && c.smb.security !== 'off') network.append(el('div', { className: 'small-text' }, `Time Machine${c.smb.time_machine_gib ? `, up to ${c.smb.time_machine_gib} GiB` : ''}`));
       for (const w of s.warnings || []) network.append(el('div', { className: 'crit-text small-text' }, w));
       let place;
       if (s.space) {
@@ -2671,6 +2807,8 @@ function openShare(name) {
   $('share-recycle').value = keep;
   $('share-smb').value = c.smb.security;
   $('share-hidden').checked = c.smb.hidden;
+  $('share-tm').checked = Boolean(c.smb.time_machine);
+  $('share-tm-gib').value = String(c.smb.time_machine_gib || 0);
   $('share-nfs').value = c.nfs.hosts;
   $('share-nfs-ro').checked = c.nfs.read_only;
   $('share-access').replaceChildren(
@@ -2719,7 +2857,10 @@ function openShare(name) {
 function syncSmb() {
   const security = $('share-smb').value;
   $('share-smb-more').hidden = security === 'off' || security === 'public';
-  $('share-recycle-field').hidden = security === 'off';
+  $('share-smb-windows').hidden = security !== 'public' && security !== 'secure';
+  const macs = security !== 'off' && security !== 'public' && $('share-tm').checked;
+  $('share-tm-more').hidden = !macs;
+  $('share-recycle-field').hidden = security === 'off' || macs;
   $('share-access-table').hidden = !lastUsers.length;
   $('share-nousers').hidden = Boolean(lastUsers.length);
   // A secure share's readers are everyone: only writing is chosen.
@@ -2764,7 +2905,9 @@ async function submitShare(event) {
       hidden: $('share-hidden').checked,
       read: access.filter((p) => p.value === 'read').map((p) => p.dataset.user),
       write: access.filter((p) => p.value === 'write').map((p) => p.dataset.user),
-      recycle_days: Number($('share-recycle').value),
+      ...($('share-tm-more').hidden
+        ? { recycle_days: Number($('share-recycle').value) }
+        : { recycle_days: 0, time_machine: true, time_machine_gib: Math.max(0, Math.round(Number($('share-tm-gib').value) || 0)) }),
     },
     nfs: { hosts: $('share-nfs').value.trim(), read_only: $('share-nfs-ro').checked },
   };
@@ -3722,6 +3865,14 @@ function renderSystem(info) {
       'computer’s, so notifications and health readings get the wrong times. Without internet ' +
       'access it cannot set itself.';
   }
+  const [kernel, tone] = {
+    'in-use': ['In use.', 'ok-text'],
+    'next-start': ['Used from the next restart on.', 'warn-text'],
+    'left-out': ['Left out: the system did not come up with them. Change them to have them tried again.', 'crit-text'],
+  }[info.kernel_options_state] || ['', ''];
+  $('system-kernel-state').textContent = kernel;
+  $('system-kernel-state').className = `field-note ${tone}`;
+  $('system-kernel-state').hidden = !kernel;
   $('system-root-state').replaceChildren(
     info.root_password_set ? el('span', { className: 'badge ok' }, 'Set') : el('span', { className: 'badge warn' }, 'Not set'),
     el('span', { className: 'muted' }, ' · for the console only'),
@@ -3736,7 +3887,7 @@ function renderSystem(info) {
 }
 
 function systemFields() {
-  return ['system-hostname', 'system-timezone', 'system-timeservers', 'system-keys'].map($);
+  return ['system-hostname', 'system-timezone', 'system-timeservers', 'system-kernel', 'system-keys'].map($);
 }
 
 // The settings as saved, in the form's terms.
@@ -3745,6 +3896,7 @@ function systemSettingsOf(s) {
     hostname: s.hostname,
     timezone: s.timezone,
     time_servers: s.time_servers || [],
+    kernel_options: s.kernel_options || '',
     network: {
       ...(s.network.mode === 'static'
         ? { mode: 'static', interface: s.network.interface, address: s.network.address, gateway: s.network.gateway || null, dns: s.network.dns }
@@ -3765,6 +3917,7 @@ function systemForm() {
     hostname: $('system-hostname').value.trim(),
     timezone: $('system-timezone').value,
     time_servers: $('system-timeservers').value.split(/[\s,]+/).filter(Boolean),
+    kernel_options: $('system-kernel').value.split(/\s+/).filter(Boolean).join(' '),
     // Changed on Settings › Network.
     network: lastSystem ? systemSettingsOf(lastSystem.settings).network : { mode: 'dhcp', vlans: [] },
     ssh_keys: $('system-keys').value.split('\n').map((k) => k.trim()).filter((k) => k && !k.startsWith('#')),
@@ -3817,6 +3970,7 @@ function fillSystem(info) {
   $('system-timezone').replaceChildren(...zones.map((z) => el('option', { value: z }, z.replaceAll('_', ' '))));
   $('system-timezone').value = s.timezone;
   $('system-timeservers').value = (s.time_servers || []).join(' ');
+  $('system-kernel').value = s.kernel_options || '';
   $('system-keys').value = s.ssh_keys.join('\n');
   $('system-error').textContent = '';
 }
@@ -4684,6 +4838,10 @@ async function selfTest(test) {
 }
 
 let formatting = null;
+let formattingErases = false; // it holds data that is not known
+
+// What is typed to confirm.
+const formatWord = () => (formattingErases ? 'erase ' : '') + cliName(formatting);
 
 function openFormat(name) {
   const device = lastStatus?.status?.devices.find((d) => d.name === name);
@@ -4691,10 +4849,14 @@ function openFormat(name) {
   formatting = name;
   const word = cliName(name);
   $('format-title').textContent = `Format ${name}`;
-  $('format-intro').textContent =
-    `No filesystem was found on ${name} (${device.path}, ${human(device.bytes)}). ` +
-    `Formatting makes one and mounts it on /mnt/${word}. Anything else on the disk is erased.`;
-  $('format-word-label').textContent = `Type ${word} to confirm`;
+  formattingErases = Boolean(device.unknown_data);
+  $('format-intro').textContent = formattingErases
+    ? `${capitalise(name)} (${device.path}, ${human(device.bytes)}) is not empty: it holds data that Paritas does not ` +
+      'know. It may be a filesystem whose first blocks are damaged, which could still be repaired, or one that ' +
+      `Paritas does not use. Formatting erases it, makes a new filesystem and mounts it on /mnt/${word}.`
+    : `No filesystem was found on ${name} (${device.path}, ${human(device.bytes)}). ` +
+      `Formatting makes one and mounts it on /mnt/${word}. Anything else on the disk is erased.`;
+  $('format-word-label').textContent = `Type ${formatWord()} to confirm`;
   $('format-word').value = '';
   $('format-fs').value = 'xfs';
   $('format-error').textContent = '';
@@ -4704,13 +4866,17 @@ function openFormat(name) {
 
 async function submitFormat(event) {
   event.preventDefault();
-  if ($('format-word').value.trim() !== cliName(formatting)) {
-    $('format-error').textContent = `Type ${cliName(formatting)} to confirm.`;
+  if ($('format-word').value.trim() !== formatWord()) {
+    $('format-error').textContent = `Type ${formatWord()} to confirm.`;
     return;
   }
   $('format-submit').disabled = true;
   $('format-submit').textContent = 'Formatting…';
-  const [ok, body] = await post('/api/format', { member: cliName(formatting), filesystem: $('format-fs').value });
+  const [ok, body] = await post('/api/format', {
+    member: cliName(formatting),
+    filesystem: $('format-fs').value,
+    erase: formattingErases,
+  });
   $('format-submit').textContent = 'Format';
   $('format-submit').disabled = false;
   if (!ok) {
@@ -4807,6 +4973,7 @@ $('format-form').addEventListener('submit', submitFormat);
 $('share-form').addEventListener('submit', submitShare);
 $('share-all').addEventListener('change', syncDiskPicks);
 $('share-smb').addEventListener('change', syncSmb);
+$('share-tm').addEventListener('change', syncSmb);
 $('user-form').addEventListener('submit', submitUser);
 $('system-panel').addEventListener('submit', submitSystem);
 $('system-panel').addEventListener('input', syncSystemActions);

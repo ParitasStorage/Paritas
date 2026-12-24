@@ -9,7 +9,8 @@
 //! commands; else, on a disk not on USB, the SCSI standby power condition
 //! (START STOP UNIT), which SAS disks take. A disk that takes neither (a
 //! USB flash stick, a virtual disk) is not tried again until the server
-//! restarts, and the status says why. Commands sent through `SG_IO` are not
+//! restarts, and the status says why; it is told of once, as long as it goes
+//! on refusing. Commands sent through `SG_IO` are not
 //! counted in the disk's I/O counts, so the command, and the health reading
 //! (which leaves a spun-down disk alone), do not count as use.
 
@@ -27,6 +28,10 @@ pub struct Settings {
     /// Disks with their own delay, by member name ("disk 2", "parity 1").
     #[serde(default)]
     pub disks: BTreeMap<String, u32>,
+    /// Why disks (by serial number) could not be spun down when it was last
+    /// tried: told of once, not at every start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -70,7 +75,7 @@ struct Watch {
 pub enum Event {
     /// The disk was spun down.
     SpunDown(String),
-    /// The disk could not be: why.
+    /// The disk could not be: why. Only the first time, as far as is known.
     Refused(String, String),
 }
 
@@ -170,6 +175,7 @@ impl SpinDown {
         let mut events = Vec::new();
         for (name, path) in due {
             let result = sys::standby(&path);
+            let first = self.remember(&identity(&name, &path), result.as_ref().err());
             let mut watched = self.disks.lock().unwrap();
             let Some(w) = watched.get_mut(&name) else {
                 continue;
@@ -186,16 +192,41 @@ impl SpinDown {
                 }
                 Err(e) => {
                     w.refused = Some(e.clone());
-                    events.push(Event::Refused(name, e));
+                    if first {
+                        events.push(Event::Refused(name, e));
+                    } else {
+                        eprintln!("paritasd: {name} cannot be spun down: {e}");
+                    }
                 }
             }
         }
         events
     }
 
+    /// Keeps that disk `id` refused to spin down, or no longer does, and says
+    /// whether that is new.
+    fn remember(&self, id: &str, refused: Option<&String>) -> bool {
+        let mut s = self.settings.lock().unwrap();
+        if refused.is_some() == s.refused.contains_key(id) {
+            return false;
+        }
+        match refused {
+            Some(why) => s.refused.insert(id.into(), why.clone()),
+            None => s.refused.remove(id),
+        };
+        if let Some(path) = &self.path {
+            let bytes = serde_json::to_vec_pretty(&*s).expect("serialises");
+            if let Err(e) = crate::record::save(path, &bytes) {
+                eprintln!("paritasd: {}: {e}", path.display());
+            }
+        }
+        true
+    }
+
     /// Spins `path` (member `name`) down now.
     pub fn now(&self, name: &str, path: &Path) -> Result<(), String> {
         sys::standby(path)?;
+        self.remember(&identity(name, path), None);
         let mut watched = self.disks.lock().unwrap();
         let w = watched.entry(name.to_string()).or_insert_with(|| Watch {
             count: 0,
@@ -228,6 +259,13 @@ impl SpinDown {
             refused: w.and_then(|w| w.refused.clone()),
         }
     }
+}
+
+/// What tells the disk at `path` from others: its serial number, or else what
+/// is known of it.
+fn identity(name: &str, path: &Path) -> String {
+    let (model, serial, ..) = crate::scan::describe(path);
+    serial.or(model).unwrap_or_else(|| name.to_string())
 }
 
 /// Notes `name`'s I/O count at `now`, and says whether it is due to spin
@@ -380,6 +418,20 @@ mod tests {
             "parity 1: as all disks (spun down after 30 minutes idle)"
         );
         assert_eq!(again.settings().minutes_for("parity 1"), 30);
+        // A refusal is new once, over restarts too, until the disk takes it.
+        let why = "no".to_string();
+        assert!(again.remember("S1", Some(&why)));
+        assert!(!again.remember("S1", Some(&why)));
+        let later = SpinDown::new(Some(dir.join("spin-down.json")));
+        assert!(!later.remember("S1", Some(&why)));
+        assert!(later.remember("S2", Some(&why)));
+        assert!(later.remember("S1", None));
+        assert!(later.remember("S1", Some(&why)));
+        assert_eq!(
+            later.settings().minutes_for("disk 1"),
+            30,
+            "the delays stay"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

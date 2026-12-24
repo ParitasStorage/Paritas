@@ -33,6 +33,7 @@ mod checksums;
 mod counting;
 mod emptying;
 mod fsck;
+mod mirroring;
 mod recycling;
 
 use crate::array::check_replacement_disk;
@@ -130,6 +131,8 @@ pub struct ServeOptions {
     pub files: Arc<crate::files::FileJobs>,
     /// Data rebuilt from parity in doubt (see [`crate::suspect`]).
     pub suspects: Arc<crate::suspect::Suspects>,
+    /// When the cache's disk was last told which space is unused.
+    pub trims: Arc<crate::cache::Trims>,
     /// The data disks' filesystems at the last clean stop (see
     /// [`crate::elsewhere`]).
     pub signatures: Arc<crate::elsewhere::Signatures>,
@@ -143,6 +146,8 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// The web page's certificate, gotten and renewed.
+    pub acme: Arc<crate::acme::Acme>,
     /// The checksums of the files on the data disks.
     pub sums: Arc<crate::sums::Sums>,
     /// The SAS cards.
@@ -188,12 +193,14 @@ impl Default for ServeOptions {
             releases_url: crate::update::RELEASES_URL.into(),
             files: Arc::default(),
             suspects: Arc::default(),
+            trims: Arc::default(),
             signatures: Arc::default(),
             docker: Arc::default(),
             vms: Arc::default(),
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            acme: Arc::default(),
             ups: Arc::default(),
             sas: Arc::default(),
             sums: Arc::default(),
@@ -700,6 +707,24 @@ fn watch_network(options: &ServeOptions) {
         });
 }
 
+/// Has the web page's certificate renewed in time, if Paritas gets it. Also
+/// while the array is stopped.
+fn renew_certificate(options: &ServeOptions) {
+    let (acme, packages) = (Arc::clone(&options.acme), Arc::clone(&options.packages));
+    let notifier = Arc::clone(&options.notifier);
+    let _ = thread::Builder::new()
+        .name("paritas-renew".into())
+        .spawn(move || {
+            // Not while the network comes up.
+            thread::sleep(Duration::from_secs(300));
+            loop {
+                let tell = crate::acme::teller(&notifier);
+                acme.look(&packages, crate::notify::now(), tell);
+                thread::sleep(Duration::from_secs(3600));
+            }
+        });
+}
+
 /// Keeps the file browser tidy in the background (see
 /// [`crate::files::housekeeping`]), telling of disks unplugged while
 /// mounted.
@@ -828,6 +853,10 @@ fn answer_common(
         Err(req) => *req,
     };
     // These two before the packages, some of which are theirs.
+    let req = match crate::acme::answer(&options.acme, &options.packages, &options.notifier, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
     let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
@@ -1133,6 +1162,8 @@ struct Shared<'a> {
     check_after: Mutex<Option<Instant>>,
     /// The cache's partition, once found, and why it is not mounted.
     cache_found: Mutex<(Option<PathBuf>, Option<String>)>,
+    /// What is known of its two disks, if they mirror each other.
+    mirror: Mutex<mirroring::Live>,
     /// The bytes on the cache waiting to be moved to the array, and when
     /// they were counted.
     cache_unprotected: Mutex<Option<(Instant, u64)>>,
@@ -1174,17 +1205,49 @@ struct Shared<'a> {
 /// What is known about the filesystem on a device.
 #[derive(Clone, Debug, Default)]
 struct FsState {
-    /// What is on it, for display; `None` if nothing.
+    /// What is on it, for display; `None` if nothing is known of.
     contents: Option<String>,
+    /// Whether it has data that is not known.
+    unknown: bool,
     /// Its filesystem type, if it can be mounted.
     mountable: Option<String>,
     /// Why mounting it failed.
     error: Option<String>,
 }
 
+/// Does the transfers on a schedule, for as long as the array runs. Not in the
+/// first moments, while the shares are being mounted and the network comes up.
+fn transfer_when_due(shared: &Shared<'_>) {
+    let Some(root) = shared.options.mount_root.as_deref() else {
+        return;
+    };
+    let options = shared.options;
+    let _ = options
+        .transfers
+        .notifier
+        .set(Arc::clone(&options.notifier));
+    options.transfers.set_ending(false);
+    let mut next = Instant::now() + Duration::from_secs(60);
+    while !shared.finished.load(Ordering::SeqCst) {
+        if Instant::now() >= next && !shared.stop.load(Ordering::SeqCst) {
+            next = Instant::now() + Duration::from_secs(10);
+            options
+                .transfers
+                .do_due(&options.packages, &options.files, root);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// How long after a start the cache may be trimmed, and how often it is
+/// looked at whether it is time to.
+const TRIM_AFTER: Duration = Duration::from_secs(300);
+
 /// Runs the mover when asked, and every day at its time.
 fn run_mover_when_due(shared: &Shared<'_>) {
     let mut last_due = None;
+    let started = Instant::now();
+    let mut looked = None::<Instant>;
     while !shared.finished.load(Ordering::SeqCst) {
         let asked = shared.mover_wanted.swap(false, Ordering::SeqCst);
         let due = !asked
@@ -1203,30 +1266,48 @@ fn run_mover_when_due(shared: &Shared<'_>) {
         if asked || due {
             shared.run_mover(if asked { "asked" } else { "schedule" });
         }
+        // Not while everything starts, nor often looked at.
+        if started.elapsed() > TRIM_AFTER && looked.is_none_or(|at| at.elapsed() > TRIM_AFTER) {
+            looked = Some(Instant::now());
+            shared.trim_cache();
+        }
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The whole disks the cache is on (two, if it is mirrored), from the
+/// settings in `shares_file`, if there is a cache and they are attached.
+/// Lists of unassigned disks leave them out, as they do the array's disks and
+/// the boot stick.
+fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
+    let Some(config) = SharesFile::load(shares_file).ok().and_then(|f| f.cache) else {
+        return Vec::new();
+    };
+    let parts: Vec<PathBuf> = match config.mirror {
+        Some(_) => crate::mirror::parts(&config.uuid)
+            .into_iter()
+            .map(|p| p.path)
+            .collect(),
+        None => crate::cache::find(&config.uuid).into_iter().collect(),
+    };
+    parts
+        .iter()
+        .filter_map(|p| crate::cache::whole_disk(p))
+        .collect()
 }
 
 /// Checks that `path` is a disk that is not in use (and not one of
 /// `in_use`) and blank, or may be erased: one a new member or the cache may
 /// be made of.
-/// The whole disk the cache is on, from the settings in `shares_file`, if
-/// there is a cache and its disk is attached. Lists of unassigned disks
-/// leave it out, as they do the array's disks and the boot stick.
-fn configured_cache_disk(shares_file: &Path) -> Option<PathBuf> {
-    let config = SharesFile::load(shares_file).ok()?.cache?;
-    crate::cache::whole_disk(&crate::cache::find(&config.uuid).ok()?)
-}
-
 fn usable_disk(
     path: &Path,
     erase: bool,
     in_use: &[PathBuf],
-    cache: Option<&Path>,
+    cache: &[PathBuf],
 ) -> std::result::Result<PathBuf, String> {
     use crate::control::DiskContents;
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if cache == Some(path.as_path()) {
+    if cache.contains(&path) {
         return Err(format!(
             "{} is the cache's disk: stop using it as the cache first (paritas cache remove)",
             path.display()
@@ -1279,10 +1360,16 @@ impl Shared<'_> {
         crate::shares::is_mount_point(&point).then_some(point)
     }
 
-    /// The whole disk the cache is on, once found.
-    fn cache_disk(&self) -> Option<PathBuf> {
-        let found = self.cache_found.lock().unwrap().0.clone()?;
-        crate::cache::whole_disk(&found)
+    /// The whole disks the cache is on, once found.
+    fn cache_disks(&self) -> Vec<PathBuf> {
+        let mut disks = self.mirror_disks();
+        let found = self.cache_found.lock().unwrap().0.clone();
+        if let Some(disk) = found.as_deref().and_then(crate::cache::whole_disk)
+            && !disks.contains(&disk)
+        {
+            disks.insert(0, disk);
+        }
+        disks
     }
 
     /// Mounts the cache, if there is one and it is not mounted yet.
@@ -1293,14 +1380,25 @@ impl Shared<'_> {
             return;
         };
         let point = crate::cache::mount_point(root);
-        let device = crate::cache::find(&config.uuid);
+        let mirrored = config.mirror.is_some();
+        let there = crate::shares::is_mount_point(&point);
+        if mirrored && there {
+            found.1 = None;
+            return;
+        }
+        let device = match mirrored {
+            true => self.mount_mirror(&config, &point),
+            false => crate::cache::find(&config.uuid),
+        };
         found.0 = device.as_ref().ok().cloned();
-        if crate::shares::is_mount_point(&point) {
+        if there {
             found.1 = None;
             return;
         }
         let mounted = device.and_then(|dev| {
-            crate::fs::mount(&dev, &point, &config.filesystem)?;
+            if !mirrored {
+                crate::fs::mount(&dev, &point, &config.filesystem)?;
+            }
             Ok(dev)
         });
         match mounted {
@@ -1342,6 +1440,8 @@ impl Shared<'_> {
             mount_point,
             unprotected_bytes,
             mover: self.options.mover.status(),
+            trimmed: self.options.trims.last(&config.uuid),
+            mirror: self.mirror_status(&config),
             config: Some(config),
         })
     }
@@ -1379,9 +1479,18 @@ impl Shared<'_> {
         disk: &Path,
         fs: Option<&str>,
         erase: bool,
+        mirror: Option<&Path>,
     ) -> std::result::Result<String, String> {
         use crate::fs::{DEFAULT_FILESYSTEM, FILESYSTEMS};
-        let fs = fs.unwrap_or(DEFAULT_FILESYSTEM);
+        let fs = match (fs, mirror) {
+            (Some("btrfs") | None, Some(_)) => "btrfs",
+            (Some(fs), Some(_)) => {
+                return Err(format!(
+                    "two disks that mirror each other need Btrfs, not {fs}"
+                ));
+            }
+            (fs, None) => fs.unwrap_or(DEFAULT_FILESYSTEM),
+        };
         if !FILESYSTEMS.contains(&fs) {
             return Err(format!(
                 "cannot make a {fs} filesystem: use xfs, btrfs or ext4"
@@ -1400,13 +1509,50 @@ impl Shared<'_> {
             return Err("there is a cache already: remove it first (paritas cache remove)".into());
         }
         let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
-        let disk = usable_disk(disk, erase, &members, None)?;
-        eprintln!("paritasd: making the cache on {} ({fs})", disk.display());
-        let part = crate::cache::prepare(&disk)?;
-        crate::fs::make(&part, fs, "cache")?;
+        let disk = usable_disk(disk, erase, &members, &[])?;
+        let second = match mirror {
+            Some(m) => Some(usable_disk(
+                m,
+                erase,
+                &members,
+                std::slice::from_ref(&disk),
+            )?),
+            None => None,
+        };
+        let words = match &second {
+            Some(second) => format!("{} and {}", disk.display(), second.display()),
+            None => disk.display().to_string(),
+        };
+        eprintln!("paritasd: making the cache on {words} ({fs})");
+        let size = |p: &Path| BlockDevice::open(p, false).map_or(0, |d| d.size());
+        let mut halves = None;
+        let part = match &second {
+            None => {
+                let part = crate::cache::prepare(&disk)?;
+                crate::fs::make(&part, fs, "cache")?;
+                part
+            }
+            Some(second) => {
+                // Both as large as the smaller, less room for the tables, so
+                // that a disk like either can take the other's place.
+                let bytes = size(&disk).min(size(second)).saturating_sub(4 << 20);
+                let one = crate::cache::prepare_sized(&disk, Some(bytes))?;
+                let two = crate::cache::prepare_sized(second, Some(bytes))?;
+                crate::mirror::make([&one, &two])?;
+                let id = |p: &Path| {
+                    crate::mirror::id_of(p).ok_or(format!("{} cannot be read", p.display()))
+                };
+                halves = Some(crate::mirror::Mirror {
+                    ids: vec![id(&one)?, id(&two)?],
+                    ..Default::default()
+                });
+                one
+            }
+        };
         let uuid = crate::cache::uuid_of(&part)?;
-        let bytes = BlockDevice::open(&part, false).map_or(0, |d| d.size());
-        file.cache = Some(crate::cache::CacheConfig::new(uuid, fs.into(), bytes));
+        let mut config = crate::cache::CacheConfig::new(uuid, fs.into(), size(&part));
+        config.mirror = halves;
+        file.cache = Some(config);
         file.save(&self.shares_file)?;
         let mut problems = Vec::new();
         self.mount_cache(&mut |e| {
@@ -1416,8 +1562,7 @@ impl Shared<'_> {
         });
         if !problems.is_empty() {
             return Err(format!(
-                "the cache was made on {}, but {}",
-                disk.display(),
+                "the cache was made on {words}, but {}",
                 problems.join("; ")
             ));
         }
@@ -1428,9 +1573,9 @@ impl Shared<'_> {
         });
         let point = crate::cache::mount_point(self.mount_root.as_ref().expect("checked"));
         let message = format!(
-            "{} is the cache ({fs}), mounted on {}: shares set to use it (paritas share set \
+            "{words} {} the cache ({fs}), mounted on {}: shares set to use it (paritas share set \
              NAME --cache yes) write to it first",
-            disk.display(),
+            if second.is_some() { "are" } else { "is" },
             point.display()
         );
         eprintln!("paritasd: {message}");
@@ -1446,6 +1591,9 @@ impl Shared<'_> {
         let Some(config) = file.cache.clone() else {
             return Err("there is no cache".into());
         };
+        if self.mirror_busy() {
+            return Err("the cache is being mirrored: wait until it is done".into());
+        }
         let point = self.cache_point();
         if let Some(point) = &point {
             let holding: Vec<String> = crate::shares::folders_on(point)
@@ -1487,8 +1635,13 @@ impl Shared<'_> {
             let _ = std::fs::remove_dir(crate::shares::host_path(point));
         }
         let device = self.cache_found.lock().unwrap().0.take();
+        self.forget_mirror();
         *self.cache_unprotected.lock().unwrap() = None;
-        self.options.health.lock().unwrap().remove("cache");
+        {
+            let mut health = self.options.health.lock().unwrap();
+            health.remove("cache");
+            health.remove("cache 2");
+        }
         let message = match device.as_deref().and_then(crate::cache::whole_disk) {
             Some(disk) => format!(
                 "the cache is no longer used; its disk ({}) keeps its files",
@@ -1569,6 +1722,46 @@ impl Shared<'_> {
                 "unknown mover action {action:?}: use start or stop"
             )),
         }
+    }
+
+    /// Tells the cache's disk which of its space is unused, if it takes that
+    /// and a week has passed.
+    fn trim_cache(&self) {
+        let (Some(point), Some(config)) = (self.cache_point(), self.cache_config()) else {
+            return;
+        };
+        let now = crate::notify::now();
+        let takes = crate::cache::find(&config.uuid)
+            .ok()
+            .map(|dev| crate::cache::whole_disk(&dev).unwrap_or(dev))
+            .is_some_and(|disk| crate::cache::takes_trim(&disk));
+        if !takes || !self.options.trims.due(&config.uuid, now) {
+            return;
+        }
+        // Btrfs does not pass it on while a disk is gone.
+        if self.mirror_status(&config).is_some_and(|m| !m.whole()) {
+            return;
+        }
+        let (bytes, error) = match crate::cache::trim(&point) {
+            Ok(bytes) => (bytes, None),
+            Err(e) => (0, Some(e)),
+        };
+        eprintln!(
+            "paritasd: the cache: {}",
+            match &error {
+                None => format!(
+                    "told its disk that {} are unused (TRIM)",
+                    crate::notify::human_bytes(bytes)
+                ),
+                Some(e) => format!("its disk could not be told what is unused (TRIM): {e}"),
+            }
+        );
+        self.options.trims.done(crate::cache::Trimmed {
+            uuid: config.uuid,
+            at: now,
+            bytes,
+            error,
+        });
     }
 
     /// Moves the shares' files between the cache and the data disks, as
@@ -1777,8 +1970,7 @@ impl Shared<'_> {
         // Folders left empty go too; one with nothing in it at all is made
         // on the array first.
         for folder in folders {
-            let dir = from.join(&folder);
-            if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+            if crate::cache::Folder::open(&from, &folder).is_ok_and(|f| f.is_empty()) {
                 let on_array = disks
                     .iter()
                     .any(|(_, p)| host_path(&p.join(&share.name)).join(&folder).is_dir());
@@ -1786,6 +1978,7 @@ impl Shared<'_> {
                     if let Some(to) = choose(&folder, 0) {
                         let made = crate::shares::make_share_dir(&to).and_then(|()| {
                             crate::cache::make_folders(&from, &host_path(&to), &folder)
+                                .map(drop)
                                 .map_err(|e| e.to_string())
                         });
                         if let Err(e) = made {
@@ -1794,7 +1987,7 @@ impl Shared<'_> {
                         }
                     }
                 }
-                let _ = std::fs::remove_dir(&dir);
+                let _ = crate::cache::remove_folder(&from, &folder);
             }
         }
     }
@@ -1856,13 +2049,12 @@ impl Shared<'_> {
                 }
             }
             for folder in folders {
-                let dir = from.join(&folder);
-                if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+                if crate::cache::Folder::open(&from, &folder).is_ok_and(|f| f.is_empty()) {
                     if let Err(e) = crate::cache::make_folders(&from, &to, &folder) {
                         errors.push(format!("{}/{}: {e}", share.name, folder.display()));
                         continue;
                     }
-                    let _ = std::fs::remove_dir(&dir);
+                    let _ = crate::cache::remove_folder(&from, &folder);
                 }
             }
         }
@@ -1930,7 +2122,11 @@ impl Shared<'_> {
         }
         let result = match req {
             Request::Status => return Response::Status(self.status()),
-            Request::Format { member, filesystem } => self.format(&member, filesystem.as_deref()),
+            Request::Format {
+                member,
+                filesystem,
+                erase,
+            } => self.format(&member, filesystem.as_deref(), erase),
             Request::ParityCheck {
                 action,
                 policy,
@@ -1943,9 +2139,17 @@ impl Shared<'_> {
                 disk,
                 filesystem,
                 erase,
+                mirror,
             } => self
-                .set_cache(&disk, filesystem.as_deref(), erase)
+                .set_cache(&disk, filesystem.as_deref(), erase, mirror.as_deref())
                 .inspect_err(|e| eprintln!("paritasd: the cache was not made: {e}")),
+            Request::MirrorCache {
+                disk,
+                instead,
+                erase,
+            } => self
+                .mirror_on(&disk, instead.as_deref(), erase)
+                .inspect_err(|e| eprintln!("paritasd: the cache was not mirrored: {e}")),
             Request::RemoveCache { force } => self.remove_cache(force),
             Request::SetCacheSettings { min_free, mover_at } => {
                 self.set_cache_settings(min_free, mover_at)
@@ -2055,6 +2259,9 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Acme
+            | Request::SetAcme { .. }
+            | Request::ForgetAcme
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
@@ -2073,6 +2280,9 @@ impl Shared<'_> {
             | Request::IdentifyHost { .. }
             | Request::ListRemote { .. }
             | Request::StartTransfer { .. }
+            | Request::SavePlan { .. }
+            | Request::ForgetPlan { .. }
+            | Request::RunPlan { .. }
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }
@@ -2121,7 +2331,7 @@ impl Shared<'_> {
             Request::Disks => {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disk());
+                in_use.extend(self.cache_disks());
                 let sb = self.array.superblock();
                 let limits = self.options.limits;
                 return match self.disks.get(|| {
@@ -2136,7 +2346,7 @@ impl Shared<'_> {
             Request::MountDisk { disk } => {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disk());
+                in_use.extend(self.cache_disks());
                 let sb = self.array.superblock();
                 let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
@@ -2156,7 +2366,7 @@ impl Shared<'_> {
             } => {
                 let mut in_use: Vec<PathBuf> =
                     self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disk());
+                in_use.extend(self.cache_disks());
                 let sb = self.array.superblock();
                 let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
@@ -2257,6 +2467,7 @@ impl Shared<'_> {
             device.pending = !filesystems.contains_key(slot);
             let state = filesystems.get(slot).cloned().unwrap_or_default();
             device.filesystem = state.contents;
+            device.unknown_data = state.unknown;
             device.mount_error = state.error;
             device.fs_check = checks.get(slot).cloned();
             device.mount_point = crate::fs::mount_points(&device_name(&device.path))
@@ -2276,13 +2487,13 @@ impl Shared<'_> {
         let found = crate::fs::probe(path)?;
         // blkid reads many places, and takes one that fails as finding
         // nothing there: with bytes lost, an empty answer is not one.
-        if found != Contents::Nothing
+        if !matches!(found, Contents::Nothing | Contents::Unknown)
             || !self.array.lost().get(&slot).is_some_and(|r| !r.is_empty())
         {
             return Ok(found);
         }
         match crate::fs::probe_filesystems(path)? {
-            Contents::Nothing => Err(format!(
+            Contents::Nothing | Contents::Unknown => Err(format!(
                 "what {} holds cannot be told: some of its bytes are lost (paritas lost)",
                 member_name(Member::Data(slot))
             )),
@@ -2302,6 +2513,7 @@ impl Shared<'_> {
         let found = self.probe(slot, path);
         match &found {
             Ok(Contents::Nothing) => {}
+            Ok(Contents::Unknown) => state.unknown = true,
             Ok(Contents::Filesystem(t)) => {
                 state.contents = Some(t.clone());
                 state.mountable = FILESYSTEMS.contains(&t.as_str()).then(|| t.clone());
@@ -2508,6 +2720,7 @@ impl Shared<'_> {
     /// disks; what is only starting gives up first. Why it could not, if so.
     fn stop_docker_and_vms(&self) -> Vec<String> {
         let (docker, vms) = (&self.options.docker, &self.options.vms);
+        self.options.transfers.set_ending(true);
         self.options.files.end_transfers(Duration::from_secs(15));
         docker.cancel_start();
         vms.cancel_start();
@@ -2533,7 +2746,12 @@ impl Shared<'_> {
         self.mount_cache(events);
     }
 
-    fn format(&self, member: &str, fs: Option<&str>) -> std::result::Result<String, String> {
+    fn format(
+        &self,
+        member: &str,
+        fs: Option<&str>,
+        erase: bool,
+    ) -> std::result::Result<String, String> {
         use crate::fs::{Contents, DEFAULT_FILESYSTEM, FILESYSTEMS};
         let fs = fs.unwrap_or(DEFAULT_FILESYSTEM);
         if !FILESYSTEMS.contains(&fs) {
@@ -2565,6 +2783,14 @@ impl Shared<'_> {
             }
             match self.probe(slot, path)? {
                 Contents::Nothing => {}
+                Contents::Unknown if erase => {}
+                Contents::Unknown => {
+                    return Err(format!(
+                        "{name} ({}) is not empty: it holds data that is not known, which may \
+                         be a damaged filesystem. Formatting it has to be asked for with --erase",
+                        path.display()
+                    ));
+                }
                 Contents::Filesystem(t) => {
                     return Err(format!(
                         "{name} ({}) already holds a {t} filesystem; to format it anyway, \
@@ -2805,6 +3031,9 @@ impl Shared<'_> {
             }
         }
         *last = smb;
+        if let Err(e) = crate::exports::announce_time_machine(&shares) {
+            problems.push(e);
+        }
         if nfs_used || self.exports.exists() {
             let (uid, gid) = crate::exports::anon_ids();
             match crate::exports::write_if_changed(
@@ -3183,7 +3412,7 @@ impl Shared<'_> {
                     !mounted.iter().any(|(s, _)| s == slot)
                         && states
                             .get(slot)
-                            .is_none_or(|s| s.contents.is_some() || s.error.is_some())
+                            .is_none_or(|s| s.contents.is_some() || s.unknown || s.error.is_some())
                 })
                 .map(|(slot, _)| member_name(Member::Data(*slot)))
                 .collect()
@@ -3317,6 +3546,11 @@ impl Shared<'_> {
             return Ok(());
         };
         self.unmount_shares()?;
+        // What copies to the other half gives up first: it holds the cache.
+        let since = Instant::now();
+        while self.mirror_busy() && since.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(200));
+        }
         if let Some(point) = self.cache_point() {
             if let Err(why) = unmount_busy(&point) {
                 self.sync_shares(&mut |_| {});
@@ -3919,6 +4153,7 @@ pub fn serve(
             smb_shares: Mutex::new(Vec::new()),
             check_after: Mutex::new(None),
             cache_found: Mutex::new((None, None)),
+            mirror: Mutex::default(),
             cache_unprotected: Mutex::new(None),
             mover_wanted: AtomicBool::new(false),
             moving: Mutex::new(()),
@@ -3944,8 +4179,9 @@ pub fn serve(
                         read_health(&devices, options);
                         let mut in_use: Vec<PathBuf> =
                             devices.into_iter().map(|(_, p)| p).collect();
-                        if let Some(disk) = shared.cache_disk() {
-                            read_disk_health("cache".into(), &disk, options);
+                        for (i, disk) in shared.cache_disks().into_iter().enumerate() {
+                            let name = if i == 0 { "cache" } else { "cache 2" };
+                            read_disk_health(name.into(), &disk, options);
                             in_use.push(disk);
                         }
                         read_other_health(&in_use, options);
@@ -3963,7 +4199,9 @@ pub fn serve(
             {
                 let shared = &shared;
                 s.spawn(move || run_mover_when_due(shared));
+                s.spawn(move || transfer_when_due(shared));
                 s.spawn(move || emptying::run(shared));
+                s.spawn(move || mirroring::run(shared));
                 s.spawn(move || checksums::run(shared));
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
@@ -4329,7 +4567,7 @@ impl Idle<'_> {
                 let find = self.find.lock().unwrap().clone();
                 return match self.disks.get(|| {
                     let (sb, mut in_use) = find.array_disks();
-                    in_use.extend(configured_cache_disk(&self.options.shares_file));
+                    in_use.extend(configured_cache_disks(&self.options.shares_file));
                     crate::scan::inventory(sb.as_ref(), &in_use)
                         .map(|d| unassigned_health(d, &self.options.limits))
                         .map_err(|e| e.to_string())
@@ -4341,7 +4579,7 @@ impl Idle<'_> {
             Request::MountDisk { disk } => {
                 let find = self.find.lock().unwrap().clone();
                 let (sb, mut in_use) = find.array_disks();
-                in_use.extend(configured_cache_disk(&self.options.shares_file));
+                in_use.extend(configured_cache_disks(&self.options.shares_file));
                 let disks = crate::scan::inventory(sb.as_ref(), &in_use).map_err(|e| e.to_string());
                 let r = mount_unassigned(self.options, disks, &disk);
                 self.disks.forget();
@@ -4360,7 +4598,7 @@ impl Idle<'_> {
             } => {
                 let find = self.find.lock().unwrap().clone();
                 let (sb, mut in_use) = find.array_disks();
-                in_use.extend(configured_cache_disk(&self.options.shares_file));
+                in_use.extend(configured_cache_disks(&self.options.shares_file));
                 let disks = crate::scan::inventory(sb.as_ref(), &in_use).map_err(|e| e.to_string());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
                 self.disks.forget();
@@ -4461,6 +4699,9 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Acme
+            | Request::SetAcme { .. }
+            | Request::ForgetAcme
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
@@ -4479,6 +4720,9 @@ impl Idle<'_> {
             | Request::IdentifyHost { .. }
             | Request::ListRemote { .. }
             | Request::StartTransfer { .. }
+            | Request::SavePlan { .. }
+            | Request::ForgetPlan { .. }
+            | Request::RunPlan { .. }
             | Request::Vms
             | Request::SetVms { .. }
             | Request::SaveVm { .. }
@@ -4539,6 +4783,7 @@ impl Idle<'_> {
             | Request::SaveShare { .. }
             | Request::RemoveShare { .. }
             | Request::SetCache { .. }
+            | Request::MirrorCache { .. }
             | Request::RemoveCache { .. }
             | Request::SetCacheSettings { .. }
             | Request::Mover { .. }
@@ -4574,10 +4819,10 @@ impl Idle<'_> {
         // Any name of a disk (/dev/disk/by-id/…) is its /dev name; making
         // each disk a member wipes the start and end of it, so `erase` is
         // the administrator's consent to that for disks that are not blank.
-        let cache = configured_cache_disk(&self.options.shares_file);
+        let cache = configured_cache_disks(&self.options.shares_file);
         let check = |v: Vec<PathBuf>| -> std::result::Result<Vec<PathBuf>, String> {
             v.iter()
-                .map(|p| usable_disk(p, erase, &[], cache.as_deref()))
+                .map(|p| usable_disk(p, erase, &[], &cache))
                 .collect()
         };
         let (parity, data) = (check(parity)?, check(data)?);
@@ -4676,8 +4921,8 @@ impl Idle<'_> {
             .iter()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
-        let cache = configured_cache_disk(&self.options.shares_file);
-        let disk = usable_disk(&disk, erase, &[], cache.as_deref())?;
+        let cache = configured_cache_disks(&self.options.shares_file);
+        let disk = usable_disk(&disk, erase, &[], &cache)?;
         if ours.contains(&disk) {
             return Err(format!("{} is already in the array", disk.display()));
         }
@@ -4876,13 +5121,14 @@ pub fn daemon(
     #[cfg(target_os = "linux")]
     {
         let (sb, mut in_use) = find.array_disks();
-        in_use.extend(configured_cache_disk(&options.shares_file));
+        in_use.extend(configured_cache_disks(&options.shares_file));
         if let Ok(disks) = crate::scan::inventory(sb.as_ref(), &in_use) {
             mount_again(options, &disks);
         }
         file_housekeeping(options);
         settle_settings(options);
         watch_network(options);
+        renew_certificate(options);
     }
     let idle = Idle {
         find: Mutex::new(find.clone()),
@@ -5693,7 +5939,7 @@ fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
                 .lock()
                 .unwrap()
                 .get(slot)
-                .is_some_and(|f| f.contents.is_some());
+                .is_some_and(|f| f.contents.is_some() || f.unknown);
             (at.is_some() || formatted).then(|| {
                 let name = member_name(Member::Data(*slot));
                 (name, at.map(|(_, at)| at.clone()))
@@ -5728,6 +5974,27 @@ fn system_stopping() -> bool {
             jobs.lines()
                 .any(|l| l.contains(" shutdown.target ") || l.contains(" umount.target "))
         })
+}
+
+/// Keeps and tells of data put right from parity that was in doubt after a
+/// crash (see [`Array::take_doubtful`]).
+fn tell_doubtful(shared: &Shared<'_>) {
+    for (member, ranges) in shared.array.take_doubtful() {
+        let name = member_name(member);
+        let ranges: Vec<[u64; 2]> = ranges.iter().map(|r| [r.start, r.end]).collect();
+        let bytes: u64 = ranges.iter().map(|r| r[1] - r[0]).sum();
+        shared.options.suspects.add(&name, ranges, now_secs());
+        shared.options.notifier.notify(
+            crate::notify::Level::Warning,
+            format!("{} may have damaged data", capitalise_first(&name)),
+            format!(
+                "{} could not be read, just where files were being written when the server last \
+                 went down. They were made again from parity, which may not be right there. \
+                 `paritas lost` names the files: compare them with a backup.",
+                crate::notify::human_bytes(bytes)
+            ),
+        );
+    }
 }
 
 /// The thread asking the registries, if one was started.
@@ -5863,6 +6130,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             if guests_stopped {
                 shared.start_docker_and_vms();
             }
+            shared.options.transfers.set_ending(false);
             let why = busy.join("; ");
             *shared.refused.lock().unwrap() = Some(format!("not stopping: {why}"));
             if refused.as_ref() != Some(&why) {
@@ -5902,6 +6170,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         let mut worked = false;
         // Missing disks found again are taken back as soon as they appear.
         take_back_found(shared, &mut last_seen, events);
+        tell_doubtful(shared);
         // What the start, or a disk coming back, left to do comes first:
         // until it is done, no operation step or check runs.
         let catching_up = array.catching_up().is_some();

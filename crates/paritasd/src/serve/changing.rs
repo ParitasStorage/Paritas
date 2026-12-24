@@ -123,8 +123,8 @@ impl Shared<'_> {
     ) -> std::result::Result<String, String> {
         let member = parse_member(member)?;
         let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
-        let cache = self.cache_disk();
-        let disk = usable_disk(disk, erase, &members, cache.as_deref())?;
+        let cache = self.cache_disks();
+        let disk = usable_disk(disk, erase, &members, &cache)?;
         if let Member::Data(slot) = member {
             if self.closed_slot() == Some(slot) {
                 return Err(format!(

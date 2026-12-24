@@ -182,6 +182,8 @@ pub struct Redactor {
     /// Hidden values to look for in text, longest first once sorted.
     known: Vec<(String, String)>,
     sorted: bool,
+    /// Words someone asked to have hidden, wherever they appear.
+    words: Vec<String>,
 }
 
 /// The placeholder category for a JSON key.
@@ -269,6 +271,33 @@ impl Redactor {
         if !value.is_empty() && !plainly_safe(value) {
             self.hide(category, value);
         }
+    }
+
+    /// Hides `word` wherever it appears in the finished report, also inside
+    /// longer words, whatever it is.
+    pub fn hide_word(&mut self, word: &str) {
+        let word = word.trim();
+        if word.chars().count() >= 2 && !self.words.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+            self.words.push(word.to_owned());
+            self.words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+        }
+    }
+
+    /// `text` without the words of [`hide_word`](Self::hide_word).
+    pub fn without_words(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for word in &self.words {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(i) = find_ascii_ci(rest, word) {
+                out.push_str(&rest[..i]);
+                out.push_str("[hidden]");
+                rest = &rest[i + word.len()..];
+            }
+            out.push_str(rest);
+            text = out;
+        }
+        text
     }
 
     /// The JSON with every string not under a [`SAFE_KEYS`] key hidden,
@@ -772,6 +801,9 @@ pub struct Local {
     pub kernel: Result<KernelLog, String>,
     /// Other sections, as text: services, block devices, logs.
     pub sections: Vec<(String, String)>,
+    /// The names of the folders at the top of the shares (hidden
+    /// throughout, unless one is a word that logs use).
+    pub folders: Vec<String>,
 }
 
 impl Default for Local {
@@ -783,8 +815,109 @@ impl Default for Local {
             hardware: Hardware::default(),
             kernel: Err("not read".into()),
             sections: Vec::new(),
+            folders: Vec::new(),
         }
     }
+}
+
+/// The most folder names looked for in the report.
+const MAX_FOLDERS: usize = 2000;
+
+/// Folder names that are left in the report, as logs are full of them.
+const PLAIN_FOLDERS: &[&str] = &[
+    "app",
+    "apps",
+    "appdata",
+    "audio",
+    "backup",
+    "backups",
+    "bin",
+    "boot",
+    "build",
+    "conf",
+    "config",
+    "configs",
+    "data",
+    "database",
+    "disk",
+    "disks",
+    "docs",
+    "documents",
+    "download",
+    "downloads",
+    "error",
+    "errors",
+    "etc",
+    "file",
+    "files",
+    "home",
+    "image",
+    "images",
+    "input",
+    "iso",
+    "isos",
+    "kernel",
+    "library",
+    "log",
+    "logs",
+    "lost+found",
+    "media",
+    "mount",
+    "movies",
+    "music",
+    "network",
+    "output",
+    "photos",
+    "pictures",
+    "public",
+    "server",
+    "share",
+    "shared",
+    "shares",
+    "software",
+    "source",
+    "src",
+    "storage",
+    "system",
+    "temp",
+    "test",
+    "tmp",
+    "tools",
+    "update",
+    "updates",
+    "user",
+    "users",
+    "videos",
+    "work",
+];
+
+/// The folders at the top of the shares mounted under `root`. Read by a
+/// thread that is not waited for long: a disk may not answer.
+fn share_folders(root: &std::path::Path) -> Vec<String> {
+    let (tell, news) = std::sync::mpsc::channel();
+    let root = root.to_owned();
+    std::thread::spawn(move || {
+        let shares = std::fs::read_dir(root).into_iter().flatten().flatten();
+        let names = shares
+            .filter_map(|share| std::fs::read_dir(share.path()).ok())
+            .flat_map(|dir| dir.flatten())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .take(MAX_FOLDERS);
+        for name in names {
+            if tell.send(name).is_err() {
+                return;
+            }
+        }
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut out = Vec::new();
+    while let Ok(name) =
+        news.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+    {
+        out.push(name);
+    }
+    out
 }
 
 /// The services whose state the report shows.
@@ -924,6 +1057,9 @@ impl Local {
             hardware: hardware::read(),
             kernel: hardware::kernel_log(),
             sections,
+            folders: share_folders(
+                &std::path::Path::new(crate::fs::DEFAULT_MOUNT_ROOT).join("user"),
+            ),
         }
     }
 }
@@ -939,6 +1075,7 @@ pub struct Report {
     local: Local,
     server: Vec<(String, Result<Value, String>)>,
     known: Vec<(String, String)>,
+    words: Vec<String>,
 }
 
 fn utc(secs: u64) -> String {
@@ -992,7 +1129,13 @@ impl Report {
             local,
             server: Vec::new(),
             known: Vec::new(),
+            words: Vec::new(),
         }
+    }
+
+    /// Words to hide wherever they appear, as asked for.
+    pub fn hide(&mut self, words: &[String]) {
+        self.words.extend(words.iter().cloned());
     }
 
     /// A section from the server: its JSON, or why it could not be read.
@@ -1013,6 +1156,15 @@ impl Report {
         }
         for (category, value) in &self.known {
             r.know(category, value);
+        }
+        for name in &self.local.folders {
+            let plain = PLAIN_FOLDERS.iter().any(|p| p.eq_ignore_ascii_case(name));
+            if !plain && name.chars().count() >= 3 {
+                r.know("folder", name);
+            }
+        }
+        for word in &self.words {
+            r.hide_word(word);
         }
         // Every value is hidden from the JSON first, so that the text
         // sections lose them too.
@@ -1167,7 +1319,7 @@ impl Report {
             };
             out.push_str(&format!("## {title}\n\n{}\n", fenced("", &r.text(&body))));
         }
-        out
+        r.without_words(&out)
     }
 }
 
@@ -1439,6 +1591,37 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("USBSECRET42"), "a USB serial number");
+    }
+
+    /// The folders at the top of shares, and words someone asked for.
+    #[test]
+    fn folders_and_words_of_ones_own() {
+        let mut local = Local {
+            folders: ["Holiday 2025", "Zoe", "logs", "xy"]
+                .map(String::from)
+                .to_vec(),
+            ..Local::default()
+        };
+        local.sections.push((
+            "Log".into(),
+            "copying Holiday 2025 for zoe; logs on SMITHPC; an xy error; Zoetrope".into(),
+        ));
+        let mut r = Report::new("1", 0, local);
+        r.hide(&["smith".into(), " ".into(), "x".into(), "Smith".into()]);
+        let text = r.finish();
+        assert!(
+            text.contains(
+                "copying [folder-1] for [folder-2]; logs on [hidden]PC; an xy error; Zoetrope"
+            ),
+            "{text}"
+        );
+        let dir = std::env::temp_dir().join(format!("paritas-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("media/Holiday 2025/inner")).unwrap();
+        std::fs::write(dir.join("media/file"), "x").unwrap();
+        assert_eq!(share_folders(&dir), ["Holiday 2025"]);
+        assert!(share_folders(&dir.join("none")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

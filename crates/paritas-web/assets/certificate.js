@@ -6,6 +6,27 @@
 
 (() => {
   let info = null;
+  let acme = null;
+  let timer = null;
+
+  // The DNS providers offered by name, and the access each needs, as lego
+  // names it; any other of its can be given by its code.
+  const PROVIDERS = [
+    ['cloudflare', 'Cloudflare', { CLOUDFLARE_DNS_API_TOKEN: 'API token' }],
+    ['desec', 'deSEC', { DESEC_TOKEN: 'Token' }],
+    ['digitalocean', 'DigitalOcean', { DO_AUTH_TOKEN: 'Token' }],
+    ['duckdns', 'DuckDNS', { DUCKDNS_TOKEN: 'Token' }],
+    ['gandiv5', 'Gandi', { GANDIV5_API_KEY: 'API key' }],
+    ['godaddy', 'GoDaddy', { GODADDY_API_KEY: 'API key', GODADDY_API_SECRET: 'API secret' }],
+    ['hetzner', 'Hetzner', { HETZNER_API_KEY: 'API key' }],
+    ['infomaniak', 'Infomaniak', { INFOMANIAK_ACCESS_TOKEN: 'Access token' }],
+    ['ionos', 'IONOS', { IONOS_API_KEY: 'API key (prefix.secret)' }],
+    ['namecheap', 'Namecheap', { NAMECHEAP_API_USER: 'API user', NAMECHEAP_API_KEY: 'API key' }],
+    ['netcup', 'netcup', { NETCUP_CUSTOMER_NUMBER: 'Customer number', NETCUP_API_KEY: 'API key', NETCUP_API_PASSWORD: 'API password' }],
+    ['ovh', 'OVH', { OVH_ENDPOINT: 'Endpoint (ovh-eu or ovh-ca)', OVH_APPLICATION_KEY: 'Application key', OVH_APPLICATION_SECRET: 'Application secret', OVH_CONSUMER_KEY: 'Consumer key' }],
+    ['porkbun', 'Porkbun', { PORKBUN_API_KEY: 'API key', PORKBUN_SECRET_API_KEY: 'Secret API key' }],
+    ['route53', 'Amazon Route 53', { AWS_ACCESS_KEY_ID: 'Access key ID', AWS_SECRET_ACCESS_KEY: 'Secret access key', AWS_REGION: 'Region' }],
+  ];
 
   // Whether a certificate's `name` (`nas.home`, `*.home`, an address) is for
   // the name the page was opened with.
@@ -21,6 +42,8 @@
     try {
       const response = await fetch('/api/certificate', { cache: 'no-store', headers: { 'X-Paritas-Background': '1' } });
       if (response.ok) info = await response.json();
+      const got = await fetch('/api/acme', { cache: 'no-store', headers: { 'X-Paritas-Background': '1' } });
+      acme = got.ok ? (await got.json()).acme : null;
     } catch {
       // The status poll reports a lost connection.
     }
@@ -57,6 +80,85 @@
     $('cert-warning').textContent = warnings.join(' ');
     $('cert-open').textContent = c.own ? 'Replace…' : 'Use Your Own…';
     $('cert-remove').hidden = !c.own && !c.problem;
+    drawAcme();
+  }
+
+  function drawAcme() {
+    const on = acme && acme.settings;
+    $('acme-open').hidden = !acme || Boolean(acme.unavailable);
+    $('acme-open').disabled = Boolean(acme && acme.working);
+    $('acme-open').textContent = on ? 'Let’s Encrypt…' : 'Get One from Let’s Encrypt…';
+    const state = $('acme-state');
+    state.hidden = !on;
+    if (!on) return;
+    const failed = !acme.working && acme.last && acme.last.error;
+    state.className = `callout ${failed ? 'warn' : 'info'}`;
+    state.textContent = acme.working
+      ? `A certificate for ${on.domain} is being gotten from Let’s Encrypt: it takes some minutes.`
+      : failed
+        ? `The certificate for ${on.domain} was not gotten: ${acme.last.error}.`
+        : `Paritas renews the certificate for ${on.domain} in time.`;
+    // Followed until it is there.
+    clearTimeout(timer);
+    if (acme.working) timer = setTimeout(show, 3000);
+  }
+
+  function drawAccess() {
+    const [code, , needs] = PROVIDERS.find(([c]) => c === $('acme-provider').value) || [];
+    $('acme-other-row').hidden = Boolean(code);
+    const kept = code && acme.settings && acme.settings.provider === code;
+    $('acme-access').replaceChildren(
+      ...Object.entries(needs || {}).flatMap(([key, words]) => {
+        const id = `acme-access-${key}`;
+        const input = el('input', { type: 'text', id, className: 'secret', autocomplete: 'off', spellcheck: false, placeholder: kept ? 'As it was' : ' ' });
+        input.dataset.key = key;
+        return [el('label', { htmlFor: id }, words), input];
+      }),
+    );
+  }
+
+  function openAcme() {
+    const s = acme.settings;
+    const known = s && PROVIDERS.some(([c]) => c === s.provider);
+    $('acme-provider').replaceChildren(...PROVIDERS.map(([c, name]) => el('option', { value: c }, name)), el('option', { value: '' }, 'Another…'));
+    $('acme-provider').value = s ? (known ? s.provider : '') : 'cloudflare';
+    $('acme-domain').value = s ? s.domain : '';
+    $('acme-email').value = s ? s.email : '';
+    $('acme-other').value = s && !known ? s.provider : '';
+    $('acme-lines').value = s && !known ? Object.keys(s.access || {}).map((k) => `${k}=`).join('\n') : '';
+    $('acme-address').textContent = location.hostname;
+    $('acme-error').textContent = '';
+    $('acme-forget').hidden = !s;
+    drawAccess();
+    $('acme-dialog').showModal();
+  }
+
+  async function submitAcme(event) {
+    event.preventDefault();
+    const provider = $('acme-provider').value || $('acme-other').value.trim();
+    const access = {};
+    if ($('acme-provider').value) {
+      for (const input of $('acme-access').querySelectorAll('input')) access[input.dataset.key] = input.value.trim();
+    } else {
+      for (const line of $('acme-lines').value.split('\n').map((l) => l.trim()).filter(Boolean)) {
+        const cut = line.indexOf('=');
+        if (cut < 1) {
+          $('acme-error').textContent = 'Give the access as NAME=value, one on each line.';
+          return;
+        }
+        access[line.slice(0, cut).trim()] = line.slice(cut + 1).trim();
+      }
+    }
+    $('acme-submit').disabled = true;
+    const [ok, res] = await post('/api/acme', { domain: $('acme-domain').value, email: $('acme-email').value, provider, access });
+    $('acme-submit').disabled = false;
+    if (!ok) {
+      $('acme-error').textContent = `${capitalise(res.error || 'that did not work')}.`;
+      return;
+    }
+    $('acme-dialog').close();
+    showNotice('ok', capitalise(res.done));
+    show();
   }
 
   async function show() {
@@ -67,6 +169,8 @@
 
   function clear() {
     info = null;
+    acme = null;
+    clearTimeout(timer);
     $('cert-panel').hidden = true;
     $('cert-facts').replaceChildren();
   }
@@ -76,6 +180,20 @@
     $('cert-error').textContent = '';
   }
 
+  $('acme-open').addEventListener('click', openAcme);
+  $('acme-provider').addEventListener('change', drawAccess);
+  $('acme-form').addEventListener('submit', submitAcme);
+  // What was typed is not kept in the page.
+  $('acme-dialog').addEventListener('close', () => {
+    $('acme-access').replaceChildren();
+    $('acme-lines').value = '';
+  });
+  $('acme-forget').addEventListener('click', async () => {
+    const [ok, res] = await post('/api/acme/forget', {});
+    $('acme-dialog').close();
+    showNotice(ok ? 'ok' : 'crit', capitalise(ok ? res.done : res.error || 'That did not work.'));
+    show();
+  });
   $('cert-open').addEventListener('click', () => {
     reset();
     $('cert-dialog').showModal();

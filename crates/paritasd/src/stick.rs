@@ -373,6 +373,10 @@ fn is_record(name: &str) -> bool {
             "disk-change.json",
             "certificate-told.json",
             "clock",
+            "machine-id",
+            "no-driver-told.json",
+            "cache-trim.json",
+            "transfer-runs.json",
         ]
         .contains(&state)
 }
@@ -450,7 +454,8 @@ impl Part {
         match self {
             Part::Shares => name == "paritas/shares.json",
             Part::Users => {
-                ["users/passwd", "users/shadow"].contains(&name) || name.starts_with("samba/")
+                ["users/passwd", "users/shadow", "users/numbers"].contains(&name)
+                    || name.starts_with("samba/")
             }
             Part::Notifications => name == "paritas/notify.json",
             Part::Apps => {
@@ -463,12 +468,19 @@ impl Part {
                     || name.starts_with("paritas/compose/")
                     || name.starts_with("paritas/vms/")
             }
-            Part::Web => ["paritas/web-password", "state/web-ui.json"].contains(&name),
+            Part::Web => [
+                "paritas/web-password",
+                "paritas/web-password.two-step",
+                "paritas/acme.json",
+                "state/web-ui.json",
+            ]
+            .contains(&name),
             Part::System => {
                 [
                     "hostname",
                     "timezone",
                     "timeservers",
+                    "kernel-options",
                     "users/root",
                     "ssh/authorized_keys",
                 ]
@@ -628,6 +640,21 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
         .flatten()
         .transpose()?;
     let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+    // The numbers given to users since the backup stay given.
+    let numbers = config.join("users").join(crate::users::NUMBERS);
+    let given = {
+        let now = |name: &str| fs::read_to_string(config.join("users").join(name));
+        let then = |name: &str| {
+            let name = format!("config/users/{name}");
+            let found = entries.iter().find(|e| e.name == name);
+            found.map_or_else(String::new, |e| {
+                String::from_utf8_lossy(e.data).into_owned()
+            })
+        };
+        let (now_n, now_p) = (now("numbers"), now("passwd"));
+        crate::users::highest(&now_n.unwrap_or_default(), &now_p.unwrap_or_default())
+            .max(crate::users::highest(&then("numbers"), &then("passwd")))
+    };
     let mut done = Restored::default();
     for e in &entries {
         let path = at(&e.name);
@@ -662,6 +689,10 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
     walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
     for (name, path, dir) in found {
         let name = name.replace('\\', "/");
+        // Written anew below.
+        if name == "config/users/numbers" {
+            continue;
+        }
         if !dir && wanted(&name) && !kept.contains(name.as_str()) && !is_record(&name) {
             match fs::remove_file(&path) {
                 Ok(()) => done.removed += 1,
@@ -669,6 +700,9 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
                 Err(x) => return Err(err(&path, x)),
             }
         }
+    }
+    if given > 0 && wanted("config/users/numbers") {
+        fs::write(&numbers, format!("{given}\n")).map_err(|x| err(&numbers, x))?;
     }
     Ok(done)
 }
@@ -1190,8 +1224,13 @@ mod tests {
             "keys, a certificate, Samba's files and the setup code are not settings"
         );
 
+        fs::create_dir_all(new.join("users")).unwrap();
+        fs::write(new.join("users/numbers"), "3004\n").unwrap();
         let r = restore(&tar, &new).unwrap();
         assert_eq!(r.written, 4);
+        let numbers = fs::read_to_string(new.join("users/numbers")).unwrap();
+        assert_eq!(numbers, "3004\n", "numbers given stay given");
+        fs::remove_file(new.join("users/numbers")).unwrap();
         assert_eq!(fs::read_to_string(new.join("hostname")).unwrap(), "tower\n");
         assert_eq!(
             fs::read_to_string(new.join("paritas/shares.json")).unwrap(),

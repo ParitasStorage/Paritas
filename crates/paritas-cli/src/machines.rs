@@ -112,6 +112,11 @@ pub struct Hardware {
     /// none.
     #[arg(long, value_name = "GIB")]
     disk: Option<u64>,
+    /// For a new machine: copy its disk from this image, by full path
+    /// (.qcow2, .vmdk, .vdi, .vhdx, .vhd, .img, .raw). The image stays as it
+    /// is.
+    #[arg(long, value_name = "FILE")]
+    image: Option<String>,
     /// An image for its CD drive, by full path; "none" takes it out.
     #[arg(long, value_name = "FILE")]
     iso: Option<String>,
@@ -183,6 +188,7 @@ impl Hardware {
         spec.uefi = self.bios.map_or(spec.uefi, |b| !b);
         spec.secure = self.secure.unwrap_or(spec.secure);
         spec.autostart = self.autostart.unwrap_or(spec.autostart);
+        spec.image = self.image;
         if let Some(iso) = self.iso {
             spec.iso = Some(iso).filter(|i| i != "none");
         }

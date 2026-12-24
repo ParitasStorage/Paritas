@@ -37,6 +37,8 @@
 //! | `GET /api/certificate` | `{"https":true,"certificate":{"own":…,"names":[…],"issuer":…,"self_signed":…,"from":…,"until":…,"fingerprint":…,"problem":…}}`: what the page is served with; `null` where it cannot be changed here. Logged in. |
 //! | `POST /api/certificate` | `{"pem":"…"}`: the administrator's own certificate, those leading to its authority, and its key; served at once. Never given back. Logged in. |
 //! | `POST /api/certificate/remove` | Serves the one Paritas made again. Logged in. |
+//! | `GET /api/acme` | `{"acme":{…}}` ([`AcmeInfo`](paritasd::acme::AcmeInfo)): the certificate gotten from Let's Encrypt, without the values of the access to the DNS provider. Logged in. |
+//! | `POST /api/acme`, `/api/acme/forget` | An [`AcmeSettings`](paritasd::acme::AcmeSettings): gets one in the background, and renews it from then on; nothing: renews it no more. Logged in. |
 //! | `POST /api/password` | `{"current":"…","new":"…"}`: changes the web password; every other login ends. Logged in. |
 //! | `GET /api/disks` | The disks not in the array ([`DiskInfo`]). Logged in. |
 //! | `POST /api/replace` | `{"member":"disk3","disk":"/dev/sdg"}`. Logged in. |
@@ -70,6 +72,7 @@
 //! | `GET /api/notify` | `{"notify":{…}}` ([`NotifyInfo`](paritasd::notify::NotifyInfo)): where notifications go, secrets shown as `********`, and how the last sending to each went. Logged in. |
 //! | `POST /api/notify` | A [`Settings`](paritasd::notify::Settings), all of it; secrets sent as `********` are kept. Logged in. |
 //! | `POST /api/cache` | `{"disk":"/dev/nvme0n1","filesystem":"xfs","erase":false}`: makes the cache on an unassigned disk (partitioned and formatted). Its state is in `GET /api/status`'s `cache`. Logged in. |
+//! | `POST /api/cache/mirror` | `{"disk":"/dev/nvme1n1","instead":"/dev/nvme0n1","erase":false}`: mirrors the cache on another disk (`instead`: in place of one of its two). `POST /api/cache` takes `mirror`, a second disk, too. Logged in. |
 //! | `POST /api/cache/remove` | `{"force":false}`: stops using the cache; refused while shares' files are on it unless `force`. Logged in. |
 //! | `POST /api/cache/settings` | `{"min_free":2147483648,"mover_at":"03:40"}` (either; `mover_at` may be `off`): the cache's settings. Logged in. |
 //! | `POST /api/cache/mover` | `{"action":"start"}` (or `stop`): runs the mover now, or stops it after its file. Logged in. |
@@ -98,6 +101,7 @@
 //! | `GET /api/console` | `{"consoles":["3f…"],"containers":[{"id":"4a…","name":"web-app-1","root":false}]}`: this login's open consoles, and those in containers. Logged in. |
 //! | `POST /api/console/open` | `{"cols":120,"rows":40}`: opens a terminal running root's shell, or with `"container":"web-app-1"` (and `"root":true`) a shell in that container; answers `{"id":"3f…"}`. It ends with the login. Logged in. |
 //! | `GET /api/console/output?id=<c>&from=<n>` | Its output as it comes, from byte `n` on (or the oldest kept; `X-Paritas-At` gives that place, and where the output so far ends), until the shell ends or another request asks. Logged in. |
+//! | `POST /api/console/switch` | `{"off":true}`: no console can be opened, and those open are closed; `{"off":false,"password":"…"}`: they can again. Logged in. |
 //! | `POST /api/console/input` | `{"id":"3f…","data":"ls\r"}`: types into it (`"hex":"6c73"` for bytes). Logged in. |
 //! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
 //! | `POST /api/console/close` | `{"id":"3f…"}`: hangs up on its shell. Logged in. |
@@ -124,6 +128,7 @@
 //! | `POST /api/transfers/identify` | `{"host":"…","port":22}`: answers `{"host_keys":{…}}` ([`HostKeys`](paritasd::transfers::HostKeys)). Logged in. |
 //! | `POST /api/transfers/list` | `{"remote":{…},"password":"…","path":"/"}` ([`Remote`](paritasd::transfers::Remote)): answers `{"entries":[…]}`. Logged in. |
 //! | `POST /api/transfers/start` | A [`Transfer`](paritasd::transfers::Transfer): a job of the file browser's. Logged in. |
+//! | `POST /api/transfers/plan`, `/plan/forget`, `/plan/run` | A [`Plan`](paritasd::plans::Plan), a transfer on a schedule (its password is kept, and never given out again); `{"name":"…"}` for the others. Logged in. |
 //! | `POST /api/packages/install`, `/api/packages/remove` | `{"name":"iperf3"}`. Logged in. |
 //! | `GET /api/vms` | `{"vms":{…}}` ([`VmsInfo`](paritasd::vms::VmsInfo)): the virtual machines. Logged in. |
 //! | `POST /api/vms` | `{"enabled":true,"location":"disk2"}` (either): turns them on or off, or chooses their data disk. Logged in. |
@@ -170,6 +175,7 @@ mod demo_transfers;
 mod demo_ups;
 mod demo_vms;
 pub mod diagnostics;
+mod qr;
 mod server;
 pub mod tls;
 
@@ -648,6 +654,13 @@ impl<'a> App<'a> {
                 Err(why) => Reply::error(502, &why),
             },
             "/api/session" => self.session_info(req),
+            "/api/acme" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.acme() {
+                    Ok(a) => Reply::json(200, json!({ "acme": a })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
             "/api/certificate" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => Reply::json(
@@ -727,7 +740,7 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => {
                     log(req, "make the diagnostics report");
-                    let text = diagnostics::report(self.backend);
+                    let text = diagnostics::report(self.backend, &[]);
                     let mut r = Reply::new(200, "text/plain; charset=utf-8", text);
                     r.download = Some(format!("paritas-diagnostics-{}.txt", today()));
                     r
@@ -1045,7 +1058,11 @@ impl<'a> App<'a> {
             | "/api/logout"
             | "/api/logout/all"
             | "/api/password"
+            | "/api/two-step/new"
+            | "/api/two-step/on"
+            | "/api/two-step/off"
             | "/api/certificate/remove"
+            | "/api/acme/forget"
             | "/api/replace"
             | "/api/create"
             | "/api/add"
@@ -1088,6 +1105,7 @@ impl<'a> App<'a> {
             | "/api/docker/images/prune"
             | "/api/self-tests"
             | "/api/console/open"
+            | "/api/console/switch"
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close"
@@ -1101,11 +1119,15 @@ impl<'a> App<'a> {
             | "/api/transfers/identify"
             | "/api/transfers/list"
             | "/api/transfers/start"
+            | "/api/transfers/plan"
+            | "/api/transfers/plan/forget"
+            | "/api/transfers/plan/run"
             | "/api/vms/save"
             | "/api/vms/remove"
             | "/api/vms/action"
             | "/api/vms/screen"
             | "/api/cache"
+            | "/api/cache/mirror"
             | "/api/cache/remove"
             | "/api/cache/settings"
             | "/api/cache/mover"
@@ -1203,6 +1225,27 @@ impl<'a> App<'a> {
                 }
                 None => Reply::error(400, "give name"),
             },
+            "/api/transfers/plan" => {
+                match serde_json::from_value::<paritasd::plans::Plan>(body.clone()) {
+                    Ok(p) => {
+                        log(req, &format!("schedule the transfer {:?}", p.name));
+                        Reply::done(self.backend.save_plan(p))
+                    }
+                    Err(e) => bad(e),
+                }
+            }
+            "/api/transfers/plan/forget" | "/api/transfers/plan/run" => {
+                let Some(name) = body["name"].as_str() else {
+                    return Reply::error(400, "give name");
+                };
+                if path.ends_with("/run") {
+                    log(req, &format!("start the scheduled transfer {name:?}"));
+                    Reply::done(self.backend.run_plan(name))
+                } else {
+                    log(req, &format!("forget the scheduled transfer {name:?}"));
+                    Reply::done(self.backend.forget_plan(name))
+                }
+            }
             "/api/transfers/key" => {
                 log(req, "make an SSH key for transfers");
                 Reply::done(self.backend.make_transfer_key())
@@ -1245,11 +1288,52 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Turns the Console off, or on again for who gives the password.
+    fn switch_console(&self, req: &HttpRequest, body: &Value) -> Reply {
+        let Some(off) = body["off"].as_bool() else {
+            return Reply::error(400, "give off");
+        };
+        if !off {
+            let password = body["password"].as_str().unwrap_or("");
+            let from = req.remote.map(|r| r.ip());
+            match self.auth.knows_password(from, password) {
+                Ok(Login::Ok { .. }) => {}
+                Ok(Login::TooMany) => {
+                    return Reply::error(429, "too many failed attempts; wait a minute");
+                }
+                Ok(_) => {
+                    log(req, "wrong password, turning the Console on");
+                    return Reply::error(403, "the password is wrong");
+                }
+                Err(why) => return Reply::error(500, &why),
+            }
+        }
+        let done = self.backend.web_prefs().and_then(|mut prefs| {
+            prefs.console_off = off;
+            self.backend.set_web_prefs(prefs)
+        });
+        if done.is_ok() && off {
+            self.consoles.close_shells();
+        }
+        let words = if off { "off" } else { "on" };
+        log(req, &format!("turn the Console {words}"));
+        Reply::done(done.map(|_| format!("the Console is {words}")))
+    }
+
     /// Opens, types into, resizes or closes one of the login's consoles.
     fn console_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
         let owner = req.cookie.and_then(session_cookie).unwrap_or("");
         let size = |key: &str| body[key].as_u64().and_then(|n| u16::try_from(n).ok());
+        if path == "/api/console/switch" {
+            return self.switch_console(req, body);
+        }
         if path == "/api/console/open" {
+            if self.backend.web_prefs().is_ok_and(|p| p.console_off) {
+                return Reply::error(
+                    403,
+                    "the Console is turned off: turn it on under Settings \u{203a} System",
+                );
+            }
             let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
                 return Reply::error(400, "give cols and rows");
             };
@@ -1350,17 +1434,19 @@ impl<'a> App<'a> {
             Err(why) => return Reply::error(500, &why),
         };
         let csrf = self.logged_in(req);
-        Reply::json(
-            200,
-            json!({
-                "logged_in": csrf.is_some(),
-                "csrf": csrf,
-                "password_set": password_set,
-                "login_allowed": self.logins_allowed(),
-                "tls": self.tls,
-                "demo": self.demo,
-            }),
-        )
+        let mut info = json!({
+            "logged_in": csrf.is_some(),
+            "csrf": &csrf,
+            "password_set": password_set,
+            "login_allowed": self.logins_allowed(),
+            "tls": self.tls,
+            "demo": self.demo,
+        });
+        if csrf.is_some() {
+            // One that cannot be read is on: it keeps others out.
+            info["two_step"] = self.auth.two_step().unwrap_or(true).into();
+        }
+        Reply::json(200, info)
     }
 
     /// Checks what every POST needs: this page's origin and JSON. Returns
@@ -1591,8 +1677,13 @@ impl<'a> App<'a> {
             "/api/logout"
                 | "/api/logout/all"
                 | "/api/password"
+                | "/api/two-step/new"
+                | "/api/two-step/on"
+                | "/api/two-step/off"
                 | "/api/certificate"
                 | "/api/certificate/remove"
+                | "/api/acme"
+                | "/api/acme/forget"
                 | "/api/replace"
                 | "/api/create"
                 | "/api/add"
@@ -1602,6 +1693,7 @@ impl<'a> App<'a> {
                 | "/api/start"
                 | "/api/detach"
                 | "/api/rescan"
+                | "/api/diagnostics"
                 | "/api/format"
                 | "/api/share"
                 | "/api/share/remove"
@@ -1638,6 +1730,7 @@ impl<'a> App<'a> {
                 | "/api/docker/images/prune"
                 | "/api/self-tests"
                 | "/api/console/open"
+                | "/api/console/switch"
                 | "/api/console/input"
                 | "/api/console/resize"
                 | "/api/console/close"
@@ -1659,11 +1752,15 @@ impl<'a> App<'a> {
                 | "/api/transfers/identify"
                 | "/api/transfers/list"
                 | "/api/transfers/start"
+                | "/api/transfers/plan"
+                | "/api/transfers/plan/forget"
+                | "/api/transfers/plan/run"
                 | "/api/vms/save"
                 | "/api/vms/remove"
                 | "/api/vms/action"
                 | "/api/vms/screen"
                 | "/api/cache"
+                | "/api/cache/mirror"
                 | "/api/cache/remove"
                 | "/api/cache/settings"
                 | "/api/cache/mover"
@@ -1748,11 +1845,90 @@ impl<'a> App<'a> {
                     Ok(Login::TooMany) => {
                         Reply::error(429, "too many failed attempts; wait a minute")
                     }
-                    Ok(Login::NoPassword) => Reply::error(409, "no password is set"),
+                    Ok(_) => Reply::error(409, "no password is set"),
                     Err(why) => Reply::error(409, &why),
                 }
             }
+            // A secret for an authenticator app: kept only once a code made
+            // with it comes back.
+            "/api/two-step/new" => {
+                let made = paritasd::totp::new_secret().and_then(|secret| {
+                    let host = self
+                        .backend
+                        .system()
+                        .map(|s| s.settings.hostname)
+                        .unwrap_or_else(|_| "server".into());
+                    let uri = paritasd::totp::uri(&secret, "Paritas", &host);
+                    let qr = qr::encode(&uri).ok_or("no QR code can be made")?;
+                    Ok(json!({ "secret": secret, "uri": uri, "qr": qr }))
+                });
+                match made {
+                    Ok(v) => Reply::json(200, v),
+                    Err(why) => Reply::error(500, &why),
+                }
+            }
+            "/api/two-step/on" | "/api/two-step/off" => {
+                let Some(password) = body["password"].as_str() else {
+                    return Reply::error(400, "give the password");
+                };
+                let from = req.remote.map(|r| r.ip());
+                let done = if path.ends_with("/on") {
+                    let (Some(secret), Some(code)) =
+                        (body["secret"].as_str(), body["code"].as_str())
+                    else {
+                        return Reply::error(400, "give secret and code");
+                    };
+                    let session = req.cookie.and_then(session_cookie).unwrap_or("");
+                    match self.auth.two_step_on(session, from, password, secret, code) {
+                        Ok(Ok(codes)) => {
+                            self.reap_consoles();
+                            log(req, "turned two-step login on; other logins ended");
+                            return Reply::json(
+                                200,
+                                json!({ "done": "two-step login is on", "codes": codes }),
+                            );
+                        }
+                        Ok(Err(why)) => Ok(why),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.auth.two_step_end(from, password)
+                };
+                match done {
+                    Ok(Login::Ok { .. }) => {
+                        log(req, "turned two-step login off");
+                        Reply::json(200, json!({ "done": "two-step login is off" }))
+                    }
+                    Ok(Login::WrongCode) => Reply::error(
+                        403,
+                        "that code is not right: is the clock of the phone, and of this server, right?",
+                    ),
+                    Ok(Login::TooMany) => {
+                        Reply::error(429, "too many failed attempts; wait a minute")
+                    }
+                    Ok(_) => {
+                        log(req, "wrong password, changing two-step login");
+                        Reply::error(403, "the password is wrong")
+                    }
+                    Err(why) => Reply::error(409, &why),
+                }
+            }
+            "/api/acme" => {
+                match serde_json::from_value::<paritasd::acme::AcmeSettings>(body.clone()) {
+                    Ok(settings) => {
+                        log(req, &format!("get a certificate for {:?}", settings.domain));
+                        Reply::done(self.backend.set_acme(settings))
+                    }
+                    Err(e) => Reply::error(400, &e.to_string()),
+                }
+            }
+            "/api/acme/forget" => {
+                log(req, "do not renew the certificate any more");
+                Reply::done(self.backend.forget_acme())
+            }
             "/api/certificate" | "/api/certificate/remove" => {
+                // Another one, or none: not one that comes back by itself.
+                let _ = self.backend.forget_acme();
                 let Some(certs) = &self.certs else {
                     return Reply::error(
                         409,
@@ -1880,6 +2056,23 @@ impl<'a> App<'a> {
                 Reply::done(self.backend.detach(Path::new(disk)))
             }
             "/api/rescan" => Reply::done(self.backend.rescan()),
+            // As the GET, without words that should not be in it either.
+            "/api/diagnostics" => {
+                let words: Vec<String> = body["hide"]
+                    .as_array()
+                    .map(|w| {
+                        w.iter()
+                            .filter_map(|w| w.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if words.len() > 50 {
+                    return Reply::error(400, "at most 50 words");
+                }
+                log(req, "make the diagnostics report");
+                let text = diagnostics::report(self.backend, &words);
+                Reply::new(200, "text/plain; charset=utf-8", text)
+            }
             "/api/format" => {
                 let (Some(member), Some(fs)) =
                     (body["member"].as_str(), body["filesystem"].as_str())
@@ -1887,7 +2080,8 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give member and filesystem");
                 };
                 log(req, &format!("format {member} as {fs}"));
-                Reply::done(self.backend.format(member, fs))
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                Reply::done(self.backend.format(member, fs, erase))
             }
             "/api/share" => {
                 let config: paritasd::shares::ShareConfig =
@@ -2225,14 +2419,34 @@ impl<'a> App<'a> {
                 };
                 let filesystem = body["filesystem"].as_str().map(str::to_string);
                 let erase = body["erase"].as_bool().unwrap_or(false);
+                let mirror = body["mirror"].as_str();
                 log(
                     req,
                     &format!(
-                        "make the cache on {disk}{}",
-                        if erase { ", erasing it" } else { "" }
+                        "make the cache on {disk}{}{}",
+                        mirror.map_or_else(String::new, |m| format!(", mirrored on {m}")),
+                        if erase { ", erasing what is there" } else { "" }
                     ),
                 );
-                Reply::done(self.backend.set_cache(Path::new(disk), filesystem, erase))
+                Reply::done(self.backend.set_cache(
+                    Path::new(disk),
+                    filesystem,
+                    erase,
+                    mirror.map(Path::new),
+                ))
+            }
+            "/api/cache/mirror" => {
+                let Some(disk) = body["disk"].as_str() else {
+                    return Reply::error(400, "give disk");
+                };
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                let instead = body["instead"].as_str();
+                log(req, &format!("mirror the cache on {disk}"));
+                Reply::done(self.backend.mirror_cache(
+                    Path::new(disk),
+                    instead.map(Path::new),
+                    erase,
+                ))
             }
             "/api/cache/remove" => {
                 let force = body["force"].as_bool().unwrap_or(false);
@@ -2323,6 +2537,7 @@ impl<'a> App<'a> {
                 Reply::done(self.backend.project_action(name, action))
             }
             "/api/console/open"
+            | "/api/console/switch"
             | "/api/console/input"
             | "/api/console/resize"
             | "/api/console/close" => self.console_post(path, req, body),
@@ -2387,7 +2602,10 @@ impl<'a> App<'a> {
             | "/api/transfers/key"
             | "/api/transfers/identify"
             | "/api/transfers/list"
-            | "/api/transfers/start" => self.transfers_post(path, req, body),
+            | "/api/transfers/start"
+            | "/api/transfers/plan"
+            | "/api/transfers/plan/forget"
+            | "/api/transfers/plan/run" => self.transfers_post(path, req, body),
             "/api/tailscale/login" | "/api/tailscale/logout" => {
                 let login = path.ends_with("login");
                 let key = body["key"].as_str().map(str::to_string);
@@ -2496,11 +2714,11 @@ impl<'a> App<'a> {
                     Ok(p) => p,
                     Err(e) => return Reply::error(400, &format!("bad preferences: {e}")),
                 };
-                let before = self
-                    .backend
-                    .web_prefs()
-                    .ok()
-                    .map(|p| p.logout_after_minutes);
+                let before = self.backend.web_prefs().ok();
+                let mut prefs = prefs;
+                // Switched by a way of its own, which asks for the password.
+                prefs.console_off = before.as_ref().is_some_and(|p| p.console_off);
+                let before = before.map(|p| p.logout_after_minutes);
                 match self.backend.set_web_prefs(prefs) {
                     Ok(p) => {
                         self.auth.set_logout_after(p.logout_after_minutes);
@@ -2593,9 +2811,7 @@ impl<'a> App<'a> {
                 log(req, "setup refused: too many failures");
                 Reply::error(429, "too many failed attempts; wait a minute")
             }
-            Ok(Some(Login::NoPassword)) => {
-                Reply::error(500, "the password was set, but logging in failed")
-            }
+            Ok(Some(_)) => Reply::error(500, "the password was set, but logging in failed"),
             Ok(None) => Reply::error(409, "a password is already set: log in with it"),
             Err(why) if why.starts_with("the password") => Reply::error(400, &why),
             Err(why) => Reply::error(500, &why),
@@ -2613,7 +2829,8 @@ impl<'a> App<'a> {
             return Reply::error(400, "give the password");
         };
         let from = req.remote.map(|r| r.ip());
-        match self.auth.login_from(from, password) {
+        let code = body["code"].as_str();
+        match self.auth.login_from(from, password, code) {
             Ok(Login::Ok { session, csrf }) => {
                 log(req, "logged in");
                 Reply::json(200, json!({ "logged_in": true, "csrf": csrf })).with_cookie(cookie(
@@ -2625,6 +2842,23 @@ impl<'a> App<'a> {
             Ok(Login::Wrong) => {
                 log(req, "failed login");
                 Reply::error(401, "wrong password")
+            }
+            Ok(Login::CodeNeeded) => Reply::json(
+                401,
+                json!({ "error": "a code is needed too", "code_needed": true }),
+            ),
+            Ok(Login::WrongCode) => {
+                log(
+                    req,
+                    "failed login: the password was right, the code was not",
+                );
+                Reply::json(
+                    401,
+                    json!({
+                        "error": "that code is not right, or was used already",
+                        "code_needed": true,
+                    }),
+                )
             }
             Ok(Login::TooMany) => {
                 log(req, "login refused: too many failures");

@@ -838,7 +838,7 @@ To serve it at boot, install `contrib/systemd/paritas-web.service`, which
 runs it sandboxed, on localhost; its comments show how to serve it on the
 network over HTTPS.
 
-### `paritas web-password [--password-file <PATH>] [--stdin]`
+### `paritas web-password [--password-file <PATH>] [--stdin | --two-step-off]`
 
 Sets the web interface's password: asks for it twice (without echoing),
 or with `--stdin` reads one line from standard input. It must have at least
@@ -846,6 +846,15 @@ or with `--stdin` reads one line from standard input. It must have at least
 `/etc/paritas/web-password`), readable by root only. Every login to the
 web page ends. Takes effect at once,
 without restarting `paritas web`.
+
+**Two-step login** is turned on on the web page (*Settings › System*): logging
+in then takes a code of an authenticator app too (TOTP: six digits, new every
+30 seconds), or one of eight recovery codes, each of which works once.
+`--two-step-off` turns it off without the web page, for someone who has lost
+both, and leaves the password as it is. The app's secret and the recovery
+codes' hashes are beside the password's file, in `web-password.two-step`. A
+code works once; ten wrong ones with the right password within ten minutes, from
+anywhere, stop all logins for that time.
 
 ### `paritas certificate show | set <CERT> [KEY] | remove`
 
@@ -872,6 +881,16 @@ the page once it ended.
 
 Not with `paritas web --cert`, which is given its certificate when it starts.
 Also on the web page, on **Settings › System**.
+
+**From Let's Encrypt** (web page only, on the Paritas OS): a certificate for
+a domain of the user's, gotten and renewed by `lego`, an optional package that
+is installed when it is first needed. That the domain is the user's is shown
+by a record in its DNS (`dns-01`), so nothing has to reach the server from the
+internet. Any DNS provider that lego knows can be used; `exec` and `manual`
+cannot, as they run a program or wait for someone. The access to the provider is
+kept in `/etc/paritas/acme.json` (root only, in the settings' backups) and never
+shown again. It is renewed 30 days before its end; a try that fails is told of,
+and repeated after 12 hours. `set` and `remove` above end it.
 
 ### `paritas lost [--checked <DISK>]`
 
@@ -1123,7 +1142,7 @@ the hold message says.
 | --- | --- |
 | `--force` | Start even with members not found, or with more disks lost than parity covers. |
 
-### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--yes]`
+### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--yes]`
 
 Makes a filesystem on a data disk's array device (`disk2` is
 `/dev/ublkb1`), labelled with the disk's name (`disk2`), and mounts it at
@@ -1134,9 +1153,11 @@ chosen. XFS needs at least 300 MiB.
 Only a device on which nothing is found (no filesystem or partition table,
 as `blkid` sees it) can be formatted: one holding something must be erased
 by hand first (`wipefs -a /dev/ublkb1`), and a mounted one is refused.
-Since data without a recognisable format would not be found, it asks to
-type the disk's name to confirm; `--yes` skips that, and is needed without
-a terminal. Nothing is discarded (TRIM): parity covers every block. A
+A device that is not empty, though nothing is recognised on it (there is
+data in its first or last MiB), needs `--erase`: it may hold a filesystem
+whose first blocks are damaged, which could still be repaired. `status`
+says *data that is not known* then. It asks to type the disk's name to
+confirm; `--yes` skips that, and is needed without a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
 
 ### `paritas fsck <DISK> [--repair [--drop-log]]`
@@ -1216,6 +1237,7 @@ disk (and is lost at stop).
 | `--smb-read <USERS>` | The users who may read it, such as `alice,bob` (private shares); `""` for none. Users come from `paritas user`. |
 | `--smb-write <USERS>` | The users who may write to it (secure and private shares); `""` for none. |
 | `--recycle <DAYS>\|off` | Keep what is deleted over SMB in the share's recycle bin for this many days, at most 365. Samba moves it there, in the folders it was in. It goes on taking room. Not kept: what is overwritten, what is deleted over NFS or by programs on the server, and temporary files (`*.tmp`, `~$*`, `.DS_Store`, …). Cleared once a day; a disk that is spun down is woken for it once a week at most. While it is on, a file renamed into another folder stays on its disk, even if folders are kept together. |
+| `--time-machine <GIB>\|on\|off` | Offer it to Macs for their Time Machine backups, with this much room at most (`on`: all there is). For a secure or private share with a user who may write, and no recycle bin: Time Machine deletes its old backups to make room. Samba's `fruit` module is used for this share, and avahi announces it. |
 | `--nfs <HOSTS>` | Share it over NFS with these clients, such as `192.168.1.0/24`, `pc.lan` or `*`, comma or space separated; `off` to stop. Every client's files are made as `nobody` in the `users` group. |
 | `--nfs-read-only yes\|no` | NFS clients only read. |
 
@@ -1238,10 +1260,10 @@ and the `users` group, and are writable by the group (`0664`, folders
 there; share folders made by Paritas are owned by root and the `users`
 group, writable by it.
 
-### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
+### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--mirror <DISK>] | mirror <DISK> [--instead <DISK>] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
 
 The cache: a fast disk outside the array, such as an SSD, that shares
-write to first (Unraid's cache pool, with one disk). New files of shares
+write to first (Unraid's cache pool, with one disk or two). New files of shares
 set to use it (`paritas share set NAME --cache yes`) are written to it at
 the disk's own speed, without spinning up the array or writing parity;
 the **mover** then moves them to the array, by default every night at
@@ -1262,7 +1284,13 @@ it in `/mnt/cache/media`), and unmounted at stop.
   formatted with `--filesystem` (XFS by default), found again by its
   filesystem's UUID wherever the disk is attached. A disk that is not
   blank is refused unless `--erase`; a disk of the array, or one in use,
-  always is. One cache only.
+  always is. One cache only. With **`--mirror <DISK>`** it is on two disks that
+  mirror each other, as large as the smaller: Btrfs, with every file and
+  everything about it on both (RAID 1).
+- **`mirror <DISK>`** mirrors a Btrfs cache that is on one disk; or fills
+  another disk in place of one that is gone; or, with `--instead <DISK>`, in
+  place of one of the two that are there. The disk is erased, and has to be as
+  large as the cache's partition. The cache is used meanwhile; `show` follows it.
 - **`remove`** stops using it: the shares no longer see its files, and it
   is unmounted; its files stay on its disk. Refused while the mover runs,
   and while it holds files of shares (in their folders): set those shares
@@ -1275,6 +1303,18 @@ it in `/mnt/cache/media`), and unmounted at stop.
   when asked).
 - **`mover start`** runs the mover now, in the background; **`mover stop`**
   stops it after the file it is moving.
+
+**A mirrored cache with a disk missing** goes on, on the other, and that is
+told. Which one missed what was written since is kept with the settings before
+the cache is used without it, as the disk itself does not know: it would mount,
+with its older files. It is therefore never used alone (`show` says so). Once it
+is back, it is erased and filled again from the other, also while the array
+runs. If the two were used apart in some way that Paritas does not know of,
+neither is touched: `show` names the one with the older files, to be taken out.
+
+**TRIM**: once a week a cache whose disk takes it is told which of its space is
+unused (`fstrim`), which keeps an SSD fast; `show` says when. Array disks are
+not told: parity covers their unused space too.
 
 **The mover**, for each share using the cache, by its `--cache`:
 
@@ -1428,8 +1468,7 @@ size (Docker's `local` log driver). Needs `paritas serve`.
     (`docker.img` at the stick's top, ext4, mounted on
     `/run/paritas/docker`; the stick's FAT cannot hold Docker's data):
     made at the first start as large as FAT allows a file (just under
-    4 GiB). Sticks are 16 GB or more (`paritas-usb` refuses smaller ones),
-    which leaves room for it; it is refused if it would leave under 1 GiB
+    4 GiB). A stick of 16 GB or more leaves room for it; it is refused if it would leave under 1 GiB
     free for updates, such as on a stick written from the image file,
     whose partition is only the image's size. It is outside the array:
     not protected by parity, lost
@@ -1572,8 +1611,11 @@ like the rest, which takes space as it is filled.
   off. The hardware: `--os linux | windows` (Windows gets a SATA disk and
   an Intel network card, which it has drivers for), `--cpus` (2),
   `--memory` in MiB (2048), `--disk` in GiB (32; it can be made larger
-  later, never smaller; 0 for none), `--iso` (a disc image in a share, by
-  full path; `none` takes it out), `--bios` (rather than UEFI), `--secure`
+  later, never smaller; 0 for none), `--image` (with `create`: copy its disk
+  from this image in a share, `.qcow2`, `.vmdk`, `.vdi`, `.vhdx`, `.vhd`, `.img`
+  or `.raw`, which stays as it is; the disk is at least as large as the
+  image's, and one that needs further files is refused), `--iso` (a disc image
+  in a share, by full path; `none` takes it out), `--bios` (rather than UEFI), `--secure`
   (Secure Boot and a TPM 2.0, both of which Windows 11 asks for; its TPM is
   kept with its disk, and `--secure false` takes both away),
   `--network`, `--usb`, `--pci` (below) and `--autostart` (start it with
@@ -1653,6 +1695,26 @@ the guest's layout is the one that counts) and pointer, *Ctrl+Alt+Del* and
 *Full screen*. **Install Guest Tools…** there is `tools`: for Linux and
 FreeBSD it can type the command on the machine's screen, for you to read
 and press Enter. **VMs › VM Settings** is `enable` and `disable`.
+
+### `paritas transfers show | run <NAME> | remove <NAME>`
+
+The transfers of files to and from other computers that are done on a
+schedule. They are made on the web page (*Tools › File Transfer*,
+**Schedule…**), as the computer has to be connected to and its key confirmed.
+
+- **`show`** lists them: from where to where, when, and how the last ones went.
+- **`run <NAME>`** does one now, in the background.
+- **`remove <NAME>`** does it no more. What it copied stays.
+
+One is done on the days chosen at a time of day, by the server's clock. If
+the server was off then, or stopped meanwhile, it is done once the array is
+started again, once however many were missed. A transfer copies what is chosen,
+or everything in a folder but for its recycle bin, and deletes nothing at the
+other end. One that fails is told of, as is the first that works after that.
+Instead of files it can send the settings, as `paritas system backup` has them,
+as `paritas-settings-<day of the week>.tar`. They are kept in
+`/etc/paritas/transfer-plans.json`, with the password for the other computer if
+it needs one: readable by root only, never shown again.
 
 ### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
 
@@ -1801,7 +1863,7 @@ There are:
 
 Also on the web page's **Packages** page.
 
-### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] | backup [--to <FILE>] | restore [FILE] [--only <PARTS>] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] [--hide <WORD>]… | backup [--to <FILE>] | restore [FILE] [--only <PARTS>] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and
@@ -1830,6 +1892,7 @@ would drop what the newer version put in it.
   | `--hostname <NAME>` | The host name: letters, digits and `-`, up to 63. The server is also found as `<name>.local`. |
   | `--timezone <ZONE>` | The time zone, such as `Europe/London` or `UTC`. |
   | `--time-servers <SERVERS>` | The time servers the clock is set by: up to 4 names or addresses, separated by commas or spaces, for a network without internet access. Only these are asked. `default` goes back to the usual ones. |
+  | `--kernel-options <OPTIONS>` | Options for the kernel beside Paritas' own, for hardware that needs them: `"usb-storage.quirks=152d:0578:u"` for a USB enclosure whose disks drop out, `nomodeset` for a screen that stays black. `none` removes them. Used from the next start on. They have one try: if the system does not come up with them, the start after that leaves them out, and `show` and a notification say so, until they are changed. The last entry of the boot menu never uses them. Options that Paritas starts by (`boot=`, `root=`, `init=`, …) are refused. |
   | `--dhcp` | Get an address by DHCP on every wired interface (the default). |
   | `--address <ADDR/PREFIX> --interface <NAME>` | A fixed address on one interface, such as `--address 192.168.1.10/24 --interface enp2s0`; other interfaces keep DHCP. With `--gateway <IP>` and `--dns <IP,IP>`. |
   | `--vlan <VLAN>` | A VLAN (802.1Q) over an interface, whose port on the switch must be a trunk: `enp2s0.20` (no address of the server's there), `enp2s0.20=dhcp`, or `enp2s0.20=192.168.20.5/24`, then, after commas, `gateway=<IP>` (used only if the untagged network has none) and `dns=<IP>`. Repeat it for more; those given replace the ones there were; `none` removes them all. Machines and containers can use VLANs that are not listed here. |

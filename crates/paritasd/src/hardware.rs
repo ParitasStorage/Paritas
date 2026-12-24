@@ -121,6 +121,79 @@ pub struct Hardware {
     pub usb: Vec<UsbDevice>,
     /// What could not be read (`lspci` missing, say).
     pub errors: Vec<String>,
+    /// The devices that no driver runs, though the server cannot use them
+    /// without: disks' and network controllers, and the like.
+    #[serde(default)]
+    pub without_driver: Vec<String>,
+}
+
+/// The devices in `pci` and `usb` that need a driver and have none, in words,
+/// with their IDs. Not those that work without one, or are of no use to a
+/// server: bridges, sensors, sound, the processor's own parts.
+pub fn without_driver(pci: &[PciDevice], usb: &[UsbDevice]) -> Vec<String> {
+    let needs = |class: &str| {
+        // Storage, network, graphics; USB and SD card controllers.
+        ["01", "02", "03"].iter().any(|c| class.starts_with(c)) || ["0c03", "0805"].contains(&class)
+    };
+    let pci = pci
+        .iter()
+        .filter(|d| d.driver.is_none() && needs(&d.class_id))
+        .map(|d| format!("{} {} ({}, {})", d.vendor, d.device, d.class, d.id));
+    let usb = usb
+        .iter()
+        .filter(|d| d.drivers.is_empty() && (d.storage || is_network(d)))
+        .map(|d| {
+            let name = [d.vendor.as_deref(), d.product.as_deref()];
+            let name: Vec<&str> = name.into_iter().flatten().collect();
+            let name = if name.is_empty() {
+                "a USB device".into()
+            } else {
+                name.join(" ")
+            };
+            let class = d.class.as_deref().unwrap_or("USB");
+            format!("{name} ({class}, USB {})", d.id)
+        });
+    pci.chain(usb).collect()
+}
+
+/// Whether a USB device names itself as a network adapter: those of a maker's
+/// own class say nothing else.
+fn is_network(d: &UsbDevice) -> bool {
+    let product = d.product.as_deref().unwrap_or("").to_ascii_lowercase();
+    ["ethernet", " lan", "gbe", "2.5g"]
+        .iter()
+        .any(|w| product.contains(w))
+}
+
+/// What is new among `found` (as [`without_driver`] has it) since the last
+/// time, kept in `file`: `None` if there is nothing to tell.
+pub fn undriven_news(file: &Path, found: &[String]) -> Option<(String, String)> {
+    let told: Vec<String> = crate::record::load(file).unwrap_or_default();
+    if told == found {
+        return None;
+    }
+    let text = serde_json::to_vec_pretty(found).expect("serialises");
+    if let Err(e) = crate::record::save(file, &text) {
+        eprintln!("paritasd: {}: {e}", file.display());
+    }
+    let new: Vec<&str> = found
+        .iter()
+        .filter(|f| !told.contains(f))
+        .map(String::as_str)
+        .collect();
+    (!new.is_empty()).then(|| {
+        (
+            match new.len() {
+                1 => "A device has no driver".to_string(),
+                n => format!("{n} devices have no driver"),
+            },
+            format!(
+                "The system cannot use {}. Please report this, with the report from Settings \
+                 \u{203a} Diagnostics, so that the driver can be added.",
+                new.join("; ")
+            ),
+        )
+    })
 }
 
 /// One of the kernel's messages.
@@ -656,6 +729,7 @@ pub fn read() -> Hardware {
         )),
         Err(e) => hw.errors.push(format!("cannot run lspci: {e}")),
     }
+    hw.without_driver = without_driver(&hw.pci, &hw.usb);
     hw
 }
 
@@ -1060,6 +1134,65 @@ mod tests {
             text: "hello".into(),
         };
         assert_eq!(format_message(&info), "[    0.500000] hello");
+    }
+
+    #[test]
+    fn devices_without_a_driver() {
+        let pci = |class: &str, driver: Option<&str>| PciDevice {
+            class: "A device".into(),
+            class_id: class.into(),
+            vendor: "Acme".into(),
+            device: "X1".into(),
+            id: "1234:5678".into(),
+            driver: driver.map(Into::into),
+            ..PciDevice::default()
+        };
+        let all = [
+            pci("0200", None),
+            pci("0106", Some("ahci")),
+            pci("0600", None),
+            pci("0c05", None),
+            pci("0c03", None),
+            pci("0200", Some("vfio-pci")),
+        ];
+        let usb = [
+            UsbDevice {
+                storage: true,
+                id: "a:b".into(),
+                ..UsbDevice::default()
+            },
+            UsbDevice {
+                product: Some("USB 10/100/1G/2.5G LAN".into()),
+                id: "c:d".into(),
+                ..UsbDevice::default()
+            },
+            UsbDevice {
+                product: Some("A keypad".into()),
+                ..UsbDevice::default()
+            },
+        ];
+        let found = without_driver(&all, &usb);
+        let acme = "Acme X1 (A device, 1234:5678)";
+        assert_eq!(
+            found,
+            [
+                acme,
+                acme,
+                "a USB device (USB, USB a:b)",
+                "USB 10/100/1G/2.5G LAN (USB, USB c:d)"
+            ]
+        );
+        // Told of once, and again only for one that is new.
+        let file = std::env::temp_dir().join(format!("paritas-undriven-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(undriven_news(&file, &[]), None);
+        let (subject, body) = undriven_news(&file, &found[..1]).unwrap();
+        assert_eq!(subject, "A device has no driver");
+        assert!(body.contains(acme));
+        assert_eq!(undriven_news(&file, &found[..1]), None);
+        assert!(undriven_news(&file, &found[1..]).unwrap().1.contains("a:b"));
+        assert_eq!(undriven_news(&file, &[]), None, "gone is no news");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

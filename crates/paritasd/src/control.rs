@@ -123,6 +123,9 @@ pub enum Request {
         member: String,
         /// `xfs` (the default), `btrfs` or `ext4`.
         filesystem: Option<String>,
+        /// Format it even if it holds data that is not known.
+        #[serde(default)]
+        erase: bool,
     },
     /// The user shares (see [`crate::shares`]).
     Shares,
@@ -509,6 +512,22 @@ pub enum Request {
         /// Erase it if it is not blank.
         #[serde(default)]
         erase: bool,
+        /// A second disk, to mirror it on (see [`crate::mirror`]). The
+        /// filesystem is Btrfs then.
+        #[serde(default)]
+        mirror: Option<PathBuf>,
+    },
+    /// Mirror the cache on another disk, which is erased: one that is on one
+    /// disk, or whose other disk is gone, or in place of one of the two.
+    MirrorCache {
+        /// The disk.
+        disk: PathBuf,
+        /// The disk it takes the place of, if both are there.
+        #[serde(default)]
+        instead: Option<PathBuf>,
+        /// Erase it if it is not blank.
+        #[serde(default)]
+        erase: bool,
     },
     /// Stop using the cache: shares no longer see it, and it is unmounted.
     /// Its files stay on it. Refused while shares' files are on it, unless
@@ -756,6 +775,30 @@ pub enum Request {
         /// Which, and where.
         transfer: crate::transfers::Transfer,
     },
+    /// The certificate gotten for the web page (see [`crate::acme`]).
+    Acme,
+    /// Get one, and renew it from then on.
+    SetAcme {
+        /// For what name, and how to show that it is the user's.
+        settings: crate::acme::AcmeSettings,
+    },
+    /// Do not renew it any more.
+    ForgetAcme,
+    /// Keep a transfer to do on a schedule (see [`crate::plans`]).
+    SavePlan {
+        /// It.
+        plan: crate::plans::Plan,
+    },
+    /// Forget one.
+    ForgetPlan {
+        /// Its name.
+        name: String,
+    },
+    /// Do one now.
+    RunPlan {
+        /// Its name.
+        name: String,
+    },
     /// The virtual machines (see [`crate::vms`]).
     Vms,
     /// Turn virtual machines on or off, or choose their disks' data disk.
@@ -889,6 +932,7 @@ impl Request {
                 | Request::SetNotifySettings { .. }
                 | Request::SetDocker { .. }
                 | Request::SetCache { .. }
+                | Request::MirrorCache { .. }
                 | Request::RemoveCache { .. }
                 | Request::SetCacheSettings { .. }
                 | Request::SaveProject { .. }
@@ -901,6 +945,10 @@ impl Request {
                 | Request::SaveConnection { .. }
                 | Request::ForgetConnection { .. }
                 | Request::MakeTransferKey
+                | Request::SetAcme { .. }
+                | Request::ForgetAcme
+                | Request::SavePlan { .. }
+                | Request::ForgetPlan { .. }
                 | Request::SetVms { .. }
                 | Request::SetSelfTests { .. }
                 | Request::Empty { .. }
@@ -942,6 +990,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::Acme
                 | Request::Transfers
                 | Request::IdentifyHost { .. }
                 | Request::ListRemote { .. }
@@ -1047,6 +1096,8 @@ pub enum Response {
     DockerImages(crate::docker_images::DockerImages),
     /// The answer to [`Request::Packages`].
     Packages(crate::packages::PackagesInfo),
+    /// The answer to [`Request::Acme`].
+    Acme(crate::acme::AcmeInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
     /// The answer to [`Request::Checksums`].
@@ -1366,6 +1417,25 @@ impl HealthSummary {
                 detail: String::new(),
             },
         };
+        // A disk being added: parity covers the others already, but not yet
+        // what is on this one.
+        for m in members.iter().filter(|m| m.state == "foldingin") {
+            if sum.tone == "ok" {
+                sum.tone = "busy".into();
+            }
+            let done = match (m.checkpoint, m.bytes) {
+                (Some(c), b) if b > 0 => 100.0 * c as f64 / b as f64,
+                _ => 0.0,
+            };
+            sum.detail = format!(
+                "{} {} is being added ({done:.1}%): its own files are not protected until that is \
+                 done.",
+                sum.detail,
+                cap(&m.name)
+            )
+            .trim()
+            .to_string();
+        }
         // Bytes lost in a rebuild: said, whatever else is true.
         let lost: Vec<&str> = members
             .iter()
@@ -1622,6 +1692,9 @@ pub struct SlowIoStatus {
     pub count: u64,
     /// The slowest, in milliseconds.
     pub worst_ms: u64,
+    /// How many times it was slow for a while.
+    #[serde(default)]
+    pub times: u64,
 }
 
 /// One array device.
@@ -1639,6 +1712,10 @@ pub struct DeviceStatus {
     /// (gpt)`; `None` if nothing was found (it needs formatting).
     #[serde(default)]
     pub filesystem: Option<String>,
+    /// Whether there is data on it that is not known: no filesystem was
+    /// found, and it is not empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_data: bool,
     /// Where it is mounted, if it is.
     #[serde(default)]
     pub mount_point: Option<PathBuf>,
@@ -1772,6 +1849,7 @@ impl ArrayStatus {
                     .map(|s| SlowIoStatus {
                         count: s.count,
                         worst_ms: s.worst_ms,
+                        times: s.times,
                     })
                     .unwrap_or_default(),
                 lost: match e.member {
@@ -1805,6 +1883,7 @@ impl ArrayStatus {
                     bytes: info.bytes,
                     emulated: !info.present,
                     filesystem: None,
+                    unknown_data: false,
                     mount_point: None,
                     space: None,
                     mount_error: None,
@@ -2268,6 +2347,20 @@ fn is_zero(n: &u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_names_a_disk_being_added() {
+        let mut new = member("disk 4", "foldingin");
+        (new.checkpoint, new.bytes) = (Some(25), 100);
+        let members = [member("disk 1", "active"), new];
+        let sum = HealthSummary::from_parts(Some(1), &members, &[]);
+        assert_eq!(sum.tone, "busy");
+        assert_eq!(sum.title, "Protected: can survive 1 more disk failure");
+        assert_eq!(
+            sum.detail,
+            "Disk 4 is being added (25.0%): its own files are not protected until that is done."
+        );
+    }
 
     fn member(name: &str, state: &str) -> MemberStatus {
         MemberStatus {

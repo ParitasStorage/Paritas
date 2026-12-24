@@ -193,6 +193,10 @@ pub struct SystemSettings {
     /// The time servers its clock is set by; Debian's if none is named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_servers: Vec<String>,
+    /// Options for the kernel beside Paritas' own, for hardware that needs
+    /// them, such as `usb-storage.quirks=152d:0578:u`; empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kernel_options: String,
     /// How it gets its address, and its VLANs.
     pub network: Networks,
     /// Public keys that may log in as root over SSH, one per entry.
@@ -237,6 +241,9 @@ pub struct SystemInfo {
     pub version: Option<String>,
     /// The settings.
     pub settings: SystemSettings,
+    /// Whether the kernel options chosen are in use, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_options_state: Option<crate::update::OptionsState>,
     /// Whether root has a password (otherwise the console logs in without
     /// one).
     pub root_password_set: bool,
@@ -264,6 +271,51 @@ pub const TIMESYNC: &str = "/etc/systemd/timesyncd.conf.d/paritas.conf";
 
 /// The most time servers that can be chosen.
 pub const MAX_TIME_SERVERS: usize = 4;
+
+/// The most characters kernel options can have (GRUB keeps them in a block
+/// of 1024 bytes, with other things).
+pub const MAX_KERNEL_OPTIONS: usize = 512;
+
+/// Checks options for the kernel, and gives them with one space between two.
+/// Not taken: characters the boot menu gives a meaning of its own, and
+/// options that Paritas starts by.
+pub fn check_kernel_options(text: &str) -> Result<String, String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for word in &words {
+        let odd = |c: char| !c.is_ascii_alphanumeric() && !"._,:;=/+@%-".contains(c);
+        if let Some(c) = word.chars().find(|c| odd(*c) || *c == ';') {
+            return Err(format!("{word:?}: {c:?} cannot be in a kernel option"));
+        }
+        let name = word.split('=').next().unwrap_or("");
+        let ours = [
+            "boot",
+            "toram",
+            "root",
+            "init",
+            "rdinit",
+            "panic",
+            "initrd",
+            "BOOT_IMAGE",
+        ];
+        if ours.contains(&name)
+            || ["paritas.", "live-", "systemd.machine_id"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            return Err(format!("{name} cannot be set: Paritas starts by it"));
+        }
+        if name.is_empty() || name.starts_with('-') {
+            return Err(format!("{word:?} is not a kernel option"));
+        }
+    }
+    let text = words.join(" ");
+    if text.len() > MAX_KERNEL_OPTIONS {
+        return Err(format!(
+            "kernel options can have at most {MAX_KERNEL_OPTIONS} characters"
+        ));
+    }
+    Ok(text)
+}
 
 /// The settings of systemd-timesyncd for `servers`: these only, or the usual
 /// ones if there is none.
@@ -437,6 +489,7 @@ pub fn check(settings: &mut SystemSettings) -> Result<(), String> {
     for server in &settings.time_servers {
         check_time_server(server)?;
     }
+    settings.kernel_options = check_kernel_options(&settings.kernel_options)?;
     if let Network::Static {
         interface,
         address,
@@ -960,6 +1013,7 @@ mod sys {
             .lines()
             .find_map(|l| l.strip_prefix("PARITAS_VERSION="))
             .map(String::from);
+        let (kernel_options, kernel_options_state) = crate::update::kernel_options(&stick(".."));
         SystemInfo {
             managed,
             version,
@@ -972,9 +1026,11 @@ mod sys {
                     .filter(|l| !l.is_empty())
                     .map(String::from)
                     .collect(),
+                kernel_options,
                 network,
                 ssh_keys,
             },
+            kernel_options_state,
             root_password_set: root_password_set(),
             interfaces: interfaces(),
             timezones: timezones(),
@@ -1238,6 +1294,14 @@ mod sys {
             });
         }
 
+        if new.kernel_options != old.kernel_options {
+            crate::update::set_kernel_options(&stick(".."), &new.kernel_options)?;
+            changed.push(match new.kernel_options.as_str() {
+                "" => "no kernel options, from the next start on".to_string(),
+                o => format!("kernel options {o}, from the next start on"),
+            });
+        }
+
         if new.ssh_keys != old.ssh_keys {
             let text: String = new.ssh_keys.iter().map(|k| format!("{k}\n")).collect();
             write(&stick("ssh/authorized_keys"), &text, 0o600)?;
@@ -1374,11 +1438,52 @@ mod tests {
         assert!(check(&mut s).is_err());
     }
 
+    #[test]
+    fn kernel_options() {
+        let tidy = check_kernel_options("  nomodeset\n usb-storage.quirks=152d:0578:u  ");
+        assert_eq!(tidy.unwrap(), "nomodeset usb-storage.quirks=152d:0578:u");
+        assert_eq!(check_kernel_options(" \n"), Ok(String::new()));
+        for good in [
+            "intel_iommu=on",
+            "pci=noaer,nomsi",
+            "video=HDMI-A-1:1024x768@60",
+        ] {
+            assert!(check_kernel_options(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "a;b",
+            "$x",
+            "a\"b",
+            "a\\b",
+            "a{b",
+            "x*",
+            "a'b",
+            "a|b",
+            "a&b",
+            "a#b",
+            "\u{e9}",
+            "=x",
+            "--",
+            "init=/bin/sh",
+            "boot=local",
+            "live-media=/dev/sda",
+            "paritas.stick=1",
+            "toram",
+            "root=/dev/sda",
+            "panic=0",
+            "systemd.machine_id=1",
+        ] {
+            assert!(check_kernel_options(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_kernel_options(&"a".repeat(513)).is_err());
+    }
+
     fn settings() -> SystemSettings {
         SystemSettings {
             hostname: " tower ".into(),
             timezone: "Europe/London".into(),
             time_servers: vec![" pool.ntp.org ".into(), "".into(), "192.0.2.1".into()],
+            kernel_options: String::new(),
             network: main(Network::Static {
                 interface: "enp2s0".into(),
                 address: "192.168.1.10/24".into(),

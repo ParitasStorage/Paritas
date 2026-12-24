@@ -1665,6 +1665,9 @@ pub struct MemberSnap {
     pub write_errors: u64,
     /// Slow I/Os since start, and the slowest in milliseconds.
     pub slow_io: (u64, u64),
+    /// How many times it was slow for a while.
+    #[serde(default)]
+    pub slow_times: u64,
     /// Bytes lost (could not be rebuilt).
     pub lost: u64,
     /// Why it was taken out of the array, if it failed since start.
@@ -1698,6 +1701,7 @@ impl Snapshot {
                     read_errors: m.read_errors,
                     write_errors: m.write_errors,
                     slow_io: (m.slow_io.count, m.slow_io.worst_ms),
+                    slow_times: m.slow_io.times,
                     lost: m.lost.iter().map(|[a, b]| b - a).sum(),
                     failed: m.failed.clone(),
                 })
@@ -1730,6 +1734,7 @@ impl Snapshot {
             m.read_errors = 0;
             m.write_errors = 0;
             m.slow_io = (0, 0);
+            m.slow_times = 0;
             m.failed = None;
         }
         s
@@ -1764,6 +1769,7 @@ impl Snapshot {
                     read_errors: 0,
                     write_errors: 0,
                     slow_io: (0, 0),
+                    slow_times: 0,
                     lost: 0,
                     failed: None,
                 })
@@ -2066,19 +2072,23 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
         }
         // Not for a disk out of the array: slow requests that hung are
         // why it was taken out, as its alert says.
-        if m.slow_io.0 > o.slow_io.0 && !is_missing(&m.state) {
-            let n = m.slow_io.0 - o.slow_io.0;
+        // Nor for one time: a flash stick can be slow for a while, while much
+        // is written to it, and be fine. Told of at the second, and then each
+        // time there were twice as many.
+        let told = |times: u64| times.checked_ilog2().unwrap_or(0);
+        if told(m.slow_times) > told(o.slow_times) && !is_missing(&m.state) {
+            let n = m.slow_io.0;
             out.push((
                 Level::Warning,
                 format!("{name} is answering slowly"),
                 format!(
-                    "{n} request{} took over {} s (the slowest {:.0} s, {} since the array \
-                     started). A disk that slows down is often retrying bad sectors, or its \
+                    "{n} request{} took over {} s since the array started, at {} different times \
+                     (the slowest {:.0} s). A disk that slows down is often retrying bad sectors, or its \
                      link is failing: check its health (SMART) and its cable.",
                     if n == 1 { "" } else { "s" },
                     crate::runtime::SLOW_IO.as_secs(),
+                    m.slow_times,
                     m.slow_io.1 as f64 / 1000.0,
-                    m.slow_io.0
                 ),
             ));
         }
@@ -2196,6 +2206,7 @@ mod tests {
             read_errors: 0,
             write_errors: 0,
             slow_io: (0, 0),
+            slow_times: 0,
             lost: 0,
             failed: None,
         }
@@ -2255,6 +2266,7 @@ mod tests {
         // Its slow requests are not told on their own, then or later.
         let mut later = s.clone();
         later.members[2].slow_io = (3, 60_000);
+        later.members[2].slow_times = 2;
         for c in [
             changes(Some(&snap()), &later, &Settings::default()),
             changes(Some(&s), &later, &Settings::default()),
@@ -2353,6 +2365,7 @@ mod tests {
         new.members[1].read_errors = 3;
         new.members[1].write_errors = 1;
         new.members[2].slow_io = (2, 14_000);
+        new.members[2].slow_times = 2;
         new.members[2].lost = 512;
         new.usage[0].1 = 91;
         let c = changes(Some(&old), &new, &settings);
@@ -2366,6 +2379,14 @@ mod tests {
                 "warning: Disk 1 is 91% full",
             ]
         );
+        // Slow at one time is nothing to tell; the third is no news.
+        let mut slow = snap();
+        slow.members[2].slow_io = (9, 14_000);
+        slow.members[2].slow_times = 1;
+        assert!(changes(Some(&old), &slow, &settings).is_empty());
+        let mut third = new.clone();
+        third.members[2].slow_times = 3;
+        assert!(changes(Some(&new), &third, &settings).is_empty());
         // The same again: nothing new.
         assert!(changes(Some(&new), &new.clone(), &settings).is_empty());
         // Fuller: told again.

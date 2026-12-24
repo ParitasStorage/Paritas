@@ -34,8 +34,12 @@ fn outgrown(device: u64, filesystem: u64) -> bool {
 /// What is on a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Contents {
-    /// No filesystem or partition table was found.
+    /// Nothing: its start and its end are zeros.
     Nothing,
+    /// Data that is not known: neither a filesystem nor a partition table is
+    /// recognised, but it is not empty. It may be a filesystem whose first
+    /// blocks are damaged.
+    Unknown,
     /// A filesystem of this type (as `blkid` names it).
     Filesystem(String),
     /// A partition table of this type.
@@ -228,9 +232,17 @@ mod sys {
     }
 
     /// What is on `dev`, as `blkid` finds it (reading the device itself,
-    /// not a cache).
+    /// not a cache). Where it finds nothing, the start and the end are
+    /// looked at, to tell data that is not known from an empty device.
     pub fn probe(dev: &Path) -> Result<Contents, String> {
-        probe_with(dev, &[])
+        match probe_with(dev, &[])? {
+            Contents::Nothing => match crate::array::is_blank(dev) {
+                Ok(true) => Ok(Contents::Nothing),
+                // What cannot be read is not taken for nothing.
+                Ok(false) | Err(_) => Ok(Contents::Unknown),
+            },
+            found => Ok(found),
+        }
     }
 
     /// [`probe`], looking only for the filesystems Paritas mounts
@@ -295,11 +307,7 @@ mod sys {
     /// Mounts `dev`, holding a filesystem of type `fs`, on `point` in the
     /// system's mount namespace, making `point` if needed.
     pub fn mount(dev: &Path, point: &Path, fs: &str) -> Result<(), String> {
-        let mut cmd = host_command("mount")?;
-        cmd.args(["--mkdir=0755", "-t", fs, "-o", "noatime"])
-            .arg(dev)
-            .arg(point);
-        run(&mut cmd, "mount").map(drop)
+        mount_with(dev, point, fs, "noatime")
     }
 
     /// Grows the filesystem of `dev`, mounted on `point`, to the device's

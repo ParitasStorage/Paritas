@@ -356,6 +356,8 @@
     $('vm-edit-disk').value = m ? m.disk_gib : 32;
     $('vm-edit-disk').min = m ? m.disk_gib : 0;
     $('vm-edit-iso').value = (m && m.iso) || '';
+    $('vm-edit-image').value = '';
+    $('vm-edit-image-row').hidden = Boolean(m);
     $('vm-edit-firmware').value = m && m.secure ? 'secure' : m && !m.uefi ? 'bios' : 'uefi';
     $('vm-edit-nics').replaceChildren(...(m ? m.nics : [{}]).map(nicRow));
     $('vm-edit-autostart').checked = Boolean(m && m.autostart);
@@ -366,7 +368,11 @@
     $('vm-edit-dialog').showModal();
     $(m ? 'vm-edit-cpus' : 'vm-edit-name').focus();
     const [[okI, images], [okS, system]] = await Promise.all([getJson('/api/vms/images'), getJson('/api/system')]);
-    if (okI) $('vm-images').replaceChildren(...images.images.map((i) => el('option', { value: i })));
+    const isDisc = (i) => /\.iso$/i.test(i);
+    if (okI) {
+      $('vm-images').replaceChildren(...images.images.filter(isDisc).map((i) => el('option', { value: i })));
+      $('vm-disk-images').replaceChildren(...images.images.filter((i) => !isDisc(i)).map((i) => el('option', { value: i })));
+    }
     if (okS) {
       interfaces = system.system.interfaces.filter((i) => !i.vlan).map((i) => i.name);
       for (const row of $('vm-edit-nics').children) row.offer();
@@ -415,6 +421,8 @@
       pci: [...$('vm-edit-pci').querySelectorAll('input:checked')].map((b) => b.pick),
     };
     const iso = $('vm-edit-iso').value.trim();
+    const image = editing ? '' : $('vm-edit-image').value.trim();
+    if (image) spec.image = image;
     if (iso) spec.iso = iso;
     $('vm-edit-submit').disabled = true;
     const [ok, res] = await post('/api/vms/save', { new: !editing, spec });

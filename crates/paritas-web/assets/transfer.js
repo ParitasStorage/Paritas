@@ -11,6 +11,7 @@
   let jobs = [];
   let timer = null;
   let drawnConnections = '';
+  let beat = 0;
   // The computer connected to, with the password given for it.
   let remote = null;
   let password = null;
@@ -315,6 +316,190 @@
     $('tf-start-error').textContent = ok ? '' : capitalise(body.error || 'Not started.');
   }
 
+  // ----- On a schedule -----
+
+  const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  let drawnPlans = '';
+  // The plan being changed, or null for a new one.
+  let changing = null;
+
+  const labelOf = (place) => (roots.find((r) => r.place === place) || {}).label || place;
+  const whenOf = (p) => {
+    const days = p.days || [];
+    return `Every ${days.length ? listed(days.map((d) => DAYS[d])) : 'day'} at ${p.at}`;
+  };
+  const listed = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`);
+
+  // What a plan copies, and from where to where.
+  function planWords(p) {
+    const t = p.transfer;
+    const far = `${t.remote.host}: ${t.remote_path || 'the first folder'}`;
+    if (p.what === 'settings') return `This server’s settings → ${far}`;
+    const near = `${labelOf(t.place)}${t.path ? `/${t.path}` : ''}`;
+    const what = t.all ? 'Everything in ' : `${listed((t.names || []).slice(0, 3))}${(t.names || []).length > 3 ? ` and ${t.names.length - 3} more` : ''}, from `;
+    return t.direction === 'put' ? `${what}${near} → ${far}` : `${what}${far} → ${near}`;
+  }
+
+  const ENDED = {
+    done: ['ok', 'Done'],
+    failed: ['crit', 'Failed'],
+    cancelled: ['', 'Cancelled'],
+    cut_short: ['warn', 'Cut short'],
+  };
+
+  function runWords(r) {
+    const bytes = r.bytes ? `, ${human(r.bytes)}` : '';
+    return `${ENDED[r.result][1]} ${ago(r.ended)}: ${r.message}${bytes}`;
+  }
+
+  function drawPlans() {
+    const plans = (info && info.plans) || [];
+    $('tf-plans-panel').hidden = !info || Boolean(info.unavailable);
+    $('tf-plans-none').hidden = plans.length > 0;
+    const key = JSON.stringify([plans, roots, Math.floor(Date.now() / 60000)]);
+    if (key === drawnPlans) return;
+    drawnPlans = key;
+    const open = new Set([...$('tf-plans').querySelectorAll('details[open]')].map((d) => d.dataset.name));
+    $('tf-plans').replaceChildren(
+      ...plans.map((i) => {
+        const p = i.plan;
+        const last = i.runs[0];
+        const [tone, word] = i.running ? ['busy', 'Under Way'] : p.paused ? ['off', 'Paused'] : last ? ENDED[last.result] : ['off', 'Not Yet Done'];
+        const act = (words, does, cls = 'secondary') => {
+          const b = el('button', { type: 'button', className: `button small ${cls}` }, words);
+          b.addEventListener('click', () => does(b));
+          return b;
+        };
+        const next = i.next_in_days;
+        const nextWords = p.paused || next == null ? '' : `; next ${next === 0 ? 'today' : next === 1 ? 'tomorrow' : `in ${next} days`}`;
+        const older = i.runs.slice(1);
+        const history = older.length ? el('details', {}, el('summary', {}, 'Earlier'), el('ul', {}, ...older.map((r) => el('li', {}, runWords(r))))) : null;
+        if (history) {
+          history.dataset.name = p.name;
+          history.open = open.has(p.name);
+        }
+        return el(
+          'li',
+          {},
+          el('div', { className: 'tf-plan-head' }, el('strong', {}, p.name), el('span', { className: `badge ${tone || 'off'}` }, word)),
+          el('p', {}, planWords(p)),
+          el('p', { className: 'muted' }, `${whenOf(p)}${nextWords}`),
+          last ? el('p', { className: last.result === 'failed' ? 'crit-text' : 'muted' }, runWords(last)) : null,
+          el(
+            'div',
+            { className: 'actions' },
+            act('Run Now', (b) => planPost(b, '/api/transfers/plan/run', { name: p.name })),
+            act('Change…', () => openPlan(i)),
+            act(p.paused ? 'Resume' : 'Pause', (b) => planPost(b, '/api/transfers/plan', { ...p, paused: !p.paused })),
+            act('Remove', (b) => {
+              if (window.confirm(`Stop doing ${p.name}? What it copied stays.`)) planPost(b, '/api/transfers/plan/forget', { name: p.name });
+            }, 'danger-outline'),
+          ),
+          history,
+        );
+      }),
+    );
+  }
+
+  async function planPost(button, url, what) {
+    button.disabled = true;
+    const [ok, body] = await post(url, what);
+    button.disabled = false;
+    showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
+    await loadInfo();
+    pollJobs();
+  }
+
+  // What can be scheduled, by what is open and ticked on the two sides.
+  function planChoices() {
+    const scp = remote.protocol === 'scp';
+    const far = scp ? $('tf-scp-path').value.trim() : there.path;
+    const noShare = remote.protocol === 'smb' && !far;
+    const base = { remote, ...(password ? { password } : {}), remote_path: far, place: here.place, path: here.path };
+    const files = (words, more) => ({ words, what: 'files', transfer: { ...base, ...more } });
+    const items = (n) => plural(n, 'chosen item', 'chosen items');
+    if (noShare) return [];
+    return [
+      here.place && !scp ? files('Everything in the folder here, to the other computer', { direction: 'put', all: true }) : null,
+      here.place && here.ticked.size ? files(`The ${items(here.ticked.size)} here, to the other computer`, { direction: 'put', names: [...here.ticked] }) : null,
+      here.place && !scp ? files('Everything in the folder there, to this server', { direction: 'get', all: true }) : null,
+      here.place && !scp && there.ticked.size ? files(`The ${items(there.ticked.size)} there, to this server`, { direction: 'get', names: [...there.ticked] }) : null,
+      { words: 'This server’s settings, to the other computer', what: 'settings', transfer: { ...base, place: '', path: '', direction: 'put' } },
+    ].filter(Boolean);
+  }
+
+  let choices = [];
+
+  function openPlan(old) {
+    changing = old ? old.plan : null;
+    choices = old ? [{ words: 'As before', what: old.plan.what, transfer: old.plan.transfer }] : planChoices();
+    if (!choices.length) {
+      $('tf-start-error').textContent = 'Open a share on the other computer first.';
+      return;
+    }
+    $('tf-plan-title').textContent = old ? 'Change a Scheduled Transfer' : 'Schedule a Transfer';
+    $('tf-plan-submit').textContent = old ? 'Save' : 'Schedule';
+    $('tf-plan-name').value = old ? old.plan.name : '';
+    $('tf-plan-name').disabled = Boolean(old);
+    $('tf-plan-what').replaceChildren(...choices.map((c, i) => el('option', { value: String(i) }, c.words)));
+    $('tf-plan-what').disabled = Boolean(old);
+    const days = old ? old.plan.days || [] : [];
+    $('tf-plan-days').replaceChildren(
+      ...DAYS.map((d, i) => el('label', { className: 'confirm' }, el('input', { type: 'checkbox', value: String(i), checked: !days.length || days.includes(i) }), el('span', {}, d))),
+    );
+    $('tf-plan-at').value = old ? old.plan.at : '02:30';
+    $('tf-plan-existing').value = old ? old.plan.transfer.existing || 'skip' : remote.protocol === 'scp' ? 'replace' : 'newer';
+    $('tf-plan-error').textContent = '';
+    syncPlan();
+    $('tf-plan-dialog').showModal();
+    if (!old) $('tf-plan-name').focus();
+  }
+
+  const chosenPlan = () => choices[Number($('tf-plan-what').value) || 0];
+
+  function syncPlan() {
+    const c = chosenPlan();
+    $('tf-plan-words').textContent = planWords(c);
+    const settings = c.what === 'settings';
+    $('tf-plan-settings').hidden = !settings;
+    $('tf-plan-existing-row').hidden = settings;
+    const scp = c.transfer.remote.protocol === 'scp';
+    $('tf-plan-existing').disabled = scp;
+    if (scp) $('tf-plan-existing').value = 'replace';
+    $('tf-plan-password').hidden = !c.transfer.password;
+  }
+
+  async function submitPlan(event) {
+    event.preventDefault();
+    const days = [...$('tf-plan-days').querySelectorAll('input:checked')].map((b) => Number(b.value));
+    const problem = !$('tf-plan-name').value.trim() ? 'Give it a name.' : !days.length ? 'Choose at least one day.' : !$('tf-plan-at').value ? 'Give a time.' : '';
+    $('tf-plan-error').textContent = problem;
+    if (problem) return;
+    const c = chosenPlan();
+    const name = $('tf-plan-name').value.trim();
+    if (!changing && ((info && info.plans) || []).some((i) => i.plan.name === name)) {
+      $('tf-plan-error').textContent = 'There is one by that name already.';
+      return;
+    }
+    $('tf-plan-submit').disabled = true;
+    const [ok, body] = await post('/api/transfers/plan', {
+      name,
+      what: c.what,
+      transfer: { ...c.transfer, existing: $('tf-plan-existing').value },
+      days: days.length === 7 ? [] : days,
+      at: $('tf-plan-at').value.slice(0, 5),
+      paused: Boolean(changing && changing.paused),
+    });
+    $('tf-plan-submit').disabled = false;
+    if (!ok) {
+      $('tf-plan-error').textContent = capitalise(body.error || 'Not scheduled.');
+      return;
+    }
+    $('tf-plan-dialog').close();
+    showNotice('ok', capitalise(body.done));
+    await loadInfo();
+  }
+
   // ----- What goes -----
 
   async function pollJobs() {
@@ -326,6 +511,7 @@
     if (jobs.some((j) => before.get(j.id) === 'running' && j.state !== 'running')) {
       if (here.place) goHere(here.path);
       if (remote && remote.protocol !== 'scp') goThere(there.path);
+      loadInfo();
     }
     drawJobs();
   }
@@ -367,6 +553,7 @@
     $('tf-unavailable').textContent = why ? capitalise(why) : '';
     $('tf-form').hidden = Boolean(why);
     drawConnections();
+    drawPlans();
     syncForm();
   }
 
@@ -383,6 +570,7 @@
       }
     }
     $('tf-place').value = here.place;
+    drawPlans();
   }
 
   async function show() {
@@ -394,7 +582,10 @@
     $('tf-page').hidden = false;
     timer = setInterval(() => {
       if (route === 'transfer' && session.logged_in) {
-        if (jobs.some((j) => j.state === 'running')) pollJobs();
+        // One on a schedule may start by itself.
+        beat += 1;
+        if (jobs.some((j) => j.state === 'running') || beat % 10 === 0) pollJobs();
+        if (beat % 30 === 0 && !document.querySelector('dialog[open]')) loadInfo();
       } else {
         clearInterval(timer);
         timer = null;
@@ -405,12 +596,14 @@
   function clear() {
     info = null;
     jobs = [];
-    drawnConnections = '';
+    drawnConnections = drawnPlans = '';
+    choices = [];
+    changing = null;
     disconnect();
     here = { ...side(), place: '' };
     $('tf-password').value = '';
     $('tf-page').hidden = true;
-    for (const id of ['tf-there-rows', 'tf-here-rows', 'tf-jobs', 'tf-place']) $(id).replaceChildren();
+    for (const id of ['tf-there-rows', 'tf-here-rows', 'tf-jobs', 'tf-place', 'tf-plans']) $(id).replaceChildren();
   }
 
   $('tf-form').addEventListener('submit', connect);
@@ -439,6 +632,9 @@
     goHere('');
   });
   $('tf-scp-path').addEventListener('input', sync);
+  $('tf-plan-open').addEventListener('click', () => openPlan(null));
+  $('tf-plan-what').addEventListener('change', syncPlan);
+  $('tf-plan-form').addEventListener('submit', submitPlan);
   $('tf-get').addEventListener('click', () => start('get'));
   $('tf-put').addEventListener('click', () => start('put'));
 

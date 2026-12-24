@@ -4,6 +4,11 @@
 //! `users` group, marked as a Paritas user in its comment (GECOS) field,
 //! with a Samba password (in Samba's own password database). Only accounts
 //! so marked are listed or removed.
+//!
+//! Each gets a number (uid) of its own, from [`FIRST`] on. Files keep the
+//! number of who wrote them, so a number is never given twice, not even
+//! after its user is removed: the highest one given is kept with the
+//! settings ([`NUMBERS`]).
 
 /// The comment (GECOS) field that marks a Paritas user.
 pub const MARK: &str = "Paritas user";
@@ -12,6 +17,38 @@ pub const MARK: &str = "Paritas user";
 /// boot): their `/etc/passwd` and `/etc/shadow` lines. Only written if
 /// `/boot/config` exists.
 pub const SAVED: &str = "/boot/config/users";
+
+/// The first number for a user: above those that other accounts, and
+/// containers (often 1000), have.
+pub const FIRST: u32 = 3000;
+
+/// The last one: those above are the system's own.
+const LAST: u32 = 59_999;
+
+/// The file with the highest number ever given, beside the users saved.
+pub const NUMBERS: &str = "numbers";
+
+/// The highest number given as far as is known: from the text of a
+/// [`NUMBERS`] file, and the Paritas users of a passwd-format listing.
+pub fn highest(numbers: &str, passwd: &str) -> u32 {
+    let kept = numbers.trim().parse().unwrap_or(0);
+    let used = passwd.lines().filter_map(|l| {
+        let fields: Vec<&str> = l.split(':').collect();
+        (fields.len() >= 5 && fields[4] == MARK).then(|| fields[2].parse().ok())?
+    });
+    used.fold(kept, u32::max)
+}
+
+/// The number for a new user: above `highest`, and no other account's.
+pub fn next_number(highest: u32, passwd: &str) -> Result<u32, String> {
+    let taken: std::collections::BTreeSet<u32> = passwd
+        .lines()
+        .filter_map(|l| l.split(':').nth(2)?.parse().ok())
+        .collect();
+    (highest.saturating_add(1).max(FIRST)..=LAST)
+        .find(|n| !taken.contains(n))
+        .ok_or_else(|| format!("no user number is left below {LAST}"))
+}
 
 /// The lines of a passwd- or shadow-format listing for `users`.
 pub fn lines_of(listing: &str, users: &[String]) -> String {
@@ -100,11 +137,48 @@ mod sys {
         Ok(())
     }
 
+    /// Where the highest number given is kept: with the settings on the
+    /// Paritas OS, with the records elsewhere.
+    fn numbers_file() -> std::path::PathBuf {
+        let saved = std::path::Path::new(SAVED);
+        if saved.parent().is_some_and(|p| p.is_dir()) {
+            saved.join(NUMBERS)
+        } else {
+            "/var/lib/paritas/user-numbers".into()
+        }
+    }
+
+    /// The highest number given, as far as is known.
+    fn highest_given(passwd: &str) -> Result<u32, String> {
+        let file = numbers_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(highest(&text, passwd)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(highest("", passwd)),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        }
+    }
+
+    /// Keeps `number` as the highest given. Done before it is used, so that
+    /// a power cut cannot have it given again.
+    fn keep_highest(number: u32) -> Result<(), String> {
+        let file = numbers_file();
+        let err = |e| format!("{}: {e}", file.display());
+        let tmp = file.with_extension("new");
+        std::fs::create_dir_all(file.parent().expect("a file in a folder")).map_err(err)?;
+        let mut f = std::fs::File::create(&tmp).map_err(err)?;
+        writeln!(f, "{number}")
+            .and_then(|()| f.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .map_err(err)
+    }
+
+    fn passwd() -> Result<String, String> {
+        std::fs::read_to_string("/etc/passwd").map_err(|e| format!("/etc/passwd: {e}"))
+    }
+
     /// The Paritas users.
     pub fn list() -> Result<Vec<String>, String> {
-        std::fs::read_to_string("/etc/passwd")
-            .map(|p| users_in(&p))
-            .map_err(|e| format!("/etc/passwd: {e}"))
+        passwd().map(|p| users_in(&p))
     }
 
     fn check_password(password: &str) -> Result<(), String> {
@@ -140,9 +214,14 @@ mod sys {
         if !installed("smbpasswd") {
             return Err("Samba is not installed (apt install samba)".into());
         }
+        let now = passwd()?;
+        let number = next_number(highest_given(&now)?, &now)?;
+        keep_highest(number)?;
         run(
             "useradd",
             &[
+                "-u",
+                &number.to_string(),
                 "-M",
                 "-N",
                 "-g",
@@ -167,6 +246,8 @@ mod sys {
         if !list()?.iter().any(|u| u == name) {
             return Err(format!("there is no Paritas user {name}"));
         }
+        // One made before numbers were kept has the highest yet, maybe.
+        keep_highest(highest_given(&passwd()?)?)?;
         if installed("smbpasswd") {
             let _ = run("smbpasswd", &["-x", name], None);
         }
@@ -190,5 +271,26 @@ mod tests {
             lines_of(passwd, &["zoe".into()]),
             "zoe:x:1002:100:Paritas user:/home/zoe:/usr/sbin/nologin\n"
         );
+    }
+
+    #[test]
+    fn a_number_is_never_given_twice() {
+        let line = |name: &str, n: u32, mark: &str| format!("{name}:x:{n}:100:{mark}:/:/bin/no\n");
+        let bob = line("bob", 65_000, "Bob");
+        assert_eq!(highest("", &bob), 0, "not a Paritas user");
+        assert_eq!(next_number(0, &bob), Ok(FIRST));
+        // One from before, with a number from before.
+        let old = line("alice", 1001, MARK) + &bob;
+        assert_eq!(next_number(highest("", &old), &old), Ok(FIRST));
+        // The last user was removed: their number stays theirs.
+        assert_eq!(next_number(highest("3000\n", &old), &old), Ok(3001));
+        let taken = old.clone() + &line("app", 3001, "Some app");
+        assert_eq!(next_number(3000, &taken), Ok(3002));
+        // A list ahead of the file, and a file that makes no sense.
+        let ahead = old + &line("zoe", 3007, MARK);
+        assert_eq!(highest("3002", &ahead), 3007);
+        assert_eq!(highest("what", &ahead), 3007);
+        assert!(next_number(LAST, "").is_err());
+        assert!(next_number(u32::MAX, "").is_err());
     }
 }

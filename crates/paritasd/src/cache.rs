@@ -138,6 +138,9 @@ pub struct CacheConfig {
     /// when asked.
     #[serde(default = "default_mover_at")]
     pub mover_at: Option<String>,
+    /// Its two halves, if it is on two disks that mirror each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<crate::mirror::Mirror>,
 }
 
 fn default_min_free() -> u64 {
@@ -157,6 +160,7 @@ impl CacheConfig {
             filesystem,
             min_free: default_min_free().min(bytes / 10),
             mover_at: default_mover_at(),
+            mirror: None,
         }
     }
 }
@@ -226,6 +230,89 @@ pub struct CacheStatus {
     pub unprotected_bytes: u64,
     /// The mover.
     pub mover: MoverStatus,
+    /// When the disk was last told which space is unused (TRIM); `None` if it
+    /// does not take that, or was not yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trimmed: Option<Trimmed>,
+    /// Its two disks, if they mirror each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<crate::mirror::MirrorStatus>,
+}
+
+/// The last time the cache's disk was told which of its space is unused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trimmed {
+    /// The cache's filesystem.
+    pub uuid: String,
+    /// When, in seconds since 1970.
+    pub at: u64,
+    /// How much was told of, in bytes.
+    pub bytes: u64,
+    /// Why it did not work, if it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// How often the cache's disk is told which space is unused.
+pub const TRIM_EVERY: u64 = 7 * 86_400;
+
+/// Tells the cache's disk once a week which of its space is unused (TRIM):
+/// an SSD that does not know writes slower as time goes by, and wears out
+/// sooner. Array disks are not told: parity covers their unused space too.
+#[derive(Debug, Default)]
+pub struct Trims {
+    file: Option<PathBuf>,
+    last: std::sync::Mutex<Option<Trimmed>>,
+}
+
+impl Trims {
+    /// The last time is kept in `file` (nowhere if `None`).
+    pub fn new(file: Option<PathBuf>) -> Trims {
+        let last = file.as_deref().and_then(crate::record::load);
+        Trims {
+            file,
+            last: std::sync::Mutex::new(last),
+        }
+    }
+
+    /// The last time for the cache `uuid`.
+    pub fn last(&self, uuid: &str) -> Option<Trimmed> {
+        let last = self.last.lock().unwrap().clone();
+        last.filter(|t| t.uuid == uuid)
+    }
+
+    /// Whether it is time again for the cache `uuid`, at `now`. A clock that
+    /// was ahead does not put it off.
+    pub fn due(&self, uuid: &str, now: u64) -> bool {
+        self.last(uuid).is_none_or(|t| {
+            // One that did not work may work tomorrow.
+            let every = if t.error.is_some() {
+                86_400
+            } else {
+                TRIM_EVERY
+            };
+            now.abs_diff(t.at) >= every
+        })
+    }
+
+    /// Keeps what came of it.
+    pub fn done(&self, new: Trimmed) {
+        if let Some(file) = &self.file {
+            let text = serde_json::to_vec_pretty(&new).expect("serialises");
+            if let Err(e) = crate::record::save(file, &text) {
+                eprintln!("paritasd: {}: {e}", file.display());
+            }
+        }
+        *self.last.lock().unwrap() = Some(new);
+    }
+}
+
+/// The bytes in `fstrim -v`'s answer: `/mnt/cache: 1 GiB (1073741824 bytes)
+/// trimmed`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn trimmed_bytes(said: &str) -> Option<u64> {
+    let (before, _) = said.rsplit_once(" bytes)")?;
+    before.rsplit_once('(')?.1.parse().ok()
 }
 
 /// A data disk the mover could move a file to.
@@ -422,9 +509,10 @@ pub use sys::*;
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
 
     fn c(path: &Path) -> std::io::Result<CString> {
         CString::new(path.as_os_str().as_bytes())
@@ -465,6 +553,15 @@ mod sys {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    type ListXattr =
+        unsafe extern "C" fn(*const libc::c_char, *mut libc::c_char, libc::size_t) -> libc::ssize_t;
+    type GetXattr = unsafe extern "C" fn(
+        *const libc::c_char,
+        *const libc::c_char,
+        *mut libc::c_void,
+        libc::size_t,
+    ) -> libc::ssize_t;
+
     /// The lease's state on `fd`: whether it is still a write lease (no one
     /// has opened the file since it was taken).
     fn lease_held(fd: &OwnedFd) -> bool {
@@ -472,12 +569,18 @@ mod sys {
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETLEASE) == libc::F_WRLCK }
     }
 
-    /// The extended attributes of `path` (not following a link): user data
-    /// Samba keeps (DOS attributes), ACLs, capabilities.
-    fn xattrs(path: &Path) -> std::io::Result<Vec<(CString, Vec<u8>)>> {
+    /// The extended attributes of `path`: user data Samba keeps (DOS
+    /// attributes), ACLs, capabilities. With `follow`, of what a link leads
+    /// to, as for an open file's [`fd_path`].
+    fn xattrs(path: &Path, follow: bool) -> std::io::Result<Vec<(CString, Vec<u8>)>> {
         let p = c(path)?;
+        let (list, get) = if follow {
+            (libc::listxattr as ListXattr, libc::getxattr as GetXattr)
+        } else {
+            (libc::llistxattr as ListXattr, libc::lgetxattr as GetXattr)
+        };
         // SAFETY: valid C strings and buffers of the given sizes throughout.
-        let len = unsafe { libc::llistxattr(p.as_ptr(), std::ptr::null_mut(), 0) };
+        let len = unsafe { list(p.as_ptr(), std::ptr::null_mut(), 0) };
         if len < 0 {
             let e = std::io::Error::last_os_error();
             return if e.raw_os_error() == Some(libc::ENOTSUP) {
@@ -488,20 +591,19 @@ mod sys {
         }
         let mut names = vec![0u8; len as usize];
         let len = check(unsafe {
-            libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) as libc::c_int
+            list(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) as libc::c_int
         })?;
         names.truncate(len as usize);
         let mut out = Vec::new();
         for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
             let name = CString::new(name).expect("no NUL inside");
-            let size =
-                unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            let size = unsafe { get(p.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
             if size < 0 {
                 continue;
             }
             let mut value = vec![0u8; size as usize];
             let size = unsafe {
-                libc::lgetxattr(
+                get(
                     p.as_ptr(),
                     name.as_ptr(),
                     value.as_mut_ptr().cast(),
@@ -534,9 +636,14 @@ mod sys {
         Ok(())
     }
 
-    /// Gives `path` (not following a link) the owner, mode, extended
-    /// attributes and times in `st`, read from `from`.
-    fn copy_metadata(from: &Path, st: &libc::stat, path: &Path, link: bool) -> std::io::Result<()> {
+    /// Gives `path` (not following a link) the owner, mode and times in `st`,
+    /// and the extended attributes `attrs`.
+    fn copy_metadata(
+        attrs: &[(CString, Vec<u8>)],
+        st: &libc::stat,
+        path: &Path,
+        link: bool,
+    ) -> std::io::Result<()> {
         let p = c(path)?;
         // SAFETY: a valid C string throughout.
         check(unsafe { libc::lchown(p.as_ptr(), st.st_uid, st.st_gid) })?;
@@ -544,7 +651,7 @@ mod sys {
             // After the owner: chown clears the set-user-ID bits.
             crate::files::chmod_at(path, st.st_mode & 0o7777)?;
         }
-        set_xattrs(path, &xattrs(from)?)?;
+        set_xattrs(path, attrs)?;
         let times = [
             libc::timespec {
                 tv_sec: st.st_atime,
@@ -566,50 +673,130 @@ mod sys {
         Ok(())
     }
 
+    /// A folder held open. What is done in it is done there, wherever its
+    /// name, or that of a folder above it, leads by now: users of a share
+    /// may change them while the mover, which is root, works.
+    #[derive(Debug)]
+    pub struct Folder(OwnedFd);
+
+    impl Folder {
+        /// Opens folder `rel` of `root`, which may hold no link, not even one
+        /// that stays inside.
+        pub fn open(root: &Path, rel: &Path) -> std::io::Result<Folder> {
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            let mut at = Folder(open(root, flags, 0)?);
+            for part in rel.components() {
+                at = at.child(name_of(part)?)?;
+            }
+            Ok(at)
+        }
+
+        /// Opens its folder `name`, not following a link.
+        fn child(&self, name: &OsStr) -> std::io::Result<Folder> {
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            open(&self.at(name), flags, 0).map(Folder)
+        }
+
+        /// The path of the entry `name` in it (`.` for the folder itself),
+        /// for as long as it is open.
+        pub fn at(&self, name: impl AsRef<Path>) -> PathBuf {
+            fd_path(&self.0).join(name)
+        }
+
+        /// Whether nothing is in it.
+        pub fn is_empty(&self) -> bool {
+            std::fs::read_dir(fd_path(&self.0)).is_ok_and(|mut d| d.next().is_none())
+        }
+
+        fn sync(&self) {
+            // SAFETY: fsync on an open descriptor.
+            unsafe { libc::fsync(self.0.as_raw_fd()) };
+        }
+    }
+
+    /// What is open as `fd`, as a path.
+    fn fd_path(fd: &OwnedFd) -> PathBuf {
+        format!("/proc/self/fd/{}", fd.as_raw_fd()).into()
+    }
+
+    /// One name of a path inside a share: not `..`, nor the root.
+    fn name_of(part: Component<'_>) -> std::io::Result<&OsStr> {
+        match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        }
+    }
+
     /// Makes the folders of `rel` (a folder path inside the share) under
     /// `to`, as they are under `from`: same owner, mode and attributes.
-    pub fn make_folders(from: &Path, to: &Path, rel: &Path) -> std::io::Result<()> {
-        let mut src = from.to_path_buf();
-        let mut dst = to.to_path_buf();
+    /// Gives back the last one, open, of each side.
+    pub fn make_folders(from: &Path, to: &Path, rel: &Path) -> std::io::Result<(Folder, Folder)> {
+        let mut src = Folder::open(from, Path::new(""))?;
+        let mut dst = Folder::open(to, Path::new(""))?;
+        let mut so_far = to.to_path_buf();
         for part in rel.components() {
-            src.push(part);
-            dst.push(part);
-            match lstat(&dst) {
-                Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => continue,
-                Ok(_) => {
+            let name = name_of(part)?;
+            so_far.push(name);
+            let below = src.child(name)?;
+            let made = {
+                let p = c(&dst.at(name))?;
+                // SAFETY: a valid C string.
+                match check(unsafe { libc::mkdir(p.as_ptr(), 0o700) }) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(e) => return Err(e),
+                }
+            };
+            let new = dst.child(name).map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOTDIR | libc::ELOOP) => std::io::Error::other(format!(
+                    "{} is in the way, and not a folder",
+                    so_far.display()
+                )),
+                _ => e,
+            })?;
+            if made {
+                // Still the one made here, not another put in its place.
+                let st = fstat(&new.0)?;
+                // SAFETY: it cannot fail.
+                let me = unsafe { libc::geteuid() };
+                if st.st_uid != me || st.st_mode & 0o7777 & !libc::S_ISGID != 0o700 {
                     return Err(std::io::Error::other(format!(
-                        "{} is in the way, and not a folder",
-                        dst.display()
+                        "{} was changed while it was being made",
+                        so_far.display()
                     )));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                let of = fstat(&below.0)?;
+                let attrs = xattrs(&fd_path(&below.0), true)?;
+                copy_metadata(&attrs, &of, &new.at("."), false)?;
             }
-            let st = lstat(&src)?;
-            let p = c(&dst)?;
-            // SAFETY: a valid C string.
-            match check(unsafe { libc::mkdir(p.as_ptr(), 0o700) }) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-            copy_metadata(&src, &st, &dst, false)?;
+            (src, dst) = (below, new);
         }
-        Ok(())
+        Ok((src, dst))
     }
 
     /// How many of `rel`'s folders `root` has, from the first down.
     pub fn folder_depth(root: &Path, rel: &Path) -> usize {
-        let mut path = root.to_path_buf();
+        let Ok(mut at) = Folder::open(root, Path::new("")) else {
+            return 0;
+        };
         let mut depth = 0;
         for part in rel.components() {
-            path.push(part);
-            if !path.is_dir() {
-                break;
+            match name_of(part).and_then(|name| at.child(name)) {
+                Ok(below) => at = below,
+                Err(_) => break,
             }
             depth += 1;
         }
         depth
+    }
+
+    /// Removes folder `rel` of the share's folder `root`, if it is empty.
+    pub fn remove_folder(root: &Path, rel: &Path) -> std::io::Result<()> {
+        match (rel.parent(), rel.file_name()) {
+            (Some(parent), Some(name)) => std::fs::remove_dir(Folder::open(root, parent)?.at(name)),
+            // The share's own: only root may change what is around it.
+            _ => std::fs::remove_dir(root),
+        }
     }
 
     /// Moves `rel` (a file or symbolic link, relative to the share's
@@ -617,7 +804,8 @@ mod sys {
     /// filesystem), as described in the module's documentation. `stop`
     /// abandons a copy under way. `link_to`, for a file with several names,
     /// is the new place of a name already moved: this one is linked to it.
-    /// With `verify`, the copy is read back from its disk and compared
+    /// Its folders are opened once, and worked in from then on
+    /// ([`Folder`]). With `verify`, the copy is read back from its disk and compared
     /// before the file it was made from is removed.
     pub fn move_one(
         from: &Path,
@@ -627,18 +815,20 @@ mod sys {
         verify: bool,
         stop: &dyn Fn() -> bool,
     ) -> std::io::Result<Moved> {
-        let src = from.join(rel);
-        let dst = to.join(rel);
+        let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        };
+        // Looked at before any folder is made on the other side.
+        lstat(&Folder::open(from, parent)?.at(name))?;
+        let (src_dir, dst_dir) = make_folders(from, to, parent)?;
+        let (src, dst) = (src_dir.at(name), dst_dir.at(name));
         let st = lstat(&src)?;
         if lstat(&dst).is_ok() {
             return Ok(Moved::Skipped(format!(
                 "{}: there is already one at {}",
                 rel.display(),
-                dst.display()
+                to.join(rel).display()
             )));
-        }
-        if let Some(parent) = rel.parent() {
-            make_folders(from, to, parent)?;
         }
         // In the mover's folder at the top of the destination's filesystem
         // (`to` is a share's folder there): one file moves at a time.
@@ -655,7 +845,7 @@ mod sys {
             let target = std::fs::read_link(&src)?;
             std::os::unix::fs::symlink(&target, &temp)?;
             let moved = (|| {
-                copy_metadata(&src, &st, &temp, true)?;
+                copy_metadata(&xattrs(&src, false)?, &st, &temp, true)?;
                 rename_new(&temp, &dst)?;
                 std::fs::remove_file(&src)
             })();
@@ -670,7 +860,12 @@ mod sys {
                 rel.display()
             )));
         }
-        let source = open(&src, libc::O_RDONLY | libc::O_NOFOLLOW, 0)?;
+        // Not waiting, should a pipe be there by now.
+        let source = open(
+            &src,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        )?;
         // SAFETY: fcntl on an open descriptor.
         if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
             let e = std::io::Error::last_os_error();
@@ -680,11 +875,29 @@ mod sys {
             }));
         }
         let before = fstat(&source)?;
+        // Whether the name still is that of the file that was opened.
+        let still_it =
+            || lstat(&src).is_ok_and(|st| (st.st_dev, st.st_ino) == (before.st_dev, before.st_ino));
         if let Some(first) = link_to {
             // Another name of a file already moved: linked to it, so the
             // names stay one file.
-            std::fs::hard_link(first, &temp)?;
+            let first = first.strip_prefix(to).map_err(std::io::Error::other)?;
+            let (Some(parent), Some(name)) = (first.parent(), first.file_name()) else {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            };
+            std::fs::hard_link(Folder::open(to, parent)?.at(name), &temp)?;
             let moved = (|| {
+                // It may have been changed since, or be another by now.
+                let of = |st: &libc::stat| {
+                    let kind = st.st_mode & libc::S_IFMT;
+                    (kind, st.st_uid, st.st_size, st.st_mtime, st.st_mtime_nsec)
+                };
+                if of(&lstat(&temp)?) != of(&before) || !still_it() {
+                    return Ok(Moved::Skipped(format!(
+                        "{}: changed while it was being moved",
+                        rel.display()
+                    )));
+                }
                 rename_new(&temp, &dst)?;
                 if !lease_held(&source) {
                     std::fs::remove_file(&dst)?;
@@ -693,7 +906,7 @@ mod sys {
                 std::fs::remove_file(&src)?;
                 Ok(Moved::Done(0))
             })();
-            if moved.is_err() {
+            if !matches!(moved, Ok(Moved::Done(_))) {
                 let _ = std::fs::remove_file(&temp);
             }
             return moved;
@@ -727,7 +940,7 @@ mod sys {
                     }
                 }
             }
-            copy_metadata(&src, &before, &temp, false)?;
+            copy_metadata(&xattrs(&fd_path(&source), true)?, &before, &temp, false)?;
             check(unsafe { libc::fsync(target.as_raw_fd()) })?;
             let after = fstat(&source)?;
             let changed = (
@@ -743,14 +956,14 @@ mod sys {
                 before.st_ctime,
                 before.st_ctime_nsec,
             );
-            if changed || !lease_held(&source) {
+            if changed || !lease_held(&source) || !still_it() {
                 return Ok(Moved::Skipped(format!(
                     "{}: changed while it was being moved",
                     rel.display()
                 )));
             }
             rename_new(&temp, &dst)?;
-            sync_folder(dst.parent().unwrap_or(to));
+            dst_dir.sync();
             if !lease_held(&source) {
                 // Opened at the last moment: it stays where it was.
                 std::fs::remove_file(&dst)?;
@@ -929,19 +1142,18 @@ mod sys {
         .map(drop)
     }
 
-    fn sync_folder(dir: &Path) {
-        if let Ok(fd) = open(dir, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-            // SAFETY: fsync on an open descriptor.
-            unsafe { libc::fsync(fd.as_raw_fd()) };
-        }
-    }
-
     /// Partitions `disk` for the cache, destroying what is on it: its first
     /// and last MiB are cleared (old partition tables and filesystem
     /// signatures), and a GPT is written with one partition, from 1 MiB to
     /// the end of the disk (rounded down to 1 MiB), named
     /// [`PARTITION_NAME`]. Gives back the partition's device.
     pub fn prepare(disk: &Path) -> Result<PathBuf, String> {
+        prepare_sized(disk, None)
+    }
+
+    /// [`prepare`], with a partition of `bytes`, if given, and the rest of the
+    /// disk left alone: as large as the other half of a mirror.
+    pub fn prepare_sized(disk: &Path, bytes: Option<u64>) -> Result<PathBuf, String> {
         use crate::device::BlockDevice;
         const MIB: u64 = 1 << 20;
         let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
@@ -952,8 +1164,8 @@ mod sys {
                 disk.display()
             )
         };
-        let g = crate::gpt::Geometry::new(dev.size(), bs as u32).ok_or_else(too_small)?;
-        let end = (g.last_usable_lba + 1) * bs / MIB * MIB;
+        let end = MIB + room(&dev);
+        let end = bytes.map_or(end, |b| end.min(MIB + b / MIB * MIB));
         if end < MIB + (1 << 30) {
             return Err(too_small());
         }
@@ -990,6 +1202,37 @@ mod sys {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Whether `disk` can be told which of its space is unused.
+    pub fn takes_trim(disk: &Path) -> bool {
+        disk.file_name()
+            .map(|name| {
+                Path::new("/sys/class/block")
+                    .join(name)
+                    .join("queue/discard_max_bytes")
+            })
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .is_some_and(|most| most > 0)
+    }
+
+    /// Tells the disks of the filesystem at `point` which of its space is
+    /// unused, and says how much that is.
+    pub fn trim(point: &Path) -> Result<u64, String> {
+        let said = crate::fs::host_output("fstrim", &["-v".as_ref(), point.as_os_str()])?;
+        Ok(trimmed_bytes(&said).unwrap_or(0))
+    }
+
+    /// How large the cache's partition can be on `dev`: from 1 MiB on, to where
+    /// the backup of the partition table is, in whole MiB. 0 if it is too small
+    /// for one.
+    pub fn room(dev: &crate::device::BlockDevice) -> u64 {
+        const MIB: u64 = 1 << 20;
+        let bs = dev.logical_block_size();
+        crate::gpt::Geometry::new(dev.size(), bs).map_or(0, |g| {
+            ((g.last_usable_lba + 1) * u64::from(bs) / MIB).saturating_sub(1) * MIB
+        })
     }
 
     /// The device of partition `number` of `disk`, as the kernel lists it.
@@ -1094,7 +1337,11 @@ mod sys {
         let mut folders = Vec::new();
         let mut stack = vec![PathBuf::new()];
         while let Some(rel) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
+            // Held open while it is read: not a link's target.
+            let Ok(folder) = Folder::open(root, &rel) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(folder.at(".")) else {
                 continue;
             };
             for e in entries.flatten() {
@@ -1227,6 +1474,37 @@ mod tests {
             Some(0)
         );
         assert_eq!(choose_disk(&[], Allocation::MostFree, false, 0, 1), None);
+    }
+
+    #[test]
+    fn trimmed_once_a_week() {
+        let said = "/proc/1/root/mnt/cache (x): 1.5 TiB (1610612736 bytes) trimmed\n";
+        assert_eq!(trimmed_bytes(said), Some(1_610_612_736));
+        assert_eq!(trimmed_bytes("what"), None);
+        let file = std::env::temp_dir().join(format!("paritas-trim-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let t = Trims::new(Some(file.clone()));
+        let now = 1_800_000_000;
+        assert!(t.due("a", now));
+        t.done(Trimmed {
+            uuid: "a".into(),
+            at: now,
+            bytes: 5,
+            error: None,
+        });
+        let t = Trims::new(Some(file.clone()));
+        assert_eq!(t.last("a").unwrap().bytes, 5);
+        assert!(!t.due("a", now + TRIM_EVERY - 1) && t.due("a", now + TRIM_EVERY));
+        assert!(t.due("a", now - TRIM_EVERY), "the clock was ahead");
+        assert!(t.due("b", now) && t.last("b").is_none(), "another cache");
+        t.done(Trimmed {
+            uuid: "a".into(),
+            at: now,
+            bytes: 0,
+            error: Some("no".into()),
+        });
+        assert!(!t.due("a", now + 86_399) && t.due("a", now + 86_400));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -1383,6 +1661,74 @@ mod linux_tests {
         assert!(blocks * 512 < 1 << 20, "{blocks} blocks");
         for dir in [&from, &to] {
             std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
+        }
+    }
+
+    /// A folder that a user of the share puts a link in place of leads
+    /// nowhere: nothing is read, written or removed through it.
+    #[test]
+    fn links_in_place_of_folders_lead_nowhere() {
+        let (from, to, outside) = (temp("led-from"), temp("led-to"), temp("led-outside"));
+        let rel = Path::new("a/f");
+        let never = || false;
+        let link = |at: &Path| {
+            let _ = std::fs::remove_dir_all(at);
+            std::os::unix::fs::symlink(&outside, at).unwrap();
+        };
+        std::fs::write(outside.join("f"), b"secret").unwrap();
+        // In what is moved.
+        link(&from.join("a"));
+        assert!(move_one(&from, &to, rel, None, true, &never).is_err());
+        assert!(make_folders(&from, &to, Path::new("a")).is_err());
+        assert!(!to.join("a").exists(), "no folder made for it");
+        assert_eq!(tree(&from).0.len(), 1, "the link itself");
+        // Where it is moved to.
+        std::fs::remove_file(from.join("a")).unwrap();
+        std::fs::create_dir(from.join("a")).unwrap();
+        std::fs::write(from.join("a/f"), b"mine").unwrap();
+        std::fs::remove_file(outside.join("f")).unwrap();
+        link(&to.join("a"));
+        assert!(move_one(&from, &to, rel, None, true, &never).is_err());
+        assert_eq!(folder_depth(&to, Path::new("a")), 0);
+        assert!(std::fs::read(from.join("a/f")).unwrap() == b"mine");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // What is removed, and paths that lead out.
+        std::fs::create_dir(outside.join("empty")).unwrap();
+        assert!(remove_folder(&to, Path::new("a/empty")).is_err());
+        assert!(outside.join("empty").is_dir());
+        assert!(Folder::open(&to, Path::new("../share")).is_err());
+        // A folder held open is the same one after its name has gone.
+        let held = Folder::open(&from, Path::new("a")).unwrap();
+        std::fs::rename(from.join("a"), from.join("b")).unwrap();
+        link(&from.join("a"));
+        assert!(std::fs::read(held.at("f")).unwrap() == b"mine");
+        for dir in [from, to, outside] {
+            std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// The names of one file stay one file, unless the first was changed.
+    #[test]
+    fn names_of_one_file_stay_together() {
+        use std::os::unix::fs::MetadataExt;
+        let (from, to) = (temp("names-from"), temp("names-to"));
+        std::fs::create_dir(from.join("a")).unwrap();
+        std::fs::write(from.join("a/1"), b"data").unwrap();
+        std::fs::hard_link(from.join("a/1"), from.join("2")).unwrap();
+        std::fs::hard_link(from.join("a/1"), from.join("3")).unwrap();
+        let moved = move_soon(&from, &to, Path::new("a/1"), None, true).unwrap();
+        assert_eq!(moved, Moved::Done(4));
+        let first = to.join("a/1");
+        let moved = move_soon(&from, &to, Path::new("2"), Some(&first), true).unwrap();
+        assert_eq!(moved, Moved::Done(0));
+        let ino = |p: &str| std::fs::metadata(to.join(p)).unwrap().ino();
+        assert_eq!(ino("a/1"), ino("2"));
+        std::fs::write(&first, b"other data").unwrap();
+        let moved = move_soon(&from, &to, Path::new("3"), Some(&first), true).unwrap();
+        assert!(matches!(moved, Moved::Skipped(_)), "{moved:?}");
+        assert!(from.join("3").exists() && !to.join("3").exists());
+        for dir in [from, to] {
+            std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         }
     }
 

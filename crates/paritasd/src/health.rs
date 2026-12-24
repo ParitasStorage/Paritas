@@ -257,6 +257,32 @@ pub fn unknown_usb_bridge(json: &Value) -> bool {
         .any(|m| m.contains("Unknown USB bridge"))
 }
 
+/// The types smartctl may be told for a USB bridge it does not recognise,
+/// besides `sat`, by its maker (the USB vendor ID). They use commands of the
+/// maker's own, which another's chip may take for something else, so they
+/// are tried with that maker's only.
+pub fn bridge_types(vendor: &str) -> &'static [&'static str] {
+    match vendor {
+        // JMicron: NVMe enclosures, then old ones for IDE and SATA.
+        "152d" => &["sntjmicron", "usbjmicron"],
+        // ASMedia and Realtek: NVMe enclosures.
+        "174c" => &["sntasmedia"],
+        "0bda" => &["sntrealtek"],
+        // Old enclosures.
+        "04b4" => &["usbcypress"],
+        "04fc" => &["usbsunplus"],
+        "067b" => &["usbprolific"],
+        _ => &[],
+    }
+}
+
+/// Whether smartctl's answer has something of the disk's own health in it.
+pub fn answers(json: &Value) -> bool {
+    json["smart_status"]["passed"].is_boolean()
+        || json["nvme_smart_health_information_log"].is_object()
+        || json["ata_smart_attributes"]["table"].is_array()
+}
+
 /// Whether smartctl's I/O report (`-r ioctl`) shows the ATA pass-through
 /// itself was refused: then the device does not speak ATA through its USB
 /// bridge, and smartctl's "SLEEP mode" is the empty reply misread.
@@ -884,11 +910,11 @@ mod sys {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    fn smartctl(disk: &Path, args: &[&str], sat: bool) -> Result<Value, String> {
+    fn smartctl(disk: &Path, args: &[&str], kind: Option<&str>) -> Result<Value, String> {
         let mut cmd = Command::new("smartctl");
         cmd.arg("-j").args(args);
-        if sat {
-            cmd.args(["-d", "sat"]);
+        if let Some(kind) = kind {
+            cmd.args(["-d", kind]);
         }
         let out = cmd
             .arg(disk)
@@ -918,23 +944,48 @@ mod sys {
             .is_ok_and(|out| passthrough_refused(&String::from_utf8_lossy(&out.stdout)))
     }
 
+    /// The USB vendor and product IDs of what `disk` is attached by.
+    fn usb_ids(disk: &Path) -> Option<(String, String)> {
+        let name = std::fs::canonicalize(disk).ok()?;
+        let at = Path::new("/sys/class/block").join(name.file_name()?);
+        let at = std::fs::canonicalize(at).ok()?;
+        let read = |p: std::path::PathBuf| Some(std::fs::read_to_string(p).ok()?.trim().to_owned());
+        at.ancestors()
+            .find_map(|dir| Some((read(dir.join("idVendor"))?, read(dir.join("idProduct"))?)))
+    }
+
     /// Runs smartctl with `args`, again as SATA behind a USB bridge if it
-    /// did not recognise the bridge.
+    /// did not recognise the bridge, then as what the bridge's maker needs
+    /// ([`bridge_types`]).
     fn smartctl_any(disk: &Path, args: &[&str]) -> Result<Value, String> {
         crate::stick::asking(disk, || ask_smartctl(disk, args))
     }
 
     fn ask_smartctl(disk: &Path, args: &[&str]) -> Result<Value, String> {
-        let json = smartctl(disk, args, false)?;
+        let json = smartctl(disk, args, None)?;
         if unknown_usb_bridge(&json) {
-            if let Ok(sat) = smartctl(disk, args, true) {
+            if let Ok(sat) = smartctl(disk, args, Some("sat")) {
                 // A device that refuses ATA pass-through (a USB stick)
                 // reads as asleep; ask again, with the same power-mode
                 // query only (it wakes nothing), to tell.
-                if in_standby(&sat) && sat_refused(disk) {
+                let refused = in_standby(&sat) && sat_refused(disk);
+                if !refused && (in_standby(&sat) || answers(&sat)) {
+                    return Ok(sat);
+                }
+                let ids = usb_ids(disk);
+                let vendor = ids.as_ref().map_or("", |(v, _)| v.as_str());
+                for kind in bridge_types(vendor) {
+                    if smartctl(disk, &["-i", "-H", "-A"], Some(kind)).is_ok_and(|a| answers(&a)) {
+                        return smartctl(disk, args, Some(kind));
+                    }
+                }
+                if refused {
+                    let which = ids.map_or_else(String::new, |(v, p)| format!(", {v}:{p},"));
                     return Ok(serde_json::json!({
                         "smartctl": { "messages": [{
-                            "string": "its USB connection does not pass health data (SMART) through",
+                            "string": format!(
+                                "its USB connection{which} does not pass health data (SMART) through"
+                            ),
                             "severity": "information"
                         }]}
                     }));
@@ -1028,6 +1079,19 @@ mod tests {
                 "id": id, "raw": { "value": raw, "string": raw.to_string() }
             })).collect::<Vec<_>>() }
         })
+    }
+
+    #[test]
+    fn makers_commands_are_for_their_own_bridges() {
+        assert_eq!(bridge_types("152d")[0], "sntjmicron");
+        assert!(bridge_types("0781").is_empty(), "a flash stick's maker");
+        assert!(bridge_types("").is_empty());
+        assert!(answers(&ata(&[(5, 0)], 30, true, 0)));
+        assert!(answers(
+            &json!({"nvme_smart_health_information_log": {"temperature": 40}})
+        ));
+        let refused = json!({"smartctl": {"exit_status": 2, "messages": [{"string": "x"}]}});
+        assert!(!answers(&refused));
     }
 
     #[test]

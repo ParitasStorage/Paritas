@@ -27,6 +27,8 @@ use std::time::Duration;
 
 /// Where the connections are kept by default.
 pub const DEFAULT_CONFIG: &str = "/etc/paritas/transfers.json";
+/// The transfers on a schedule, beside them.
+const PLANS: &str = "transfer-plans.json";
 /// This server's own SSH key, beside them.
 const KEY: &str = "transfer-key";
 /// The package with rclone.
@@ -68,7 +70,7 @@ impl Protocol {
         }
     }
 
-    fn ssh(self) -> bool {
+    pub(crate) fn ssh(self) -> bool {
         matches!(self, Protocol::Sftp | Protocol::Scp)
     }
 }
@@ -137,6 +139,9 @@ pub struct TransfersInfo {
     /// The public half of this server's own SSH key, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The transfers done on a schedule.
+    #[serde(default)]
+    pub plans: Vec<crate::plans::PlanInfo>,
 }
 
 /// The host keys a computer showed.
@@ -205,7 +210,11 @@ pub struct Transfer {
     #[serde(default)]
     pub path: String,
     /// The files and folders to copy, by name, in the folder they are in.
+    #[serde(default)]
     pub names: Vec<String>,
+    /// Everything in the folder instead, also what is added later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
     /// What happens to those there already.
     #[serde(default)]
     pub existing: Existing,
@@ -389,8 +398,16 @@ fn literal(name: &str) -> String {
     out
 }
 
-/// rclone's filters for `names` in a folder, each whole, and no other.
-fn filters(names: &[String]) -> String {
+/// rclone's filters for `names` in a folder, each whole, and no other; or for
+/// `all` of it, but for what Paritas keeps there itself: what was deleted, and
+/// uploads not finished.
+fn filters(names: &[String], all: bool) -> String {
+    if all {
+        return format!(
+            "- /{}/**\n- .paritas-*\n- .paritas-*/**\n+ **\n",
+            crate::exports::BIN
+        );
+    }
     let mut out = String::new();
     for n in names {
         let n = literal(n);
@@ -442,7 +459,21 @@ struct Said {
 }
 
 fn said(line: &str) -> Said {
-    let v: Value = serde_json::from_str(line).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        // What ends it at once is not said as JSON, but after the time.
+        let line = line.trim();
+        let rest = line.split_once(' ').and_then(|(_, r)| r.split_once(' '));
+        let words = rest.map_or(line, |(_, r)| r);
+        let words: String = words
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        return Said {
+            error: line.contains("Failed").then_some(words),
+            ..Said::default()
+        };
+    };
     let msg = v["msg"].as_str().unwrap_or_default();
     let object = v["object"].as_str().map(str::to_string);
     let clean = |s: &str| -> String {
@@ -521,6 +552,12 @@ pub struct Transfers {
     programs: Box<dyn Programs>,
     /// One change of the connections at a time.
     change: Mutex<()>,
+    /// Those done on a schedule.
+    pub plans: crate::plans::Plans,
+    /// Set while the server stops: what is cut short then goes on later.
+    ending: std::sync::atomic::AtomicBool,
+    /// Who is told when one of those fails.
+    pub notifier: std::sync::OnceLock<std::sync::Arc<crate::notify::Notifier>>,
 }
 
 impl Default for Transfers {
@@ -592,7 +629,23 @@ impl Transfers {
             config,
             programs,
             change: Mutex::new(()),
+            plans: crate::plans::Plans::default(),
+            ending: std::sync::atomic::AtomicBool::new(false),
+            notifier: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The same, with transfers on a schedule, whose past is kept in `past`.
+    pub fn with_plans(mut self, past: PathBuf) -> Transfers {
+        let file = self.config.as_ref().map(|c| c.with_file_name(PLANS));
+        self.plans = crate::plans::Plans::new(file, Some(past));
+        self
+    }
+
+    /// Notes that the server stops, or that it started.
+    pub fn set_ending(&self, ending: bool) {
+        self.ending
+            .store(ending, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn connections(&self) -> Vec<Connection> {
@@ -622,6 +675,7 @@ impl Transfers {
                 .key_file()
                 .and_then(|k| std::fs::read_to_string(k.with_extension("pub")).ok())
                 .map(|k| k.trim().to_string()),
+            plans: self.plans.list(crate::plans::local_now()),
         }
     }
 
@@ -885,7 +939,16 @@ impl Transfer {
     /// Checks what can be without the system.
     pub fn check(&mut self) -> Result<(), String> {
         self.remote.check()?;
-        check_names(&self.names)?;
+        if self.all {
+            self.names.clear();
+            if self.remote.protocol == Protocol::Scp {
+                return Err(
+                    "SCP cannot copy all that is in a folder: choose what, or use SFTP".into(),
+                );
+            }
+        } else {
+            check_names(&self.names)?;
+        }
         check_remote_path(&self.remote_path)?;
         if self.remote.protocol == Protocol::Scp && self.existing != Existing::Replace {
             return Err("SCP replaces files that are there: it cannot leave them".into());
@@ -899,6 +962,7 @@ impl Transfer {
     /// What it does, in words.
     fn words(&self, here: &str) -> String {
         let what = match &self.names[..] {
+            [] => "everything".to_string(),
             [one] => one.clone(),
             all => format!("{} items", all.len()),
         };
@@ -1035,6 +1099,10 @@ mod sys {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// What is done once a transfer has ended: how, what is said of it, and
+    /// the bytes copied.
+    type Then = Box<dyn FnOnce(JobState, &str, u64) + Send>;
+
     /// Answers a request about transfers, or gives it back.
     pub fn answer(
         transfers: &Arc<Transfers>,
@@ -1069,8 +1137,27 @@ mod sys {
                 Some(root) => transfers.start(packages, jobs, root, transfer),
                 None => Err("this server mounts no disks (started with --no-mount)".into()),
             }),
+            Request::SavePlan { plan } => {
+                done(transfers.plans.save(plan, crate::plans::local_now()))
+            }
+            Request::ForgetPlan { name } => done(transfers.plans.forget(&name)),
+            Request::RunPlan { name } => done(match mount_root {
+                Some(root) => transfers.plans.get(&name).and_then(|plan| {
+                    transfers.run_plan(packages, jobs, root, plan)?;
+                    Ok(format!("{name} started"))
+                }),
+                None => Err("this server mounts no disks (started with --no-mount)".into()),
+            }),
             other => return Err(Box::new(other)),
         })
+    }
+
+    /// Removes the backup of the settings, and the folder it was in: only
+    /// this one file, whatever else may be there.
+    fn clear_settings(given: &Given, name: &str) {
+        let here = given.dir.join("here");
+        let _ = std::fs::remove_file(here.join(name));
+        let _ = std::fs::remove_dir(here);
     }
 
     impl Transfers {
@@ -1080,20 +1167,147 @@ mod sys {
             packages: &Packages,
             jobs: &Arc<FileJobs>,
             mount_root: &Path,
+            t: Transfer,
+        ) -> Result<String, String> {
+            self.start_then(packages, jobs, mount_root, t, false, Box::new(|_, _, _| {}))
+        }
+
+        /// Does a transfer of the schedule now, and keeps how it went; it is
+        /// told of if it fails.
+        pub fn run_plan(
+            self: &Arc<Self>,
+            packages: &Packages,
+            jobs: &Arc<FileJobs>,
+            mount_root: &Path,
+            plan: crate::plans::Plan,
+        ) -> Result<(), String> {
+            use crate::plans::{Ended, Run, What, local_now, settings_file};
+            let name = plan.name.clone();
+            if !self.plans.begin(&name) {
+                return Err(format!("{name} is under way already"));
+            }
+            let started = crate::notify::now();
+            let settings = plan.what == What::Settings;
+            let mut t = plan.transfer;
+            if settings {
+                t.names = vec![settings_file(local_now().day)];
+            }
+            let me = Arc::clone(self);
+            let ended = move |state: JobState, message: &str, bytes: u64| {
+                let run = Run {
+                    started,
+                    ended: crate::notify::now(),
+                    result: match state {
+                        JobState::Done => Ended::Done,
+                        JobState::Cancelled if me.ending.load(Ordering::SeqCst) => Ended::CutShort,
+                        JobState::Cancelled => Ended::Cancelled,
+                        _ => Ended::Failed,
+                    },
+                    message: message.to_string(),
+                    bytes,
+                };
+                let told = me.plans.end(&name, run, local_now());
+                if let Some((bad, subject, body)) = told
+                    && let Some(notifier) = me.notifier.get()
+                {
+                    let level = if bad {
+                        crate::notify::Level::Warning
+                    } else {
+                        crate::notify::Level::Info
+                    };
+                    notifier.notify(level, subject, body);
+                }
+            };
+            let ended = Arc::new(ended);
+            let then = Arc::clone(&ended);
+            self.start_then(
+                packages,
+                jobs,
+                mount_root,
+                t,
+                settings,
+                Box::new(move |state, message, bytes| then(state, message, bytes)),
+            )
+            .map(drop)
+            .inspect_err(|e| ended(JobState::Failed, e, 0))
+        }
+
+        /// Does the transfers of the schedule whose time has come. Those that
+        /// cannot start are noted as failed.
+        pub fn do_due(
+            self: &Arc<Self>,
+            packages: &Packages,
+            jobs: &Arc<FileJobs>,
+            mount_root: &Path,
+        ) {
+            for plan in self.plans.due(crate::plans::local_now()) {
+                let name = plan.name.clone();
+                eprintln!("paritasd: the scheduled transfer {name} starts");
+                if let Err(e) = self.run_plan(packages, jobs, mount_root, plan) {
+                    eprintln!("paritasd: the scheduled transfer {name}: {e}");
+                }
+            }
+        }
+
+        /// Puts a backup of this server's settings in the folder `here` of
+        /// `given`, named `name`: the folder.
+        fn put_settings(&self, given: &Given, name: &str) -> Result<OwnedFd, String> {
+            let stick = crate::stick::in_system(Path::new(crate::system::STICK));
+            let tar = crate::stick::archive(&stick, "config")
+                .map_err(|e| format!("this server's settings: {e}"))?;
+            let here = given.dir.join("here");
+            std::fs::create_dir(&here).map_err(|e| format!("{}: {e}", here.display()))?;
+            std::fs::write(here.join(name), tar).map_err(|e| format!("{name}: {e}"))?;
+            Ok(std::fs::File::open(&here)
+                .map_err(|e| format!("{}: {e}", here.display()))?
+                .into())
+        }
+
+        /// [`start`](Self::start), of this server's settings if `settings`,
+        /// with what is done once it has ended: how, what is said of it, and
+        /// the bytes copied.
+        fn start_then(
+            self: &Arc<Self>,
+            packages: &Packages,
+            jobs: &Arc<FileJobs>,
+            mount_root: &Path,
             mut t: Transfer,
+            settings: bool,
+            then: Then,
         ) -> Result<String, String> {
             self.config.as_ref().ok_or(NOT_MANAGED)?;
             t.check()?;
-            let (path, label, fd) = crate::files::folder(mount_root, &t.place, &t.path)?;
+            let folder = match settings {
+                true => None,
+                false => Some(crate::files::folder(mount_root, &t.place, &t.path)?),
+            };
             if t.remote.protocol != Protocol::Scp {
                 self.need_rclone(packages)?;
             }
             let password = t.password.take().filter(|p| !p.is_empty());
             let given = self.prepare(&t.remote, password.as_deref())?;
-            crate::record::save(&given.dir.join("filters"), filters(&t.names).as_bytes())
-                .map_err(|e| format!("filters: {e}"))?;
-            self.bind(&given, &path, &fd)?;
-            let what = t.words(&label);
+            crate::record::save(
+                &given.dir.join("filters"),
+                filters(&t.names, t.all).as_bytes(),
+            )
+            .map_err(|e| format!("filters: {e}"))?;
+            let (fd, what) = match folder {
+                Some((path, label, fd)) => {
+                    self.bind(&given, &path, &fd)?;
+                    (fd, t.words(&label))
+                }
+                None => {
+                    let made = self.put_settings(&given, &t.names[0]);
+                    let what = format!("Copying this server's settings to {}", t.remote.host);
+                    match made {
+                        Ok(fd) => (fd, what),
+                        Err(e) => {
+                            clear_settings(&given, &t.names[0]);
+                            return Err(e);
+                        }
+                    }
+                }
+            };
             let (id, stop) = jobs.start(OpKind::Transfer, what.clone());
             let (me, jobs2) = (Arc::clone(self), Arc::clone(jobs));
             let secret = password.is_some();
@@ -1101,8 +1315,18 @@ mod sys {
                 .name("paritas-transfer".into())
                 .spawn(move || {
                     let (state, message) = me.go(&t, &given, &fd, secret, &jobs2, id, &stop);
-                    me.unbind(&given);
+                    if settings {
+                        clear_settings(&given, &t.names[0]);
+                    } else {
+                        me.unbind(&given);
+                    }
                     drop(given);
+                    let bytes = jobs2
+                        .list()
+                        .iter()
+                        .find(|j| j.id == id)
+                        .map_or(0, |j| j.bytes_done);
+                    then(state, &message, bytes);
                     jobs2.end(id, state, message);
                 })
                 .map_err(|e| format!("cannot start the job: {e}"))?;
@@ -1459,6 +1683,16 @@ mod tests {
     }
 
     #[test]
+    fn what_ends_it_at_once() {
+        let line = "2026/12/24 11:28:02 Failed to create file system for \"r:/x\": NewFs: couldn't \
+                    connect SSH: dial tcp 127.0.0.1:2222: connect: connection refused";
+        let e = said(line).error.unwrap();
+        assert!(e.starts_with("Failed to create"), "{e}");
+        assert!(plainer(&e).contains("refuses connections"));
+        assert_eq!(said("not JSON, and nothing wrong"), Said::default());
+    }
+
+    #[test]
     fn commands() {
         let mut t = Transfer {
             remote: remote(Protocol::Sftp),
@@ -1476,7 +1710,7 @@ mod tests {
         let line = t.command("/run/x", true).join(" ");
         assert!(line.contains("copy /run/x/here r:/data/new ") && line.contains("--update"));
         assert_eq!(
-            filters(&t.names),
+            filters(&t.names, false),
             "+ /a \\[1\\].mkv\n+ /a \\[1\\].mkv/**\n+ /it's\n+ /it's/**\n- **\n"
         );
 

@@ -392,6 +392,9 @@ impl MemberDisk {
         dev.zero(0, layout.data_offset + (1 << 20))?;
         let end = dev.size() / tail * tail;
         dev.zero(end - tail, tail)?;
+        // Its data region starts and ends empty, so that what is found there
+        // later was put there by someone.
+        dev.zero(layout.data_offset + layout.data_bytes - tail, tail)?;
         gpt::write(
             &dev,
             uuid_v4(),

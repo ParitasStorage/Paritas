@@ -79,8 +79,9 @@ pub trait Backend: Send + Sync {
     /// Looks for disks put in since.
     fn rescan(&self) -> Result<String, String>;
     /// Makes a filesystem on a data disk's device, which must have none,
-    /// and mounts it.
-    fn format(&self, member: &str, filesystem: &str) -> Result<String, String>;
+    /// and mounts it. Data on it that is not known is erased only with
+    /// `erase`.
+    fn format(&self, member: &str, filesystem: &str, erase: bool) -> Result<String, String>;
     /// The user shares; `None` if the array is not being served.
     fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String>;
     /// Creates a share or changes its settings.
@@ -240,6 +241,17 @@ pub trait Backend: Send + Sync {
         _disk: &Path,
         _filesystem: Option<String>,
         _erase: bool,
+        _mirror: Option<&Path>,
+    ) -> Result<String, String> {
+        Err(CACHE_HERE.into())
+    }
+    /// Mirrors the cache on `disk`, in place of `instead` if both of its
+    /// disks are there.
+    fn mirror_cache(
+        &self,
+        _disk: &Path,
+        _instead: Option<&Path>,
+        _erase: bool,
     ) -> Result<String, String> {
         Err(CACHE_HERE.into())
     }
@@ -336,6 +348,18 @@ pub trait Backend: Send + Sync {
     /// Installs an optional package, or removes it.
     fn set_package(&self, _name: &str, _installed: bool) -> Result<String, String> {
         Err(paritasd::packages::NOT_MANAGED.into())
+    }
+    /// The certificate gotten for the page, and how that goes.
+    fn acme(&self) -> Result<paritasd::acme::AcmeInfo, String> {
+        Err(paritasd::acme::NOT_MANAGED.into())
+    }
+    /// Gets one, and renews it from then on.
+    fn set_acme(&self, _settings: paritasd::acme::AcmeSettings) -> Result<String, String> {
+        Err(paritasd::acme::NOT_MANAGED.into())
+    }
+    /// Renews it no more.
+    fn forget_acme(&self) -> Result<String, String> {
+        Err(paritasd::acme::NOT_MANAGED.into())
     }
     /// Tailscale, as it is.
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
@@ -437,6 +461,18 @@ pub trait Backend: Send + Sync {
     }
     /// Copies files from or to another computer.
     fn start_transfer(&self, _t: paritasd::transfers::Transfer) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Keeps a transfer to do on a schedule.
+    fn save_plan(&self, _plan: paritasd::plans::Plan) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Forgets one.
+    fn forget_plan(&self, _name: &str) -> Result<String, String> {
+        Err(paritasd::transfers::NOT_MANAGED.into())
+    }
+    /// Does one now.
+    fn run_plan(&self, _name: &str) -> Result<String, String> {
         Err(paritasd::transfers::NOT_MANAGED.into())
     }
     /// The virtual machines.
@@ -866,10 +902,11 @@ mod socket {
             self.done(&Request::Rescan)
         }
 
-        fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
+        fn format(&self, member: &str, filesystem: &str, erase: bool) -> Result<String, String> {
             self.done(&Request::Format {
                 member: member.into(),
                 filesystem: Some(filesystem.into()),
+                erase,
             })
         }
 
@@ -1173,10 +1210,25 @@ mod socket {
             disk: &Path,
             filesystem: Option<String>,
             erase: bool,
+            mirror: Option<&Path>,
         ) -> Result<String, String> {
             self.done(&Request::SetCache {
                 disk: disk.into(),
                 filesystem,
+                erase,
+                mirror: mirror.map(Into::into),
+            })
+        }
+
+        fn mirror_cache(
+            &self,
+            disk: &Path,
+            instead: Option<&Path>,
+            erase: bool,
+        ) -> Result<String, String> {
+            self.done(&Request::MirrorCache {
+                disk: disk.into(),
+                instead: instead.map(Into::into),
                 erase,
             })
         }
@@ -1376,6 +1428,23 @@ mod socket {
             self.done(&Request::SetUps { settings })
         }
 
+        fn acme(&self) -> Result<paritasd::acme::AcmeInfo, String> {
+            match self.ask(&Request::Acme)? {
+                Some(Response::Acme(a)) => Ok(a),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_acme(&self, settings: paritasd::acme::AcmeSettings) -> Result<String, String> {
+            self.done(&Request::SetAcme { settings })
+        }
+
+        fn forget_acme(&self) -> Result<String, String> {
+            self.done(&Request::ForgetAcme)
+        }
+
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
             match self.ask(&Request::Tailscale)? {
                 Some(Response::Tailscale(t)) => Ok(*t),
@@ -1418,6 +1487,18 @@ mod socket {
 
         fn forget_connection(&self, name: &str) -> Result<String, String> {
             self.done(&Request::ForgetConnection { name: name.into() })
+        }
+
+        fn save_plan(&self, plan: paritasd::plans::Plan) -> Result<String, String> {
+            self.done(&Request::SavePlan { plan })
+        }
+
+        fn forget_plan(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::ForgetPlan { name: name.into() })
+        }
+
+        fn run_plan(&self, name: &str) -> Result<String, String> {
+            self.done(&Request::RunPlan { name: name.into() })
         }
 
         fn make_transfer_key(&self) -> Result<String, String> {
@@ -1879,7 +1960,7 @@ impl Backend for SocketBackend {
         Err("needs Linux".into())
     }
 
-    fn format(&self, _: &str, _: &str) -> Result<String, String> {
+    fn format(&self, _: &str, _: &str, _: bool) -> Result<String, String> {
         Err("needs Linux".into())
     }
 

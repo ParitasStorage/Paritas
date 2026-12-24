@@ -251,7 +251,7 @@ pub fn daemon_json(data_root: &Path) -> String {
 }
 
 /// The size of Docker's image on a stick with `free` bytes free: as large
-/// as FAT allows (sticks are 16 GB or more), if [`STICK_KEEP_FREE`] is
+/// as FAT allows (on a stick of 16 GB or more), if [`STICK_KEEP_FREE`] is
 /// left beside it; `None` if not.
 pub fn stick_image_size(free: u64) -> Option<u64> {
     (free >= STICK_IMAGE_MAX + STICK_KEEP_FREE).then_some(STICK_IMAGE_MAX)
@@ -1087,7 +1087,7 @@ impl Docker {
     }
 
     /// Docker on the boot stick: its image, made the first time (as large
-    /// as FAT allows: sticks are 16 GB or more), mounted.
+    /// as FAT allows, on a stick of 16 GB or more), mounted.
     fn mount_stick(&self) -> Result<Running, String> {
         let image = Path::new(STICK_ROOT).join(STICK_IMAGE);
         let image_text = image.display().to_string();

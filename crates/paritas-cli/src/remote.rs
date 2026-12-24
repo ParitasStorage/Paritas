@@ -1,4 +1,5 @@
-//! `paritas tailscale`: reaching the server from elsewhere.
+//! `paritas tailscale`: reaching the server from elsewhere; and `paritas
+//! transfers`: what is copied to and from elsewhere on a schedule.
 
 use crate::machines::ask;
 use crate::{CmdResult, done};
@@ -182,4 +183,80 @@ pub fn serve_tailscale() -> paritasd::tailscale::Tailscale {
 pub fn serve_transfers() -> paritasd::transfers::Transfers {
     use paritasd::transfers::{DEFAULT_CONFIG, Transfers};
     Transfers::new(crate::machines::managed().then(|| DEFAULT_CONFIG.into()))
+}
+
+#[derive(Subcommand)]
+pub enum TransfersCommand {
+    /// Show the transfers done on a schedule, and how they went.
+    Show,
+    /// Do one now, in the background.
+    Run {
+        /// Its name.
+        name: String,
+    },
+    /// Do one no more. What it copied stays.
+    Remove {
+        /// Its name.
+        name: String,
+    },
+}
+
+/// `paritas transfers`: they are made on the web page (Tools › File
+/// Transfer).
+pub fn transfers_cmd(action: TransfersCommand) -> CmdResult {
+    match action {
+        TransfersCommand::Run { name } => done(ask(Request::RunPlan { name })?),
+        TransfersCommand::Remove { name } => done(ask(Request::ForgetPlan { name })?),
+        TransfersCommand::Show => {
+            let info = match ask(Request::Transfers)? {
+                Response::Transfers(info) => info,
+                Response::Error(e) => return Err(e.into()),
+                _ => return Err("unexpected answer from paritas serve".into()),
+            };
+            if let Some(why) = info.unavailable {
+                println!("{why}");
+                return Ok(());
+            }
+            if info.plans.is_empty() {
+                println!("none on a schedule: make one on the web page, Tools › File Transfer");
+            }
+            for p in &info.plans {
+                show_plan(p);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn show_plan(p: &paritasd::plans::PlanInfo) {
+    use paritasd::plans::{Ended, What};
+    use paritasd::transfers::Direction;
+    let t = &p.plan.transfer;
+    let far = format!("{}:{}", t.remote.host, t.remote_path);
+    let near = match (p.plan.what, t.path.as_str()) {
+        (What::Settings, _) => "this server's settings".to_string(),
+        (_, "") => t.place.clone(),
+        (_, path) => format!("{}/{path}", t.place),
+    };
+    println!("{}", p.plan.name);
+    match t.direction {
+        Direction::Put => println!("  {near} -> {far}"),
+        Direction::Get => println!("  {far} -> {near}"),
+    }
+    let next = match (p.plan.paused, p.next_in_days) {
+        _ if p.running => ", under way".to_string(),
+        (true, _) | (_, None) => ", paused".into(),
+        (_, Some(0)) => ", next today".into(),
+        (_, Some(n)) => format!(", next in {n} day(s)"),
+    };
+    println!("  {}{next}", p.plan.when());
+    for run in p.runs.iter().take(5) {
+        let how = match run.result {
+            Ended::Done => "done",
+            Ended::Failed => "FAILED",
+            Ended::Cancelled => "cancelled",
+            Ended::CutShort => "cut short",
+        };
+        println!("  {how} {}: {}", crate::ago(run.ended), run.message);
+    }
 }

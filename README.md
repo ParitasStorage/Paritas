@@ -13,55 +13,70 @@ A free, open source operating system for NAS devices, inspired by Unraid.
 > repository is for those who work on what runs inside it.
 
 This repository is the Paritas runtime: the `paritas` program (the parity
-engine, the server, the command line and the web interface), its systemd
-units and its tests. The operating system image built around it, the USB
-stick tool and the releases are in [ParitasOS](https://github.com/ParitasStorage/ParitasOS).
+engine, the server, the command line and the web page), in Rust, its systemd
+units and its tests. The operating system image built around it and the
+releases are in [ParitasOS](https://github.com/ParitasStorage/ParitasOS), and the program that makes
+the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-Installer).
+
+![A look around the web page: the dashboard with the disks drawn in their server, the array, the shares, apps to install and virtual machines](https://raw.githubusercontent.com/ParitasStorage/ParitasOS/main/docs/wiki/images/tour.webp)
 
 > *Paritas*: Latin for "equality", and a nod to the parity protection at the heart of the project.
 
-## Goals
+## What It Does
 
-- **Mixed-drive parity array**: combine disks of different sizes and add them one at a time, protected by one or two parity drives.
-- **Disk health monitoring**: watch every disk continuously where possible (and periodically otherwise) for signs of failure: SMART attributes and self-tests where the disk supports them, I/O errors and timeouts seen by the array, and slow responses, with alerts before a disk fails outright.
-- **Power-loss safety**: abrupt power loss should be avoided (a UPS is recommended), but when it happens the system recovers as cleanly as possible, without losing data: on-disk metadata is never left half-written, writes are tracked so only the affected parts of the array need their parity repaired, and interrupted operations resume where they left off.
-- **Cache pools**: SSDs (and NVMe drives) act as a cache in front of the array, as in Unraid. A pool can hold more than one cache disk.
-- **Storage tiers**: group disks into tiers by speed, for example a RAM disk as tier 1 (fastest), SSDs as tier 2 (fast) and HDDs as tier 3 (standard). By default there are two tiers: the HDD parity array, plus an optional SSD cache in front of it. A tier can run in a read-only caching mode, where it holds copies of data from slower tiers: reads are served from the copy, while writes always go to a durable tier first and the copy is refreshed afterwards. RAM tiers only ever use this mode, so losing power loses no data.
-- **Shares**: user shares spanning disks, exported over SMB and NFS.
-- **Containers**: first-class Docker/OCI app management from the web UI.
-- **Virtual machines**: KVM/QEMU with hardware passthrough, managed from the web UI.
-- **Web UI**: a built-in, mobile-friendly administration page for managing everything from the browser.
-- **Unassigned Disks**: built into the web UI, what Unraid's Unassigned Devices add-on provides: see every disk that is not in the array or a pool, and mount, unmount, format and share it (USB drives, spare disks, a disk with data to copy in), mount remote SMB and NFS shares, and spin disks down or detach them for hot-swapping.
-- **Disk preclear (burn-in)**: built into the web UI, what Unraid's Preclear Disks add-on provides: test a new disk before it joins the array by reading it all, writing it all, and reading it back to check, comparing its SMART data before and after, so a weak disk fails on the bench rather than in the array. A disk does not need clearing to join a Paritas array (it is folded into parity as it is), so here this is purely a health check.
-- **Hot-swap replacement**: replacing a failed disk from the web UI can first spin the old disk down and detach it, so it can be pulled from a hot-swap bay and the new disk put in its place without shutting down.
-- **Chassis layout view**: arrange drive bays in a front or top-down view of the server in the web UI, matching the physical chassis, so admins can see exactly where each drive is (for example, which bay holds a failed disk).
-- **Phased disk spin-up**: an option in the web UI to start disks in stages, so many drives don't draw peak power at once.
-- **Minimal, appliance-style OS**: a Debian base stripped to the essentials (no compilers, desktop or unneeded services), for less attack surface, a small USB image and fast boot, with a read-only system image and configuration kept separately on the USB stick.
-- **USB boot media tool**: a media creation tool that writes Paritas (a stripped-down Debian) to a USB stick, which the server boots from.
-- **Plugins**: extend the system without forking it.
+- **The array**: disks of different sizes, each with a filesystem of its own (XFS, Btrfs or
+  ext4), protected by one or two parity disks. Files of a missing disk are made from the others
+  while it is replaced. Disks can be added, taken out and changed for larger ones.
+- **Crash safety**: what is on the disks is never half-written, writes are tracked so that only
+  the affected parts get their parity checked after a crash, and rebuilds and disk changes go on
+  where they were.
+- **Looking after files**: scheduled parity checks, checksums against silent damage, disk health
+  (SMART) with self-tests, filesystem checks and repair.
+- **Shares** that span disks, over SMB and NFS, with users, a recycle bin and Time Machine; a cache
+  on one SSD, or two that mirror each other.
+- **Docker** with Compose stacks, and **virtual machines** with USB and PCI devices passed through.
+- **The web page**, for a computer and a phone: all of the above, a file explorer, file transfers
+  to and from other computers, also on a schedule, a console, a drawing of the server with its
+  drive bays, notifications, updates and settings backups. It is plain HTML, CSS and JavaScript,
+  without libraries.
+- **The `paritas` command**, for the same things in a terminal: its
+  [manual](docs/cli.md).
+
+Wanted, and not there yet: snapshots of shares, encryption, more than one cache, tiers of
+storage by speed, testing a new disk before it is used, starting disks in stages, and plugins. What comes
+when is in the [roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md).
 
 ## Status
 
-Early development; not for real data yet. The parity engine works end to
-end: `paritas` can create an array, build its parity, and serve each data
-disk as a block device (`/dev/ublkb0`, …) through ublk, surviving disk
-failures, bad sectors (corrected from parity) and crashes, and
-`paritas replace` rebuilds a failed disk onto a new one. `paritas serve`
-runs as a systemd service with a local control API (status, replace, stop),
-mounts each data disk's filesystem at `/mnt/disk1`, `/mnt/disk2`, …
-(`paritas format` makes one), and user shares spanning the disks at
-`/mnt/user/<share>` (`paritas share`), shared over SMB (public, secure or
-private, with users from `paritas user`) and NFS. `paritas web` serves a web page
-showing the array, the space on each disk and the shares, from which a
-logged-in administrator can format a new disk, manage shares and users,
-watch each disk's health (SMART and temperature), replace a failed disk,
-and stop and start the array, over HTTPS from the network or on
-localhost. [ParitasOS](https://github.com/ParitasStorage/ParitasOS) builds the Paritas OS around it, a
-stripped-down Debian that boots from a USB stick and runs from RAM with its
-settings kept on the stick.
-See the [command-line reference](docs/cli.md) and the
-[design](docs/design/parity-array.md).
-Working on it: [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md); what it is built from, for
-tracking vulnerabilities: [DEPENDENCIES.md](DEPENDENCIES.md).
+A beta: it works, and has been tested hard on little hardware, so keep nothing on it that you
+have no other copy of. [What has been
+tested](https://github.com/ParitasStorage/ParitasOS#what-has-been-tested), and what has not, is
+told in ParitasOS.
+
+## Trying and Changing It
+
+The web page runs anywhere with a made-up server, also [in your
+browser](https://paritasstorage.github.io/ParitasOS/):
+
+```sh
+cargo run -p paritas-cli -- web --demo    # password: demo
+```
+
+The array itself needs Linux: each data disk is a block device (`/dev/ublkb0`, …) served from
+user space through `ublk`.
+
+| Folder | What is in it |
+| --- | --- |
+| `crates/paritas-core` | The parity engine |
+| `crates/paritasd` | The server, `paritas serve`: disks, shares, users, containers, machines, updates |
+| `crates/paritas-web` | The web page and its server, `paritas web` |
+| `crates/paritas-cli` | The `paritas` command |
+| `docs/design`, `docs/adr` | [How the array works on the disks](docs/design/parity-array.md), and why it was decided so |
+| `tools` | Tests in a browser, on a Linux machine and on real hardware |
+
+Working on it: [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md); what is left to do:
+[improvements.md](docs/improvements.md); what it is built from, for tracking vulnerabilities:
+[DEPENDENCIES.md](DEPENDENCIES.md).
 
 ## License
 

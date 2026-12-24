@@ -71,6 +71,8 @@ fn demo_clock(state: &State) -> u64 {
 
 #[derive(Clone, Debug, Default)]
 struct State {
+    /// The certificate gotten for the page, and since when.
+    acme: Option<(paritasd::acme::AcmeSettings, Instant)>,
     stopped: bool,
     /// Whether the share found on disk 1 was removed with its files.
     found_removed: bool,
@@ -347,6 +349,7 @@ fn initial_system() -> SystemSettings {
         hostname: "paritas".into(),
         timezone: "UTC".into(),
         time_servers: vec![],
+        kernel_options: String::new(),
         network: Networks::default(),
         ssh_keys: vec![],
     }
@@ -754,6 +757,29 @@ impl Demo {
     }
 }
 
+impl Demo {
+    /// The unassigned disk at `disk`, if the cache can be on it.
+    fn disk_for_cache(&self, disk: &Path, erase: bool) -> Result<DiskInfo, String> {
+        let spares = self.disks()?;
+        let Some(found) = spares.into_iter().find(|d| d.path == disk) else {
+            return Err(format!(
+                "{} is not an unassigned disk: see Storage › Unassigned Disks",
+                disk.display()
+            ));
+        };
+        match &found.contents {
+            DiskContents::InUse { why } | DiskContents::Unreadable { why } => {
+                Err(format!("{}: {why}", disk.display()))
+            }
+            DiskContents::OtherArray { .. } if !erase => Err(format!(
+                "{} belongs to another array: pass --erase to destroy it",
+                disk.display()
+            )),
+            _ => Ok(found),
+        }
+    }
+}
+
 impl Backend for Demo {
     fn file_roots(&self) -> Result<Vec<paritasd::files::FileRoot>, String> {
         Ok(self.files.roots())
@@ -1051,7 +1077,7 @@ impl Backend for Demo {
             members.insert(
                 4 + k,
                 MemberStatus {
-                    state: if folding { "folding_in" } else { "active" }.into(),
+                    state: if folding { "foldingin" } else { "active" }.into(),
                     checkpoint: folding.then(|| {
                         let done = at.elapsed().as_secs_f64() / REBUILD.as_secs_f64();
                         (done * *bytes as f64) as u64 / 4096 * 4096
@@ -1090,6 +1116,7 @@ impl Backend for Demo {
                     filesystem,
                     mount_error: None,
                     fs_check: None,
+                    unknown_data: false,
                     pending: false,
                 }
             })
@@ -1105,6 +1132,7 @@ impl Backend for Demo {
                 filesystem: None,
                 mount_error: None,
                 fs_check: None,
+                unknown_data: false,
                 pending: false,
             });
         }
@@ -1250,7 +1278,10 @@ impl Backend for Demo {
 
     fn disks(&self) -> Result<Vec<DiskInfo>, String> {
         let state = self.state.lock().unwrap();
-        Ok(Demo::spares(&state, self.cache.disk().as_deref()))
+        let mut spares = Demo::spares(&state, self.cache.disk().as_deref());
+        let second = self.cache.second_disk();
+        spares.retain(|d| Some(&d.path) != second.as_ref());
+        Ok(spares)
     }
 
     fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
@@ -1402,6 +1433,7 @@ impl Backend for Demo {
         // read errors.
         let live = Demo {
             state: Mutex::new(State {
+                acme: None,
                 stopped: false,
                 ..state
             }),
@@ -1788,6 +1820,8 @@ impl Backend for Demo {
         Ok(SystemInfo {
             managed: true,
             version: Some("demo".into()),
+            kernel_options_state: (!settings.kernel_options.is_empty())
+                .then_some(paritasd::update::OptionsState::NextStart),
             settings,
             root_password_set: state.root_password,
             time: demo_clock(&state),
@@ -1845,34 +1879,36 @@ impl Backend for Demo {
         disk: &Path,
         filesystem: Option<String>,
         erase: bool,
+        mirror: Option<&Path>,
     ) -> Result<String, String> {
-        let spares = self.disks()?;
-        let Some(found) = spares.iter().find(|d| d.path == disk) else {
-            return Err(format!(
-                "{} is not an unassigned disk: see Storage › Unassigned Disks",
-                disk.display()
-            ));
-        };
-        match &found.contents {
-            DiskContents::InUse { why } | DiskContents::Unreadable { why } => {
-                return Err(format!("{}: {why}", disk.display()));
+        let found = self.disk_for_cache(disk, erase)?;
+        let mut blank = found.contents == DiskContents::Blank;
+        if let Some(second) = mirror {
+            if second == disk {
+                return Err("choose two disks".into());
             }
-            DiskContents::OtherArray { .. } if !erase => {
-                return Err(format!(
-                    "{} belongs to another array: pass --erase to destroy it",
-                    disk.display()
-                ));
-            }
-            _ => {}
+            blank &= self.disk_for_cache(second, erase)?.contents == DiskContents::Blank;
         }
         self.cache.set(
             disk,
             found.model.as_deref().unwrap_or("disk"),
             found.bytes,
             filesystem,
-            found.contents == DiskContents::Blank,
+            blank,
             erase,
+            mirror,
         )
+    }
+
+    fn mirror_cache(
+        &self,
+        disk: &Path,
+        _instead: Option<&Path>,
+        erase: bool,
+    ) -> Result<String, String> {
+        let found = self.disk_for_cache(disk, erase)?;
+        let blank = found.contents == DiskContents::Blank;
+        self.cache.mirror(disk, blank, erase)
     }
 
     fn remove_cache(&self, force: bool) -> Result<String, String> {
@@ -2038,6 +2074,59 @@ impl Backend for Demo {
 
     fn forget_connection(&self, name: &str) -> Result<String, String> {
         self.transfers.forget(name)
+    }
+
+    fn acme(&self) -> Result<paritasd::acme::AcmeInfo, String> {
+        let state = self.state.lock().unwrap();
+        let (settings, since) = match &state.acme {
+            Some((s, since)) => (Some(s.clone()), since.elapsed()),
+            None => (None, std::time::Duration::ZERO),
+        };
+        let working = settings.is_some() && since.as_secs() < 5;
+        Ok(paritasd::acme::AcmeInfo {
+            unavailable: None,
+            last: (settings.is_some() && !working).then(|| paritasd::acme::Try {
+                at: paritasd::check::now(),
+                error: None,
+            }),
+            settings,
+            working,
+        })
+    }
+
+    fn set_acme(&self, mut settings: paritasd::acme::AcmeSettings) -> Result<String, String> {
+        settings.check()?;
+        if let Some((key, _)) = settings.access.iter().find(|(_, v)| v.is_empty()) {
+            return Err(format!("give {key} a value"));
+        }
+        settings.access.values_mut().for_each(String::clear);
+        let said = format!(
+            "a certificate for {} is being gotten: it takes some minutes",
+            settings.domain
+        );
+        self.state.lock().unwrap().acme = Some((settings, Instant::now()));
+        Ok(said)
+    }
+
+    fn forget_acme(&self) -> Result<String, String> {
+        match self.state.lock().unwrap().acme.take() {
+            Some(_) => {
+                Ok("the certificate is not renewed any more: it can be used until it ends".into())
+            }
+            None => Err("no certificate is gotten".into()),
+        }
+    }
+
+    fn save_plan(&self, plan: paritasd::plans::Plan) -> Result<String, String> {
+        self.transfers.save_plan(plan)
+    }
+
+    fn forget_plan(&self, name: &str) -> Result<String, String> {
+        self.transfers.forget_plan(name)
+    }
+
+    fn run_plan(&self, name: &str) -> Result<String, String> {
+        self.transfers.run_plan(&self.files.jobs, name)
     }
 
     fn make_transfer_key(&self) -> Result<String, String> {
@@ -2895,7 +2984,7 @@ impl Backend for Demo {
         ))
     }
 
-    fn format(&self, member: &str, filesystem: &str) -> Result<String, String> {
+    fn format(&self, member: &str, filesystem: &str, _erase: bool) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             return Err("the array is not running".into());
@@ -3066,16 +3155,20 @@ mod tests {
         let disk4 = |d: &Demo| d.status().unwrap().unwrap().devices[3].clone();
         assert_eq!(disk4(&demo).filesystem, None);
         assert!(
-            demo.format("disk1", "xfs")
+            demo.format("disk1", "xfs", false)
                 .unwrap_err()
                 .contains("already holds")
         );
-        assert!(demo.format("disk4", "ntfs").is_err());
-        assert!(demo.format("disk4", "ext4").unwrap().contains("/mnt/disk4"));
+        assert!(demo.format("disk4", "ntfs", false).is_err());
+        assert!(
+            demo.format("disk4", "ext4", false)
+                .unwrap()
+                .contains("/mnt/disk4")
+        );
         let d = disk4(&demo);
         assert_eq!(d.filesystem.as_deref(), Some("ext4"));
         assert!(d.space.unwrap().free > 0);
-        assert!(demo.format("disk4", "xfs").is_err(), "only once");
+        assert!(demo.format("disk4", "xfs", false).is_err(), "only once");
     }
 
     #[test]

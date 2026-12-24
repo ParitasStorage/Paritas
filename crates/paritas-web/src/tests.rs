@@ -479,7 +479,7 @@ fn status_api() {
         fn rescan(&self) -> Result<String, String> {
             unimplemented!()
         }
-        fn format(&self, _: &str, _: &str) -> Result<String, String> {
+        fn format(&self, _: &str, _: &str, _: bool) -> Result<String, String> {
             unimplemented!()
         }
         fn shares(&self) -> Result<Option<Vec<paritasd::shares::ShareStatus>>, String> {

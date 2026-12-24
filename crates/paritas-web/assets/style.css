@@ -844,6 +844,9 @@ a.disk-link:focus-visible { outline: 2px solid var(--busy); outline-offset: 2px;
   .dash-grid { grid-template-columns: minmax(0, 1fr); }
   .dash-disks li { grid-template-columns: 5.5rem 1fr auto; }
   .dash-disks .bar progress { width: 50px; }
+  /* A state in full, on lines of its own, rather than cut off. */
+  .dash-disk-tags { white-space: normal; overflow: visible; }
+  .dash-disk-tags .badge { white-space: nowrap; margin: 0.1rem 0; }
 }
 
 /* The bell's menu: the latest notifications, under the bell. */
@@ -1787,6 +1790,14 @@ pre.diag-text { max-height: 70vh; }
 .tf-scroll { height: 22rem; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
 .tf-scroll td { padding: 0.35rem 0.6rem; }
 .tf-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 1rem; }
+.tf-plans { display: grid; gap: 0.9rem; margin: 0; padding: 0; list-style: none; }
+.tf-plans > li { display: grid; gap: 0.35rem; padding-bottom: 0.9rem; border-bottom: 1px solid var(--border); }
+.tf-plans > li:last-child { border-bottom: none; padding-bottom: 0; }
+.tf-plan-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.tf-plan-head strong { overflow-wrap: anywhere; }
+.tf-plans p { margin: 0; overflow-wrap: anywhere; }
+.tf-plans details ul { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+.day-picks { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; }
 .tf-jobs { display: grid; gap: 0.6rem; margin: 0; padding: 0; list-style: none; }
 .tf-prints { margin: 0 0 0.75rem; padding-left: 1.2rem; overflow-wrap: anywhere; }
 #tf-panes select { width: auto; }
@@ -1819,3 +1830,9 @@ pre.diag-text { max-height: 70vh; }
 /* What is said of a stack above its containers, and of the certificate. */
 .docker-project .callout { margin: 0.6rem 0 0.8rem; }
 #cert-facts { margin-top: 0.8rem; }
+
+/* Two-step login: the code to scan is dark on light in either theme. */
+.qr { display: grid; justify-items: center; margin: 0.4rem 0; }
+.qr svg { width: 200px; height: 200px; background: #fff; border-radius: var(--radius-sm, 8px); }
+#two-step-secret { overflow-wrap: anywhere; }
+.recovery-codes { columns: 2; margin: 0.6rem 0; padding: 0.8rem 1rem; font-size: 1.05rem; line-height: 1.8; border: 1px solid var(--border); border-radius: 8px; }

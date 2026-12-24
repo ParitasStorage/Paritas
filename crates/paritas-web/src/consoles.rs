@@ -321,6 +321,17 @@ impl Consoles {
             .map_err(|e| format!("the console has ended: {e}"))
     }
 
+    /// Closes every shell, whoever opened it; machines' screens stay.
+    pub(crate) fn close_shells(&self) {
+        self.0.lock().unwrap().retain(|_, c| {
+            let shell = c.kind == Kind::Shell;
+            if shell {
+                c.close();
+            }
+            !shell
+        });
+    }
+
     /// Closes terminal `id`: its shell is hung up on.
     pub(crate) fn close(&self, owner: &str, id: &str) -> Result<(), String> {
         self.get(owner, id)?.close();

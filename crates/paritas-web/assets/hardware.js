@@ -90,7 +90,24 @@
     list.append(el('dt', {}, name), el('dd', {}, value));
   }
 
+  // Devices that nothing drives, though something should.
+  function drawUndriven(at) {
+    const found = hardware.without_driver || [];
+    at.hidden = !found.length;
+    at.replaceChildren(
+      el('p', {}, el('strong', {}, `Without a driver: ${found.join('; ')}.`)),
+      el(
+        'p',
+        {},
+        `The system cannot use ${found.length === 1 ? 'it' : 'them'}. Please report this, with the report from `,
+        el('a', { href: '#/settings/diagnostics' }, 'Settings › Diagnostics'),
+        ', so that the driver can be added.',
+      ),
+    );
+  }
+
   function drawOverview() {
+    drawUndriven($('hw-overview-undriven'));
     const o = hardware.overview;
     const list = $('hw-system');
     list.replaceChildren();
@@ -127,6 +144,7 @@
   }
 
   function drawPci() {
+    drawUndriven($('hw-pci-undriven'));
     const filter = $('hw-pci-filter').value.trim();
     const rows = hardware.pci.filter((d) => matches(filter, d.slot, d.class, d.vendor, d.device, d.id, d.driver, d.subsystem));
     $('hw-pci-count').textContent = filter ? `${rows.length} of ${hardware.pci.length}` : plural(hardware.pci.length, 'device', 'devices');
@@ -237,12 +255,20 @@
     if (route === 'hardware/usb') drawUsb();
   }
 
-  async function showDiagnostics() {
-    const button = $('diag-show');
-    button.disabled = true;
+  // Makes the report, and shows it or has it saved.
+  async function makeDiagnostics(save) {
+    const buttons = [$('diag-show'), $('diag-download')];
+    for (const b of buttons) b.disabled = true;
     $('diag-status').textContent = 'Making the report…';
     try {
-      const response = await fetch('/api/diagnostics', { cache: 'no-store' });
+      const hide = $('diag-hide').value.split(',').map((w) => w.trim()).filter(Boolean);
+      const response = hide.length
+        ? await fetch('/api/diagnostics', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Paritas-CSRF': session.csrf || '' },
+            body: JSON.stringify({ hide }),
+          })
+        : await fetch('/api/diagnostics', { cache: 'no-store' });
       const text = await response.text();
       if (!response.ok) {
         let why = text;
@@ -255,12 +281,21 @@
         return;
       }
       $('diag-status').textContent = `${human(new Blob([text]).size)}, ${plural(text.split('\n').length, 'line', 'lines')}`;
+      if (save) {
+        const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+        const link = el('a', { href: url, download: `paritas-diagnostics-${new Date().toISOString().slice(0, 10)}.txt` });
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        return;
+      }
       $('diag-preview').hidden = false;
       $('diag-text').textContent = text;
     } catch {
       $('diag-status').textContent = 'The server did not answer.';
     } finally {
-      button.disabled = false;
+      for (const b of buttons) b.disabled = false;
     }
   }
 
@@ -285,7 +320,8 @@
     $('hw-kernel-refresh').addEventListener('click', readKernel);
     $('hw-kernel-download').addEventListener('click', downloadKernel);
     for (const button of document.querySelectorAll('[data-hw-refresh]')) button.addEventListener('click', readHardware);
-    $('diag-show').addEventListener('click', showDiagnostics);
+    $('diag-show').addEventListener('click', () => makeDiagnostics(false));
+    $('diag-download').addEventListener('click', () => makeDiagnostics(true));
   });
 
   window.paritasHardware = { show };

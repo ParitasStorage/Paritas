@@ -30,6 +30,10 @@ pub struct WebPrefs {
     /// Temperatures are shown, and told of, in Fahrenheit.
     #[serde(default)]
     pub fahrenheit: bool,
+    /// The Console, and shells in containers, cannot be opened. Turned on
+    /// again only by someone who gives the password.
+    #[serde(default)]
+    pub console_off: bool,
     /// *Getting started* is hidden from the Dashboard.
     #[serde(default)]
     pub getting_started_hidden: bool,
@@ -90,6 +94,7 @@ impl Default for WebPrefs {
             announce_releases: true,
             development_releases: false,
             fahrenheit: false,
+            console_off: false,
             getting_started_hidden: false,
             skipped_steps: BTreeSet::new(),
             dashboard_view: DashboardView::default(),

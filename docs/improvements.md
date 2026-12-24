@@ -15,14 +15,7 @@ can lose files goes to the next milestone, whatever else is in it.
 
 Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in order:
 
-1. *Corrections trust parity*, *Filesystems are found by `blkid`*, *The mover and emptying a disk go
-   by names*, *Health does not mention a disk being folded in*: files.
-2. *Users are system accounts* (a number is never given twice): cannot be changed later.
-3. *USB bridges vary*, *The Hardware pages are read, not watched*, *The diagnostics report's
-   redaction is by rule, not by understanding*, *A slow flash stick is warned about as if it were
-   failing*, *A disk that refuses to spin down is told about at every start*, *A public share asks
-   Windows for a user*, *A long state is cut off in the Dashboard's disk list*, and TRIM (*The cache
-   is a first version*): the first week on hardware nobody has tried.
+All of what was named here was done for 0.7.0 (2026-12-24). What is left of each is in its entry.
 
 ## Performance
 
@@ -112,13 +105,6 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   `fsmap` (XFS and ext4), not on Btrfs (`btrfs inspect-internal
   logical-resolve` could), and the web page shows only how much is lost,
   not which files.
-- **Corrections trust parity.** An unreadable block is rebuilt from parity, and
-  written back. In a region still waiting for its resync after a crash, parity may be
-  stale and the rebuilt block wrong (the same risk as design doc §5), and nothing says
-  so: `correct` does not ask whether parity is in doubt there. Only
-  the unreadable blocks are rewritten, so readable data is never put at risk. At the least, such a
-  block should be recorded as in doubt (`paritas lost` lists those, with their files) and told; or
-  be read as an error until the region is resynced, when the other disks agree.
 - **Stop checks only mounts, holders and exclusive opens.** A process that
   has an array device open without `O_EXCL` (`dd`, a VM's disk image) is not
   detected, and its I/O fails when the devices stop. Check open handles
@@ -169,12 +155,16 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   - With two parity disks and one data disk missing, P and Q could be
     compared to tell whether parity there is actually torn, rather than
     treating all of it as in doubt.
-- **Health does not mention a disk being folded in.** While a new disk
-  is folded into parity, status and the page say the array "can survive
-  1 more disk failure", which is true for the other disks, but the new
-  disk's own files are not protected until the fold finishes (40
-  minutes for the test board's 29 GB eMMC). Health should name it, as it
-  names a rebuild.
+- **Memory grows with the number of data disks** (seen 2026-12-24). Each has up to 4 queues of 64
+  requests with a buffer of 512 KiB: 128 MiB, which stay taken once they were used. Five disks on the
+  test board took 291 MB; 24 could take 3 GB, though most wait for the same parity disk and gain
+  nothing from it. Fewer queues or requests where there are many disks, or buffers given back when a
+  disk is idle, would do. Planned for 1.1.0, with a measurement at 8, 16 and 24 disks.
+- **An array needs a parity disk from the start** (asked 2026-12-24; planned for 1.1.0). It is made of one parity
+  and one data disk at least, though a parity disk can be added to it later. Starting with
+  data disks alone, clearly said to be unprotected, would let someone begin with one disk, or copy an
+  old NAS over before its disks become parity. The superblock, the dirty bitmap and the page all
+  take a parity disk for granted.
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
   is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can
@@ -339,19 +329,21 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
 - **The diagnostics report's redaction is by rule, not by understanding**
   (added 2026-12-20). Settings and status keep only fields known to be
   safe, which errs on hiding; free text (logs, the kernel's messages) is
-  scrubbed of the values hidden from the settings and of what looks like
+  scrubbed of the values hidden from the settings, of the names of the folders at
+  the top of the shares, of words given for it (both added 2026-12-24), and of what looks like
   an address, a serial number, a key or a file name below a share. A name
   a program writes in its own words (a person's name in an SMB client's
   machine name, a folder path outside `/mnt` and `/home`, a host under a
   domain not in its list) can still slip through; the page and the
   command say to read it before posting. It is one text file, read whole
   into memory (a few hundred KB at most, each section cut to its last
-  256 KB). Ideas: a list of words to hide, typed on the page; a check
-  against the names of shares' top folders.
+  256 KB).
 - **The Hardware pages are read, not watched** (added 2026-12-20). They
   are read when opened and on *Refresh*: the kernel log does not follow
   new messages, sensors are not charted over time, and nothing warns
-  of a device without a driver or a sensor running hot. Sensors need
+  of a sensor running hot. A disk's, network or USB controller, or a graphics
+  card, that has no driver is told of (added 2026-12-24); a USB network adapter only if it calls
+  itself one. Sensors need
   their driver: on boards whose chip Linux does not detect by itself
   (some ITE and Nuvoton chips), none are shown. Disks' own temperatures
   are on their pages (SMART), not here.
@@ -400,9 +392,12 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   - Reading a UPS over SNMP (its network card), to shut down cleanly on
     battery, is the other direction: NUT does that, with the UPS support
     *Points of failure are not shown* mentions.
-- **USB bridges vary.** Disks behind USB are tried as `sat`; bridges that
-  need another type (`-d usbjmicron`, `usbcypress`, …) show as
-  unavailable. A per-disk override, or trying the known types, would help.
+- **USB bridges vary.** A bridge smartctl does not know is tried as `sat`, then with the
+  commands of its maker, told by its USB vendor ID (JMicron, ASMedia, Realtek, Cypress,
+  Sunplus, Prolific; added 2026-12-24). An enclosure sold under another vendor's ID with one of
+  those chips is not tried, as the commands may mean something else to another chip: the page
+  shows the ID, so that it can be reported, and a choice per disk would help. None of these was
+  tried with real hardware.
 - **Health is read even while a rebuild runs.** smartctl's queries are
   small, but reading every disk every 30 minutes during heavy I/O is not
   free on slow USB links; worth measuring on the hardware rig.
@@ -458,27 +453,21 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   Folders Paritas makes now are `root:users` `2775`, but older ones (and
   folders copied in by hand) are not changed; a "fix permissions" action,
   as Unraid has, would reset ownership and modes across a share.
-- **A public share asks Windows for a user.** That is meant (decided 2026-12-23):
-  a guest who gives a name unknown here is refused, though many NAS systems
-  take them in (`map to guest = Bad User`). Windows 11 (24H2) does not go on
-  as a guest by default, as nothing would be signed or encrypted: made one, it
-  gives up with an error about its policies, without asking who to sign in as,
-  also at shares that need a user. Refused, it asks. What could be better: the
-  Shares page saying so when a share is made public.
 - **SMB permissions are share-wide.** Access is per share and per user, as
   on Unraid; there are no groups of users, per-folder permissions or ACLs,
-  and no SMB settings beyond these (signing, encryption, macOS Time
-  Machine). Samba's global settings are left to the system's
+  and no SMB settings beyond these (signing, encryption). Time Machine (added 2026-12-24) has the
+  settings Samba says it needs, and is announced, but no Mac has made a backup yet: `fruit` is on for
+  these shares only, and a Mac that opens another share of the server first may see them otherwise. Samba's global settings are left to the system's
   `smb.conf`, which must include Paritas's file by hand.
 - **NFS has no per-user access.** Every client is squashed to
   `nobody:users`; access is by client address only, without Kerberos.
   NFS clients with `root_squash` off, or other export options, cannot be
   set.
 - **Users are system accounts.** Each Paritas user takes a uid in
-  `/etc/passwd`, and their files keep that uid after they are removed: `useradd` takes
-  the next above the highest there is, so a new user gets the last one's, and with it their files.
-  A range of Paritas's own, and the highest uid ever given kept with the settings, would end that;
-  once others have users it is hard to change. Passwords pass through the control socket
+  `/etc/passwd`, from 3000 on, and never one that another had (added 2026-12-24; the highest given
+  is kept with the settings). A server set up anew without its settings begins at 3000 again:
+  files on its disks then belong to whoever gets their old number, and which numbers are in
+  use on the disks could be looked at first. Passwords pass through the control socket
   and `smbpasswd` on standard input (never on a command line), and are not
   checked for strength.
 - **Network sharing needs Samba and the NFS server set up by hand** off
@@ -616,12 +605,11 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   a missing binary only shows as a mount error per share. Checking for it
   at start would say so plainly.
 
-- **Filesystems are found by `blkid`.** A device whose contents `blkid`
-  does not recognise counts as empty and can be formatted, which is why
-  formatting asks to type the disk's name. A filesystem whose first blocks are damaged is one of
-  those, and could still be repaired. Checking for data beyond
-  signatures (non-zero blocks at the start and end), and saying *has data that is not known* rather
-  than *empty*, would catch more.
+- **Filesystems are found by `blkid`.** A device that is not empty, though `blkid`
+  recognises nothing on it, is said to hold data that is not known, and formatted only if
+  that is asked for (added 2026-12-24). Only its first and last MiB are looked at: a disk
+  that was used before has old data in between, which means nothing. A filesystem with its
+  first and last MiB wiped still counts as empty.
 - **No erasing from Paritas.** A device holding a filesystem must be erased with `wipefs`
   before it is formatted anew. (Checking and repairing one was added 2026-12-23: the disk's
   page, `paritas fsck`.)
@@ -692,17 +680,17 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   by the socket's permissions alone, so `paritas web` runs as root (though
   sandboxed by its unit) just to read status. A separate read-only status
   socket, open to a `paritas` group, would let it run unprivileged.
-- **The web certificate is made here, or brought.** One's own can be used
-  since 2026-12-23, but it has to be fetched and renewed elsewhere. Paritas
-  could get one itself (ACME, with a DNS name the user owns), or be a small
-  authority that the user's computers are told of once. The one it makes
+- **The web certificate is made here, brought, or gotten.** Let's Encrypt gives one for a domain of
+  the user's since 2026-12-24, by a DNS record (tried with a test authority, not yet with Let's Encrypt
+  itself and a real DNS provider). Not there: names with a wildcard, several names, other
+  authorities, one's name made to lead to the server by Paritas. For those without a domain, Paritas
+  could be a small authority that the user's computers are told of once. The one it makes
   keeps the old name when the host name changes.
 - **The Console is a first version** (added 2026-12-21). Its terminal is
   Paritas' own, with no mouse in programs (`htop`, `mc`), no reflow of
   long lines when the window changes size, no links or images, and
-  one session a page. It cannot be turned off, nor asks for the password
-  again when opened: whoever holds a login's browser has a root shell
-  (they could already run containers as root).
+  one session a page. It can be turned off (added 2026-12-24), which closes those open, and takes the
+  password to turn on again; it does not ask for the password when it is opened.
 - **The network diagram leaves some links out** (added 2026-12-21): it
   shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
@@ -740,14 +728,15 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   - Being the NUT server for other computers (a UPS shared with a desktop).
   - A self-test of the battery, and its age. The settings of the UPS itself.
   - Stopping some containers or machines first, to make the battery last.
-- **File transfers are a first version** (added 2026-12-23). Tried with SSH
+- **File transfers are a first version** (added 2026-12-23; on a schedule 2026-12-24). Tried with SSH
   and Samba servers in the boot test, and its settings for FTP by hand with
-  an FTP server; not with a real NAS of another make. Not there: from the command line; on a schedule,
-  or keeping two folders alike; a limit on the speed; making a folder on the
-  other computer; checksums compared after (size and time are); WebDAV, S3
+  an FTP server; not with a real NAS of another make. Not there: made from the command line;
+  keeping two folders alike (what is deleted here stays there); a limit on the speed; making a
+  folder on the other computer; checksums compared after (size and time are); WebDAV, S3
   and others `rclone` speaks. With SCP, how much is left is not known, and
   one that is cancelled may leave a file cut short; so may any that is
-  cancelled on its way to the other computer.
+  cancelled on its way to the other computer. Those on a schedule are done side by side if
+  their times are the same, wake the disks, and are not held back by a parity check.
 - **Remote access is Tailscale only** (added 2026-12-23), tried with a
   Headscale of the boot test's, not yet with an account at Tailscale. Not
   there: a certificate for the server's name in the network (`tailscale
@@ -755,10 +744,11 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   another device as this server's exit node or its routes; limits on what the
   other devices reach here but for Tailscale's own access rules; and plain
   WireGuard for those who want no coordination server.
-- **One web password, no users.** There is one administrator password, set
-  from a shell. Several users, roles (a read-only user, who must not get
-  the Console), or the system's
-  own accounts (PAM) may be wanted.
+- **One web password, no users.** There is one administrator password, and since
+  2026-12-24 a second step (codes of an authenticator app, and recovery codes). Not there: passkeys,
+  a browser that is remembered, several users, roles (a read-only user, who must not get
+  the Console), or the system's own accounts (PAM). A wrong clock on the server makes the codes
+  wrong: a recovery code or the console helps then.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.
 - **Spinning down has not been tried on a real hard disk.** The server
@@ -788,17 +778,10 @@ Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in ord
   history), and the summary sent when it is back names only what was
   still waiting. A daily summary of what was missed, or a second
   destination tried when one fails, would cover a long outage.
-- **A slow flash stick is warned about as if it were failing.** In 80
-  power cuts on the test board, the parity stick (a USB flash stick, its
-  write cache off) took over 10 s for a few requests in 18 of them, while
-  writes and a parity check ran at once, and each time "Parity P is
-  answering slowly" suggested checking its health and cable. The limit
-  could follow what the disk usually takes, or the warning could wait
-  for it to happen again outside heavy writes.
-- **A disk that refuses to spin down is told about at every start.** The
-  refusal is remembered only until the server restarts, so a server of USB
-  sticks sends one notice per disk after each boot. It could be kept with
-  the disk's serial, and told again only if the disk changes.
+- **Slowness is told of by count.** A disk that was slow is told of the second time, ten
+  minutes or more after the first, and then each time there were twice as many (2026-12-24): a
+  flash stick that is slow once, while much is written to it, is no news. A disk that is slow for
+  hours without a pause counts once, and could be told of sooner.
 - **Disks spin down only while the array runs.** With the array stopped,
   nothing spins its disks down, nor unassigned disks, which Unraid also
   spins down.
@@ -905,10 +888,6 @@ which someone writing to the share could have made a link meanwhile.
 
 - **Nobody else has reviewed it.** What the network reaches and the parity engine deserve a second
   reader before 1.0.0.
-- **The mover and emptying a disk go by names.** They run as root through folders that users of a
-  share may change meanwhile. A link in place of a folder is refused, and the copy is made in a
-  folder of root's own, but each step looks the path up again: opening the folders once, and working
-  from those (as the file browser does, with `openat2`), would leave no moment between.
 - **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random
   (`PARITAS_HOSTILE_ROUNDS` for longer runs). A fuzzer that follows the code's paths (`cargo fuzz`)
   would get deeper.
@@ -993,8 +972,8 @@ which someone writing to the share could have made a link meanwhile.
     that knows VLANs would do better. The interface a trunk is on stays
     promiscuous until a restart, and a VLAN made for a machine stays too.
   - One disk each, on the data disk all share: not on the cache, no
-    second disk, no snapshots, no import of an existing image (a disk can
-    be put in place by hand), no backup.
+    second disk, no snapshots, no backup. A disk can be copied from an image (added 2026-12-24),
+    but how far that is is not shown, and an image packed with xz or zip has to be unpacked first.
   - The disc in the CD drive is changed only while the machine is off.
   - On the local network (macvtap) a machine and the server cannot reach
     each other; a bridge on the interface would let them, but needs the
@@ -1022,10 +1001,11 @@ which someone writing to the share could have made a link meanwhile.
   parity's writes on flash), with a power cut in the middle of the copy;
   after it the file was whole on the cache, the copy cut short was
   cleared, and the next run moved everything. Not yet:
-  - **One disk, no redundancy**: no mirrored pool (Btrfs RAID 1 or two
-    disks), so files waiting for the mover, and shares kept on the cache,
-    are lost with the disk. The page and the CLI say they are not
-    protected, but nothing backs them up.
+  - **A mirror is new** (added 2026-12-24): Btrfs on two disks, tried with virtual ones that were
+    pulled out, brought back and exchanged, not yet with real ones. A cache with another
+    filesystem has to be made anew for it. Its files are not checked at intervals (a *scrub*). Files
+    whose copy-on-write is off, as some programs set it, have no checksums, so that a difference between
+    the two disks is not noticed there. Going back to one disk is not offered.
   - **Overflow ignores the share's allocation**: once the cache is short
     of room, mergerfs's `ff` policy puts new files on the data disks in
     order (the first with room), not as the share's allocation or keep
@@ -1073,8 +1053,6 @@ which someone writing to the share could have made a link meanwhile.
   shapes such as a 4-bay tower with a 2.5" slot, or a rack front with
   drives in columns, are not drawn. Replacing a disk could also say which
   bay to open, now that the bays are known.
-- **A long state is cut off in the Dashboard's disk list** (seen 2026-12-23): on a phone,
-  *Missing* reads *Miss* beside a disk with a space bar.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
   to (Synology and UGREEN let widgets be chosen), and it shows no history
   (network or disk throughput, CPU, memory).

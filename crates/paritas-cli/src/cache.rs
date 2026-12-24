@@ -22,6 +22,23 @@ pub enum CacheCommand {
         /// Erase it if it is not blank.
         #[arg(long)]
         erase: bool,
+        /// A second disk, for a mirror: everything on the cache is on both,
+        /// and either may fail. The filesystem is btrfs then.
+        #[arg(long, value_name = "DISK")]
+        mirror: Option<PathBuf>,
+    },
+    /// Mirror the cache on another disk, which is erased: a btrfs cache that
+    /// is on one disk, or whose other disk is gone, or in place of one of the
+    /// two. The cache is used meanwhile.
+    Mirror {
+        /// The disk.
+        disk: PathBuf,
+        /// The disk it takes the place of, if both are there.
+        #[arg(long, value_name = "DISK")]
+        instead: Option<PathBuf>,
+        /// Erase it if it is not blank.
+        #[arg(long)]
+        erase: bool,
     },
     /// Stop using the cache: the shares no longer see it, and it is
     /// unmounted. Its files stay on its disk.
@@ -62,9 +79,20 @@ pub fn cache_cmd(action: CacheCommand) -> CmdResult {
             disk,
             filesystem,
             erase,
+            mirror,
         } => ask(Request::SetCache {
             disk,
             filesystem,
+            erase,
+            mirror,
+        }),
+        CacheCommand::Mirror {
+            disk,
+            instead,
+            erase,
+        } => ask(Request::MirrorCache {
+            disk,
+            instead,
             erase,
         }),
         CacheCommand::Remove { force } => ask(Request::RemoveCache { force }),
@@ -130,6 +158,28 @@ pub fn describe(cache: &CacheStatus) -> Vec<String> {
         (None, Some(e)) => format!("cache      {disk} ({fs}), {e}"),
         (None, None) => format!("cache      {disk} ({fs}), not mounted"),
     });
+    if let Some(m) = &cache.mirror {
+        for half in &m.halves {
+            let disk = half.disk.as_ref();
+            let disk = disk.map_or("a disk that is gone".into(), |d| d.display().to_string());
+            let state = if half.whole {
+                "has everything"
+            } else {
+                "does not have everything"
+            };
+            let errors = match half.errors {
+                0 => String::new(),
+                n => format!(", {n} error(s)"),
+            };
+            out.push(format!("mirror     {disk}: {state}{errors}"));
+        }
+        if let Some(w) = &m.working {
+            out.push(format!("           {w}"));
+        }
+        if let Some(p) = &m.problem {
+            out.push(format!("           not mirrored: {p}"));
+        }
+    }
     if let Some(space) = &cache.space {
         out.push(format!(
             "space      {} free of {}; {} kept free",
@@ -150,6 +200,16 @@ pub fn describe(cache: &CacheStatus) -> Vec<String> {
             line += &format!(" ({note})");
         }
         out.push(line);
+    }
+    if let Some(t) = &cache.trimmed {
+        out.push(match &t.error {
+            None => format!(
+                "trim       {} unused, told to the disk {}",
+                human(t.bytes),
+                ago(t.at)
+            ),
+            Some(e) => format!("trim       did not work {}: {e}", ago(t.at)),
+        });
     }
     let when = match config.and_then(|c| c.mover_at.as_deref()) {
         Some(at) => format!("every day at {at}"),

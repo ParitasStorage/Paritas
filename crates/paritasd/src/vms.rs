@@ -92,6 +92,10 @@ pub struct VmSpec {
     pub memory_mib: u64,
     /// Its disk's size, in GiB; it takes space as it is filled. 0 for none.
     pub disk_gib: u64,
+    /// For a new machine: an image its disk is copied from
+    /// (`/mnt/user/isos/haos_ova.qcow2`). Not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// An image in its CD drive (`/mnt/user/isos/debian.iso`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iso: Option<String>,
@@ -295,6 +299,92 @@ fn link(config: &VmConfig, n: usize) -> String {
     format!("pvm{kind}{id}{n}")
 }
 
+/// The kinds of disk images that can be copied, by the ends of their names,
+/// and what `qemu-img` calls them.
+const DISK_IMAGES: &[(&str, &str)] = &[
+    (".qcow2", "qcow2"),
+    (".vmdk", "vmdk"),
+    (".vdi", "vdi"),
+    (".vhdx", "vhdx"),
+    (".vhd", "vpc"),
+    (".img", "raw"),
+    (".raw", "raw"),
+];
+
+/// Where `qemu-img` sees an image, and the folder it copies it to.
+const IMAGE_IN: &str = "/run/image";
+const IMAGE_OUT: &str = "/run/to";
+
+/// The unit that copies machine `name`'s disk.
+fn copy_unit(name: &str) -> String {
+    format!("paritas-vm-copy-{name}.service")
+}
+
+/// Whether a file's name is that of a disc or disk image.
+fn is_image(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".iso") || DISK_IMAGES.iter().any(|(end, _)| name.ends_with(end))
+}
+
+/// Checks the path of an image: on the array or an unassigned disk, never the
+/// system's own files or devices.
+fn check_path(path: &str, example: &str) -> Result<(), String> {
+    let plain = Path::new(path)
+        .components()
+        .all(|c| !matches!(c, std::path::Component::ParentDir));
+    if !(Path::new(path).starts_with("/mnt") && plain) || path.chars().any(char::is_control) {
+        return Err(format!(
+            "{path:?}: give the image's full path in a share, such as /mnt/user/isos/{example}"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the path of a disk image: what `qemu-img` calls its kind, by its
+/// name. What is in it is not asked: a file could say that it is another
+/// kind, one that names further files of the server.
+fn check_image(image: &str) -> Result<&'static str, String> {
+    check_path(image, "haos_ova.qcow2")?;
+    if image.contains(['"', '\\']) {
+        return Err(format!(
+            "{image:?}: rename it first, without quotes and backslashes"
+        ));
+    }
+    let lower = image.to_ascii_lowercase();
+    let kind = DISK_IMAGES.iter().find(|(end, _)| lower.ends_with(end));
+    kind.map(|(_, kind)| *kind).ok_or_else(|| {
+        let ends: Vec<&str> = DISK_IMAGES.iter().map(|(end, _)| *end).collect();
+        format!(
+            "{image}: not a disk image that can be used ({}); one that is packed (.xz, .zip) has \
+             to be unpacked first",
+            ends.join(", ")
+        )
+    })
+}
+
+/// What `qemu-img info` says of an image: its size as a disk in bytes; an
+/// error if it needs other files, which are not copied, nor to be read.
+fn image_size(json: &str) -> Result<u64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| "the image cannot be read".to_string())?;
+    let data = &v["format-specific"]["data"];
+    let extents = data["extents"].as_array().map_or(1, Vec::len);
+    if !v["backing-filename"].is_null()
+        || !v["full-backing-filename"].is_null()
+        || !data["data-file"].is_null()
+        || extents > 1
+    {
+        return Err("the image is only a part of a disk: it needs other files too".into());
+    }
+    if v["encrypted"] == true {
+        return Err("the image is encrypted".into());
+    }
+    v["virtual-size"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "the image is empty".into())
+}
+
 impl VmSpec {
     /// Checks what can be checked without the system.
     pub fn check(&mut self) -> Result<(), String> {
@@ -309,21 +399,14 @@ impl VmSpec {
         if self.disk_gib > (64 << 10) {
             return Err("a disk is at most 64 TiB".into());
         }
-        if self.disk_gib == 0 && self.iso.is_none() {
+        if let Some(image) = &self.image {
+            check_image(image)?;
+        }
+        if self.disk_gib == 0 && self.iso.is_none() && self.image.is_none() {
             return Err("give it a disk, an image in its CD drive, or both".into());
         }
         if let Some(iso) = &self.iso {
-            let path = Path::new(iso);
-            // On the array or an unassigned disk, never the system's own
-            // files or devices.
-            let plain = path
-                .components()
-                .all(|c| !matches!(c, std::path::Component::ParentDir));
-            if !(path.starts_with("/mnt") && plain) || iso.chars().any(char::is_control) {
-                return Err(format!(
-                    "{iso:?}: give the image's full path in a share, such as /mnt/user/isos/debian.iso"
-                ));
-            }
+            check_path(iso, "debian.iso")?;
         }
         if self.secure && !self.uefi {
             return Err("Secure Boot and a TPM need UEFI firmware, not a BIOS".into());
@@ -1627,6 +1710,7 @@ impl Vms {
     /// The array is stopping: shuts the machines down, whose disks are on
     /// it. Those not down in time are cut off, which is told.
     pub fn array_stopping(&self) -> Result<(), String> {
+        self.end_copies();
         self.stop_all()?;
         {
             let mut s = self.state.lock().unwrap();
@@ -1731,7 +1815,7 @@ impl Vms {
     }
 
     /// Makes a machine (`new`) or changes one that is stopped.
-    pub fn save(&self, mut spec: VmSpec, new: bool) -> Result<String, String> {
+    pub fn save(self: &Arc<Self>, mut spec: VmSpec, new: bool) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
         spec.check()?;
         let name = spec.name.clone();
@@ -1756,6 +1840,24 @@ impl Vms {
             if !self.programs.host(Path::new(iso)).is_file() {
                 return Err(format!("{iso}: there is no such image"));
             }
+        }
+        let image = spec.image.take();
+        let mut copied = None;
+        if let Some(image) = image {
+            if !new {
+                return Err("a machine gets its disk from an image only when it is made".into());
+            }
+            let kind = check_image(&image)?;
+            if !self.programs.host(Path::new(&image)).is_file() {
+                return Err(format!("{image}: there is no such image"));
+            }
+            let info = ["info", "--output=json", "-f", kind, IMAGE_IN];
+            let info = self
+                .image_tool(&name, &image, None, &info)
+                .map_err(|e| format!("{image}: it cannot be read as {kind}: {e}"))?;
+            let bytes = image_size(&info).map_err(|e| format!("{image}: {e}"))?;
+            spec.disk_gib = spec.disk_gib.max(bytes.div_ceil(1 << 30));
+            copied = Some((image, kind));
         }
         self.give_macs(&mut spec, old.as_ref().map(|o| &o.spec))?;
         let config = match old {
@@ -1784,7 +1886,7 @@ impl Vms {
             ));
         }
         std::fs::create_dir_all(&host_dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Err(e) = self.make_files(&config, &dir) {
+        if let Err(e) = self.make_files(&config, &dir, copied.is_none()) {
             if new {
                 let _ = std::fs::remove_dir_all(&host_dir);
             }
@@ -1797,10 +1899,132 @@ impl Vms {
         )
         .map_err(|e| format!("{}: {e}", file.display()))?;
         self.state.lock().unwrap().failed.remove(&name);
+        if let Some((image, kind)) = copied {
+            let gib = config.spec.disk_gib;
+            self.copy_disk(&name, image.clone(), kind, dir, gib)?;
+            return Ok(format!(
+                "{name} is made: its disk is being copied from {image}"
+            ));
+        }
         Ok(format!(
             "{name} {}",
             if new { "is made" } else { "is saved" }
         ))
+    }
+
+    /// Runs `qemu-img` where it sees the image, as [`IMAGE_IN`], and the
+    /// folder `to`, as [`IMAGE_OUT`], but no more of the server's files: an
+    /// image can come from anywhere.
+    fn image_tool(
+        &self,
+        name: &str,
+        image: &str,
+        to: Option<&Path>,
+        args: &[&str],
+    ) -> Result<String, String> {
+        let mut all: Vec<String> = ["--pipe", "--wait", "--collect", "--quiet"]
+            .map(String::from)
+            .to_vec();
+        all.push(format!("--unit={}", copy_unit(name)));
+        let mut set = |p: &str| all.push(format!("--property={p}"));
+        for p in [
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "PrivateNetwork=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "RestrictSUIDSGID=yes",
+            "RestrictNamespaces=yes",
+            "CapabilityBoundingSet=CAP_DAC_OVERRIDE",
+            "InaccessiblePaths=-/etc/paritas -/etc/shadow -/etc/ssh -/boot -/var/lib/paritas \
+             -/var/lib/samba -/root",
+            "TemporaryFileSystem=/mnt /run",
+            "Nice=10",
+            "IOSchedulingClass=idle",
+        ] {
+            set(p);
+        }
+        set(&format!("BindReadOnlyPaths=\"{image}\":{IMAGE_IN}"));
+        if let Some(to) = to {
+            set(&format!("BindPaths=\"{}\":{IMAGE_OUT}", to.display()));
+        }
+        all.push("--".into());
+        all.push("/usr/bin/qemu-img".into());
+        all.extend(args.iter().map(|a| a.to_string()));
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        self.programs.run("systemd-run", &all)
+    }
+
+    /// Copies the image to the machine's disk, of `gib`, in the background.
+    fn copy_disk(
+        self: &Arc<Self>,
+        name: &str,
+        image: String,
+        kind: &'static str,
+        dir: PathBuf,
+        gib: u64,
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .busy
+            .insert(name.into(), "copying its disk".into());
+        let (me, name) = (Arc::clone(self), name.to_string());
+        let work = move || {
+            let part = dir.join("disk.new");
+            let to = format!("{IMAGE_OUT}/disk.new");
+            let args = ["convert", "-q", "-f", kind, "-O", "qcow2", IMAGE_IN, &to];
+            let path = part.display().to_string();
+            let size = format!("{gib}G");
+            let resize = ["resize", "-q", "-f", "qcow2", &path, &size];
+            let done = me
+                .image_tool(&name, &image, Some(&dir), &args)
+                .and_then(|_| me.programs.run("qemu-img", &resize))
+                .and_then(|_| {
+                    let disk = dir.join("disk.qcow2");
+                    std::fs::rename(me.programs.host(&part), me.programs.host(&disk))
+                        .map_err(|e| format!("{}: {e}", disk.display()))
+                });
+            let mut s = me.state.lock().unwrap();
+            s.busy.remove(&name);
+            if let Err(e) = done {
+                let _ = std::fs::remove_file(me.programs.host(&part));
+                let why = format!(
+                    "its disk was not copied from {image}: {e}. Remove the machine, and make it anew"
+                );
+                s.failed.insert(name.clone(), why.clone());
+                drop(s);
+                me.tell(&format!("Virtual machine {name} has no disk"), &why);
+            }
+        };
+        std::thread::Builder::new()
+            .name("paritas-vm-copy".into())
+            .spawn(work)
+            .map(drop)
+            .map_err(|e| format!("cannot copy its disk: {e}"))
+    }
+
+    /// Ends the copying of disks, which holds the data disk, and waits for it.
+    fn end_copies(&self) {
+        let copying = || -> Vec<String> {
+            let s = self.state.lock().unwrap();
+            let copying = s
+                .busy
+                .iter()
+                .filter(|(_, what)| *what == "copying its disk");
+            copying.map(|(name, _)| name.clone()).collect()
+        };
+        for name in copying() {
+            let _ = self.programs.run("systemctl", &["stop", &copy_unit(&name)]);
+        }
+        let asked = Instant::now();
+        while !copying().is_empty() && asked.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Gives each network card without a MAC address one: that of the card
@@ -1840,8 +2064,8 @@ impl Vms {
     }
 
     /// Makes the machine's disk and UEFI variables, or its disk larger.
-    fn make_files(&self, config: &VmConfig, dir: &Path) -> Result<(), String> {
-        if config.spec.disk_gib > 0 {
+    fn make_files(&self, config: &VmConfig, dir: &Path, disk: bool) -> Result<(), String> {
+        if disk && config.spec.disk_gib > 0 {
             let disk = dir.join("disk.qcow2");
             let path = disk.display().to_string();
             let size = format!("{}G", config.spec.disk_gib);
@@ -1913,6 +2137,9 @@ impl Vms {
         }
         self.ready()?;
         if action == "start" {
+            if let Some(busy) = self.state.lock().unwrap().busy.get(name) {
+                return Err(format!("{name} is {busy}: wait until that is done"));
+            }
             if self.active(name) {
                 return Err(format!("{name} is running"));
             }
@@ -2364,7 +2591,8 @@ impl Vms {
         Ok(())
     }
 
-    /// The disc images (`.iso`) in the shares, near their tops.
+    /// The disc images (`.iso`), and disk images ([`DISK_IMAGES`]), in the
+    /// shares, near their tops.
     pub fn images(&self) -> Vec<String> {
         const MOST: usize = 500;
         let root = Path::new("/mnt/user");
@@ -2389,7 +2617,7 @@ impl Vms {
                     Ok(t) if t.is_dir() && depth < 3 && !name.starts_with('.') => {
                         folders.push((path, depth + 1));
                     }
-                    Ok(t) if t.is_file() && name.to_ascii_lowercase().ends_with(".iso") => {
+                    Ok(t) if t.is_file() && is_image(&name) => {
                         found.push(path.display().to_string());
                     }
                     _ => {}
@@ -3299,6 +3527,45 @@ mod tests {
 
     /// The monitor's protocol, against a pretend one.
     #[cfg(unix)]
+    #[test]
+    fn images_to_copy() {
+        for (image, kind) in [
+            ("/mnt/user/isos/haos_ova.qcow2", "qcow2"),
+            ("/mnt/user/vms/Old Server.VMDK", "vmdk"),
+            ("/mnt/disks/usb/a.img", "raw"),
+        ] {
+            assert_eq!(check_image(image), Ok(kind), "{image}");
+        }
+        for image in [
+            "/etc/shadow",
+            "/mnt/../etc/x.img",
+            "x.qcow2",
+            "/mnt/user/a.iso",
+            "/mnt/user/haos_ova.qcow2.xz",
+            "/mnt/user/a\".img",
+            "/mnt/user/a\n.img",
+        ] {
+            assert!(check_image(image).is_err(), "{image}");
+        }
+        assert!(is_image("Debian.ISO") && is_image("a.vhdx") && !is_image("a.txt"));
+
+        let whole = r#"{"virtual-size":34359738368,"format":"qcow2","format-specific":
+            {"type":"qcow2","data":{"compat":"1.1"}}}"#;
+        assert_eq!(image_size(whole), Ok(32 << 30));
+        // Ones that would have another file of the server read.
+        for bad in [
+            r#"{"virtual-size":1024,"backing-filename":"/etc/shadow"}"#,
+            r#"{"virtual-size":1024,"full-backing-filename":"/etc/shadow"}"#,
+            r#"{"virtual-size":1024,"format-specific":{"data":{"data-file":"/dev/sda"}}}"#,
+            r#"{"virtual-size":1024,"format-specific":{"data":{"extents":[{},{}]}}}"#,
+            r#"{"virtual-size":0}"#,
+            r#"{"virtual-size":1024,"encrypted":true}"#,
+            "what",
+        ] {
+            assert!(image_size(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn monitor() {
         use std::io::{BufRead, BufReader, Write};

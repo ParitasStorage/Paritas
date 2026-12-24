@@ -49,8 +49,8 @@
   }
 
   function stateBadge(state) {
-    const tones = { active: 'ok', missing: 'crit', rebuilding: 'busy', folding_in: 'busy', folding_out: 'busy', stale: 'warn' };
-    const words = { folding_in: 'Folding in', folding_out: 'Folding out' };
+    const tones = { active: 'ok', missing: 'crit', rebuilding: 'busy', foldingin: 'busy', foldingout: 'busy', stale: 'warn' };
+    const words = { foldingin: 'Folding in', foldingout: 'Folding out' };
     return el('span', { className: `badge ${tones[state] || 'busy'}` }, words[state] || capitalise(state));
   }
 
@@ -184,7 +184,7 @@
     // Why a disk cannot be added now, if it cannot.
     let blocked = null;
     if (running) blocked = 'Stop the array to add a disk: it starts again by itself.';
-    if (working.length) blocked = `Wait for ${working.map((m) => m.name).join(', ')} to finish (${working.map((m) => (m.state === 'folding_in' ? 'folding in' : m.state)).join(', ')}).`;
+    if (working.length) blocked = `Wait for ${working.map((m) => m.name).join(', ')} to finish (${working.map((m) => (m.state === 'foldingin' ? 'folding in' : m.state)).join(', ')}).`;
     if (missing.length) blocked = `Replace ${missing.map((m) => m.name).join(', ')} first.`;
     if (!running && s.problem) blocked = capitalise(s.problem);
 

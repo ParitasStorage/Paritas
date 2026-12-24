@@ -23,8 +23,32 @@
     return s;
   }
 
+  // The two disks of a mirror, and what is being done about them.
+  function drawMirror(cache) {
+    const m = cache.mirror;
+    $('cache-halves').hidden = $('cache-halves-label').hidden = !m;
+    if (!m) return;
+    const line = (h) => {
+      const words = h.whole ? ['ok', 'Has everything'] : m.working ? ['busy', 'Being filled'] : ['crit', h.disk ? 'Not in use' : 'Gone'];
+      return el(
+        'div',
+        {},
+        el('span', { className: 'mono' }, h.disk || 'The other disk'),
+        ' ',
+        el('span', { className: `badge ${words[0]}` }, words[1]),
+        h.errors ? el('span', { className: 'warn-text' }, ` ${plural(h.errors, 'error', 'errors')}`) : null,
+      );
+    };
+    $('cache-halves').replaceChildren(
+      ...m.halves.map(line),
+      ...(m.working ? [el('div', { className: 'muted' }, capitalise(m.working))] : []),
+      ...(m.problem ? [el('div', { className: 'crit-text' }, `Not mirrored: ${m.problem}`)] : []),
+    );
+  }
+
   function marks(cache) {
     if (!cache) setMark('cache', '', '');
+    else if (cache.mirror && !cache.mirror.working && !cache.mirror.halves.every((h) => h.whole)) setMark('cache', '!', 'crit');
     else if (cache.error && cache.error !== 'not mounted yet') setMark('cache', '!', 'crit');
     else if (cache.mover.running) setMark('cache', '…', 'busy');
     else setMark('cache', '', '');
@@ -76,11 +100,28 @@
       ? shares.map((sh) => `${sh.config.name} (${MODES[sh.config.cache] || sh.config.cache})`).join(', ')
       : 'None yet: set a share to use it in its settings on the Shares page.';
 
+    drawMirror(cache);
+    const trim = cache.trimmed;
+    $('cache-trim').hidden = $('cache-trim-label').hidden = !trim;
+    if (trim) {
+      $('cache-trim').textContent = trim.error
+        ? `The disk could not be told ${ago(trim.at)}: ${trim.error}`
+        : `The disk was told ${ago(trim.at)}, as it is once a week, which keeps an SSD fast.`;
+      $('cache-trim').title = when(trim.at);
+    }
+
     const actions = $('cache-actions');
     actions.replaceChildren();
     if (session.logged_in) {
       const remove = el('button', { type: 'button', className: 'button small secondary', disabled: Boolean(cache.mover.running) }, 'Stop using it…');
       remove.addEventListener('click', openRemove);
+      if (c.filesystem === 'btrfs') {
+        const m = cache.mirror;
+        const whole = m && m.halves.every((h) => h.whole);
+        const button = el('button', { type: 'button', className: 'button small secondary', disabled: Boolean(m && m.working) }, whole ? 'Replace a disk…' : 'Mirror it…');
+        button.addEventListener('click', () => openMirror(cache));
+        actions.append(button, ' ');
+      }
       actions.append(remove);
     }
 
@@ -170,12 +211,88 @@
   function pickChanged() {
     const d = disks.find((x) => x.path === $('cache-pick').value);
     const dirty = d && d.contents.kind !== 'blank';
+    // Another one, for a mirror, if there is one.
+    const was = $('cache-mirror').value;
+    const others = disks.filter((x) => x !== d);
+    $('cache-mirror').replaceChildren(el('option', { value: '' }, 'No: one disk only'), ...others.map(diskOption));
+    $('cache-mirror').value = others.some((x) => x.path === was) ? was : '';
+    mirrorChanged();
+  }
+
+  function mirrorChanged() {
+    const chosen = [$('cache-pick').value, $('cache-mirror').value].map((p) => disks.find((x) => x.path === p)).filter(Boolean);
+    const dirty = chosen.filter((d) => d.contents.kind !== 'blank');
+    const mirrored = Boolean($('cache-mirror').value);
+    $('cache-fs').disabled = mirrored;
+    if (mirrored) $('cache-fs').value = 'btrfs';
     $('cache-erase').checked = false;
-    $('cache-erase-label').hidden = !dirty;
-    $('cache-erase-text').textContent = dirty
-      ? `${d.path} is not blank${d.contents.kind === 'other_array' ? ': it belongs to another array' : ''}. Erase it: everything on it is lost.`
+    $('cache-erase-label').hidden = !dirty.length;
+    $('cache-erase-text').textContent = dirty.length
+      ? `${dirty.map((d) => `${d.path}${d.contents.kind === 'other_array' ? ' (of another array)' : ''}`).join(' and ')} ${dirty.length > 1 ? 'are' : 'is'} not blank. Erase ${dirty.length > 1 ? 'them' : 'it'}: everything there is lost.`
       : '';
-    $('cache-submit').disabled = !d || dirty;
+    $('cache-submit').disabled = !chosen.length || dirty.length > 0;
+  }
+
+  const diskOption = (d) => el('option', { value: d.path }, `${diskWords(d)}${d.contents.kind === 'blank' ? '' : ' · not blank'}`);
+
+  // The disks a cache can be on, the solid-state ones first: it is meant to
+  // be fast.
+  async function listDisks() {
+    const response = await fetch('/api/disks', { cache: 'no-store' });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || 'Cannot list the disks.');
+    const found = body.disks.filter(usable);
+    found.sort((a, b) => Number(a.health?.rotational !== false) - Number(b.health?.rotational !== false) || (a.transport === 'nvme' ? -1 : 0));
+    return found;
+  }
+
+  async function openMirror(cache) {
+    const m = cache.mirror;
+    const whole = m && m.halves.every((h) => h.whole);
+    $('cache-mirror-title').textContent = whole ? 'Replace a Disk of the Cache' : 'Mirror the Cache';
+    $('cache-mirror-submit').textContent = whole ? 'Replace' : 'Mirror';
+    $('cache-mirror-error').textContent = '';
+    $('cache-mirror-instead-row').hidden = !whole;
+    $('cache-mirror-instead').replaceChildren(...(whole ? m.halves.map((h) => el('option', { value: h.disk }, h.disk)) : []));
+    $('cache-mirror-disk').replaceChildren();
+    $('cache-mirror-submit').disabled = true;
+    $('cache-mirror-dialog').showModal();
+    try {
+      disks = await listDisks();
+    } catch (e) {
+      disks = [];
+      $('cache-mirror-error').textContent = capitalise(e.message || 'Cannot list the disks.');
+    }
+    $('cache-mirror-disk').replaceChildren(...disks.map(diskOption));
+    $('cache-mirror-none').hidden = disks.length > 0;
+    mirrorPicked();
+  }
+
+  function mirrorPicked() {
+    const d = disks.find((x) => x.path === $('cache-mirror-disk').value);
+    const dirty = Boolean(d) && d.contents.kind !== 'blank';
+    $('cache-mirror-erase').checked = false;
+    $('cache-mirror-erase-label').hidden = !dirty;
+    $('cache-mirror-submit').disabled = !d || dirty;
+  }
+
+  async function mirrorOn(event) {
+    event.preventDefault();
+    $('cache-mirror-submit').disabled = true;
+    const instead = $('cache-mirror-instead-row').hidden ? null : $('cache-mirror-instead').value;
+    const [ok, body] = await post('/api/cache/mirror', {
+      disk: $('cache-mirror-disk').value,
+      erase: $('cache-mirror-erase').checked,
+      ...(instead ? { instead } : {}),
+    });
+    if (!ok) {
+      $('cache-mirror-error').textContent = capitalise(body.error || 'The cache was not mirrored.');
+      $('cache-mirror-submit').disabled = false;
+      return;
+    }
+    $('cache-mirror-dialog').close();
+    setStepResult('cache-result', 'ok', capitalise(body.done));
+    if (typeof refresh === 'function') refresh();
   }
 
   async function openMake() {
@@ -184,19 +301,12 @@
     $('cache-submit').disabled = true;
     $('cache-dialog').showModal();
     try {
-      const response = await fetch('/api/disks', { cache: 'no-store' });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error || 'Cannot list the disks.');
-      disks = body.disks.filter(usable);
+      disks = await listDisks();
     } catch (e) {
       disks = [];
       $('cache-error').textContent = capitalise(e.message || 'Cannot list the disks.');
     }
-    // Solid-state disks first: a cache is meant to be fast.
-    disks.sort((a, b) => Number(a.health?.rotational !== false) - Number(b.health?.rotational !== false) || (a.transport === 'nvme' ? -1 : 0));
-    $('cache-pick').replaceChildren(
-      ...disks.map((d) => el('option', { value: d.path }, `${diskWords(d)}${d.contents.kind === 'blank' ? '' : ' · not blank'}`)),
-    );
+    $('cache-pick').replaceChildren(...disks.map(diskOption));
     $('cache-pick-none').hidden = disks.length > 0;
     $('cache-pick').hidden = !disks.length;
     pickChanged();
@@ -208,7 +318,12 @@
     if (!disk) return;
     $('cache-submit').disabled = true;
     $('cache-submit').textContent = 'Making…';
-    const [ok, body] = await post('/api/cache', { disk, filesystem: $('cache-fs').value, erase: $('cache-erase').checked });
+    const [ok, body] = await post('/api/cache', {
+      disk,
+      filesystem: $('cache-fs').value,
+      erase: $('cache-erase').checked,
+      ...($('cache-mirror').value ? { mirror: $('cache-mirror').value } : {}),
+    });
     $('cache-submit').textContent = 'Make cache';
     if (!ok) {
       $('cache-error').textContent = capitalise(body.error || 'The cache was not made.');
@@ -250,6 +365,12 @@
 
   $('cache-make').addEventListener('click', openMake);
   $('cache-pick').addEventListener('change', pickChanged);
+  $('cache-mirror').addEventListener('change', mirrorChanged);
+  $('cache-mirror-disk').addEventListener('change', mirrorPicked);
+  $('cache-mirror-erase').addEventListener('change', () => {
+    $('cache-mirror-submit').disabled = !$('cache-mirror-erase').checked;
+  });
+  $('cache-mirror-form').addEventListener('submit', mirrorOn);
   $('cache-erase').addEventListener('change', () => {
     $('cache-submit').disabled = !$('cache-erase').checked;
   });

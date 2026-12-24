@@ -16,17 +16,18 @@ macro_rules! value {
 /// The most recent notifications in the report.
 const NOTIFICATIONS: usize = 30;
 
-/// The report, as text, made now.
-pub fn report(backend: &dyn Backend) -> String {
+/// The report, as text, made now, without `words`.
+pub fn report(backend: &dyn Backend, words: &[String]) -> String {
     let made = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    report_at(backend, made)
+    report_at(backend, made, words)
 }
 
 /// The report, as made at `made` (seconds since 1970).
-pub fn report_at(backend: &dyn Backend, made: u64) -> String {
+pub fn report_at(backend: &dyn Backend, made: u64, words: &[String]) -> String {
     let mut r = Report::new(env!("CARGO_PKG_VERSION"), made, backend.diagnostics_local());
+    r.hide(words);
     match backend.status() {
         Ok(Some(status)) => r.server("Array (running)", value!(Ok::<_, String>(status))),
         Ok(None) => match backend.stopped() {

@@ -42,6 +42,11 @@
       <p class="dialog-note" id="login-demo" hidden>This is the demo: the password is <code>demo</code>.</p>
       <label for="login-password">Password</label>
       <input type="password" id="login-password" autocomplete="current-password" required>
+      <div id="login-code-row" hidden>
+        <label for="login-code">Code from your authenticator app</label>
+        <input type="text" id="login-code" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" maxlength="20">
+        <p class="dialog-note">Without your phone, use one of your recovery codes.</p>
+      </div>
       <p class="form-error" id="login-error" role="alert"></p>
       <button type="submit" class="button primary gate-submit">Log in</button>
     </form>
@@ -92,7 +97,7 @@
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members boot startup automatic autostart wait missing"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
         <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
-        <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
+        <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write mirror raid btrfs trim"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/check" data-route="storage/check" data-keywords="checksums silent damage bit rot bitrot corruption hash sha-256 scrub scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
         <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin Down</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
@@ -103,7 +108,7 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-tools" title="Tools"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg><span class="side-text">Tools</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-tools-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-tools">
         <li><a href="#/files" data-route="files" data-keywords="browse browser folders upload download copy move rename delete explorer files file browser"><span class="side-text">File Explorer</span><span class="mark" id="mark-files" hidden></span></a></li>
-        <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh"><span class="side-text">File Transfer</span></a></li>
+        <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh schedule scheduled backup second copy offsite settings"><span class="side-text">File Transfer</span></a></li>
         <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
       </ul>
     </li>
@@ -143,7 +148,7 @@
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password two-step 2fa totp authenticator kernel options boot parameters quirks log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
@@ -627,12 +632,16 @@
         <div class="field-grid">
           <span class="field-label">Disk</span>
           <span id="cache-disk"></span>
+          <span class="field-label" id="cache-halves-label" hidden>Mirror</span>
+          <div id="cache-halves" hidden></div>
           <span class="field-label">Space</span>
           <div id="cache-space"></div>
           <span class="field-label">Not yet protected</span>
           <span id="cache-waiting"></span>
           <span class="field-label">Shares using it</span>
           <span id="cache-shares"></span>
+          <span class="field-label" id="cache-trim-label" hidden>Unused space (TRIM)</span>
+          <span id="cache-trim" hidden></span>
         </div>
       </section>
       <section class="panel" id="cache-mover-panel" hidden>
@@ -865,6 +874,16 @@
         </div>
         <p class="form-error" id="tf-start-error" role="alert"></p>
         <p class="note">What is ticked is copied into the folder open on the other side; nothing is ever deleted there.</p>
+        <div class="form-actions">
+          <button type="button" class="button small secondary" id="tf-plan-open">Schedule…</button>
+          <span class="note">Copy between the two folders open above on the days, and at the time, you choose.</span>
+        </div>
+      </section>
+      <section class="panel" id="tf-plans-panel" hidden>
+        <h2>Scheduled Transfers</h2>
+        <p class="note" id="tf-plans-none">None yet. Connect to the other computer above, open the folders to copy between,
+          and choose <strong>Schedule…</strong></p>
+        <ul class="tf-plans" id="tf-plans"></ul>
       </section>
       <section class="panel" id="tf-jobs-panel" hidden>
         <h2>Transfers</h2>
@@ -1603,6 +1622,7 @@
     </section>
     <div class="stack" id="hw-overview-page" hidden>
       <p class="form-error" id="hw-overview-error" hidden></p>
+      <div class="callout warn" id="hw-overview-undriven" hidden></div>
       <section class="panel">
         <h2>System</h2>
         <dl class="fb-dl hw-facts" id="hw-system"></dl>
@@ -1655,6 +1675,7 @@
     </section>
     <div class="stack" id="hw-pci-page" hidden>
       <p class="form-error" id="hw-pci-error" hidden></p>
+      <div class="callout warn" id="hw-pci-undriven" hidden></div>
       <section class="panel">
         <div class="panel-head">
           <label class="hw-filter"><span class="visually-hidden">Filter the devices</span>
@@ -1902,7 +1923,7 @@
           <h2>System diagnostics</h2>
           <div class="panel-head-end">
             <button type="button" class="button small secondary" id="diag-show">Show</button>
-            <a class="button small" href="/api/diagnostics" download>Download</a>
+            <button type="button" class="button small" id="diag-download">Download</button>
           </div>
         </div>
         <p>When you report a problem, attach this file to the issue on
@@ -1921,6 +1942,10 @@
           Each is replaced by a placeholder such as <code>[name-1]</code>, the same one wherever
           it appears. Read the report through before posting it: a name typed into a log message
           by a program can still slip through.</p>
+        <label for="diag-hide">Hide these words too</label>
+        <input type="text" id="diag-hide" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="names, separated by commas">
+        <p class="field-note">Such as your own name, or a computer’s: taken out wherever they appear, also inside
+          longer words. They are not kept.</p>
         <p class="muted" id="diag-status" role="status"></p>
       </section>
       <section class="panel" id="diag-preview" hidden>
@@ -2490,6 +2515,14 @@
             <p class="field-note">Names or addresses, separated by spaces: for a network without internet
               access, such as your router’s address. Only these are asked then.</p>
           </div>
+          <label for="system-kernel">Kernel options</label>
+          <div>
+            <input type="text" id="system-kernel" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" placeholder="none">
+            <p class="field-note" id="system-kernel-state" hidden></p>
+            <p class="field-note">Only for hardware that does not work without them, such as
+              <code>usb-storage.quirks=152d:0578:u</code> for a USB enclosure whose disks drop out. If the
+              server does not come up with them, the start after that leaves them out.</p>
+          </div>
           <span class="field-label" id="system-clock-label" hidden>Clock</span>
           <span id="system-clock" hidden></span>
         </div>
@@ -2557,6 +2590,8 @@
         only on computers no one else uses.</p>
       <div class="form-actions">
         <button type="button" class="button small secondary" id="web-password-open">Change password…</button>
+        <button type="button" class="button small secondary" id="two-step-open"></button>
+        <button type="button" class="button small secondary" id="console-switch"></button>
         <button type="button" class="button small secondary" id="web-logout-all">Log out everywhere</button>
       </div>
     </section>
@@ -2569,7 +2604,9 @@
       <div id="cert-body">
         <dl class="fb-dl docker-facts" id="cert-facts"></dl>
         <p class="callout warn" id="cert-warning" hidden></p>
+        <p class="callout" id="acme-state" hidden></p>
         <div class="form-actions">
+          <button type="button" class="button small secondary" id="acme-open">Get One from Let’s Encrypt…</button>
           <button type="button" class="button small secondary" id="cert-open">Use Your Own…</button>
           <button type="button" class="button small danger-outline" id="cert-remove" hidden>Remove Yours</button>
         </div>
@@ -2644,6 +2681,13 @@
         <input type="number" id="vm-edit-disk" min="0" step="1" required>
         <p class="dialog-note">GiB: it takes space as it is filled, and can be made larger later.</p>
       </div>
+      <div class="vm-wide" id="vm-edit-image-row">
+        <label for="vm-edit-image">Copy its disk from an image (optional)</label>
+        <input type="text" id="vm-edit-image" list="vm-disk-images" autocomplete="off" spellcheck="false" placeholder="/mnt/user/isos/haos_ova.qcow2">
+        <datalist id="vm-disk-images"></datalist>
+        <p class="dialog-note">A disk that is ready made, or another machine’s: <code>.qcow2</code>, <code>.vmdk</code>,
+          <code>.vdi</code>, <code>.vhdx</code>, <code>.img</code>. It is copied: the image stays as it is.</p>
+      </div>
       <div>
         <label for="vm-edit-firmware">Firmware</label>
         <select id="vm-edit-firmware">
@@ -2691,6 +2735,38 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="vm-edit-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tf-plan-dialog" class="wide" aria-labelledby="tf-plan-title">
+  <form id="tf-plan-form" class="settings-form" novalidate>
+    <h2 id="tf-plan-title">Schedule a Transfer</h2>
+    <label for="tf-plan-name">Name</label>
+    <input type="text" id="tf-plan-name" autocomplete="off" maxlength="60" placeholder="Photos to the old NAS">
+    <label for="tf-plan-what">Copy</label>
+    <select id="tf-plan-what"></select>
+    <p class="note" id="tf-plan-words"></p>
+    <fieldset>
+      <legend>On</legend>
+      <div class="day-picks" id="tf-plan-days"></div>
+    </fieldset>
+    <label for="tf-plan-at">At</label>
+    <input type="time" id="tf-plan-at" value="02:30" required>
+    <div id="tf-plan-existing-row">
+      <label for="tf-plan-existing">Files there already</label>
+      <select id="tf-plan-existing"><option value="newer">Are replaced by newer ones</option><option value="replace">Are replaced if different</option><option value="skip">Stay as they are</option></select>
+    </div>
+    <p class="callout info" id="tf-plan-password" hidden>The password for the other computer is kept for this, on the boot
+      stick, where only root can read it. With this server’s SSH key, none is needed.</p>
+    <p class="callout warn" id="tf-plan-settings" hidden>A backup of the settings holds password hashes and keys: keep it
+      where only you can read it. One is kept for each day of the week it is sent on.</p>
+    <p class="note">If the server is off at that time, it is done once it is back. Nothing is ever deleted there. You are
+      told when it fails.</p>
+    <p class="form-error" id="tf-plan-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="tf-plan-submit">Schedule</button>
     </div>
   </form>
 </dialog>
@@ -2768,6 +2844,8 @@
       <summary>Customise the Compose file</summary>
       <p class="dialog-note">Made from the fields above until you change it here.</p>
       <textarea id="docker-template-compose" rows="16" spellcheck="false" autocomplete="off" aria-label="Compose file"></textarea>
+      <p class="dialog-note" id="docker-template-secrets" hidden>Passwords are kept beside this, in the stack’s variables, so
+        that you can show it to others.</p>
     </details>
     <label class="confirm"><input type="checkbox" id="docker-template-autostart" checked>
       <span>Start it with Docker, and now</span></label>
@@ -3005,6 +3083,10 @@
     <select id="cache-pick"></select>
     <p class="dialog-note" id="cache-pick-none" hidden>No unassigned disk can be used: see
       <a href="#/storage/unassigned">Unassigned Disks</a>.</p>
+    <label for="cache-mirror">Mirror it on</label>
+    <select id="cache-mirror"></select>
+    <p class="dialog-note">With a second disk, everything on the cache is on both, and either may fail. As large as the
+      smaller of the two.</p>
     <label for="cache-fs">Filesystem</label>
     <select id="cache-fs">
       <option value="xfs" selected>XFS (recommended)</option>
@@ -3019,6 +3101,30 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="cache-submit">Make cache</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cache-mirror-dialog" aria-labelledby="cache-mirror-title">
+  <form id="cache-mirror-form">
+    <h2 id="cache-mirror-title">Mirror the Cache</h2>
+    <p>Everything on the cache is copied to a second disk, and kept on both from then on. The cache can be used
+      meanwhile.</p>
+    <label for="cache-mirror-disk">Disk</label>
+    <select id="cache-mirror-disk"></select>
+    <p class="dialog-note" id="cache-mirror-none" hidden>No unassigned disk can be used.</p>
+    <div id="cache-mirror-instead-row" hidden>
+      <label for="cache-mirror-instead">In place of</label>
+      <select id="cache-mirror-instead"></select>
+    </div>
+    <label class="confirm" id="cache-mirror-erase-label" hidden>
+      <input type="checkbox" id="cache-mirror-erase">
+      <span>It is not blank. Erase it: everything on it is lost.</span>
+    </label>
+    <p class="form-error" id="cache-mirror-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="cache-mirror-submit">Mirror</button>
     </div>
   </form>
 </dialog>
@@ -3140,6 +3246,9 @@
       <option value="secure">Secure: anyone reads; chosen users write</option>
       <option value="private">Private: only chosen users</option>
     </select>
+    <p class="dialog-note" id="share-smb-windows" hidden>Windows 11 asks for a name and password here all the
+      same: it does not open shares without. Sign in as any user of this server, added under
+      <strong>Users</strong>.</p>
     <div id="share-smb-more" hidden>
       <label class="confirm"><input type="checkbox" id="share-hidden"> <span>Hidden: left out of the shares clients browse</span></label>
       <table class="access" id="share-access-table">
@@ -3147,6 +3256,13 @@
         <tbody id="share-access"></tbody>
       </table>
       <p class="dialog-note" id="share-nousers" hidden>No users yet: add them in the Users panel.</p>
+      <label class="confirm"><input type="checkbox" id="share-tm"> <span>Time Machine: Macs can back up to it</span></label>
+      <div id="share-tm-more" hidden>
+        <label for="share-tm-gib">Room for them, in GiB (0: all there is)</label>
+        <input type="number" id="share-tm-gib" min="0" step="1" value="0">
+        <p class="dialog-note">Time Machine fills what it is given, and then deletes its oldest backups. On the Mac: System
+          Settings › General › Time Machine, and sign in as a user who may write here.</p>
+      </div>
     </div>
     <div id="share-recycle-field" hidden>
       <label for="share-recycle">Recycle bin</label>
@@ -3191,6 +3307,42 @@
 </dialog>
 
 
+<dialog id="acme-dialog" class="wide" aria-labelledby="acme-title">
+  <form id="acme-form" class="settings-form" novalidate autocomplete="off">
+    <h2 id="acme-title">Get a Certificate from Let’s Encrypt</h2>
+    <p>For a domain that you own. Browsers trust it, and Paritas renews it. The server need not be reachable from the
+      internet: that the domain is yours is shown by a record that is made in its DNS.</p>
+    <label for="acme-domain">Name of this server</label>
+    <input type="text" id="acme-domain" autocapitalize="off" spellcheck="false" placeholder="nas.example.com">
+    <p class="dialog-note">Have it lead to this server’s address in your network, <span id="acme-address"></span>, at your
+      DNS provider or in your router, and open the page by it.</p>
+    <label for="acme-provider">DNS provider of the domain</label>
+    <select id="acme-provider"></select>
+    <div id="acme-other-row" hidden>
+      <label for="acme-other">Its code</label>
+      <input type="text" id="acme-other" autocapitalize="off" spellcheck="false">
+      <label for="acme-lines">Access, a <code>NAME=value</code> on each line</label>
+      <textarea id="acme-lines" rows="3" spellcheck="false"></textarea>
+      <p class="dialog-note">The code and the names are in <a href="https://go-acme.github.io/lego/dns/" target="_blank" rel="noopener noreferrer">lego’s
+        list of DNS providers</a>.</p>
+    </div>
+    <div id="acme-access"></div>
+    <p class="callout info">The access is kept for the renewals, on the boot stick, where only root can read it. Give one that
+      can change this domain’s DNS and no more, if your provider has that.</p>
+    <label for="acme-email">E-mail address for Let’s Encrypt (optional)</label>
+    <input type="email" id="acme-email" autocomplete="off">
+    <p class="dialog-note">By going on you agree to the <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener noreferrer">terms
+      of Let’s Encrypt</a>. The name is then in public lists of certificates.</p>
+    <p class="form-error" id="acme-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button danger-outline" id="acme-forget" hidden>Stop Renewing</button>
+      <span class="spacer"></span>
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="acme-submit">Get It</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="cert-dialog" class="wide" aria-labelledby="cert-title">
   <form id="cert-form" novalidate autocomplete="off">
     <h2 id="cert-title">Use Your Own Certificate</h2>
@@ -3227,6 +3379,59 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="web-password-submit">Change</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="console-switch-dialog" aria-labelledby="console-switch-title">
+  <form id="console-switch-form" novalidate>
+    <h2 id="console-switch-title">Turn the Console On</h2>
+    <p>Whoever is logged in to this page can then use the server’s command line, as root, and that of its containers.</p>
+    <label for="console-switch-password">Your password</label>
+    <input type="password" id="console-switch-password" autocomplete="current-password" required>
+    <p class="form-error" id="console-switch-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary">Turn On</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="two-step-dialog" aria-labelledby="two-step-title">
+  <form id="two-step-form" novalidate>
+    <h2 id="two-step-title">Two-Step Login</h2>
+    <div id="two-step-setup">
+      <p>Logging in then takes your password and a code from an authenticator app on your phone, such as Aegis, 2FAS,
+        Google Authenticator or your password manager.</p>
+      <p>1. Scan this with the app:</p>
+      <div id="two-step-qr" class="qr"></div>
+      <details class="dialog-note"><summary>Cannot scan it?</summary>
+        <p>Type this key into the app: <code id="two-step-secret"></code></p></details>
+      <label for="two-step-code">2. The code it shows</label>
+      <input type="text" id="two-step-code" autocomplete="one-time-code" inputmode="numeric" maxlength="10">
+    </div>
+    <p id="two-step-off-words">The password alone is enough to log in then.</p>
+    <label for="two-step-password">Your password</label>
+    <input type="password" id="two-step-password" autocomplete="current-password" required>
+    <p class="form-error" id="two-step-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="two-step-submit"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="two-step-codes-dialog" aria-labelledby="two-step-codes-title">
+  <form method="dialog">
+    <h2 id="two-step-codes-title">Keep These Recovery Codes</h2>
+    <p>If you lose your phone, each of these logs you in once in place of a code. They are not shown again: write them
+      down, or keep them in your password manager.</p>
+    <pre class="recovery-codes" id="two-step-codes"></pre>
+    <p class="dialog-note">Without them, <code>paritas web-password --two-step-off</code> on the server’s own console or over
+      SSH turns two-step login off.</p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="two-step-copy">Copy</button>
+      <button type="submit" class="button primary">I Have Kept Them</button>
     </div>
   </form>
 </dialog>

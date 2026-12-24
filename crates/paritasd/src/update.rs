@@ -485,6 +485,95 @@ pub fn env_block(vars: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const TRIAL: &str = "paritas_trial";
 
+// --- Kernel options, and the machine's ID ---
+
+/// The variable with the kernel options that were chosen.
+const OPTIONS: &str = "paritas_options";
+/// The variable counting their tries, as [`TRIAL`]: 1 is set with new ones,
+/// the boot menu makes it 2 when it uses them, and it is cleared once the
+/// system is up. Finding 2, or 3 (told of), the menu leaves them out.
+const OPTIONS_TRY: &str = "paritas_options_try";
+/// The variable with the machine's ID.
+const MACHINE: &str = "paritas_machine";
+
+/// Whether the kernel options chosen are in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OptionsState {
+    /// The running system was started with them.
+    InUse,
+    /// The next start uses them.
+    NextStart,
+    /// The system did not come up with them: they are left out until they
+    /// are changed.
+    LeftOut,
+}
+
+/// The state of kernel options `wanted`, by GRUB's variables and the running
+/// system's command line. `None` if none are wanted.
+pub fn options_state(
+    vars: &BTreeMap<String, String>,
+    wanted: &str,
+    cmdline: &str,
+) -> Option<OptionsState> {
+    if wanted.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = cmdline.split_whitespace().collect();
+    let used = wanted.split_whitespace().all(|w| words.contains(&w));
+    let kept = vars.get(OPTIONS).map(String::as_str) == Some(wanted);
+    Some(match vars.get(OPTIONS_TRY).map(String::as_str) {
+        _ if used => OptionsState::InUse,
+        Some("2" | "3") if kept => OptionsState::LeftOut,
+        _ => OptionsState::NextStart,
+    })
+}
+
+/// GRUB's variables once the system is up, with the kernel options `wanted`
+/// and the machine's ID `machine`; and whether the options were left out,
+/// which is to be told of.
+pub fn synced_vars(
+    vars: &BTreeMap<String, String>,
+    wanted: &str,
+    machine: Option<&str>,
+    cmdline: &str,
+) -> (BTreeMap<String, String>, bool) {
+    let mut new = vars.clone();
+    if let Some(m) = machine {
+        new.insert(MACHINE.into(), m.into());
+    }
+    if vars.get(OPTIONS).map_or("", String::as_str) != wanted {
+        // Changed: they get a try of their own.
+        new.remove(OPTIONS);
+        new.remove(OPTIONS_TRY);
+        if !wanted.is_empty() {
+            new.insert(OPTIONS.into(), wanted.into());
+            new.insert(OPTIONS_TRY.into(), "1".into());
+        }
+        return (new, false);
+    }
+    let tried = vars.get(OPTIONS_TRY).map(String::as_str) == Some("2");
+    match options_state(vars, wanted, cmdline) {
+        Some(OptionsState::InUse) if tried => {
+            new.remove(OPTIONS_TRY);
+            (new, false)
+        }
+        Some(OptionsState::LeftOut) if tried => {
+            new.insert(OPTIONS_TRY.into(), "3".into());
+            (new, true)
+        }
+        _ => (new, false),
+    }
+}
+
+/// Whether `text` is a machine ID: 32 lower-case hexadecimal digits, not all
+/// zeros.
+pub fn is_machine_id(text: &str) -> bool {
+    text.len() == 32
+        && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && text.bytes().any(|b| b != b'0')
+}
+
 // --- After a start ---
 
 /// What to do once a system has started, from the folder it was started
@@ -949,7 +1038,7 @@ mod stick_ops {
                 };
                 return Err(format!(
                     "the stick has {} MiB free{with_previous}; the update needs {} MiB. \
-                     Write the release to a stick of 16 GB or more with paritas-usb, \
+                     Write the release to a stick of 8 GB or more with paritas-usb, \
                      keeping the settings (its partition fills the stick, unlike one \
                      written from the image file)",
                     free >> 20,
@@ -1095,6 +1184,93 @@ mod stick_ops {
             None => vars.remove(TRIAL),
         };
         write_env(root, &vars)
+    }
+
+    /// Where the stick at `root` keeps the kernel options chosen.
+    fn options_file(root: &Path) -> std::path::PathBuf {
+        root.join("config/kernel-options")
+    }
+
+    /// The kernel options chosen, if they can be used (the file may have been
+    /// edited by hand).
+    fn options_wanted(root: &Path) -> String {
+        let text = fs::read_to_string(options_file(root)).unwrap_or_default();
+        crate::system::check_kernel_options(&text).unwrap_or_default()
+    }
+
+    /// The kernel options chosen, and whether they are in use.
+    pub fn kernel_options(root: &Path) -> (String, Option<OptionsState>) {
+        let wanted = options_wanted(root);
+        let state = options_state(&read_env(root), &wanted, &cmdline());
+        (wanted, state)
+    }
+
+    /// Keeps `options` (checked) for the next start; none if empty.
+    pub fn set_kernel_options(root: &Path, options: &str) -> Result<(), String> {
+        let file = options_file(root);
+        if options.is_empty() {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(&file)(e)),
+                _ => {}
+            }
+        } else {
+            let tmp = file.with_extension("new");
+            let text = format!("{options}\n");
+            write_through(&tmp, &mut text.as_bytes(), &mut |_| {})?;
+            fs::rename(&tmp, &file).map_err(err(&file))?;
+        }
+        if let Some(d) = file.parent() {
+            sync_dir(d);
+        }
+        // Given anew, the same ones get another try.
+        let mut vars = read_env(root);
+        vars.remove(OPTIONS);
+        vars.remove(OPTIONS_TRY);
+        write_env(root, &synced_vars(&vars, options, None, "").0)
+    }
+
+    /// Once the system is up: has the boot menu know the kernel options and
+    /// the machine's ID that the settings have (a backup restored may have
+    /// brought others). The ID is made at the first start, and is the same
+    /// from the second on, and with it the address the server gives itself
+    /// where none is given out. Returns a notification to make, if any.
+    pub fn sync_boot_options(root: &Path) -> Option<(String, String)> {
+        let cmdline = cmdline();
+        if unsupported(root, &cmdline).is_some() {
+            return None;
+        }
+        let file = root.join("config/state/machine-id");
+        let read = |p: &Path| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+        let mut machine = Some(read(&file)).filter(|m| is_machine_id(m));
+        if machine.is_none() {
+            let now = read(&crate::stick::in_system(Path::new("/etc/machine-id")));
+            if is_machine_id(&now) {
+                let tmp = file.with_extension("new");
+                let kept = write_through(&tmp, &mut format!("{now}\n").as_bytes(), &mut |_| {})
+                    .and_then(|_| fs::rename(&tmp, &file).map_err(err(&file)));
+                match kept {
+                    Ok(()) => machine = Some(now),
+                    Err(e) => eprintln!("paritasd: keeping the machine's ID: {e}"),
+                }
+            }
+        }
+        let wanted = options_wanted(root);
+        let vars = read_env(root);
+        let (new, left_out) = synced_vars(&vars, &wanted, machine.as_deref(), &cmdline);
+        if new != vars {
+            if let Err(e) = write_env(root, &new) {
+                eprintln!("paritasd: the boot menu's settings: {e}");
+            }
+        }
+        left_out.then(|| {
+            (
+                "The kernel options were left out".into(),
+                format!(
+                    "The system did not come up with them ({wanted}), so it was started without. \
+                     They are not tried again until they are changed (Settings \u{203a} System)."
+                ),
+            )
+        })
     }
 
     /// Makes the previous system the one that starts, and the current one
@@ -1389,6 +1565,62 @@ mod tests {
         assert!(env_parse(&env_block(&BTreeMap::new()).unwrap()).is_empty());
         vars.insert("x".into(), "a\nb".into());
         assert!(env_block(&vars).is_err());
+    }
+
+    #[test]
+    fn kernel_options_have_one_try() {
+        use OptionsState::*;
+        let map = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let opts = "nomodeset usb-storage.quirks=152d:0578:u";
+        let with = format!("boot=live quiet {opts} panic=30");
+        // Chosen: kept with a try, beside what else is there.
+        let start = map(&[("paritas_trial", "1")]);
+        let (vars, told) = synced_vars(&start, opts, Some("m"), "boot=live");
+        let want = [
+            ("paritas_trial", "1"),
+            ("paritas_options", opts),
+            ("paritas_options_try", "1"),
+            ("paritas_machine", "m"),
+        ];
+        assert_eq!((vars.clone(), told), (map(&want), false));
+        assert_eq!(options_state(&vars, opts, "boot=live"), Some(NextStart));
+        assert_eq!(synced_vars(&vars, opts, None, "boot=live").0, vars);
+        // The menu used them, and the system came up.
+        let mut tried = vars.clone();
+        tried.insert(OPTIONS_TRY.into(), "2".into());
+        let (up, told) = synced_vars(&tried, opts, None, &with);
+        assert!(!told && !up.contains_key(OPTIONS_TRY));
+        assert_eq!(options_state(&up, opts, &with), Some(InUse));
+        // Or it did not: they are left out, told of once.
+        assert_eq!(options_state(&tried, opts, "boot=live"), Some(LeftOut));
+        let (left, told) = synced_vars(&tried, opts, None, "boot=live");
+        assert!(told && left[OPTIONS_TRY] == "3");
+        assert_eq!(
+            synced_vars(&left, opts, None, "boot=live"),
+            (left.clone(), false)
+        );
+        assert_eq!(options_state(&left, opts, "boot=live"), Some(LeftOut));
+        // Changed, others get a try; none, nothing is left of them.
+        assert_eq!(synced_vars(&left, "acpi=off", None, "").0[OPTIONS_TRY], "1");
+        assert_eq!(synced_vars(&left, "", None, "").0.len(), 2);
+        assert_eq!(options_state(&up, "", &with), None);
+        // Part of a word is not the word.
+        assert_eq!(options_state(&up, "nomode", &with), Some(NextStart));
+
+        assert!(is_machine_id("0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "",
+            "uninitialized",
+            &"0".repeat(32),
+            &"A".repeat(32),
+            &"a".repeat(33),
+        ] {
+            assert!(!is_machine_id(bad), "{bad}");
+        }
     }
 
     #[test]

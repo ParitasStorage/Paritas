@@ -162,6 +162,30 @@ pub struct SlowIo {
     pub count: u64,
     /// The slowest, in milliseconds.
     pub worst_ms: u64,
+    /// How many times it was slow for a while: those within
+    /// [`SLOW_SPELL`] of the first are one time.
+    pub times: u64,
+    /// When the last of those began.
+    began: Option<std::time::Instant>,
+}
+
+/// Slow requests this close together have one cause, most likely: many files
+/// written at once to a flash stick, or a disk waking up.
+pub const SLOW_SPELL: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl SlowIo {
+    /// Counts one that took `took`, ended at `now`.
+    fn add(&mut self, took: std::time::Duration, now: std::time::Instant) {
+        self.count += 1;
+        self.worst_ms = self.worst_ms.max(took.as_millis() as u64);
+        if self
+            .began
+            .is_none_or(|at| now.duration_since(at) >= SLOW_SPELL)
+        {
+            self.times += 1;
+            self.began = Some(now);
+        }
+    }
 }
 
 /// A disk added to the array (see [`Array::add_data_disk`] and
@@ -713,8 +737,7 @@ impl<'a> RequestIo<'a> {
         if took >= SLOW_IO {
             let mut slow = self.state.slow.lock().unwrap();
             let s = slow.entry(member).or_default();
-            s.count += 1;
-            s.worst_ms = s.worst_ms.max(took.as_millis() as u64);
+            s.add(took, std::time::Instant::now());
             eprintln!(
                 "paritasd: {member}: a {} took {:.1} s",
                 if write { "write" } else { "read" },
@@ -800,6 +823,9 @@ pub struct Array {
     slow: Arc<Mutex<BTreeMap<Member, SlowIo>>>,
     /// Operations that could not go on, with why.
     set_aside: Mutex<SetAside>,
+    /// Data put right from parity that was in doubt there: it may be wrong
+    /// (see [`Array::take_doubtful`]).
+    doubtful: Mutex<BTreeMap<Member, Vec<Range<u64>>>>,
     /// When it was last recorded how far the change of a disk is.
     swap_recorded: Mutex<std::time::Instant>,
     /// When the array started, and the last file I/O since, in
@@ -1300,6 +1326,7 @@ impl Array {
             write_errors: Mutex::new(BTreeMap::new()),
             slow,
             set_aside: Mutex::new(SetAside::default()),
+            doubtful: Mutex::default(),
             swap_recorded: Mutex::new(std::time::Instant::now()),
             born: std::time::Instant::now(),
             last_io: AtomicU64::new(0),
@@ -1401,6 +1428,10 @@ impl Array {
     /// members, writes it back (a drive remaps a bad sector when it is
     /// written) and reads it again to check. Readable blocks are left alone.
     ///
+    /// Where parity is in doubt after a crash, a data block made from it may
+    /// be wrong. There is no better source, so it is written all the same,
+    /// and kept for [`take_doubtful`](Self::take_doubtful) to tell.
+    ///
     /// Counts against the member's budget of [`MAX_READ_ERRORS`], even if
     /// every block turns out readable (a transient error).
     fn correct(&self, member: Member, range: &Range<u64>) -> std::result::Result<(), Uncorrected> {
@@ -1460,6 +1491,15 @@ impl Array {
                 ))));
             }
             corrected += bytes.len();
+            if matches!(member, Member::Data(_)) && self.parity_doubted(&state, &seg) {
+                eprintln!(
+                    "paritasd: {member}: bytes {}..{} were made from parity in doubt since a \
+                     crash: they may be wrong",
+                    seg.start, seg.end
+                );
+                let mut doubtful = self.doubtful.lock().unwrap();
+                doubtful.entry(member).or_default().push(seg);
+            }
         }
 
         let count = {
@@ -2591,6 +2631,35 @@ impl Array {
                 })))
             }
         }
+    }
+
+    /// Whether parity may not agree with the data in `range`: a write was
+    /// under way there when the array last went down, and it has not been
+    /// made anew since.
+    fn parity_doubted(&self, state: &State, range: &Range<u64>) -> bool {
+        let overlaps = |first: u64, size: u64| first < range.end && range.start < first + size;
+        let unit = self.record_unit();
+        {
+            let record = state.record.lock().unwrap();
+            let mut units = parity_uuids(&state.sb)
+                .into_iter()
+                .flat_map(|u| record.out_of_date(u));
+            if units.any(|u| overlaps(u * unit, unit)) {
+                return true;
+            }
+        }
+        let rs = self.region_size;
+        let cu = self.catch_up.lock().unwrap();
+        cu.resync
+            .as_ref()
+            .is_some_and(|run| run.regions.iter().any(|r| overlaps(r * rs, rs)))
+    }
+
+    /// Data put right from parity in doubt since this was last asked: places
+    /// of data disks whose contents may be wrong, which nothing can tell
+    /// afterwards.
+    pub fn take_doubtful(&self) -> BTreeMap<Member, Vec<Range<u64>>> {
+        std::mem::take(&mut *self.doubtful.lock().unwrap())
     }
 
     /// Bytes where parity is in doubt: a crash came while a data disk there
@@ -4842,6 +4911,62 @@ mod tests {
         rig.corrupt_parity(0, at + 32768);
         rig.corrupt_parity(1, at + 32768);
         rig.assert_parity();
+    }
+
+    /// A bad sector where a write was under way at a crash: parity may be
+    /// wrong there, so what is made from it is told of. Elsewhere it is not.
+    #[test]
+    fn corrections_from_parity_in_doubt_are_told() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        drop(array);
+        let d0 = Member::Data(0);
+        let bad = |at: u64| at..at + 4096;
+        for resync_first in [false, true] {
+            let (array, report) = rig.start(&[]);
+            assert!(!report.was_clean);
+            array.plan_resync(true, false);
+            array.inject_bad_blocks(d0, vec![bad(5 * MIB + 8192), bad(8 * MIB)], false);
+            let mut got = [0; 4096];
+            if resync_first {
+                // The resync reads it, and has nothing better either.
+                while array.catch_up().unwrap().is_some() {}
+            } else {
+                array.read(0, 5 * MIB + 8192, &mut got).unwrap();
+            }
+            array.read(0, 8 * MIB, &mut got).unwrap();
+            let told = array.take_doubtful();
+            assert_eq!(
+                told.into_iter().collect::<Vec<_>>(),
+                [(d0, vec![bad(5 * MIB + 8192)])]
+            );
+            assert!(array.take_doubtful().is_empty());
+            // Parity made anew, it is not in doubt any more.
+            while array.catch_up().unwrap().is_some() {}
+            array.inject_bad_blocks(d0, vec![bad(5 * MIB + 8192)], false);
+            array.read(0, 5 * MIB + 8192, &mut got).unwrap();
+            assert!(array.take_doubtful().is_empty());
+            array.stop().unwrap();
+            rig.assert_parity();
+            let (array, _) = rig.start(&[]);
+            array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+            drop(array);
+        }
+    }
+
+    #[test]
+    fn slow_requests_close_together_are_one_time() {
+        let mut s = SlowIo::default();
+        let t0 = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        for at in [0, 3, 300, 599] {
+            s.add(secs(12), t0 + secs(at));
+        }
+        assert_eq!((s.count, s.times, s.worst_ms), (4, 1, 12_000));
+        s.add(secs(11), t0 + secs(601));
+        assert_eq!((s.count, s.times), (5, 2));
     }
 
     /// A bad sector on parity Q, met by a read-modify-write.

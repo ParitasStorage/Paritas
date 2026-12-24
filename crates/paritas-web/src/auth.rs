@@ -1,6 +1,8 @@
 //! Logging in to the web interface: one administrator password, stored as
 //! an argon2id hash, and sessions kept in memory (restarting `paritas web`
-//! logs everyone out).
+//! logs everyone out). If it is turned on, logging in takes a code of an
+//! authenticator app too ([`paritasd::totp`]), or one of the recovery codes
+//! given then, each of which works once.
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -45,6 +47,75 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// addresses at once stays slow, while one that has not failed can still
 /// log in.
 const MAX_FAILURES_ALL: usize = 30;
+
+/// After this many wrong codes given with the right password, from anywhere,
+/// within [`WRONG_CODES_WINDOW`], no login goes on: codes are short, and
+/// someone who knows the password could try them from many addresses.
+const MAX_WRONG_CODES: usize = 10;
+const WRONG_CODES_WINDOW: Duration = Duration::from_secs(600);
+
+/// How many recovery codes there are.
+const RECOVERY_CODES: usize = 8;
+
+/// What two-step login keeps, beside the password's file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TwoStep {
+    /// The secret shared with the app.
+    secret: String,
+    /// The SHA-256 of each recovery code not used yet, in hex digits.
+    recovery: Vec<String>,
+}
+
+/// Where two-step login is kept: beside the password's file.
+pub fn two_step_file(password_file: &Path) -> PathBuf {
+    password_file.with_extension("two-step")
+}
+
+impl TwoStep {
+    /// The one in the file `path`: `None` if there is none, and an error if
+    /// it cannot be read, so that the login is not weaker without a word.
+    fn load(path: &Path) -> Result<Option<TwoStep>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut lines = text.split_whitespace().map(String::from);
+        let secret = lines.next().unwrap_or_default();
+        if !paritasd::totp::is_secret(&secret) {
+            return Err(format!(
+                "{} is damaged: turn two-step login off with `paritas web-password \
+                 --two-step-off`",
+                path.display()
+            ));
+        }
+        Ok(Some(TwoStep {
+            secret,
+            recovery: lines.collect(),
+        }))
+    }
+
+    /// Its text: the secret, then the recovery codes' hashes, a line each.
+    fn text(&self) -> String {
+        [&self.secret]
+            .into_iter()
+            .chain(&self.recovery)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Turns two-step login off for the password in `password_file`: whether it
+/// was on.
+pub fn two_step_off(password_file: &Path) -> Result<bool, String> {
+    let file = two_step_file(password_file);
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
 
 /// Where failed logins come from, as counted (see [`MAX_FAILURES`]).
 fn source_of(ip: Option<std::net::IpAddr>) -> Option<[u8; 8]> {
@@ -179,6 +250,18 @@ fn token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What is kept of a recovery code. It is random, unlike a password, so a
+/// plain hash is enough.
+fn recovery_hash(code: &str) -> String {
+    paritasd::totp::sha256_hex(plain_code(code).as_bytes())
+}
+
 /// Compares two strings in time independent of where they differ.
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
@@ -209,6 +292,20 @@ pub enum Login {
     TooMany,
     /// No password has been set.
     NoPassword,
+    /// The password is right, and a code is needed too.
+    CodeNeeded,
+    /// The password is right, the code is not.
+    WrongCode,
+}
+
+/// The second step of a login.
+#[derive(Clone, Copy, Debug)]
+enum Code<'a> {
+    /// The code given, if one was.
+    Given(Option<&'a str>),
+    /// None is asked for: someone logged in shows that they know the
+    /// password.
+    NotAsked,
 }
 
 /// The logins and sessions.
@@ -228,6 +325,10 @@ pub struct Auth {
     /// How long a session lasts without a request; `None`: until the
     /// server restarts (and no [`LIFETIME`] either).
     idle: Mutex<Option<Duration>>,
+    /// The step of the last code used: none works twice.
+    last_step: Mutex<Option<u64>>,
+    /// When wrong codes were given with the right password.
+    wrong_codes: Mutex<VecDeque<Instant>>,
 }
 
 impl Auth {
@@ -240,6 +341,8 @@ impl Auth {
             checking: Mutex::new(()),
             setting_up: Mutex::new(None),
             idle: Mutex::new(Some(IDLE)),
+            last_step: Mutex::new(None),
+            wrong_codes: Mutex::default(),
         }
     }
 
@@ -337,9 +440,11 @@ impl Auth {
                 return Ok(Some(Login::Wrong));
             }
         }
+        // One left of a password that is gone would lock everyone out.
+        two_step_off(path)?;
         write_password_file(path, &hash_password(password)?)?;
         *kept = None;
-        self.login_from(from, password).map(Some)
+        self.login_from(from, password, None).map(Some)
     }
 
     /// Whether logins from `source` are refused for now (see
@@ -358,14 +463,124 @@ impl Auth {
 
     /// Tries to log in, from an unknown address.
     pub fn login(&self, password: &str) -> Result<Login, String> {
-        self.login_from(None, password)
+        self.login_from(None, password, None)
     }
 
-    /// Tries to log in from `from`.
+    /// Tries to log in from `from`, with the `code` of the second step if one
+    /// was given.
     pub fn login_from(
         &self,
         from: Option<std::net::IpAddr>,
         password: &str,
+        code: Option<&str>,
+    ) -> Result<Login, String> {
+        self.try_login(from, password, Code::Given(code))
+    }
+
+    /// Whether someone at `from`, who is logged in, knows the `password`: a
+    /// wrong one counts as a failed login.
+    pub fn knows_password(
+        &self,
+        from: Option<std::net::IpAddr>,
+        password: &str,
+    ) -> Result<Login, String> {
+        let r = self.try_login(from, password, Code::NotAsked)?;
+        if let Login::Ok { session, .. } = &r {
+            self.logout(session);
+        }
+        Ok(r)
+    }
+
+    /// Whether two-step login is on.
+    pub fn two_step(&self) -> Result<bool, String> {
+        Ok(self.two_step_kept()?.is_some())
+    }
+
+    fn two_step_kept(&self) -> Result<Option<TwoStep>, String> {
+        match &self.source {
+            PasswordSource::File(path) => TwoStep::load(&two_step_file(path)),
+            PasswordSource::Fixed(_) => Ok(None),
+        }
+    }
+
+    /// Turns two-step login on, from session `session` of someone at `from`
+    /// who gives the `password`, and a `code` their app made from `secret`:
+    /// the recovery codes, to be kept somewhere. Every other session ends.
+    pub fn two_step_on(
+        &self,
+        session: &str,
+        from: Option<std::net::IpAddr>,
+        password: &str,
+        secret: &str,
+        code: &str,
+    ) -> Result<Result<Vec<String>, Login>, String> {
+        let PasswordSource::File(path) = &self.source else {
+            return Err("the demo's login stays as it is".into());
+        };
+        if !paritasd::totp::is_secret(secret) {
+            return Err("that is not a secret of this server's".into());
+        }
+        let checked = match self.try_login(from, password, Code::NotAsked)? {
+            Login::Ok { session, .. } => session,
+            other => return Ok(Err(other)),
+        };
+        self.logout(&checked);
+        let Some(step) = paritasd::totp::step_of(secret, code, unix_now(), None) else {
+            return Ok(Err(Login::WrongCode));
+        };
+        let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| new_setup_code()).collect();
+        let kept = TwoStep {
+            secret: secret.to_string(),
+            recovery: codes.iter().map(|c| recovery_hash(c)).collect(),
+        };
+        write_secret(&two_step_file(path), &kept.text())?;
+        *self.last_step.lock().unwrap() = Some(step);
+        self.sessions.lock().unwrap().retain(|id, _| id == session);
+        Ok(Ok(codes))
+    }
+
+    /// Turns two-step login off, for someone logged in at `from` who gives
+    /// the `password`.
+    pub fn two_step_end(
+        &self,
+        from: Option<std::net::IpAddr>,
+        password: &str,
+    ) -> Result<Login, String> {
+        let PasswordSource::File(path) = &self.source else {
+            return Err("the demo's login stays as it is".into());
+        };
+        let r = self.try_login(from, password, Code::NotAsked)?;
+        if let Login::Ok { session, .. } = &r {
+            self.logout(session);
+            two_step_off(path)?;
+        }
+        Ok(r)
+    }
+
+    /// Whether `code` is the app's now, or a recovery code not used yet,
+    /// which it then is.
+    fn code_right(&self, mut kept: TwoStep, code: &str) -> Result<bool, String> {
+        let mut last = self.last_step.lock().unwrap();
+        if let Some(step) = paritasd::totp::step_of(&kept.secret, code, unix_now(), *last) {
+            *last = Some(step);
+            return Ok(true);
+        }
+        let hash = recovery_hash(code);
+        let Some(at) = kept.recovery.iter().position(|r| same(r, &hash)) else {
+            return Ok(false);
+        };
+        kept.recovery.remove(at);
+        if let PasswordSource::File(path) = &self.source {
+            write_secret(&two_step_file(path), &kept.text())?;
+        }
+        Ok(true)
+    }
+
+    fn try_login(
+        &self,
+        from: Option<std::net::IpAddr>,
+        password: &str,
+        code: Code<'_>,
     ) -> Result<Login, String> {
         let _checking = self.checking.lock().unwrap();
         let now = Instant::now();
@@ -379,6 +594,23 @@ impl Auth {
         if !verify_password(&hash, password)? {
             self.failures.lock().unwrap().push_back((now, source));
             return Ok(Login::Wrong);
+        }
+        if let Code::Given(code) = code
+            && let Some(kept) = self.two_step_kept()?
+        {
+            let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
+                return Ok(Login::CodeNeeded);
+            };
+            let mut wrong = self.wrong_codes.lock().unwrap();
+            wrong.retain(|t| now.duration_since(*t) < WRONG_CODES_WINDOW);
+            if wrong.len() >= MAX_WRONG_CODES {
+                return Ok(Login::TooMany);
+            }
+            if !self.code_right(kept, code)? {
+                wrong.push_back(now);
+                self.failures.lock().unwrap().push_back((now, source));
+                return Ok(Login::WrongCode);
+            }
         }
         let (session, csrf) = (token(), token());
         let mut sessions = self.sessions.lock().unwrap();
@@ -447,7 +679,7 @@ impl Auth {
         };
         check_new_password(new)?;
         let _setting_up = self.setting_up.lock().unwrap();
-        let checked = match self.login_from(from, current)? {
+        let checked = match self.try_login(from, current, Code::NotAsked)? {
             Login::Ok { session, .. } => session,
             other => return Ok(other),
         };
@@ -516,6 +748,91 @@ mod tests {
         assert!(check_new_password("long enough").is_ok());
     }
 
+    /// Two-step login: turned on with a code of the app, asked for from then
+    /// on; codes work once, and guessing them is slow.
+    #[test]
+    fn two_steps() {
+        use paritasd::totp;
+        let path = std::env::temp_dir().join(format!("paritas-two-step-{}", std::process::id()));
+        let _ = two_step_off(&path);
+        write_password_file(&path, &hash_password("long enough").unwrap()).unwrap();
+        let a = Auth::new(PasswordSource::File(path.clone()));
+        let session = |l: Login| match l {
+            Login::Ok { session, .. } => session,
+            other => panic!("{other:?}"),
+        };
+        let mine = session(a.login("long enough").unwrap());
+        let other = session(a.login("long enough").unwrap());
+        // The code an app shows, by trying them all: slow, but it takes no
+        // more of the module than is public.
+        let secret = totp::new_secret().unwrap();
+        let code_at = |now: u64| {
+            let step = Some(now / totp::STEP);
+            (0..1_000_000)
+                .map(|n| format!("{n:06}"))
+                .find(|c| totp::step_of(&secret, c, now, None) == step)
+                .unwrap()
+        };
+        let now = unix_now();
+        let right = code_at(now);
+        let on = |password: &str, code: &str| a.two_step_on(&mine, None, password, &secret, code);
+        assert_eq!(on("wrong", &right).unwrap(), Err(Login::Wrong));
+        assert_eq!(on("long enough", "x").unwrap(), Err(Login::WrongCode));
+        assert!(!a.two_step().unwrap());
+        let codes = on("long enough", &right).unwrap().unwrap();
+        assert!(a.two_step().unwrap() && codes.len() == RECOVERY_CODES);
+        assert!(a.session(&mine).is_some() && a.session(&other).is_none());
+        let kept = std::fs::read_to_string(two_step_file(&path)).unwrap();
+        assert!(!codes.iter().any(|c| kept.contains(c.as_str())));
+
+        assert_eq!(a.login("long enough").unwrap(), Login::CodeNeeded);
+        assert_eq!(
+            a.login("wrong").unwrap(),
+            Login::Wrong,
+            "says nothing of the code"
+        );
+        let with = |ip: u8, code: &str| {
+            let from = std::net::Ipv4Addr::new(192, 0, 2, ip).into();
+            a.login_from(Some(from), "long enough", Some(code)).unwrap()
+        };
+        assert_eq!(with(1, &right), Login::WrongCode, "used already");
+        // The next one works, once.
+        let next = code_at(now + totp::STEP);
+        session(with(1, &next));
+        assert_eq!(with(1, &next), Login::WrongCode);
+        // A recovery code too, however it is typed, over a restart as well.
+        session(with(1, &codes[0].to_lowercase().replace('-', " ")));
+        let b = Auth::new(PasswordSource::File(path.clone()));
+        let r = b.login_from(None, "long enough", Some(&codes[0])).unwrap();
+        assert_eq!(r, Login::WrongCode, "used");
+        session(b.login_from(None, "long enough", Some(&codes[1])).unwrap());
+        // Changing the password asks for the password only.
+        let r = a.change_password(&mine, None, "long enough", "another one");
+        assert!(matches!(r, Ok(Login::Ok { .. })), "{r:?}");
+        // Wrong codes from many addresses are too many too.
+        let guess = |ip: u8, code: &str| {
+            let from = std::net::Ipv4Addr::new(192, 0, 2, ip).into();
+            a.login_from(Some(from), "another one", Some(code)).unwrap()
+        };
+        for ip in 10..10 + MAX_WRONG_CODES as u8 - 2 {
+            assert_eq!(guess(ip, "nonsense"), Login::WrongCode, "{ip}");
+        }
+        assert_eq!(guess(99, &codes[2]), Login::TooMany);
+
+        // Damaged, nobody gets in without a word; off, the password is enough.
+        std::fs::write(two_step_file(&path), "what").unwrap();
+        assert!(
+            a.login("another one")
+                .unwrap_err()
+                .contains("--two-step-off")
+        );
+        assert_eq!(a.two_step_end(None, "wrong").unwrap(), Login::Wrong);
+        session(a.two_step_end(None, "another one").unwrap());
+        assert!(!two_step_off(&path).unwrap());
+        session(a.login("another one").unwrap());
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// The first password takes the setup code, which goes once it is set.
     #[test]
     fn the_first_password_takes_the_code() {
@@ -573,7 +890,7 @@ mod tests {
         let from = Some("192.0.2.7".parse().unwrap());
         let wrong = std::thread::scope(|s| {
             let tries: Vec<_> = (0..24)
-                .map(|_| s.spawn(|| a.login_from(from, "wrong").unwrap() == Login::Wrong))
+                .map(|_| s.spawn(|| a.login_from(from, "wrong", None).unwrap() == Login::Wrong))
                 .collect();
             tries
                 .into_iter()
@@ -655,46 +972,52 @@ mod tests {
         let a = auth("hunter22");
         let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
         for _ in 0..MAX_FAILURES {
-            assert_eq!(a.login_from(ip("10.0.0.9"), "nope").unwrap(), Login::Wrong);
+            assert_eq!(
+                a.login_from(ip("10.0.0.9"), "nope", None).unwrap(),
+                Login::Wrong
+            );
         }
         assert_eq!(
-            a.login_from(ip("10.0.0.9"), "hunter22").unwrap(),
+            a.login_from(ip("10.0.0.9"), "hunter22", None).unwrap(),
             Login::TooMany
         );
         assert_eq!(
-            a.login_from(ip("::ffff:10.0.0.9"), "hunter22").unwrap(),
+            a.login_from(ip("::ffff:10.0.0.9"), "hunter22", None)
+                .unwrap(),
             Login::TooMany,
             "the same address, mapped"
         );
         // Another address is not shut out by it.
         assert!(matches!(
-            a.login_from(ip("10.0.0.7"), "hunter22").unwrap(),
+            a.login_from(ip("10.0.0.7"), "hunter22", None).unwrap(),
             Login::Ok { .. }
         ));
         // An IPv6 address counts with its /64.
         for i in 0..MAX_FAILURES {
             let addr = format!("2001:db8:1:2::{i:x}");
-            assert_eq!(a.login_from(ip(&addr), "nope").unwrap(), Login::Wrong);
+            assert_eq!(a.login_from(ip(&addr), "nope", None).unwrap(), Login::Wrong);
         }
         assert_eq!(
-            a.login_from(ip("2001:db8:1:2::99"), "hunter22").unwrap(),
+            a.login_from(ip("2001:db8:1:2::99"), "hunter22", None)
+                .unwrap(),
             Login::TooMany
         );
         assert!(matches!(
-            a.login_from(ip("2001:db8:1:3::1"), "hunter22").unwrap(),
+            a.login_from(ip("2001:db8:1:3::1"), "hunter22", None)
+                .unwrap(),
             Login::Ok { .. }
         ));
         // Many addresses failing at once: those that failed wait, others
         // still log in.
         for i in 0..MAX_FAILURES_ALL {
-            let _ = a.login_from(ip(&format!("10.1.{}.{}", i / 200, i % 200)), "nope");
+            let _ = a.login_from(ip(&format!("10.1.{}.{}", i / 200, i % 200)), "nope", None);
         }
         assert_eq!(
-            a.login_from(ip("10.1.0.1"), "hunter22").unwrap(),
+            a.login_from(ip("10.1.0.1"), "hunter22", None).unwrap(),
             Login::TooMany
         );
         assert!(matches!(
-            a.login_from(ip("10.2.0.1"), "hunter22").unwrap(),
+            a.login_from(ip("10.2.0.1"), "hunter22", None).unwrap(),
             Login::Ok { .. }
         ));
     }

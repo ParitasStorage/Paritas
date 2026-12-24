@@ -294,7 +294,21 @@
   function fillTemplate() {
     if (!template || templateEdited) return;
     const values = templateValues();
-    $('docker-template-compose').value = template.compose.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => values[k] ?? '');
+    // A password is not in the Compose file, but in the variables beside it,
+    // so that the file can be shown to others.
+    const secrets = new Set(template.fields.filter((f) => f.type === 'secret').map((f) => f.key));
+    $('docker-template-compose').value = template.compose.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => (secrets.has(k) ? `\${${k}}` : values[k] ?? ''));
+    $('docker-template-secrets').hidden = !secrets.size;
+  }
+
+  // The variables that go with the Compose file: `KEY='value'` lines.
+  function templateEnv() {
+    const values = templateValues();
+    const used = $('docker-template-compose').value;
+    return template.fields
+      .filter((f) => f.type === 'secret' && used.includes(`\${${f.key}}`))
+      .map((f) => `${f.key}='${values[f.key]}'\n`)
+      .join('');
   }
 
   function checkTemplate() {
@@ -302,7 +316,7 @@
     for (const f of template.fields) {
       const v = values[f.key];
       if (!v) return `Give the ${f.label.toLowerCase()}.`;
-      if (/["\\\n\r$]|\{\{/.test(v)) return `${f.label}: no quotes, backslashes or $.`;
+      if (/["'\\\n\r$]|\{\{/.test(v)) return `${f.label}: no quotes, backslashes or $.`;
       if (f.type === 'port' && !(/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 65535)) return `${f.label}: a port is a number from 1 to 65535.`;
       if (f.type === 'path' && !v.startsWith('/')) return `${f.label}: give a full path, starting with /.`;
     }
@@ -312,13 +326,14 @@
   async function submitTemplate(event) {
     event.preventDefault();
     const name = $('docker-template-name').value.trim();
-    const problem = !name ? 'Give the stack a name.' : templateEdited ? '' : checkTemplate();
+    const env = templateEnv();
+    const problem = !name ? 'Give the stack a name.' : templateEdited && !env ? '' : checkTemplate();
     if (problem) {
       $('docker-template-error').textContent = problem;
       return;
     }
     $('docker-template-submit').disabled = true;
-    const [ok, res] = await post('/api/docker/project', { name, compose: $('docker-template-compose').value, autostart: $('docker-template-autostart').checked });
+    const [ok, res] = await post('/api/docker/project', { name, compose: $('docker-template-compose').value, autostart: $('docker-template-autostart').checked, ...(env ? { env } : {}) });
     $('docker-template-submit').disabled = false;
     if (!ok) {
       $('docker-template-error').textContent = capitalise(res.error || 'Not deployed.');

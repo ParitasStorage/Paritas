@@ -3,6 +3,7 @@
 
 use paritasd::cache::{CacheConfig, CacheStatus, MoverRun, MoverStatus};
 use paritasd::health::{DiskHealth, HealthState};
+use paritasd::mirror::{Half, MirrorStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ struct State {
     running: Option<(Instant, MoverRun, u64)>,
     last: Option<MoverRun>,
     stopping: bool,
+    /// The second disk, if it is mirrored, and since when.
+    mirror: Option<(PathBuf, Instant)>,
 }
 
 /// The demo's cache.
@@ -62,6 +65,7 @@ impl Default for DemoCache {
                 ..MoverRun::default()
             }),
             stopping: false,
+            mirror: None,
         }))
     }
 }
@@ -128,11 +132,31 @@ impl DemoCache {
                 running: state.running.as_ref().map(|r| r.1.clone()),
                 last: state.last.clone(),
             },
+            trimmed: None,
+            mirror: state.mirror.as_ref().map(|(disk, since)| {
+                // Copied within some seconds, in the demo.
+                let done = since.elapsed().as_secs_f64() / 6.0;
+                let half = |disk: &Path, whole| Half {
+                    disk: Some(disk.into()),
+                    whole,
+                    errors: 0,
+                };
+                MirrorStatus {
+                    halves: vec![
+                        half(state.disk.as_deref().unwrap_or(Path::new(DISK)), true),
+                        half(disk, done >= 1.0),
+                    ],
+                    working: (done < 1.0)
+                        .then(|| format!("copying to {}: {:.0}%", disk.display(), done * 100.0)),
+                    problem: None,
+                }
+            }),
         })
     }
 
     /// Makes the cache on `disk`, of `bytes`, which the caller found
     /// usable; `blank` says whether it was blank.
+    #[allow(clippy::too_many_arguments)]
     pub fn set(
         &self,
         disk: &Path,
@@ -141,12 +165,16 @@ impl DemoCache {
         filesystem: Option<String>,
         blank: bool,
         erase: bool,
+        mirror: Option<&Path>,
     ) -> Result<String, String> {
         let mut state = self.0.lock().unwrap();
         if state.disk.is_some() {
             return Err("there is a cache already: remove it first (paritas cache remove)".into());
         }
-        let fs = filesystem.unwrap_or_else(|| "xfs".into());
+        let fs = match mirror {
+            Some(_) => "btrfs".into(),
+            None => filesystem.unwrap_or_else(|| "xfs".into()),
+        };
         if !["xfs", "btrfs", "ext4"].contains(&fs.as_str()) {
             return Err(format!(
                 "cannot make a {fs} filesystem: use xfs, btrfs or ext4"
@@ -164,11 +192,45 @@ impl DemoCache {
         state.config = CacheConfig::new("demo".into(), fs.clone(), bytes);
         state.waiting = 0;
         state.last = None;
+        state.mirror = mirror.map(|m| (m.into(), Instant::now()));
         Ok(format!(
             "{} is the cache ({fs}), mounted on /mnt/cache: shares set to use it (paritas \
              share set NAME --cache yes) write to it first",
             disk.display()
         ))
+    }
+
+    /// Mirrors it on `disk`, which the caller found usable.
+    pub fn mirror(&self, disk: &Path, blank: bool, erase: bool) -> Result<String, String> {
+        let mut state = self.0.lock().unwrap();
+        if state.disk.is_none() {
+            return Err("there is no cache".into());
+        }
+        if state.config.filesystem != "btrfs" {
+            return Err(format!(
+                "only a cache with Btrfs can be mirrored, and this one has {}: move its files to \
+                 the array, stop using it, and make it anew on two disks",
+                state.config.filesystem
+            ));
+        }
+        if !blank && !erase {
+            return Err(format!(
+                "{} is not blank: choose to erase it, or pick another disk",
+                disk.display()
+            ));
+        }
+        state.mirror = Some((disk.into(), Instant::now()));
+        Ok(format!(
+            "the cache is being mirrored on {}: `paritas cache show` follows it",
+            disk.display()
+        ))
+    }
+
+    /// The second disk, if it is mirrored.
+    pub fn second_disk(&self) -> Option<PathBuf> {
+        let state = self.0.lock().unwrap();
+        state.disk.as_ref()?;
+        state.mirror.as_ref().map(|(disk, _)| disk.clone())
     }
 
     /// Stops using it; `holding` names the shares whose files are on it,
@@ -191,6 +253,7 @@ impl DemoCache {
             return Err(paritasd::cache::holding_files(holding, kept));
         }
         state.disk = None;
+        state.mirror = None;
         Ok(format!(
             "the cache is no longer used; its disk ({}) keeps its files",
             disk.display()
@@ -308,7 +371,8 @@ mod tests {
                     2_000_000_000_000,
                     None,
                     false,
-                    false
+                    false,
+                    None,
                 )
                 .unwrap_err()
                 .contains("not blank")
@@ -321,6 +385,7 @@ mod tests {
                 None,
                 false,
                 true,
+                None,
             )
             .unwrap();
         assert_eq!(

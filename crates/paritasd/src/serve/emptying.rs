@@ -384,7 +384,9 @@ impl Shared<'_> {
             .emptied_to(s, share, targets, rel, 0)
             .ok_or("no disk has room for it")?;
         crate::shares::make_share_dir(&to)?;
-        crate::cache::make_folders(from, &host_path(&to), rel).map_err(|e| e.to_string())
+        crate::cache::make_folders(from, &host_path(&to), rel)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// The share's folder on the disk that a file of `size` bytes goes to.
@@ -548,13 +550,12 @@ impl Shared<'_> {
                 if stop() {
                     return Pass::Stopped;
                 }
-                let at = dir.join(folder);
-                if !std::fs::read_dir(&at).is_ok_and(|mut d| d.next().is_none()) {
+                if !crate::cache::Folder::open(&dir, folder).is_ok_and(|f| f.is_empty()) {
                     continue;
                 }
                 match self.make_elsewhere(&s, &share, &dir, &targets, folder) {
                     Ok(()) => {
-                        let _ = std::fs::remove_dir(&at);
+                        let _ = crate::cache::remove_folder(&dir, folder);
                     }
                     Err(e) => emptying.update(false, |s| {
                         s.leave(format!("{}/{}: {e}", share.name, folder.display()));

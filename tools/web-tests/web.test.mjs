@@ -2,6 +2,7 @@
 // tests go in order, on one demo, each leaving it as the next expects.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,17 @@ test('scripts insert text only, never HTML', () => {
 
 // First, as its login takes the place of the demo's: a cookie is the host's,
 // whatever the port.
+// What an authenticator app shows for a secret, some steps from now.
+function appCode(secret, steps) {
+  const bits = [...secret.replaceAll(' ', '')].map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('');
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const time = Buffer.alloc(8);
+  time.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000) + steps));
+  const tag = createHmac('sha1', key).update(time).digest();
+  const at = tag[19] & 15;
+  return String((tag.readUInt32BE(at) & 0x7fffffff) % 1000000).padStart(6, '0');
+}
+
 test('a new server takes the code from its screen, then a password', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'paritas-setup-'));
   const port = await freePort();
@@ -60,6 +72,42 @@ test('a new server takes the code from its screen, then a password', async () =>
     await send(code.toLowerCase());
     await d.until('!document.body.classList.contains("gated")', 'logged in');
     assert.equal(existsSync(file), false);
+
+    // Two-step login, with an app of the test's own.
+    await d.js('document.getElementById("two-step-open").click()');
+    await d.until('document.getElementById("two-step-dialog").open && document.querySelector("#two-step-qr path")');
+    const secret = await d.js('document.getElementById("two-step-secret").textContent');
+    assert.match(secret, /^([A-Z2-7]{4} ){7}[A-Z2-7]{4}$/);
+    const turnOn = async (typed) => {
+      await d.set('two-step-code', typed);
+      await d.set('two-step-password', 'long enough');
+      await d.js('document.getElementById("two-step-form").requestSubmit()');
+    };
+    await turnOn('12345');
+    await d.until('/code is not right/.test(document.getElementById("two-step-error").textContent)');
+    await turnOn(appCode(secret, 0));
+    await d.until('document.getElementById("two-step-codes-dialog").open');
+    const recovery = (await d.js('document.getElementById("two-step-codes").textContent')).split('\n');
+    assert.equal(recovery.length, 8);
+    await d.click('#two-step-codes-dialog button[type=submit]');
+    assert.match(await d.js('document.getElementById("two-step-open").textContent'), /off/);
+    const logIn = async (typed) => {
+      await d.set(typed === null ? 'login-password' : 'login-code', typed ?? 'long enough');
+      await d.js('document.getElementById("login-form").requestSubmit()');
+    };
+    await d.js('fetch("/api/logout", { method: "POST", headers: { "Content-Type": "application/json", "X-Paritas-CSRF": session.csrf } })');
+    // The page notices by itself, and asks for the login again.
+    await d.until('document.body.classList.contains("gated") && !document.getElementById("login-form").hidden');
+    assert.equal(await d.js('document.getElementById("login-code-row").hidden'), true);
+    await logIn(null);
+    await d.until('!document.getElementById("login-code-row").hidden && document.activeElement.id === "login-code"');
+    await logIn(appCode(secret, 0));
+    await d.until('/used already/.test(document.getElementById("login-error").textContent)');
+    await logIn(recovery[3]);
+    await d.until('!document.body.classList.contains("gated")', 'logged in with a recovery code');
+    const off = spawnSync(paritas(), ['web-password', '--password-file', join(dir, 'web-password'), '--two-step-off'], { encoding: 'utf8' });
+    assert.match(off.stdout, /two-step login is off/);
+    await d.until('fetch("/api/session").then((r) => r.json()).then((s) => s.two_step === false)');
   } finally {
     d.url = demo;
     server.kill();
@@ -370,6 +418,71 @@ test('file transfer: connected, trusted, looked through and copied', async () =>
   await d.set('tf-scp-path', '/data/films');
   await d.until('!document.getElementById("tf-get").disabled && document.getElementById("tf-existing").value === "replace"');
 });
+test('a transfer is done on a schedule, and so are the settings', async () => {
+  await d.go('transfer');
+  await d.load('transfer');
+  await d.until('/Photos to the old NAS/.test(document.getElementById("tf-plans").innerText)');
+  const first = await d.js('document.getElementById("tf-plans").innerText');
+  assert.match(first, /Every day at 02:30; next tomorrow/);
+  assert.match(first, /38 files copied/);
+  await d.js('document.querySelector("#tf-plans details").open = true');
+  await d.until('/Failed yesterday: it does not answer/.test(document.getElementById("tf-plans").innerText)');
+  // A new one, of everything in the folder open here.
+  await d.set('tf-protocol', 'smb');
+  await d.set('tf-host', 'old-nas.lan');
+  await d.set('tf-user', 'me');
+  await d.set('tf-password', 'hush hush');
+  await d.js('document.getElementById("tf-form").requestSubmit()');
+  await d.until('!document.getElementById("tf-panes").hidden && /media/.test(document.getElementById("tf-there-rows").innerText)');
+  await d.click('#tf-plan-open');
+  await d.until('/Open a share/.test(document.getElementById("tf-start-error").textContent)');
+  await d.js('[...document.querySelectorAll("#tf-there-rows .tf-folder")].find((b) => b.textContent === "media/").click()');
+  await d.until('/films/.test(document.getElementById("tf-there-rows").innerText)');
+  await d.click('#tf-plan-open');
+  await d.until('document.getElementById("tf-plan-dialog").open');
+  assert.match(await d.js('document.getElementById("tf-plan-words").textContent'), /^Everything in .* → old-nas\.lan: media$/);
+  assert.equal(await d.js('document.getElementById("tf-plan-password").hidden'), false);
+  await d.set('tf-plan-name', 'Media');
+  await d.js('document.querySelectorAll("#tf-plan-days input").forEach((b, i) => { if (b.checked !== (i === 0 || i === 4)) b.click(); })');
+  await d.js('document.getElementById("tf-plan-form").requestSubmit()');
+  await d.until('/Every Monday and Friday at 02:30/.test(document.getElementById("tf-plans").innerText)');
+  assert.doesNotMatch(await d.js('fetch("/api/transfers").then((r) => r.text())'), /hush/);
+  // This server's settings, the same way.
+  await d.click('#tf-plan-open');
+  await d.until('document.getElementById("tf-plan-dialog").open');
+  await d.js('(() => { const s = document.getElementById("tf-plan-what"); s.value = [...s.options].find((o) => /settings/.test(o.textContent)).value; s.dispatchEvent(new Event("change")); })()');
+  assert.equal(await d.js('document.getElementById("tf-plan-settings").hidden'), false);
+  await d.set('tf-plan-name', 'Media');
+  await d.js('document.getElementById("tf-plan-form").requestSubmit()');
+  await d.until('/by that name already/.test(document.getElementById("tf-plan-error").textContent)');
+  await d.set('tf-plan-name', 'Settings');
+  await d.js('document.getElementById("tf-plan-form").requestSubmit()');
+  await d.until('/This server’s settings → old-nas\.lan: media/.test(document.getElementById("tf-plans").innerText)');
+  // Paused, and done now.
+  const act = (name, words) => `[...document.querySelectorAll("#tf-plans > li")].find((l) => l.querySelector("strong").textContent === "${name}").querySelectorAll("button").forEach((b) => { if (b.textContent === "${words}") b.click(); })`;
+  await d.js(act('Media', 'Pause'));
+  await d.until('/Media\\s*Paused/.test(document.getElementById("tf-plans").innerText)');
+  await d.js(act('Media', 'Run Now'));
+  await d.until('/of 480/.test(document.getElementById("tf-jobs").innerText)', 'its progress');
+});
+test('kernel options are kept, and words are hidden from the report', async () => {
+  await d.go('settings/system');
+  await d.until('!document.getElementById("system-panel").hidden && document.getElementById("system-kernel").value === ""');
+  await d.set('system-kernel', 'init=/bin/sh');
+  await d.js('document.getElementById("system-panel").requestSubmit()');
+  await d.until('/Paritas starts by it/.test(document.getElementById("system-error").textContent)');
+  await d.set('system-kernel', ' nomodeset   usb-storage.quirks=152d:0578:u');
+  await d.js('document.getElementById("system-panel").requestSubmit()');
+  await d.until('/next restart/.test(document.getElementById("system-kernel-state").textContent) && document.getElementById("system-kernel").value === "nomodeset usb-storage.quirks=152d:0578:u"');
+  await d.go('settings/diagnostics');
+  await d.until('!document.getElementById("diag-page").hidden');
+  await d.click('#diag-show');
+  await d.until('/Alder Lake/.test(document.getElementById("diag-text").textContent)');
+  await d.set('diag-hide', 'alder, Samsung');
+  await d.click('#diag-show');
+  await d.until('/\\[hidden\\] Lake/.test(document.getElementById("diag-text").textContent)');
+  assert.doesNotMatch(await d.js('document.getElementById("diag-text").textContent'), /samsung/i);
+});
 
 test('remote access: on, logged in, and a network shared', async () => {
   await d.go('settings/remote');
@@ -488,6 +601,22 @@ test('a stack from a template, and its containers', async () => {
   await d.until('/from-test/.test(document.querySelector(\'[data-page="docker/stacks"]\').innerText)');
 });
 
+test('a template keeps its password beside the Compose file, not in it', async () => {
+  await d.go('docker/templates');
+  await d.until('document.querySelectorAll("#docker-templates > *").length > 10');
+  await d.js('[...document.querySelectorAll("#docker-templates button")].find((b) => /Nextcloud/.test(b.textContent)).click()');
+  await d.until('document.getElementById("docker-template-dialog").open');
+  const secret = await d.js('document.getElementById("docker-template-field-DB_PASSWORD").value');
+  const compose = await d.js('document.getElementById("docker-template-compose").value');
+  assert.ok(secret.length === 24 && !compose.includes(secret));
+  assert.match(compose, /MYSQL_PASSWORD: "\$\{DB_PASSWORD\}"/);
+  await d.set('docker-template-name', 'cloud-test');
+  await d.js('document.getElementById("docker-template-form").requestSubmit()');
+  await d.until('!document.getElementById("docker-template-dialog").open', 'it is deployed');
+  const env = await d.js('fetch("/api/docker/env?name=cloud-test").then((r) => r.text())');
+  assert.ok(env.includes(secret), env);
+});
+
 test('the page is served with a certificate of your own', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'paritas-cert-'));
   const names = 'subjectAltName=DNS:nas.example.com,DNS:*.lan.example';
@@ -517,6 +646,44 @@ test('the page is served with a certificate of your own', async (t) => {
   await d.until('/Made by Paritas/.test(document.getElementById("cert-facts").innerText)');
 });
 
+test('a certificate is gotten from Let’s Encrypt, and the access is not shown again', async () => {
+  await d.go('settings/system');
+  await d.until('!document.getElementById("cert-panel").hidden && !document.getElementById("acme-open").hidden');
+  await d.click('#acme-open');
+  await d.until('document.getElementById("acme-dialog").open');
+  await d.set('acme-domain', 'nas.local');
+  await d.set('acme-access-CLOUDFLARE_DNS_API_TOKEN', 'very secret');
+  await d.js('document.getElementById("acme-form").requestSubmit()');
+  await d.until('/a domain that you own/.test(document.getElementById("acme-error").textContent)');
+  await d.set('acme-domain', 'nas.example.com');
+  await d.js('document.getElementById("acme-form").requestSubmit()');
+  await d.until('/is being gotten/.test(document.getElementById("acme-state").textContent)');
+  assert.doesNotMatch(await d.js('fetch("/api/acme").then((r) => r.text())'), /very secret/);
+  await d.until('/renews the certificate for nas.example.com/.test(document.getElementById("acme-state").textContent)');
+  await d.click('#acme-open');
+  await d.until('!document.getElementById("acme-forget").hidden');
+  await d.click('#acme-forget');
+  await d.until('document.getElementById("acme-state").hidden');
+});
+test('the Console is turned off, and on again with the password', async () => {
+  await d.go('settings/system');
+  await d.until('/off/.test(document.getElementById("console-switch").textContent)');
+  await d.js('window.confirm = () => true; document.getElementById("console-switch").click()');
+  await d.until('/on…/.test(document.getElementById("console-switch").textContent)');
+  assert.equal(await d.js('document.querySelector("#menu a[data-route=console]").closest("li").hidden'), true);
+  const refused = await d.js('post("/api/console/open", { cols: 80, rows: 24 }).then(([ok, body]) => `${ok} ${body.error}`)');
+  assert.match(refused, /^false the Console is turned off/);
+  // Not by the other preferences either.
+  await d.js('fetch("/api/prefs").then((r) => r.json()).then(({ prefs }) => post("/api/prefs", { ...prefs, console_off: false }))');
+  assert.equal(await d.js('fetch("/api/prefs").then((r) => r.json()).then(({ prefs }) => prefs.console_off)'), true);
+  await d.click('#console-switch');
+  await d.set('console-switch-password', 'wrong');
+  await d.js('document.getElementById("console-switch-form").requestSubmit()');
+  await d.until('/password is wrong/.test(document.getElementById("console-switch-error").textContent)');
+  await d.set('console-switch-password', 'demo');
+  await d.js('document.getElementById("console-switch-form").requestSubmit()');
+  await d.until('!document.querySelector("#menu a[data-route=console]").closest("li").hidden');
+});
 test('newer images are told of, and got by an update', async () => {
   await d.go('docker/stacks');
   await d.until('/Update available/.test(document.getElementById("docker-stacks").innerText)');
@@ -616,6 +783,26 @@ test('the array view shows the cache too, beside the array', async () => {
   assert.equal(await d.js('[...document.querySelectorAll("#dash-disks a")].at(-1).getAttribute("href")'), '#/storage/cache');
 });
 
+test('a cache is made on two disks, and says how far its mirror is', async () => {
+  await d.go('storage/cache');
+  await d.until('!document.getElementById("cache-panel").hidden');
+  // The demo's has files that are kept on it: taken away all the same.
+  await d.js('document.querySelector("#cache-actions button").click()');
+  await d.until('document.getElementById("cache-remove-dialog").open');
+  await d.js('document.getElementById("cache-remove-form").requestSubmit()');
+  await d.until('!document.getElementById("cache-force-label").hidden || !document.getElementById("cache-remove-dialog").open');
+  await d.js('if (document.getElementById("cache-remove-dialog").open) { document.getElementById("cache-force").click(); document.getElementById("cache-remove-form").requestSubmit(); }');
+  await d.until('!document.getElementById("cache-none").hidden');
+  await d.click('#cache-make');
+  await d.until('document.getElementById("cache-pick").options.length > 1 && document.getElementById("cache-mirror").options.length > 1');
+  await d.js('(() => { const s = document.getElementById("cache-mirror"); s.value = s.options[1].value; s.dispatchEvent(new Event("change")); })()');
+  assert.equal(await d.js('document.getElementById("cache-fs").value + document.getElementById("cache-fs").disabled'), 'btrfstrue');
+  await d.js('if (!document.getElementById("cache-erase-label").hidden) document.getElementById("cache-erase").click()');
+  await d.js('document.getElementById("cache-form").requestSubmit()');
+  await d.until('/Being filled[^]*Copying to/.test(document.getElementById("cache-halves").innerText)', 'it is being mirrored');
+  await d.until('(document.getElementById("cache-halves").innerText.match(/Has everything/g) || []).length === 2', 'both have everything');
+  await d.until('[...document.querySelectorAll("#cache-actions button")].some((b) => b.textContent === "Replace a disk…")');
+});
 test('a disk is put outside the chassis, and that is kept', async () => {
   await d.go('dashboard');
   await d.click('[data-view="chassis"]');

@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 /// Where the Samba share definitions are written.
 pub const DEFAULT_SMB_CONF: &str = "/etc/samba/paritas-shares.conf";
 
+/// Where the shares for Time Machine are announced, for Macs to find them.
+pub const TIME_MACHINE_SERVICE: &str = "/etc/avahi/services/paritas-time-machine.service";
+
 /// Where the NFS exports are written.
 pub const DEFAULT_EXPORTS: &str = "/etc/exports.d/paritas.exports";
 
@@ -89,6 +92,12 @@ pub struct SmbExport {
     /// bin ([`BIN`]); 0: it is deleted at once.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub recycle_days: u32,
+    /// Whether Macs may keep their Time Machine backups in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub time_machine: bool,
+    /// The most room the share says it has for them, in GiB; 0: all there is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub time_machine_gib: u32,
 }
 
 /// The folder at the top of a share that has what was deleted over SMB, in the
@@ -106,6 +115,11 @@ impl SmbExport {
     /// Whether what is deleted over SMB goes to the recycle bin.
     pub fn recycles(&self) -> bool {
         self.recycle_days > 0 && self.security != SmbSecurity::Off
+    }
+
+    /// Whether it is offered to Macs for Time Machine.
+    pub fn takes_time_machine(&self) -> bool {
+        self.time_machine && matches!(self.security, SmbSecurity::Secure | SmbSecurity::Private)
     }
 }
 
@@ -151,6 +165,20 @@ pub fn check(config: &ShareConfig) -> Result<(), String> {
         return Err(format!(
             "what is deleted is kept for at most {MAX_RECYCLE_DAYS} days"
         ));
+    }
+    if config.smb.time_machine && config.smb.security != SmbSecurity::Off {
+        if config.smb.write.is_empty() || !config.smb.takes_time_machine() {
+            return Err(
+                "Time Machine needs a secure or private share, with a user who may write".into(),
+            );
+        }
+        if config.smb.recycle_days > 0 {
+            return Err(
+                "Time Machine deletes old backups to make room, which a recycle bin would keep: \
+                 turn one of the two off"
+                    .into(),
+            );
+        }
     }
     if config.smb.security == SmbSecurity::Private
         && config.smb.read.is_empty()
@@ -228,6 +256,20 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
                  recycle:exclude = *.tmp|~$*|.~lock.*|.DS_Store|Thumbs.db\n"
             ));
         }
+        if smb.takes_time_machine() {
+            // What macOS asks of a disk for its backups. What a Mac keeps
+            // beside a file goes to the file's extended attributes.
+            out.push_str(
+                "  vfs objects = catia fruit streams_xattr\n  fruit:metadata = stream\n  \
+                 fruit:posix_rename = yes\n  fruit:nfs_aces = no\n  fruit:time machine = yes\n",
+            );
+            if smb.time_machine_gib > 0 {
+                out.push_str(&format!(
+                    "  fruit:time machine max size = {}G\n",
+                    smb.time_machine_gib
+                ));
+            }
+        }
     }
     // Each user's own share: listed only to them, theirs only.
     for (user, folder) in own {
@@ -240,6 +282,38 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
         ));
     }
     out
+}
+
+/// The announcement of the shares for Time Machine, as avahi reads it: `None`
+/// if there are none. Samba announces the server, but these only as they are
+/// when it starts.
+pub fn time_machine_service(shares: &[(ShareConfig, PathBuf)]) -> Option<String> {
+    let escaped = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let disks: Vec<String> = shares
+        .iter()
+        .filter(|(c, _)| c.smb.takes_time_machine())
+        .enumerate()
+        .map(|(i, (c, _))| {
+            format!(
+                "    <txt-record>dk{i}=adVN={},adVF=0x82</txt-record>\n",
+                escaped(&c.name)
+            )
+        })
+        .collect();
+    (!disks.is_empty()).then(|| {
+        format!(
+            "<?xml version=\"1.0\" standalone='no'?>\n<!DOCTYPE service-group SYSTEM \
+             \"avahi-service.dtd\">\n<!-- Written by paritas serve; do not edit. -->\n\
+             <service-group>\n  <name replace-wildcards=\"yes\">%h</name>\n  <service>\n    \
+             <type>_adisk._tcp</type>\n    <port>9</port>\n    \
+             <txt-record>sys=waMa=0,adVF=0x100</txt-record>\n{}  </service>\n</service-group>\n",
+            disks.concat()
+        )
+    })
 }
 
 /// A stable NFS filesystem id for share `name` (FUSE filesystems need one).
@@ -340,6 +414,25 @@ mod sys {
         })
     }
 
+    /// Has avahi announce the shares for Time Machine, or no more: it watches
+    /// the folder. Nothing is done where there is no avahi.
+    pub fn announce_time_machine(shares: &[(ShareConfig, PathBuf)]) -> Result<(), String> {
+        let path = Path::new(TIME_MACHINE_SERVICE);
+        let host = crate::shares::host_path(path);
+        match time_machine_service(shares) {
+            Some(text) if host.parent().is_some_and(Path::is_dir) => {
+                write_if_changed(path, &text).map(drop)
+            }
+            Some(_) => Ok(()),
+            None => match std::fs::remove_file(&host) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("{}: {e}", path.display()))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// Asks a running Samba to reload its configuration, and to close the
     /// shares in `closed` (which it no longer has).
     pub fn reload_smb(closed: &[String]) -> Result<(), String> {
@@ -432,11 +525,13 @@ mod tests {
                     read: users(&["bob", "alice"]),
                     write: users(&["alice"]),
                     recycle_days: 30,
+                    ..SmbExport::default()
                 },
                 NfsExport::default(),
             ),
         ];
         let conf = smb_conf(&shares, &[]);
+        assert!(!conf.contains("fruit") && time_machine_service(&shares).is_none());
         // Only the share that asks for it has a recycle bin.
         assert_eq!(conf.matches("vfs objects = recycle").count(), 1);
         let docs = &conf[conf.find("[My Docs]").unwrap()..];
@@ -511,6 +606,55 @@ mod tests {
         assert!(check(&c).is_ok());
         c.nfs.hosts = "10.0.0.1(rw,no_root_squash)".into();
         assert!(check(&c).is_err(), "options cannot be smuggled in");
+    }
+
+    #[test]
+    fn time_machine() {
+        let mac = SmbExport {
+            security: SmbSecurity::Private,
+            write: vec!["zoe".into()],
+            time_machine: true,
+            time_machine_gib: 750,
+            ..SmbExport::default()
+        };
+        let off = SmbExport {
+            security: SmbSecurity::Off,
+            ..mac.clone()
+        };
+        let shares = [
+            share("off", off, NfsExport::default()),
+            share("Macs & co", mac.clone(), NfsExport::default()),
+        ];
+        assert!(shares.iter().all(|(c, _)| check(c).is_ok()));
+        let conf = smb_conf(&shares, &[]);
+        assert_eq!(conf.matches("fruit:time machine = yes").count(), 1);
+        assert!(
+            conf.contains("fruit:time machine max size = 750G\n"),
+            "{conf}"
+        );
+        let service = time_machine_service(&shares).unwrap();
+        assert!(
+            service.contains("dk0=adVN=Macs &amp; co,adVF=0x82"),
+            "{service}"
+        );
+        for bad in [
+            SmbExport {
+                security: SmbSecurity::Public,
+                ..mac.clone()
+            },
+            SmbExport {
+                write: vec![],
+                read: vec!["zoe".into()],
+                ..mac.clone()
+            },
+            SmbExport {
+                recycle_days: 7,
+                ..mac
+            },
+        ] {
+            let (c, _) = share("x", bad, NfsExport::default());
+            assert!(check(&c).unwrap_err().contains("Time Machine"));
+        }
     }
 
     #[test]

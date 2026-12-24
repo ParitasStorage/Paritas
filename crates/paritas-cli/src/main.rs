@@ -113,6 +113,12 @@ enum SystemCommand {
         /// space separated, or "default" for the usual ones.
         #[arg(long, value_name = "SERVERS")]
         time_servers: Option<String>,
+        /// Options for the kernel, for hardware that needs them, such as
+        /// "usb-storage.quirks=152d:0578:u", or "none". Used from the next
+        /// start on; if the system does not come up with them, the start after
+        /// that leaves them out.
+        #[arg(long, value_name = "OPTIONS", allow_hyphen_values = true)]
+        kernel_options: Option<String>,
         /// Get an address by DHCP on every wired interface (the default).
         #[arg(long, conflicts_with_all = ["address", "interface", "gateway", "dns"])]
         dhcp: bool,
@@ -173,6 +179,10 @@ enum SystemCommand {
         /// Write it to FILE instead of standard output.
         #[arg(long, value_name = "FILE")]
         to: Option<PathBuf>,
+        /// A word to take out too, wherever it appears, such as a name; may
+        /// be given several times.
+        #[arg(long, value_name = "WORD")]
+        hide: Vec<String>,
     },
     /// Back up the stick's settings (its config folder) to the array now,
     /// as paritas serve does daily when they changed; or, with --to,
@@ -229,6 +239,8 @@ enum UpdateCommand {
     Rollback,
 }
 
+// Made once, from the command line.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum ShareCommand {
     /// List the shares, with their settings and the disks holding them.
@@ -282,6 +294,10 @@ enum ShareCommand {
         /// many days (at most 365), or "off": deleted at once.
         #[arg(long, value_name = "DAYS")]
         recycle: Option<String>,
+        /// Offer it to Macs for their Time Machine backups: "on", the most
+        /// room for them in GiB, or "off". For a secure or private share.
+        #[arg(long, value_name = "GIB")]
+        time_machine: Option<String>,
         /// Share it over NFS with these clients, such as 192.168.1.0/24 (space
         /// or comma separated), or "off".
         #[arg(long, value_name = "HOSTS")]
@@ -545,6 +561,10 @@ enum Command {
         /// The filesystem: xfs, btrfs or ext4.
         #[arg(long, value_parser = paritasd::fs::FILESYSTEMS, default_value = paritasd::fs::DEFAULT_FILESYSTEM)]
         filesystem: String,
+        /// Format it even if it holds data Paritas does not know, such as a
+        /// filesystem whose first blocks are damaged.
+        #[arg(long)]
+        erase: bool,
         /// Do not ask to confirm.
         #[arg(long)]
         yes: bool,
@@ -637,6 +657,12 @@ enum Command {
     Vm {
         #[command(subcommand)]
         action: machines::VmCommand,
+    },
+    /// The transfers of files to and from other computers that are done on a
+    /// schedule: show how they went, or do one now.
+    Transfers {
+        #[command(subcommand)]
+        action: remote::TransfersCommand,
     },
     /// Tailscale: reach the server from anywhere, over a private network of
     /// your own devices. The Paritas OS only; needs paritas serve.
@@ -780,6 +806,10 @@ enum Command {
         /// Read the password from standard input instead of asking.
         #[arg(long)]
         stdin: bool,
+        /// Turn two-step login off instead, such as when the phone with the
+        /// codes is lost. The password stays.
+        #[arg(long, conflicts_with = "stdin")]
+        two_step_off: bool,
     },
     /// The certificate the web page is served with: show it, or use your own.
     Certificate {
@@ -832,8 +862,9 @@ fn main() -> ExitCode {
         Command::Format {
             disk,
             filesystem,
+            erase,
             yes,
-        } => format_cmd(&disk, &filesystem, yes),
+        } => format_cmd(&disk, &filesystem, erase, yes),
         Command::Fsck {
             disk,
             repair,
@@ -854,6 +885,7 @@ fn main() -> ExitCode {
         Command::Compose { action } => containers::compose_cmd(action),
         Command::Vm { action } => machines::vm_cmd(action),
         Command::Package { action } => machines::package_cmd(action),
+        Command::Transfers { action } => remote::transfers_cmd(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
@@ -889,7 +921,11 @@ fn main() -> ExitCode {
         Command::WebPassword {
             password_file,
             stdin,
-        } => web_password(&password_file, stdin),
+            two_step_off,
+        } => match two_step_off {
+            true => web_two_step_off(&password_file),
+            false => web_password(&password_file, stdin),
+        },
         Command::Certificate { action } => certificate(action),
         Command::Scan { devices } => scan(devices),
         Command::Create {
@@ -1042,6 +1078,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Sas(_)
         | Response::Checksums(_)
         | Response::Transfers(_)
+        | Response::Acme(_)
         | Response::HostKeys(_)
         | Response::RemoteFiles(_)
         | Response::UserShares(_)
@@ -2065,6 +2102,9 @@ fn serve(
         sums: Arc::new(paritasd::sums::Sums::new(Some(
             state_dir.join("checksums.json"),
         ))),
+        trims: Arc::new(paritasd::cache::Trims::new(Some(
+            state_dir.join("cache-trim.json"),
+        ))),
         suspects: Arc::new(paritasd::suspect::Suspects::new(Some(
             state_dir.join("suspect.json"),
         ))),
@@ -2075,9 +2115,14 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        acme: Arc::new(paritasd::acme::Acme::new(
+            machines::managed().then(|| paritasd::acme::DEFAULT_CONFIG.into()),
+        )),
         ups: Arc::new(ups::serve_ups()),
         sas: Arc::new(sas::serve_sas()),
-        transfers: Arc::new(remote::serve_transfers()),
+        transfers: Arc::new(
+            remote::serve_transfers().with_plans(state_dir.join("transfer-runs.json")),
+        ),
         ..ServeOptions::default()
     };
     let warn = || {
@@ -2171,6 +2216,29 @@ fn serve(
         use paritasd::notify::Level;
         let level = if alert { Level::Alert } else { Level::Info };
         notifier.notify(level, subject, body);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((subject, body)) = paritasd::update::sync_boot_options(&paritasd::stick::in_system(
+        Path::new(paritasd::update::STICK_ROOT),
+    )) {
+        notifier.notify(paritasd::notify::Level::Warning, subject, body);
+    }
+    // A device that no driver runs: told of once.
+    #[cfg(target_os = "linux")]
+    if paritasd::system::managed() {
+        let notifier = notifier.clone();
+        let file = state_dir.join("no-driver-told.json");
+        std::thread::spawn(move || {
+            // Drivers are loaded as the devices are found, which may take a
+            // while after a start.
+            std::thread::sleep(Duration::from_secs(60));
+            let hardware = paritasd::hardware::read();
+            if let Some((subject, body)) =
+                paritasd::hardware::undriven_news(&file, &hardware.without_driver)
+            {
+                notifier.notify(paritasd::notify::Level::Warning, subject, body);
+            }
+        });
     }
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
         if first && !wait.is_zero() {
@@ -2471,7 +2539,7 @@ fn detach(disk: &Path) -> CmdResult {
     Ok(())
 }
 
-fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
+fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult {
     let member = match paritasd::names::parse_member(disk)? {
         Member::Data(slot) => member_name(Member::Data(slot)),
         _ => return Err("only data disks hold filesystems".into()),
@@ -2490,6 +2558,14 @@ fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
         )
         .into());
     }
+    if device.unknown_data && !erase {
+        return Err(format!(
+            "{member} ({}) is not empty: it holds data that is not known, which may be a damaged \
+             filesystem. Pass --erase to format it all the same",
+            device.path.display()
+        )
+        .into());
+    }
     if !yes {
         use std::io::{BufRead, IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
@@ -2497,10 +2573,15 @@ fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
         }
         let word = member.replace(' ', "");
         print!(
-            "No filesystem was found on {member} ({}, {}). Formatting erases anything \
+            "No filesystem was found on {member} ({}, {}){}. Formatting erases anything \
              else on it.\nType {word} to format it as {filesystem}: ",
             device.path.display(),
-            human(device.bytes)
+            human(device.bytes),
+            if device.unknown_data {
+                ", but it is not empty: it holds data that is not known"
+            } else {
+                ""
+            }
         );
         std::io::stdout().flush()?;
         let mut answer = String::new();
@@ -2512,6 +2593,7 @@ fn format_cmd(disk: &str, filesystem: &str, yes: bool) -> CmdResult {
     let req = Request::Format {
         member,
         filesystem: Some(filesystem.to_owned()),
+        erase,
     };
     match ask_server(&req)? {
         Some(response) => done(response),
@@ -2690,6 +2772,9 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                     if !c.smb.write.is_empty() {
                         smb.push_str(&format!(", write: {}", c.smb.write.join(",")));
                     }
+                    if c.smb.takes_time_machine() {
+                        smb.push_str(", for Time Machine");
+                    }
                     net.push(smb);
                 }
                 if !c.nfs.hosts.trim().is_empty() {
@@ -2727,6 +2812,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             smb_read,
             smb_write,
             recycle,
+            time_machine,
             nfs,
             nfs_read_only,
         } => {
@@ -2795,6 +2881,18 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                     days => days
                         .parse()
                         .map_err(|_| format!("{days:?} is not a number of days, nor off"))?,
+                };
+            }
+            if let Some(t) = time_machine {
+                let smb = &mut config.smb;
+                (smb.time_machine, smb.time_machine_gib) = match t.trim() {
+                    "off" => (false, 0),
+                    "on" => (true, 0),
+                    gib => {
+                        let gib = gib.parse().ok().filter(|n| *n > 0);
+                        let gib = gib.ok_or(format!("{t:?} is not a size in GiB, on or off"))?;
+                        (true, gib)
+                    }
                 };
             }
             if let Some(n) = nfs {
@@ -3452,10 +3550,10 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             print_stick(&s);
             return Ok(());
         }
-        SystemCommand::Diagnostics { to } => {
+        SystemCommand::Diagnostics { to, hide } => {
             let socket = SOCKET.get().expect("set at start");
             let backend = paritas_web::SocketBackend::new(socket.clone());
-            let text = paritas_web::diagnostics::report(&backend);
+            let text = paritas_web::diagnostics::report(&backend, &hide);
             match to {
                 Some(file) if file.as_os_str() != "-" => {
                     std::fs::write(&file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -3503,6 +3601,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             hostname,
             timezone,
             time_servers,
+            kernel_options,
             dhcp,
             address,
             interface,
@@ -3527,6 +3626,9 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             }
             if let Some(t) = timezone {
                 settings.timezone = t;
+            }
+            if let Some(o) = kernel_options {
+                settings.kernel_options = if o.trim() == "none" { String::new() } else { o };
             }
             if dhcp {
                 settings.network.main = Network::Dhcp;
@@ -3580,6 +3682,18 @@ fn print_system(info: &paritasd::system::SystemInfo) {
     println!("time zone:  {}", s.timezone);
     if !s.time_servers.is_empty() {
         println!("time from:  {}", s.time_servers.join(", "));
+    }
+    if let Some(state) = info.kernel_options_state {
+        use paritasd::update::OptionsState;
+        println!(
+            "kernel:     {} ({})",
+            s.kernel_options,
+            match state {
+                OptionsState::InUse => "in use",
+                OptionsState::NextStart => "from the next start on",
+                OptionsState::LeftOut => "left out: the system did not come up with them",
+            }
+        );
     }
     match &s.network.main {
         Network::Dhcp => println!("network:    DHCP on every wired interface"),
@@ -4036,6 +4150,15 @@ fn certificate(action: CertificateCommand) -> CmdResult {
     Ok(())
 }
 
+fn web_two_step_off(path: &Path) -> CmdResult {
+    if paritas_web::auth::two_step_off(path)? {
+        println!("two-step login is off: the password is enough to log in to the web page");
+    } else {
+        println!("two-step login was not on");
+    }
+    Ok(())
+}
+
 fn web_password(path: &Path, stdin: bool) -> CmdResult {
     use paritas_web::auth::{check_new_password, hash_password, write_password_file};
     let password = if stdin {
@@ -4307,6 +4430,7 @@ fn print_live(s: &ArrayStatus) {
             (_, Some(point), None) => format!("mounted on {}", point.display()),
             (Some(fs), None, _) => format!("{fs}, not mounted"),
             (None, None, _) if d.pending => "being looked at (just started)".into(),
+            (None, None, _) if d.unknown_data => "data that is not known, not mounted".into(),
             (None, None, _) => "no filesystem (paritas format)".into(),
         };
         let error = d

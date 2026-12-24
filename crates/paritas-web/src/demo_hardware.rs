@@ -310,6 +310,7 @@ pub fn hardware() -> Hardware {
             ),
         ],
         errors: Vec::new(),
+        without_driver: Vec::new(),
     }
 }
 
@@ -481,6 +482,7 @@ pub fn local(now: u64, hostname: &str, log: &str) -> Local {
         paritas_os: Some("0.1.0".into()),
         hardware: hardware(),
         kernel: Ok(kernel_log(now)),
+        folders: Vec::new(),
         sections: vec![
             (
                 "Services".into(),
