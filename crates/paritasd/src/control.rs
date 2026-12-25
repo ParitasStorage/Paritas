@@ -593,6 +593,17 @@ pub enum Request {
         #[serde(default)]
         look_for_updates: Option<bool>,
     },
+    /// Add a registry of images, or change one (see
+    /// [`crate::docker_registries`]).
+    SetRegistry {
+        /// What is said of it.
+        registry: crate::docker_registries::NewRegistry,
+    },
+    /// Forget a registry, and its login.
+    RemoveRegistry {
+        /// Its address.
+        address: String,
+    },
     /// Ask the registries now for newer images of the containers (see
     /// [`crate::docker_updates`]).
     LookForImages,
@@ -931,6 +942,8 @@ impl Request {
                 | Request::SetWebPrefs { .. }
                 | Request::SetNotifySettings { .. }
                 | Request::SetDocker { .. }
+                | Request::SetRegistry { .. }
+                | Request::RemoveRegistry { .. }
                 | Request::SetCache { .. }
                 | Request::MirrorCache { .. }
                 | Request::RemoveCache { .. }

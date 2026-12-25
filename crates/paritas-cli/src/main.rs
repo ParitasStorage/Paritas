@@ -252,6 +252,7 @@ enum ShareCommand {
         names: Vec<String>,
     },
     /// Create a share, or change its settings (those not given are kept).
+    #[command(alias = "create")]
     Set {
         /// The share's name: letters, digits, spaces, '.', '-' and '_'.
         name: String,
@@ -1988,7 +1989,7 @@ fn run_operations(started: &Array, stop: &AtomicBool) -> CmdResult {
         let label = format!(
             "{} {}",
             names.join(" + "),
-            format!("{:?}", step.state).to_lowercase()
+            state_words(&format!("{:?}", step.state).to_lowercase())
         );
         if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
             // Measure the rate from the start of this first step.
@@ -2318,7 +2319,7 @@ fn serve(
                 let label = format!(
                     "{} {}",
                     names.join(" + "),
-                    format!("{:?}", step.state).to_lowercase()
+                    state_words(&format!("{:?}", step.state).to_lowercase())
                 );
                 if meter.as_ref().is_none_or(|(m, ..)| *m != step.members) {
                     let m = Meter::new(label.clone()).for_the_journal();
@@ -2950,6 +2951,16 @@ fn print_logs(kept: &[paritasd::logs::LogFile]) {
         "`paritas system logs NAME` prints one (`last`: the newest of an earlier boot); \
          `journalctl -b` shows all of this boot's"
     );
+}
+
+/// A secret typed once, or a line of standard input.
+fn read_secret(stdin: bool, prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    Ok(rpassword::prompt_password(prompt)?)
 }
 
 fn read_new_password(stdin: bool, whose: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -4221,6 +4232,17 @@ fn print_health(spare_redundancy: Option<usize>, rebuilding: &[String]) {
     }
 }
 
+/// A member's state, as the server names it, in words.
+fn state_words(state: &str) -> &str {
+    match state {
+        "foldingin" => "folding in",
+        "foldingout" => "folding out",
+        "missingfoldingin" => "missing (folding in)",
+        "missingfoldingout" => "missing (folding out)",
+        other => other,
+    }
+}
+
 fn progress(checkpoint: Option<u64>, bytes: u64) -> String {
     checkpoint.map_or_else(String::new, |c| {
         format!("{:.1}%", 100.0 * c as f64 / bytes as f64)
@@ -4410,7 +4432,7 @@ fn print_live(s: &ArrayStatus) {
             m.name,
             disk,
             human(m.bytes),
-            m.state,
+            state_words(&m.state),
             progress(m.checkpoint, m.bytes),
             notes.join("; ")
         );

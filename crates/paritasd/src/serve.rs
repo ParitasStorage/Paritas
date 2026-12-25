@@ -64,11 +64,15 @@ use std::time::{Duration, Instant};
 /// Largest request the kernel sends, in bytes.
 const IO_BUF_BYTES: u32 = 512 << 10;
 
-/// Requests in flight per queue.
-const QUEUE_DEPTH: u16 = 64;
-
 /// Worker threads per queue: requests each queue runs at once.
 const WORKERS: usize = 16;
+
+/// Requests in flight per queue: as many as are run at once. Each has a
+/// buffer of [`IO_BUF_BYTES`], which stays in memory once it was used, so
+/// more would take memory only to wait; the kernel keeps the rest itself.
+/// With 4 queues that is 32 MiB for each data disk; measured, a busy one takes
+/// about 55 MB in all.
+const QUEUE_DEPTH: u16 = WORKERS as u16;
 
 /// How often idle regions are cleaned.
 const CLEAN_INTERVAL: Duration = Duration::from_secs(2);
@@ -1594,6 +1598,13 @@ impl Shared<'_> {
         if self.mirror_busy() {
             return Err("the cache is being mirrored: wait until it is done".into());
         }
+        if self.options.docker.is_on_cache() {
+            return Err(
+                "Docker keeps its data on the cache: put it on another disk first (Docker › \
+                 Docker Settings, or paritas docker enable --on auto)"
+                    .into(),
+            );
+        }
         let point = self.cache_point();
         if let Some(point) = &point {
             let holding: Vec<String> = crate::shares::folders_on(point)
@@ -2249,6 +2260,8 @@ impl Shared<'_> {
             | Request::ComposeFile { .. }
             | Request::ProjectEnv { .. }
             | Request::LookForImages
+            | Request::SetRegistry { .. }
+            | Request::RemoveRegistry { .. }
             | Request::SaveProject { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }
@@ -2580,7 +2593,7 @@ impl Shared<'_> {
                 .to_string(),
             Err(e) => format!(
                 "A parity check rewriting parity could not start ({e}): start one with \
-                 `paritas check --policy rewrite` or from Storage › Parity Check."
+                 `paritas check --policy rewrite` or from Storage › Settings."
             ),
         };
         let body = format!(
@@ -2912,6 +2925,20 @@ impl Shared<'_> {
                 });
             }
         }
+        // Docker's data on the cache: its programs' folders are there too,
+        // and stay there, whatever the share is set to. The mover would
+        // take them from under the programs.
+        if self.options.docker.is_on_cache() {
+            let name = crate::docker::APPDATA;
+            let (config, _) = shares.entry(name.into()).or_insert_with(|| {
+                let config = ShareConfig {
+                    name: name.into(),
+                    ..ShareConfig::default()
+                };
+                (config, false)
+            });
+            config.cache = crate::cache::CacheMode::Only;
+        }
         Ok(shares.into_values().collect())
     }
 
@@ -3232,6 +3259,31 @@ impl Shared<'_> {
                 }
             })
             .collect()
+    }
+
+    /// Sets the share of Docker's projects to stay on the cache, or no more.
+    /// It is kept there anyway while Docker's data is (see
+    /// [`Self::share_configs`]), but a version before that was possible,
+    /// gone back to, knows it from the share's own setting only.
+    fn mark_appdata(&self, on_cache: bool) -> std::result::Result<(), String> {
+        use crate::cache::CacheMode;
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let name = crate::docker::APPDATA;
+        let mut config = file.get(name).cloned().unwrap_or_else(|| ShareConfig {
+            name: name.into(),
+            ..ShareConfig::default()
+        });
+        let wanted = match (on_cache, config.cache) {
+            (true, _) => CacheMode::Only,
+            (false, CacheMode::Only) => CacheMode::No,
+            (false, other) => other,
+        };
+        if config.cache == wanted {
+            return Ok(());
+        }
+        config.cache = wanted;
+        file.put(config);
+        file.save(&self.shares_file)
     }
 
     fn save_share(&self, config: ShareConfig) -> std::result::Result<String, String> {
@@ -4224,7 +4276,17 @@ pub fn serve(
                 });
                 s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
+                    let mut on_cache = false;
                     while !shared.finished.load(Ordering::SeqCst) {
+                        // Docker moved to the cache, or away: so did the
+                        // new files of its programs' share.
+                        if shared.options.docker.is_on_cache() != on_cache {
+                            on_cache = !on_cache;
+                            if let Err(e) = shared.mark_appdata(on_cache) {
+                                eprintln!("paritasd: the share for Docker's projects: {e}");
+                            }
+                            shared.sync_shares(&mut |_| {});
+                        }
                         shared.options.vms.watch_usb();
                         shared.options.vms.return_pci();
                         shared.options.tailscale.keep();
@@ -4689,6 +4751,8 @@ impl Idle<'_> {
             | Request::ComposeFile { .. }
             | Request::ProjectEnv { .. }
             | Request::LookForImages
+            | Request::SetRegistry { .. }
+            | Request::RemoveRegistry { .. }
             | Request::SaveProject { .. }
             | Request::RemoveProject { .. }
             | Request::ProjectAction { .. }

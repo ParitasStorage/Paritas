@@ -206,7 +206,7 @@ impl Docker {
                 return Err("the array is stopping".into());
             }
             let answer = self
-                .engine(&format!("/distribution/{name}/json"))
+                .engine_of(name, &format!("/distribution/{name}/json"))
                 .and_then(|text| {
                     serde_json::from_str::<Value>(&text)
                         .ok()

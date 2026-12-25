@@ -1,4 +1,4 @@
-// Storage › Parity Check, File Checksums: finding silent damage. Loaded
+// Storage › Settings, File Checksums: finding silent damage. Loaded
 // after app.js, whose helpers ($, el, human, when, capitalise, post,
 // session, route, showNotice) it uses. Everything from the server is
 // inserted as text.
@@ -20,9 +20,9 @@
   }
 
   async function refresh() {
-    if (!session.logged_in || route !== 'storage/check') return;
+    if (!session.logged_in || route !== 'storage/settings') return;
     await load();
-    if (!info || !session.logged_in || route !== 'storage/check') return;
+    if (!info || !session.logged_in || route !== 'storage/settings') return;
     $('sums-panel').hidden = false;
     draw();
   }
@@ -101,10 +101,10 @@
   function show() {
     clearInterval(timer);
     timer = null;
-    if (route !== 'storage/check' || !session.logged_in) return;
+    if (route !== 'storage/settings' || !session.logged_in) return;
     refresh();
     timer = setInterval(() => {
-      if (route === 'storage/check' && session.logged_in) refresh();
+      if (route === 'storage/settings' && session.logged_in) refresh();
       else {
         clearInterval(timer);
         timer = null;

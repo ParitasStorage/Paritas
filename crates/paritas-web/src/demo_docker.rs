@@ -8,6 +8,7 @@ use paritasd::docker_objects::{
     MountInfo, NETWORK_DRIVERS, NetworkInfo, NetworkLink, NewNetwork, PortLink, VolumeInfo,
     check_object_name,
 };
+use paritasd::docker_registries::{NewRegistry, RegistryInfo};
 use std::collections::BTreeSet;
 
 /// The disk the demo's `auto` chooses: disk 2, the emptiest.
@@ -47,6 +48,8 @@ struct Project {
     env: String,
     autostart: bool,
     up: bool,
+    /// The shares it names that there are none of, if not started for that.
+    missing: Vec<String>,
 }
 
 struct State {
@@ -72,6 +75,7 @@ struct State {
     look: bool,
     looked: u64,
     newer: BTreeSet<String>,
+    registries: Vec<RegistryInfo>,
 }
 
 /// The demo's Docker.
@@ -90,6 +94,7 @@ impl Default for DemoDocker {
             env: String::new(),
             autostart,
             up,
+            missing: Vec::new(),
         };
         DemoDocker(Mutex::new(State {
             held: BTreeMap::new(),
@@ -107,6 +112,11 @@ impl Default for DemoDocker {
             look: true,
             looked: paritasd::record::now() - 5 * 3600,
             newer: BTreeSet::from(["jellyfin/jellyfin:10.10".into()]),
+            registries: vec![RegistryInfo {
+                address: "registry.example.com".into(),
+                user: "nas".into(),
+                ..RegistryInfo::default()
+            }],
             projects: BTreeMap::from([
                 ("media".into(), project(MEDIA, true, true)),
                 ("tools".into(), project(TOOLS, false, false)),
@@ -209,19 +219,23 @@ impl DemoDocker {
         let slot = match s.location {
             Location::Auto => Some(AUTO_SLOT),
             Location::Disk(slot) => Some(slot),
-            Location::Stick => None,
+            Location::Stick | Location::Cache => None,
         };
         let disk_root = Some(match slot {
             Some(d) => format!("/mnt/disk{}", d + 1),
+            None if s.location == Location::Cache => "/mnt/cache".to_string(),
             None => paritasd::docker::STICK_MOUNT.to_string(),
         });
         DockerInfo {
+            registries: s.registries.clone(),
+            graphics: true,
+            rocm: false,
             unavailable: None,
             enabled: s.enabled,
             location: s.location.value(),
             disk: slot.map(|d| paritasd::names::member_name(paritasd::docker::Member::Data(d))),
             data_dir: disk_root.as_ref().filter(|_| running).map(|r| {
-                if slot.is_some() {
+                if slot.is_some() || s.location == Location::Cache {
                     format!("{r}/{}", paritasd::docker::DATA_DIR)
                 } else {
                     format!("{r}/docker")
@@ -265,10 +279,64 @@ impl DemoDocker {
                         })
                         .collect(),
                     busy: None,
-                    error: None,
+                    progress: None,
+                    missing_shares: p.missing.clone(),
+                    error: (!p.missing.is_empty())
+                        .then(|| format!("up: {}", paritasd::docker::no_such_shares(&p.missing))),
                 })
                 .collect(),
         }
+    }
+
+    /// Adds or changes a registry; the password `wrong` is refused.
+    pub fn set_registry(&self, new: &NewRegistry) -> Result<String, String> {
+        let address = paritasd::docker_registries::address(&new.address)?;
+        let mut s = self.0.lock().unwrap();
+        let found = s.registries.iter().position(|r| r.address == address);
+        let mut r = found.map_or_else(RegistryInfo::default, |i| s.registries[i].clone());
+        let password = new.password.as_deref().unwrap_or_default();
+        if let Some(user) = &new.user {
+            if !user.is_empty() && password.is_empty() && *user != r.user {
+                return Err(format!("give the password, or an access token, of {user}"));
+            }
+            r.user = user.clone();
+        }
+        if password == "wrong" {
+            return Err(format!(
+                "{address}: it does not take that user and password"
+            ));
+        }
+        r.address = address.clone();
+        r.insecure = new.insecure.unwrap_or(r.insecure);
+        r.mirror = new.mirror.unwrap_or(r.mirror);
+        r.own_ca = new.ca.as_ref().map_or(r.own_ca, |c| !c.trim().is_empty());
+        let done = match found {
+            Some(i) => {
+                s.registries[i] = r.clone();
+                "changed"
+            }
+            None => {
+                s.registries.push(r.clone());
+                "added"
+            }
+        };
+        s.registries.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(if r.user.is_empty() {
+            format!("{address} {done}: its images are named {address}/…")
+        } else {
+            format!("{address} {done}: logged in as {}", r.user)
+        })
+    }
+
+    /// Forgets a registry.
+    pub fn remove_registry(&self, address: &str) -> Result<String, String> {
+        let mut s = self.0.lock().unwrap();
+        let before = s.registries.len();
+        s.registries.retain(|r| r.address != address);
+        if s.registries.len() == before {
+            return Err(format!("there is no registry {address} here"));
+        }
+        Ok(format!("{address} removed, with its login"))
     }
 
     /// Looks for newer images.
@@ -351,6 +419,7 @@ impl DemoDocker {
             env: String::new(),
             autostart: true,
             up: false,
+            missing: Vec::new(),
         });
         p.compose = compose.into();
         if let Some(env) = env {
@@ -365,6 +434,22 @@ impl DemoDocker {
             return Ok(format!("{name} {saved}; bringing it up"));
         }
         Ok(format!("{name} {saved}"))
+    }
+
+    /// Stops project `name` if it names shares that are not among `there`.
+    pub fn check_shares(&self, name: &str, there: &BTreeSet<String>) {
+        let mut s = self.0.lock().unwrap();
+        let Some(p) = s.projects.get_mut(name) else {
+            return;
+        };
+        let missing: BTreeSet<String> = mounts(name, &p.compose)
+            .into_values()
+            .flatten()
+            .filter_map(|m| Some(m.strip_prefix("/mnt/user/")?.split('/').next()?.to_string()))
+            .filter(|share| p.up && !there.contains(share))
+            .collect();
+        p.up &= missing.is_empty();
+        p.missing = missing.into_iter().collect();
     }
 
     pub fn remove(&self, name: &str) -> Result<String, String> {

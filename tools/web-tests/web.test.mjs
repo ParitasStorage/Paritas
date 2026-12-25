@@ -85,7 +85,8 @@ test('a new server takes the code from its screen, then a password', async () =>
     };
     await turnOn('12345');
     await d.until('/code is not right/.test(document.getElementById("two-step-error").textContent)');
-    await turnOn(appCode(secret, 0));
+    const first = appCode(secret, 0);
+    await turnOn(first);
     await d.until('document.getElementById("two-step-codes-dialog").open');
     const recovery = (await d.js('document.getElementById("two-step-codes").textContent')).split('\n');
     assert.equal(recovery.length, 8);
@@ -101,7 +102,7 @@ test('a new server takes the code from its screen, then a password', async () =>
     assert.equal(await d.js('document.getElementById("login-code-row").hidden'), true);
     await logIn(null);
     await d.until('!document.getElementById("login-code-row").hidden && document.activeElement.id === "login-code"');
-    await logIn(appCode(secret, 0));
+    await logIn(first);
     await d.until('/used already/.test(document.getElementById("login-error").textContent)');
     await logIn(recovery[3]);
     await d.until('!document.body.classList.contains("gated")', 'logged in with a recovery code');
@@ -126,9 +127,9 @@ test('nothing is shown before logging in, and a wrong password is said', async (
   await d.login();
 });
 
-test('every page of the menu opens, fits, and has its title', async () => {
-  const routes = await d.js('[...document.querySelectorAll("#menu a[data-route]")].map((a) => a.dataset.route)');
-  assert.ok(routes.length > 25, `${routes.length} pages`);
+nodeTest('every page of the menu, its tabs and the guides open, fit, and have their title', { timeout: 240000 }, async () => {
+  const routes = await d.js('[...new Set([...document.querySelectorAll("#menu a[data-route], .page-tabs a")].map((a) => a.getAttribute("href").slice(2)).concat(paritasActions.names().map(([to]) => to)))]');
+  assert.ok(routes.length > 40, `${routes.length} pages`);
   for (const [width, height] of [[1440, 950], [390, 844]]) {
     await d.size(width, height);
     for (const route of routes) {
@@ -136,8 +137,8 @@ test('every page of the menu opens, fits, and has its title', async () => {
       await d.until(`[...document.querySelectorAll('.page')].filter((p) => !p.hidden).length === 1`, `${route} shows one page`);
       await sleep(250);
       const page = await d.js(`(() => { const p = [...document.querySelectorAll('.page')].find((p) => !p.hidden); return { route: p.dataset.page, title: p.querySelector('h1')?.innerText || '', width: document.documentElement.scrollWidth, name: document.title }; })()`);
-      assert.equal(page.route, route);
-      if (route !== 'dashboard' && route !== 'storage') assert.notEqual(page.title, '', route);
+      assert.equal(page.route, route.replace(/^(storage\/actions)\/.*/, '$1'));
+      if (route !== 'dashboard') assert.notEqual(page.title, '', route);
       assert.match(page.name, /Paritas/);
       assert.ok(page.width <= width, `${route} is ${page.width} wide in a window of ${width}`);
     }
@@ -146,7 +147,7 @@ test('every page of the menu opens, fits, and has its title', async () => {
 });
 
 test('the tools are together, and open at their old addresses', async () => {
-  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Console');
+  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Console,Packages,Hardware');
   await d.load('files');
   await d.until('/File Explorer/.test(document.title)');
   assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
@@ -190,11 +191,11 @@ test('a dark theme and a light one', async () => {
 });
 
 test('the self-tests are scheduled, and that is kept', async () => {
-  await d.go('storage/check');
+  await d.go('storage/settings');
   await d.until('!document.getElementById("self-tests-panel").hidden && document.getElementById("self-tests-every").value === "90"');
   await d.set('self-tests-every', '30');
   await d.until('/every 30 days/i.test(document.body.innerText)');
-  await d.load('storage/check');
+  await d.load('storage/settings');
   await d.until('document.getElementById("self-tests-every").value === "30"', 'after a reload');
 });
 
@@ -521,7 +522,7 @@ test('a disk is changed for another, protected meanwhile', async () => {
 });
 
 test('silent damage: files a parity check names, and checksums', async () => {
-  await d.go('storage/check');
+  await d.go('storage/settings');
   await d.until('/Damaged:[\\s\\S]*lake\\.jpg[\\s\\S]*may be damaged[\\s\\S]*harbour/.test(document.getElementById("check-history").innerText)');
   await d.until('!document.getElementById("sums-panel").hidden && /lake\\.jpg/.test(document.getElementById("sums-files").innerText)');
   await d.click('#sums-files button');
@@ -615,6 +616,33 @@ test('a template keeps its password beside the Compose file, not in it', async (
   await d.until('!document.getElementById("docker-template-dialog").open', 'it is deployed');
   const env = await d.js('fetch("/api/docker/env?name=cloud-test").then((r) => r.text())');
   assert.ok(env.includes(secret), env);
+});
+
+test('a stack is not started without the shares it names, and makes them', async () => {
+  const stack = () => 'document.getElementById("docker-stack").innerText';
+  const shares = 'fetch("/api/shares").then((r) => r.json()).then((s) => s.shares.map((x) => x.config.name))';
+  // From a template: said beforehand, and made with it.
+  await d.go('docker/templates');
+  await d.until('document.querySelectorAll("#docker-templates > *").length > 10');
+  await d.js('[...document.querySelectorAll("#docker-templates button")].find((b) => /code-server/.test(b.textContent)).click()');
+  await d.until('document.getElementById("docker-template-dialog").open');
+  assert.match(await d.js('document.getElementById("docker-template-fields").innerText'), /no share projects yet: it is made too/);
+  await d.set('docker-template-field-PROJECTS', '/mnt/user/media/code');
+  assert.doesNotMatch(await d.js('document.getElementById("docker-template-fields").innerText'), /no share/);
+  await d.set('docker-template-field-PROJECTS', '/mnt/user/projects');
+  await d.js('document.getElementById("docker-template-form").requestSubmit()');
+  await d.until(`/appdata.code-server[^]*Running/.test(${stack()})`, 'it runs');
+  assert.ok((await d.js(shares)).includes('projects'));
+  // It listens on 8443 without HTTPS.
+  assert.match(await d.js('[...document.querySelectorAll("#docker-stack a")].find((a) => a.textContent === "8443").href'), /^http:/);
+  // By hand: not started, said why, and the share made at once.
+  const compose = 'services:\\n  a:\\n    image: nginx\\n    volumes:\\n      - /mnt/user/www:/www\\n';
+  await d.js(`fetch("/api/docker/project", { method: "POST", headers: { "Content-Type": "application/json", "X-Paritas-CSRF": session.csrf }, body: JSON.stringify({ name: "by-hand", compose: "${compose}", autostart: true }) })`);
+  await d.go('docker/stacks/by-hand');
+  await d.until(`/Not started: there is no share www/.test(${stack()})`);
+  await d.js('[...document.querySelectorAll("#docker-stack button")].find((b) => b.textContent === "Make www and Start").click()');
+  await d.until(`/Running/.test(${stack()}) && !/Not started/.test(${stack()})`, 'it runs');
+  assert.ok((await d.js(shares)).includes('www'));
 });
 
 test('the page is served with a certificate of your own', async (t) => {
@@ -803,6 +831,58 @@ test('a cache is made on two disks, and says how far its mirror is', async () =>
   await d.until('(document.getElementById("cache-halves").innerText.match(/Has everything/g) || []).length === 2', 'both have everything');
   await d.until('[...document.querySelectorAll("#cache-actions button")].some((b) => b.textContent === "Replace a disk…")');
 });
+test('the drives in the chassis stand upright, and that is kept', async () => {
+  await d.go('dashboard');
+  await d.click('[data-view="chassis"]');
+  const first = () => d.js('(() => { const r = document.querySelector(".bays .bay:not(.empty)").getBoundingClientRect(); return r.height > r.width; })()');
+  await d.until('document.querySelectorAll(".bays .bay").length > 3');
+  assert.equal(await first(), false);
+  const save = async (upright) => {
+    await d.click('#chassis-edit');
+    await d.set('chassis-upright', upright);
+    await d.js('document.getElementById("chassis-form").requestSubmit()');
+    await d.until(`Boolean(document.querySelector(".chassis.upright")) === ${Boolean(upright)}`);
+  };
+  await save('upright');
+  assert.equal(await first(), true);
+  await d.load('dashboard');
+  await d.until('document.querySelector(".chassis.upright")', 'after a reload');
+  await save('');
+});
+
+test('a machine is made from a template', async () => {
+  await d.go('vms/templates');
+  await d.until('/Home Assistant/.test(document.getElementById("vm-templates").innerText)');
+  await d.js('document.querySelector("#vm-templates button").click()');
+  await d.until('document.getElementById("vm-template-dialog").open');
+  // The demo has one of that name already.
+  assert.equal(await d.js('document.getElementById("vm-template-name").value'), 'homeassistant-2');
+  assert.ok(Number(await d.js('document.getElementById("vm-template-disk").value')) >= 32);
+  await d.js('document.getElementById("vm-template-form").requestSubmit()');
+  await d.until('location.hash === "#/vms/machines/homeassistant-2" && !document.getElementById("vm-template-note").hidden');
+  assert.match(await d.js('document.getElementById("vm-template-note").innerText'), /Home Assistant is/);
+});
+
+test('a template has a choice for graphics, and leaves out what is not chosen', async () => {
+  await d.go('docker/templates');
+  await d.until('document.querySelectorAll("#docker-templates > *").length > 28');
+  const open = async (title) => {
+    await d.js(`[...document.querySelectorAll("#docker-templates button")].find((b) => b.querySelector(".card-title").textContent === ${JSON.stringify(title)}).click()`);
+    await d.until('document.getElementById("docker-template-dialog").open');
+  };
+  const compose = () => d.js('document.getElementById("docker-template-compose").value');
+  await open('Jellyfin');
+  assert.doesNotMatch(await compose(), /devices|\{\{|\n\s*\n/);
+  await d.set('docker-template-field-GPU', '1');
+  assert.match(await compose(), /\n    devices:\n      - \/dev\/dri:\/dev\/dri\n    restart/);
+  await d.js('document.getElementById("docker-template-dialog").close()');
+  await open('Ollama with Open WebUI');
+  assert.match(await compose(), /  ollama:\n    image: ollama\/ollama:latest\n    volumes/);
+  // The demo's server has graphics, but none of AMD's that compute.
+  assert.equal(await d.js('document.getElementById("docker-template-field-GPU").options[2].disabled'), true);
+  await d.js('document.getElementById("docker-template-dialog").close()');
+});
+
 test('a disk is put outside the chassis, and that is kept', async () => {
   await d.go('dashboard');
   await d.click('[data-view="chassis"]');
@@ -816,6 +896,114 @@ test('a disk is put outside the chassis, and that is kept', async () => {
   await d.until('!document.querySelector(".external-here")');
   await d.load('dashboard');
   await d.until('document.querySelectorAll(".external-list .bay").length === 1', 'after a reload');
+});
+
+const guide = () => 'document.getElementById("actions-body").innerText.replace(/\\s+/g, " ")';
+const step = () => 'document.querySelector(".guide > li.now h2")?.textContent';
+const there = (words) => `[...document.querySelectorAll("#actions-body button")].find((x) => x.textContent === ${JSON.stringify(words)} && !x.disabled)`;
+const press = async (words) => {
+  await own.until(`Boolean(${there(words)})`, `${words} can be pressed`);
+  await own.js(`${there(words)}.click()`);
+};
+const choose = async (path) => {
+  await own.until(`[...document.querySelectorAll("#guide-disk option")].some((o) => o.value === "${path}")`, `${path} is offered`);
+  await own.set('guide-disk', path);
+};
+
+test('the storage pages: tabs, one page of settings, and the old addresses', async () => {
+  await d.go('storage/cache');
+  assert.equal(await d.js('[...document.querySelectorAll(\'[data-page="storage/cache"] .page-tabs a\')].map((a) => a.firstChild.textContent).join()'), 'Status,Assignment,Cache');
+  assert.equal(await d.js('document.querySelector("#menu [aria-current]").dataset.route'), 'storage');
+  await d.js('location.hash = "#/storage/spindown"');
+  await d.until('location.hash === "#/storage/settings" && !document.querySelector(\'[data-page="storage/settings"]\').hidden');
+  assert.match(await d.js('document.querySelector(\'[data-page="storage/settings"]\').innerText'), /Parity Check[^]*File Checksums[^]*Disk Self-Tests[^]*Spin Down/);
+  assert.equal(await d.js('document.querySelectorAll("#menu-storage li").length'), 4);
+  assert.equal(await d.js('[...document.querySelectorAll("#menu > li")].map((l) => l.querySelector(".side-text").textContent).join()'), 'Dashboard,Storage,Shares,Users,Docker,VMs,Notifications,Tools,Settings');
+  await d.js('location.hash = "#/hardware/usb"');
+  await d.until('document.querySelector("#menu [aria-current]")?.dataset.route === "hardware"');
+  assert.equal(await d.js('[...document.querySelectorAll(\'[data-page="hardware/usb"] .page-tabs a\')].map((a) => a.textContent).join()'), 'Overview,PCI Devices,USB Devices,SAS Cards,Kernel Log');
+});
+
+test('a closed group of the menu shows the badge of what is in it', async () => {
+  await d.go('dashboard');
+  const shown = 'getComputedStyle(document.getElementById("mark-storage-dot")).display !== "none"';
+  const storage = 'document.querySelector("[data-group=storage] .group-button")';
+  if (await d.js(`${storage}.getAttribute("aria-expanded") === "false"`)) await d.js(`${storage}.click()`);
+  assert.equal(await d.js(shown), false);
+  await d.js(`${storage}.click()`);
+  assert.equal(await d.js(shown), true);
+  assert.equal(await d.js('document.getElementById("mark-storage-dot").textContent'), await d.js('document.getElementById("mark-array").textContent'));
+  await d.js(`${storage}.click()`);
+});
+
+test('a registry of images is added, changed and removed', async () => {
+  const rows = 'document.getElementById("docker-registries").innerText.replace(/\\s+/g, " ")';
+  await d.go('docker/settings');
+  await d.until(`/registry.example.com nas HTTPS/.test(${rows})`);
+  await d.click('#docker-registry-add');
+  await d.until('document.getElementById("docker-registry-dialog").open');
+  const send = async (fields) => {
+    for (const [id, v] of Object.entries(fields)) await d.set(`docker-registry-${id}`, v);
+    await d.js('document.getElementById("docker-registry-form").requestSubmit()');
+  };
+  await send({ address: 'example.com/app' });
+  await d.until('/not a registry/.test(document.getElementById("docker-registry-error").textContent)');
+  await send({ address: 'https://nas.lan:5000/', user: 'me', password: 'wrong' });
+  await d.until('/does not take that user/.test(document.getElementById("docker-registry-error").textContent)');
+  await send({ password: 'right', insecure: true });
+  await d.until('!document.getElementById("docker-registry-dialog").open', 'it is saved');
+  await d.until(`/nas.lan:5000 me Without a check/.test(${rows})`);
+  // Its password does not come back.
+  assert.doesNotMatch(await d.js('fetch("/api/docker").then((r) => r.json()).then((b) => JSON.stringify(b.docker.registries))'), /password|right/i);
+  await d.js('window.confirm = () => true');
+  await d.js('[...document.querySelectorAll("#docker-registries tr")].find((r) => /nas.lan/.test(r.innerText)).querySelectorAll("button")[1].click()');
+  await d.until(`!/nas.lan/.test(${rows})`);
+});
+
+test('the array\'s identity is on its own page only', async () => {
+  const line = /Array [0-9a-f-]{36} · generation \d+ · \d+ dirty region/;
+  await d.go('dashboard');
+  assert.doesNotMatch(await d.js('document.body.innerText'), line);
+  await d.go('storage');
+  await d.until('!document.getElementById("meta").hidden');
+  assert.match(await d.js('document.querySelector(\'[data-page="storage"]\').innerText'), line);
+  // Parity in doubt is a danger to files: said on the Dashboard too.
+  assert.equal(await d.js('document.getElementById("dash-doubt").hidden'), true);
+  const said = await d.js('renderDoubt({ parity_in_doubt: 128 * 1048576 }); document.getElementById("dash-doubt").textContent');
+  assert.match(said, /in doubt in 128/);
+  assert.equal(await d.js('document.getElementById("storage-doubt").hidden'), false);
+  await d.js('renderDoubt(null)');
+  assert.equal(await d.js('document.getElementById("dash-doubt").hidden'), true);
+});
+
+test('release notes open in a dialog, as Markdown', async () => {
+  await d.go('settings/update');
+  await d.until('document.querySelectorAll("#update-releases li").length > 0');
+  await d.js('[...document.querySelectorAll("#update-releases button")].find((b) => b.textContent === "Release Notes").click()');
+  await d.until('document.getElementById("release-dialog").open');
+  assert.ok(await d.js('document.querySelectorAll("#release-text h3, #release-text li").length > 1'));
+  await d.js('document.getElementById("release-dialog").close()');
+  const made = (text) => d.js(`(() => { const x = document.createElement("div"); x.append(...paritasMarkdown(${JSON.stringify(text)})); return x.innerHTML; })()`);
+  assert.equal(await made('## New\n- **A `b`** and *c*\n  goes on\n  - under\n- d\n\nWords\nmore'), '<h3>New</h3><ul><li><strong>A <code>b</code></strong> and <em>c</em> goes on<ul><li>under</li></ul></li><li>d</li></ul><p>Words more</p>');
+  assert.equal(await made('1. one\n2. two\n\n> q\n\n```\n<b>\n```\n---'), '<ol><li>one</li><li>two</li></ol><blockquote><p>q</p></blockquote><pre><code>&lt;b&gt;</code></pre><hr>');
+  // Links to web pages only, and no HTML.
+  assert.match(await made('[a](https://example.com/x) https://example.com/y.'), /^<p><a href="https:\/\/example.com\/x"[^>]*>a<\/a> <a href="https:\/\/example.com\/y"[^>]*>https:\/\/example.com\/y<\/a>\.<\/p>$/);
+  assert.equal(await made('[a](javascript:alert(1)) <img src=x onerror=alert(1)>').then((h) => /<a |<img/.test(h)), false);
+  assert.equal(await made('5 * 3 * 2 and snake_case_name'), '<p>5 * 3 * 2 and snake_case_name</p>');
+  // Nonsense made of its signs: always an end, soon, and never more than words, lists and links.
+  const worst = await d.js(`(() => {
+    const bits = ['*', '**', '_', '\`', '\`\`\`', '[', ']', '(', ')', '#', '>', '- ', '1. ', '\\n', '\\n\\n', '  ', ' ', 'a', 'https://x.y', 'javascript:x', '<script>', '&', '|', '<!--', '-->', '!'];
+    let seed = 7, slowest = 0; const odd = new Set();
+    for (let i = 0; i < 4000; i++) {
+      let s = '';
+      for (let k = 0; k < 60; k++) s += bits[(seed = (seed * 48271) % 2147483647) % bits.length];
+      const began = performance.now(); const x = document.createElement('div'); x.append(...paritasMarkdown(s)); slowest = Math.max(slowest, performance.now() - began);
+      for (const n of x.querySelectorAll('*')) if (!/^(P|UL|OL|LI|H3|H4|HR|PRE|CODE|STRONG|EM|A|SPAN|BLOCKQUOTE)$/.test(n.tagName) || (n.href && !/^https?:/.test(n.href))) odd.add(n.outerHTML.slice(0, 80));
+    }
+    return { slowest, odd: [...odd] };
+  })()`, 60000);
+  assert.deepEqual(worst.odd, []);
+  assert.ok(worst.slowest < 500, `${worst.slowest} ms`);
 });
 
 test('development versions are listed only when asked for, and that is kept', async () => {
@@ -975,4 +1163,75 @@ test('an emptied disk is taken out of the array', async () => {
   await d.until(`/being taken out/i.test(${page})`, 'told on the Array page');
   await d.until(`!/Disk 3\\b/.test(${page})`, 'it is gone', 40000);
   await d.until(`/Protected/.test(${page})`, 'whole again');
+});
+
+// The guides change the array for good: in a demo of their own, one after the other.
+let own;
+after(() => own?.close());
+nodeTest('a guide replaces the missing disk', { timeout: 300000 }, async () => {
+  own = await Demo.open();
+  await own.load();
+  await own.login();
+  await own.load('storage/actions');
+  await own.until('document.querySelectorAll("#actions-body .card").length === 6');
+  await own.go('storage/actions/replace');
+  await own.until(`${step()} === "Which Disk?"`);
+  await own.js('document.querySelector("#actions-body input[value=\\"disk 3\\"]").click()');
+  await own.until(`${step()} === "Put the New Disk In"`);
+  assert.equal(await own.js(`Boolean(${there('Rebuild onto It')})`), false, 'no disk is chosen');
+  await choose('/dev/sdg');
+  await press('Rebuild onto It');
+  await own.until(`${step()} === "It Is Rebuilt"`, 'it is being rebuilt');
+  // Kept over a reload.
+  await own.load('storage/actions/replace');
+  await own.until(`["It Is Rebuilt", "Take the Old Disk Out"].includes(${step()})`, 'it goes on');
+  await own.until(`${step()} === "Take the Old Disk Out"`, 'it is rebuilt', 120000);
+  await press('Finish');
+  await own.until('location.hash === "#/storage"');
+});
+
+test('a guide moves parity to a larger disk', async () => {
+  await own.go('storage/actions/larger');
+  await own.until(`${step()} === "Which Disk?"`);
+  await own.js('document.querySelector("#actions-body input[value=\\"parity P\\"]").click()');
+  await choose('/dev/sdn');
+  await press('Copy to It');
+  await own.until(`${step()} === "It Is Copied"`, 'it is being copied');
+  await own.js('window.confirm = () => true');
+  await press('Cancel');
+  await own.until(`${step()} === "Put the Larger Disk In"`, 'it is stopped');
+  await press('Back');
+});
+
+nodeTest('a guide adds a disk, stopping and starting the array by itself', { timeout: 300000 }, async () => {
+  await own.go('storage/actions/add');
+  await own.until(`${step()} === "Put the New Disk In"`);
+  const free = await own.js('fetch("/api/disks").then((r) => r.json()).then((b) => b.disks.filter((x) => x.contents.kind === "blank").map((x) => x.path))');
+  assert.ok(free.length, 'a blank disk is left');
+  await choose(free[0]);
+  await press('Add It');
+  await own.until(`["Format It", "It Is Protected"].includes(${step()})`, 'it is added', 60000);
+  assert.equal(await own.js('lastStatus.running'), true);
+  await press('Format…');
+  await own.until('document.getElementById("format-dialog").open');
+  await own.set('format-word', await own.js('formatWord()'));
+  await own.js('document.getElementById("format-form").requestSubmit()');
+  await own.until(`${step()} === "All Done"`, 'it is protected', 120000);
+  await press('Finish');
+});
+
+nodeTest('a guide takes a disk out', { timeout: 300000 }, async () => {
+  await own.go('storage/actions/shrink');
+  await own.until(`${step()} === "Which Disk?"`);
+  await own.js('document.querySelector("#actions-body input[value=\\"disk 5\\"]").click()');
+  await own.until(`${step()} === "Move Its Files Away"`);
+  await press('See the Plan');
+  await own.until(`/go to|nothing to move|cannot be emptied/.test(${guide()})`, 'there is a plan');
+  // The disk just added: it holds nothing.
+  await press('Go On');
+  await own.until(`${step()} === "Take It Out of the Array"`, 'it is empty', 120000);
+  await press('Take It Out');
+  await own.until(`${step()} === "Pull It Out"`, 'it is out', 240000);
+  await press('Finish');
+  assert.deepEqual(own.errors, []);
 });

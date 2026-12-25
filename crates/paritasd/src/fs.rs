@@ -224,6 +224,45 @@ mod sys {
         }
     }
 
+    /// Runs `program` with `args` in the system's mount namespace, and has
+    /// `hear` take each line it writes to standard error as it comes. If it
+    /// fails, the last lines not taken say why.
+    pub fn host_listen(
+        program: &str,
+        args: &[&str],
+        hear: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        use std::io::BufRead;
+        let fail = |e: std::io::Error| format!("cannot run {program}: {e}");
+        let mut child = host_command(program)?
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(fail)?;
+        let mut last = std::collections::VecDeque::new();
+        if let Some(from) = child.stderr.take() {
+            for line in std::io::BufReader::new(from).split(b'\n') {
+                let Ok(line) = line else { break };
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim_end();
+                if !hear(line) && !line.trim().is_empty() {
+                    last.push_back(line.trim().to_string());
+                    if last.len() > 5 {
+                        last.pop_front();
+                    }
+                }
+            }
+        }
+        if child.wait().map_err(fail)?.success() {
+            Ok(())
+        } else {
+            let last: Vec<String> = last.into();
+            Err(format!("{program}: {}", last.join("\n")))
+        }
+    }
+
     /// Runs `program` with `args` in the system's mount namespace.
     pub fn host_run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
         let mut cmd = host_command(program)?;

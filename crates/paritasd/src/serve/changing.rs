@@ -86,7 +86,7 @@ impl Shared<'_> {
                 format!(
                     "The change to {} could not go on after the array was started: the new disk \
                      was not found, or the array, or {name}, was written to without it. Nothing \
-                     was lost. Start the change again on Storage › Assign Disks.",
+                     was lost. Start the change again on Storage › Array › Assignment.",
                     change.disk.display()
                 ),
             );

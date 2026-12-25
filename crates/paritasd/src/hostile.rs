@@ -221,3 +221,53 @@ fn hostile_hardware_reports() {
     let bytes = r#"{"MESSAGE":[104,105,255],"__MONOTONIC_TIMESTAMP":"2000000"}"#;
     try_text(&[journal, bytes], |t| drop(parse_journal_kernel(t)));
 }
+
+#[test]
+fn hostile_docker_and_templates() {
+    let config = r#"{"services":{"a":{"labels":{"paritas.owner":"1000:100"},"volumes":[
+        {"type":"bind","source":"/mnt/user/media/x","target":"/m"},
+        {"type":"bind","source":"/mnt/disk1/appdata/web/data","target":"/d"}]}}}"#;
+    let own = std::path::Path::new("/mnt/disk1/appdata/web");
+    try_text(&[config], |t| {
+        for f in crate::docker::share_folders(t) {
+            assert!(f.starts_with("/mnt/user"));
+        }
+        for (f, ..) in crate::docker::owned_folders(t, own) {
+            let up = |c| matches!(c, std::path::Component::ParentDir);
+            assert!(f.starts_with(own) && !f.components().any(up));
+        }
+    });
+    let pulled = " 95e67d9a68c4 Downloading [=> ]  2.5MB/29.93GB\n a60f705b6f2b Extracting [> ]  \
+                  1kB/99999999999999999999GB\n app Pulling \nlisten tcp4 0.0.0.0:443: bind: \
+                  address already in use\n";
+    try_text(&[pulled], |t| {
+        let mut pull = crate::docker::Pull::default();
+        for line in t.lines() {
+            pull.hear(line);
+            let _ = (pull.words(), crate::docker::port_taken(line));
+        }
+    });
+    try_text(&["https://registry.example.com:5000/"], |t| {
+        // What is taken names one folder below that of the certificates.
+        if let Ok(a) = crate::docker_registries::address(t) {
+            assert!(!a.is_empty() && !a.contains(['/', '\\', ' ', '@']) && a != ".." && a != ".");
+        }
+    });
+    let template = &crate::vm_templates::TEMPLATES[0];
+    let list = format!(
+        r#"[{{"tag_name":"18.4","prerelease":false,"assets":[{{"name":"haos_ova-18.4.vmdk.zip",
+        "size":560388845,"digest":"sha256:{}","browser_download_url":
+        "https://github.com/home-assistant/operating-system/releases/download/18.4/a.zip"}}]}}]"#,
+        "a".repeat(64)
+    );
+    try_text(&[&list], |t| {
+        if let Ok(image) = template.newest(t) {
+            assert!(
+                image
+                    .url
+                    .starts_with("https://github.com/home-assistant/operating-system/")
+            );
+            assert!(image.sha256.len() == 64 && image.bytes > 0);
+        }
+    });
+}

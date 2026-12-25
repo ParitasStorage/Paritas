@@ -210,7 +210,7 @@ function diskCell(m) {
   return el('td', {}, el('span', { className: 'mono' }, m.disk), facts.childNodes.length ? facts : null);
 }
 
-// Storage › Parity Check: how often the disks test themselves.
+// Storage › Settings: how often the disks test themselves.
 function renderSelfTests(s) {
   $('self-tests-panel').hidden = !s || !session.logged_in;
   const select = $('self-tests-every');
@@ -271,6 +271,24 @@ function memberRow(m, device) {
   return el('tr', { className: STATES[m.state]?.tone === 'crit' ? 'row-crit' : '' }, ...cells);
 }
 
+// The array's identity, on its own page only.
+function setMeta(text) {
+  $('meta').textContent = text;
+  $('meta').hidden = !text;
+}
+
+// Parity a crash left in doubt: said on the Dashboard and on the Array
+// page, as a file made from it may be wrong.
+function renderDoubt(s) {
+  const bytes = s ? s.parity_in_doubt : 0;
+  for (const id of ['dash-doubt', 'storage-doubt']) {
+    $(id).hidden = !bytes;
+    $(id).textContent = bytes
+      ? `Parity is in doubt in ${human(bytes)}: the server crashed while a disk was missing. What is made from it there may be wrong. It is worked out again when every data disk is back.`
+      : '';
+  }
+}
+
 // The array while paritas serve runs with it stopped (`stopped`), or no
 // server at all (`null`).
 function renderStopped(stopped) {
@@ -279,7 +297,7 @@ function renderStopped(stopped) {
   $('trust-open').hidden = true;
   $('stopped-problems').replaceChildren();
   if (!stopped) {
-    $('meta').textContent = '';
+    setMeta('');
     setBanner('off', 'Not running', 'paritas serve is not running.');
     $('stopped-title').textContent = 'The array is not running';
     $('stopped-text').replaceChildren(
@@ -292,9 +310,7 @@ function renderStopped(stopped) {
     $('stopped-table').hidden = true;
     return;
   }
-  $('meta').textContent = stopped.array_uuid
-    ? `Array ${stopped.array_uuid} · generation ${stopped.generation}`
-    : '';
+  setMeta(stopped.array_uuid ? `Array ${stopped.array_uuid} · generation ${stopped.generation}` : '');
   if (!stopped.array_uuid && !stopped.members.length) {
     // A new system: no array has been made yet, which is no fault.
     setBanner('off', 'No array yet', 'No array disks were found: create the array from the disks (see Getting started on the Dashboard).');
@@ -467,11 +483,14 @@ function setBanner(tone, title, detail) {
 
 const PAGES = {
   dashboard: { title: 'Dashboard' },
+  // The tabs of a page (see TABS) are pages of their own, under one entry
+  // of the menu.
   storage: { title: 'Storage › Array' },
-  'storage/assign': { title: 'Storage › Assign Disks' },
-  'storage/cache': { title: 'Storage › Cache' },
-  'storage/check': { title: 'Storage › Parity Check' },
-  'storage/spindown': { title: 'Storage › Spin Down' },
+  'storage/assign': { title: 'Storage › Array › Assignment', menu: 'storage' },
+  'storage/cache': { title: 'Storage › Array › Cache', menu: 'storage' },
+  // #/storage/actions/<guide>
+  'storage/actions': { title: 'Storage › Actions' },
+  'storage/settings': { title: 'Storage › Settings' },
   'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
   // #/files/<place>/<folder>
@@ -493,8 +512,9 @@ const PAGES = {
   vms: { title: 'VMs › Virtual Machines' },
   // #/vms/machines/<name>
   'vms/machine': { title: 'VMs › Virtual Machine', menu: 'vms' },
+  'vms/templates': { title: 'VMs › Templates' },
   'vms/settings': { title: 'VMs › VM Settings' },
-  packages: { title: 'Packages' },
+  packages: { title: 'Tools › Packages' },
   console: { title: 'Tools › Console' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
@@ -506,15 +526,45 @@ const PAGES = {
   'settings/update': { title: 'Settings › Update' },
   'settings/logs': { title: 'Settings › Logs' },
   'settings/diagnostics': { title: 'Settings › Diagnostics' },
-  hardware: { title: 'Hardware › Overview' },
-  'hardware/pci': { title: 'Hardware › PCI Devices' },
-  'hardware/usb': { title: 'Hardware › USB Devices' },
-  'hardware/sas': { title: 'Hardware › SAS Cards' },
-  'hardware/kernel': { title: 'Hardware › Kernel Log' },
+  hardware: { title: 'Tools › Hardware' },
+  'hardware/pci': { title: 'Tools › Hardware › PCI Devices', menu: 'hardware' },
+  'hardware/usb': { title: 'Tools › Hardware › USB Devices', menu: 'hardware' },
+  'hardware/sas': { title: 'Tools › Hardware › SAS Cards', menu: 'hardware' },
+  'hardware/kernel': { title: 'Tools › Hardware › Kernel Log', menu: 'hardware' },
   notifications: { title: 'Notifications' },
   // A member's disk, under Storage: #/disk/<member>.
   disk: { title: 'Disk', menu: 'storage' },
 };
+
+// Pages that share an entry of the menu, as tabs at their top: each its
+// address, its name, and the mark beside it if it has one.
+const TABS = {
+  array: [
+    ['storage', 'Status', 'array'],
+    ['storage/assign', 'Assignment'],
+    ['storage/cache', 'Cache', 'cache'],
+  ],
+  hardware: [
+    ['hardware', 'Overview'],
+    ['hardware/pci', 'PCI Devices'],
+    ['hardware/usb', 'USB Devices'],
+    ['hardware/sas', 'SAS Cards'],
+    ['hardware/kernel', 'Kernel Log'],
+  ],
+};
+
+for (const strip of document.querySelectorAll('.page-tabs')) {
+  const here = strip.closest('.page').dataset.page;
+  strip.replaceChildren(
+    ...TABS[strip.dataset.tabs].map(([to, name, mark]) => {
+      const badge = mark ? el('span', { className: 'mark', hidden: true }) : null;
+      if (badge) badge.dataset.mark = mark;
+      const link = el('a', { href: `#/${to}` }, name, badge);
+      if (to === here) link.setAttribute('aria-current', 'page');
+      return link;
+    }),
+  );
+}
 
 // ----- Side menu -----
 
@@ -591,12 +641,29 @@ function setMark(id, text, tone) {
   mark.textContent = text;
   mark.className = `mark ${tone || ''}`.trim();
   mark.hidden = !text;
+  for (const tab of document.querySelectorAll(`.page-tabs [data-mark="${id}"]`)) {
+    tab.textContent = text;
+    tab.className = mark.className;
+    tab.hidden = !text;
+  }
   for (const g of document.querySelectorAll('#menu .group')) {
-    const loud = [...g.querySelectorAll('.sub-menu .mark')].find((m) => !m.hidden && /crit|warn|busy/.test(m.className));
+    // The gravest of its entries' marks, for while the group is closed.
+    const marks = [...g.querySelectorAll('.sub-menu .mark')].filter((m) => !m.hidden);
+    const loud = ['crit', 'warn', 'busy'].map((t) => marks.find((m) => m.classList.contains(t))).find(Boolean);
     const dot = g.querySelector('.mark.dot');
     dot.hidden = !loud;
+    dot.textContent = loud ? loud.textContent : '';
     dot.className = `mark dot ${loud ? loud.className.replace(/\bmark\b/, '').trim() : ''}`.trim();
   }
+}
+
+// What is being done with the array's disks, in a word.
+function busyWord(s) {
+  const is = (state) => s.members.some((m) => m.state === state);
+  if (is('rebuilding')) return 'Rebuilding';
+  if (is('foldingin')) return 'Adding';
+  if (is('foldingout') || is('missingfoldingout')) return 'Removing';
+  return 'Working';
 }
 
 function markArray(body) {
@@ -610,7 +677,7 @@ function markArray(body) {
   const [tone, title] = health(body.status);
   // Protected, but a disk needs looking at: not degraded.
   const warned = /^Protected/.test(title) ? 'Attention' : title.split(':')[0];
-  const word = { crit: 'At risk', warn: warned, busy: 'Rebuilding' }[tone] || '';
+  const word = { crit: 'At risk', warn: warned, busy: busyWord(body.status) }[tone] || '';
   setMark('array', word, tone);
   const check = body.status.parity_check || {};
   const run = check.running;
@@ -689,10 +756,16 @@ function filterMenu() {
 
 // Pages whose settings are searched, and the settings on them: each
 // field's label and each panel's heading, read from the page itself.
-const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/check', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/remote', 'settings/ups', 'settings/boot'];
+const SEARCHED_PAGES = ['storage', 'storage/assign', 'storage/cache', 'storage/settings', 'storage/unassigned', 'shares', 'users', 'settings/notifications', 'settings/system', 'settings/network', 'settings/remote', 'settings/ups', 'settings/boot'];
 
 function settingsIndex() {
   const found = [];
+  // The tabs themselves, and the guides.
+  for (const [to, name] of Object.values(TABS).flat()) {
+    const page = document.querySelector(`.page[data-page="${to}"]`);
+    found.push({ name, where: PAGES[to].menu ? PAGES[to].title.split(' › ').slice(0, -1).join(' › ') : PAGES[to].title, route: to, node: page, target: page });
+  }
+  for (const [to, name] of window.paritasActions?.names() || []) found.push({ name, where: 'Storage › Actions', route: to, node: document.body, target: null });
   for (const route of SEARCHED_PAGES) {
     const page = document.querySelector(`.page[data-page="${route}"]`);
     if (!page) continue;
@@ -700,7 +773,7 @@ function settingsIndex() {
     const link = document.querySelector(`#menu a[data-route="${route}"]`);
     const group = link && link.closest('.group');
     const title = link ? link.querySelector('.side-text').textContent.trim() : route;
-    const where = group ? `${group.querySelector('.group-button .side-text').textContent.trim()} › ${title}` : title;
+    const where = !link || PAGES[route].menu ? PAGES[route].title : group ? `${group.querySelector('.group-button .side-text').textContent.trim()} › ${title}` : title;
     for (const node of page.querySelectorAll('label[for], .field-label, section.panel h2, h3.subhead')) {
       const name = node.textContent.replace(/\s+/g, ' ').trim();
       if (!name || name.length > 60) continue;
@@ -808,7 +881,7 @@ $('side-search').addEventListener('keydown', (event) => {
 });
 
 // Addresses of earlier versions, still followed.
-const OLD_ROUTES = { main: 'storage' };
+const OLD_ROUTES = { main: 'storage', 'storage/check': 'storage/settings', 'storage/spindown': 'storage/settings' };
 
 let route = 'dashboard';
 let routeArg = null;
@@ -828,7 +901,7 @@ function showRoute() {
     page = 'files';
     arg = wanted.slice(6);
   }
-  for (const [prefix, detail] of [['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container'], ['vms/machines/', 'vms/machine'], ['console/', 'console']]) {
+  for (const [prefix, detail] of [['storage/actions/', 'storage/actions'], ['docker/stacks/', 'docker/stack'], ['docker/containers/', 'docker/container'], ['vms/machines/', 'vms/machine'], ['console/', 'console']]) {
     if (wanted.startsWith(prefix)) {
       page = detail;
       arg = decodeURIComponent(wanted.slice(prefix.length));
@@ -859,7 +932,7 @@ function showRoute() {
   if (route === 'settings/boot') refreshStick();
   if (route === 'settings/update') refreshUpdate(true);
   if (route === 'settings/logs') refreshLogs();
-  if (route === 'storage/spindown') renderSpin(true);
+  if (route === 'storage/settings') renderSpin(true);
   refreshUnassigned(route === 'storage/unassigned');
   if (route === 'settings/notifications') loadNotify(false);
   if (route === 'notifications') refreshNotes(true);
@@ -870,6 +943,7 @@ function showRoute() {
   if (window.paritasFsCheck) window.paritasFsCheck.render(route === 'disk');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
+  if (window.paritasActions) window.paritasActions.show();
   if (window.paritasVms) window.paritasVms.show();
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
@@ -951,7 +1025,7 @@ function health(s) {
     const missing = s.members.find((m) => m.state.startsWith('missing'));
     if (missing) {
       const where = session.logged_in
-        ? 'with its Replace… button on the Array page (Storage › Array)'
+        ? 'under Storage › Actions'
         : `from a shell: paritas replace ${cliName(missing.name)} <new disk>`;
       detail = detail.replace(/Replace (it|them), or put/, (_, it) => `Replace ${it} ${where}, or put`);
     }
@@ -989,7 +1063,7 @@ function healthHere(s) {
       `Degraded: can survive ${failures}`,
       `${names} ${verb} missing; data disks are emulated from parity. ` +
         (session.logged_in
-          ? 'Replace it with its Replace… button on the Array page (Storage › Array).'
+          ? 'Replace it under Storage › Actions.'
           : `Replace with: paritas replace ${first} <new disk>`),
     ];
   }
@@ -1186,6 +1260,7 @@ function render(body) {
   lastStatus = body;
   // Its own check for a change: a choice on it is kept until one.
   if (window.paritasAssign) window.paritasAssign.show(route);
+  if (window.paritasActions) window.paritasActions.show();
   // Re-render only on change, so that buttons are not replaced under the
   // pointer.
   const key = JSON.stringify([body, session.logged_in]);
@@ -1209,13 +1284,10 @@ function render(body) {
   const s = body.status;
   $('stopped').hidden = true;
   $('array').hidden = false;
-  $('meta').textContent =
+  setMeta(
     `Array ${s.array_uuid} · generation ${s.generation} · ` +
-    `${plural(s.dirty_regions, 'dirty region', 'dirty regions')}` +
-    (s.parity_in_doubt
-      ? ` · parity in doubt in ${human(s.parity_in_doubt)} (a crash while a disk was missing; ` +
-        'recomputed when every data disk is back)'
-      : '');
+      plural(s.dirty_regions, 'dirty region', 'dirty regions'),
+  );
   setBanner(...withDiskHealth(health(s), s.members, Boolean(s.summary && s.summary.title)));
 
   const parity = s.members.filter((m) => m.name.startsWith('parity'));
@@ -1332,7 +1404,7 @@ function renderAccountItems() {
 }
 
 // POSTs JSON; returns [ok, body]. A lost session reloads to the sign-in screen.
-// ----- Storage › Spin Down -----
+// ----- Storage › Settings -----
 
 const SPIN_CHOICES = [0, 15, 30, 45, 60, 120, 180, 240, 360, 480, 720, 1440];
 
@@ -1365,7 +1437,7 @@ async function setSpin(disks, value) {
 let lastSpinKey = '';
 
 function renderSpin(force) {
-  if (route !== 'storage/spindown' && !force) return;
+  if (route !== 'storage/settings' && !force) return;
   const body = lastStatus;
   const s = body && body.running ? body.status : null;
   $('spin-stopped').hidden = Boolean(s);
@@ -1666,6 +1738,7 @@ function renderDashboard() {
     );
   }
   renderSlowLinks(s);
+  renderDoubt(s);
   renderSelfTests(s);
   renderDiskView(s, s ? new Map(s.devices.map((d) => [d.name, d])) : new Map());
   renderChecklist(body);
@@ -1867,13 +1940,14 @@ function externalDisks(s, c) {
 function chassisView(s, devices) {
   const c = (dashPrefs && dashPrefs.chassis) || {};
   const layout = c.layout === 'top' ? 'top' : 'front';
+  const upright = layout === 'front' && Boolean(c.upright);
   const order = arranging ? arranging.bays : bayOrder(s, c);
   const outside = arranging ? arranging.external : externalDisks(s, c);
   const byName = new Map(bayDisks(s).map((m) => [m.name, m]));
   const bays = order.length;
-  const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
+  const perRow = c.per_row || (layout === 'top' ? Math.min(bays, 15) : upright ? Math.min(bays, 8) : bays <= 5 ? 1 : bays <= 12 ? 3 : 4);
   const grid = el('div', { className: 'bays' });
-  grid.style.gridTemplateColumns = `repeat(${Math.min(perRow, bays)}, minmax(0, 1fr))`;
+  grid.style.gridTemplateColumns = `repeat(${Math.min(perRow, bays)}, ${upright ? 'minmax(3rem, 5.2rem)' : 'minmax(0, 1fr)'})`;
   // A bay, or a disk outside (`where` says which, for its description).
   const drawBay = (name, where) => {
     const m = byName.get(name);
@@ -1907,7 +1981,7 @@ function chassisView(s, devices) {
   const stage = el(
     'div',
     { className: `chassis-stage from-${layout}` },
-    el('div', { className: `chassis from-${layout}${arranging ? ' arranging' : ''}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
+    el('div', { className: `chassis from-${layout}${upright ? ' upright' : ''}${arranging ? ' arranging' : ''}` }, el('div', { className: 'chassis-face' }, el('span', { className: 'chassis-badge' }, host), grid)),
   );
   if (!outside.length && !arranging) return stage;
   const drives = outside.map((name, i) => {
@@ -2066,15 +2140,18 @@ $('chassis-edit').addEventListener('click', () => {
   const open = $('chassis-form').hidden;
   const c = (dashPrefs && dashPrefs.chassis) || {};
   $('chassis-layout').value = c.layout || 'front';
+  $('chassis-upright').value = c.upright ? 'upright' : '';
+  $('chassis-upright-label').hidden = c.layout === 'top';
   $('chassis-bays').value = c.bays || '';
   $('chassis-per-row').value = c.per_row || '';
   $('chassis-form').hidden = !open;
   $('chassis-edit').setAttribute('aria-expanded', String(open));
 });
+$('chassis-layout').addEventListener('change', () => ($('chassis-upright-label').hidden = $('chassis-layout').value === 'top'));
 $('chassis-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const n = (id) => Math.max(0, Math.min(60, parseInt($(id).value, 10) || 0));
-  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), layout: $('chassis-layout').value, bays: n('chassis-bays'), per_row: n('chassis-per-row') }));
+  await savePrefs((p) => (p.chassis = { ...(p.chassis || {}), layout: $('chassis-layout').value, upright: $('chassis-upright').value === 'upright', bays: n('chassis-bays'), per_row: n('chassis-per-row') }));
   $('chassis-form').hidden = true;
   $('chassis-edit').setAttribute('aria-expanded', 'false');
 });
@@ -2345,7 +2422,7 @@ function renderChecklist(body) {
     {
       done: arrayExists,
       text: 'Create the array from the disks',
-      link: ['#/storage/assign', 'Storage › Assign Disks'],
+      link: ['#/storage/assign', 'Storage › Array › Assignment'],
     },
     { done: formatted, text: 'Format a data disk', link: ['#/storage', 'Storage ›'] },
     {
@@ -3278,8 +3355,8 @@ function addSizeNote(d) {
   const whole = d.data_bytes || d.bytes;
   return whole > limit
     ? `It becomes a data disk using ${human(limit)} of its ${human(whole)}: no more than the smallest ` +
-        'parity disk (the rest is unused until parity is on larger disks). To add it as a parity disk, use Storage › Assign Disks.'
-    : 'It becomes a data disk. To add it as a parity disk instead, use Storage › Assign Disks.';
+        'parity disk (the rest is unused until parity is on larger disks). To add it as a parity disk, use Storage › Array › Assignment.'
+    : 'It becomes a data disk. To add it as a parity disk instead, use Storage › Array › Assignment.';
 }
 
 function openAdd(path) {
@@ -3542,7 +3619,7 @@ function renderUpdate(u) {
   }
   $('update-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
   markUpdate(u);
-  for (const b of document.querySelectorAll('#update-releases button')) b.disabled = running;
+  for (const b of document.querySelectorAll('#update-releases [data-install]')) b.disabled = running;
   $('update-file-submit').disabled = running;
 }
 
@@ -3590,12 +3667,20 @@ function drawReleases() {
         r.prerelease ? el('span', { className: 'badge warn' }, 'Development') : null,
         r.newer ? el('span', { className: 'badge ok' }, 'Newer') : null,
       );
-      if (r.zip_url) {
-        const button = el('button', { type: 'button', className: `button small${r.newer ? '' : ' secondary'}` }, r.newer ? 'Install' : 'Install this version');
-        button.addEventListener('click', () => installRelease(r));
-        head.append(button);
+      const actions = el('span', { className: 'release-actions' });
+      if (r.notes) {
+        const notes = el('button', { type: 'button', className: 'button small secondary' }, 'Release Notes');
+        notes.addEventListener('click', () => openRelease(r));
+        actions.append(notes);
       }
-      return el('li', {}, head, r.notes ? el('p', { className: 'release-notes' }, r.notes) : null);
+      if (r.zip_url) {
+        const button = el('button', { type: 'button', className: `button small${r.newer ? '' : ' secondary'}` }, 'Install…');
+        button.dataset.install = r.version;
+        button.addEventListener('click', () => installRelease(r));
+        actions.append(button);
+      }
+      head.append(actions);
+      return el('li', {}, head);
     }),
   );
 }
@@ -3606,6 +3691,17 @@ $('update-development').addEventListener('change', async () => {
   updateMarkReadAt = 0;
 });
 $('update-announce').addEventListener('change', () => savePrefs((p) => (p.announce_releases = $('update-announce').checked)));
+
+// What is new in a release, as its page on GitHub has it.
+function openRelease(r) {
+  $('release-title').textContent = r.name || `Paritas ${r.version}`;
+  const words = [r.published ? `Published ${new Date(r.published).toLocaleDateString()}` : '', r.prerelease ? 'a development version' : ''];
+  $('release-about').textContent = words.filter(Boolean).join(' · ');
+  $('release-text').replaceChildren(...window.paritasMarkdown(r.notes));
+  $('release-link').href = `https://github.com/ParitasStorage/ParitasOS/releases/tag/v${encodeURIComponent(r.version)}`;
+  $('release-dialog').showModal();
+  $('release-text').scrollTop = 0;
+}
 
 async function installRelease(r) {
   const what = r.newer ? `Install Paritas ${r.version}?` : `Install Paritas ${r.version}, which is not newer than the version running?`;

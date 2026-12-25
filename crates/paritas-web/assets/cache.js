@@ -1,4 +1,4 @@
-// Storage › Cache: the cache disk, what waits on it for the mover, the
+// Storage › Array › Cache: the cache disk, what waits on it for the mover, the
 // mover, its settings, and making or removing the cache. Drawn from the
 // status (its `cache`), so it follows the mover as the status is polled.
 // Loaded after app.js, whose helpers ($, el, human, capitalise, post,

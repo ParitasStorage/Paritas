@@ -1,4 +1,4 @@
-// Hardware › SAS Cards: what they are, and updating their firmware with
+// Tools › Hardware › SAS Cards: what they are, and updating their firmware with
 // Broadcom's own program. Loaded after app.js, whose helpers ($, el, human,
 // capitalise, post, session, route, showNotice) it uses. Everything from the
 // server is inserted as text.

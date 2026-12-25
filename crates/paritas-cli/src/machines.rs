@@ -113,7 +113,8 @@ pub struct Hardware {
     #[arg(long, value_name = "GIB")]
     disk: Option<u64>,
     /// For a new machine: copy its disk from this image, by full path
-    /// (.qcow2, .vmdk, .vdi, .vhdx, .vhd, .img, .raw). The image stays as it
+    /// (.qcow2, .vmdk, .vdi, .vhdx, .vhd, .img, .raw), or template:haos: Home
+    /// Assistant's newest image, downloaded. An image of yours stays as it
     /// is.
     #[arg(long, value_name = "FILE")]
     image: Option<String>,

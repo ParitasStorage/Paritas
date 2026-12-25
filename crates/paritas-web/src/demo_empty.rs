@@ -93,7 +93,7 @@ impl DemoEmpty {
                         ..ShareConfig::default()
                     };
                     planner.share(&share);
-                    let files = FILES * tenths / 10;
+                    let files = if used == 0 { 0 } else { FILES * tenths / 10 };
                     for _ in 0..files {
                         planner.file(&share, Path::new(""), used / FILES, &|_| 0);
                     }

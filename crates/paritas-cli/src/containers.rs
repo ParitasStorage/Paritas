@@ -18,8 +18,8 @@ pub enum DockerCommand {
     /// volumes on a data disk or the boot stick.
     Enable {
         /// Where Docker's data goes: auto (the data disk with the most free
-        /// space, kept while it is there; the default), usb (an image on
-        /// the boot stick) or a data disk such as disk2.
+        /// space, kept while it is there; the default), cache, usb (an
+        /// image on the boot stick) or a data disk such as disk2.
         #[arg(long, visible_alias = "disk", value_name = "WHERE")]
         on: Option<String>,
     },
@@ -37,6 +37,11 @@ pub enum DockerCommand {
     },
     /// List the images: what each takes, and the containers using it.
     Images,
+    /// Registries of your own, or that want a login.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryCommand,
+    },
     /// Remove the images updates left behind, which have no name any more
     /// (Paritas does so after each update it makes), or with --all every
     /// image no container uses.
@@ -48,6 +53,42 @@ pub enum DockerCommand {
         /// Do not ask first (with --all).
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RegistryCommand {
+    /// List them.
+    List,
+    /// Add one, or change it (what is not given is kept). While Docker runs
+    /// its login is tried, and nothing is changed if it does not work.
+    Set {
+        /// Its address, as in its images' names: registry.example.com or
+        /// 192.0.2.7:5000; docker.io is Docker Hub.
+        address: String,
+        /// Log in as this user; '' for no login. The password, or an access
+        /// token, is asked for.
+        #[arg(long)]
+        user: Option<String>,
+        /// Read the password from standard input (one line).
+        #[arg(long)]
+        stdin: bool,
+        /// The certificate (PEM) of the authority that signed the
+        /// registry's own; none for none.
+        #[arg(long, value_name = "FILE|none")]
+        ca: Option<String>,
+        /// Allow it without HTTPS, or without checking its certificate:
+        /// only in a network you trust.
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        insecure: Option<bool>,
+        /// Ask it for Docker Hub's images first: it is a mirror of it.
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        mirror: Option<bool>,
+    },
+    /// Forget one, and its login.
+    Remove {
+        /// Its address.
+        address: String,
     },
 }
 
@@ -152,6 +193,71 @@ fn text(req: Request) -> CmdResult {
 }
 
 /// `paritas docker`.
+fn registry_cmd(action: RegistryCommand) -> CmdResult {
+    match action {
+        RegistryCommand::List => {
+            let list = info()?.registries;
+            if list.is_empty() {
+                println!("none (add one with paritas docker registry set ADDRESS)");
+            }
+            for r in &list {
+                let user = if r.user.is_empty() {
+                    "no login".to_string()
+                } else {
+                    format!("logged in as {}", r.user)
+                };
+                let mut more = String::new();
+                if r.own_ca {
+                    more.push_str(", a certificate authority of its own");
+                }
+                if r.insecure {
+                    more.push_str(", reached without a check");
+                }
+                if r.mirror {
+                    more.push_str(", a mirror of Docker Hub");
+                }
+                println!("{}: {user}{more}", r.address);
+            }
+            Ok(())
+        }
+        RegistryCommand::Set {
+            address,
+            user,
+            stdin,
+            ca,
+            insecure,
+            mirror,
+        } => {
+            let password = match &user {
+                Some(u) if !u.is_empty() => Some(crate::read_secret(
+                    stdin,
+                    &format!("Password or token of {u}: "),
+                )?),
+                _ if stdin => Some(crate::read_secret(true, "")?),
+                _ => None,
+            };
+            let ca = match ca.as_deref() {
+                Some("none") => Some(String::new()),
+                Some(file) => {
+                    Some(std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?)
+                }
+                None => None,
+            };
+            done(ask(Request::SetRegistry {
+                registry: paritasd::docker_registries::NewRegistry {
+                    address,
+                    user,
+                    password,
+                    insecure,
+                    ca,
+                    mirror,
+                },
+            })?)
+        }
+        RegistryCommand::Remove { address } => done(ask(Request::RemoveRegistry { address })?),
+    }
+}
+
 pub fn docker_cmd(action: DockerCommand) -> CmdResult {
     match action {
         DockerCommand::Show => {
@@ -165,6 +271,7 @@ pub fn docker_cmd(action: DockerCommand) -> CmdResult {
             location: on,
             look_for_updates: None,
         })?),
+        DockerCommand::Registry { action } => registry_cmd(action),
         DockerCommand::Disable => done(ask(Request::SetDocker {
             enabled: Some(false),
             location: None,
@@ -348,6 +455,7 @@ pub fn location_words(info: &DockerInfo) -> String {
             "auto: the data disk with the most free space, chosen at the start".to_string()
         }
         ("usb", _) => format!("the boot stick, in an image of its own{at}"),
+        ("cache", _) => format!("the cache{at}"),
         (_, Some(disk)) => format!("{disk}{at}"),
         (other, None) => other.to_string(),
     }
@@ -370,6 +478,9 @@ fn print_projects(info: &DockerInfo) {
         }
         if let Some(b) = &p.busy {
             line.push_str(&format!(", {b} under way"));
+            if let Some(how_far) = &p.progress {
+                line.push_str(&format!(": {how_far}"));
+            }
         }
         if !p.newer.is_empty() {
             line.push_str(", newer images are there");

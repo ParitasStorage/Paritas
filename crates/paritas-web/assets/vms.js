@@ -139,6 +139,9 @@
     $('vm-badge').replaceChildren(badge(m));
     $('vm-failed').hidden = !m.error;
     $('vm-failed').textContent = m.error ? capitalise(m.error) : '';
+    const about = templateNote(m);
+    $('vm-template-note').hidden = !about;
+    $('vm-template-note').replaceChildren(...(about ? [about] : []));
     const facts = [
       ['Processors', String(m.cpus)],
       ['Memory', memory(m.memory_mib)],
@@ -435,6 +438,90 @@
     showNotice('ok', res.done);
     if (editing) refresh(true);
     else location.hash = `#/vms/machines/${encodeURIComponent(name)}`;
+  }
+
+  // ----- Templates -----
+
+  let template = null;
+
+  function drawTemplates() {
+    const list = (info && info.templates) || [];
+    const key = JSON.stringify([list, info && info.ready]);
+    if (drawn.templates === key) return;
+    drawn.templates = key;
+    $('vm-templates').replaceChildren(
+      ...list.map((t) => {
+        const card = el('button', { type: 'button', className: 'card docker-template', disabled: !info.ready }, el('span', { className: 'card-title' }, t.title), el('span', { className: 'card-text' }, t.text));
+        card.addEventListener('click', () => openTemplate(t));
+        return card;
+      }),
+    );
+  }
+
+  function openTemplate(t) {
+    template = t;
+    const names = new Set(info.machines.map((m) => m.name));
+    let name = t.name;
+    for (let i = 2; names.has(name); i += 1) name = `${t.name}-${i}`;
+    $('vm-template-title').textContent = `Make a Machine with ${t.title}`;
+    $('vm-template-text').textContent = t.text;
+    $('vm-template-name').value = name;
+    $('vm-template-cpus').max = info.cpus;
+    $('vm-template-cpus').value = Math.min(t.cpus, info.cpus);
+    $('vm-template-memory').min = t.least_mib / 1024;
+    // What is suggested, or less if the server has not that much free.
+    const roomy = info.memory_free_mib >= t.memory_mib;
+    $('vm-template-memory').value = (roomy ? t.memory_mib : t.least_mib) / 1024;
+    $('vm-template-memory-note').textContent = `At least ${memory(t.least_mib)}; ${memory(info.memory_free_mib)} are free now.`;
+    $('vm-template-disk').min = t.disk_gib;
+    $('vm-template-disk').value = t.disk_gib;
+    $('vm-template-network').value = 'lan';
+    $('vm-template-autostart').checked = true;
+    $('vm-template-error').textContent = '';
+    $('vm-template-dialog').showModal();
+    $('vm-template-name').focus();
+  }
+
+  async function submitTemplate(event) {
+    event.preventDefault();
+    const name = $('vm-template-name').value.trim();
+    const spec = {
+      name,
+      os: 'linux',
+      cpus: Math.round(Number($('vm-template-cpus').value)),
+      memory_mib: Math.round(Number($('vm-template-memory').value) * 1024),
+      disk_gib: Math.round(Number($('vm-template-disk').value)),
+      uefi: true,
+      nics: [{ network: $('vm-template-network').value }],
+      autostart: $('vm-template-autostart').checked,
+      image: `template:${template.id}`,
+    };
+    if (!name || !(spec.cpus >= 1) || !(spec.memory_mib > 0)) {
+      $('vm-template-error').textContent = !name ? 'Give it a name.' : 'Give it processors and memory.';
+      return;
+    }
+    $('vm-template-submit').disabled = true;
+    const [ok, res] = await post('/api/vms/save', { new: true, spec });
+    $('vm-template-submit').disabled = false;
+    if (!ok) {
+      $('vm-template-error').textContent = capitalise(res.error || 'Not made.');
+      return;
+    }
+    $('vm-template-dialog').close();
+    showNotice('ok', `${res.done}.`);
+    location.hash = `#/vms/machines/${encodeURIComponent(name)}`;
+  }
+
+  // Where the page of what a template put on a machine is.
+  function templateNote(m) {
+    const t = m.template && ((info && info.templates) || []).find((x) => x.id === m.template);
+    if (!t || m.error) return null;
+    if (/^downloading/.test(m.busy || '')) return el('p', {}, `${t.title} is being downloaded: about 600 MB. It goes on without this page.`);
+    if (m.state !== 'running') return null;
+    const at = m.addresses.map((a) => a.address).find((a) => /^\d+(\.\d+){3}$/.test(a));
+    if (!at) return el('p', {}, `${t.title} is starting. Its address is shown here once it is known: the first start takes some minutes.`);
+    const href = `http://${at}:${t.port}/`;
+    return el('p', {}, `${t.title} is at `, el('a', { href, target: '_blank', rel: 'noopener' }, href), '. After its first start, its page takes some minutes to be ready.');
   }
 
   function openRemove(m) {
@@ -855,6 +942,7 @@
     drawState();
     if (route === 'vms') drawList();
     if (route === 'vms/machine') drawMachine();
+    if (route === 'vms/templates') drawTemplates();
     if (route === 'vms/settings') drawSettings(force && !settingsTouched);
   }
 
@@ -885,6 +973,7 @@
 
   $('vm-add').addEventListener('click', () => openEdit(null));
   $('vm-edit-form').addEventListener('submit', submitEdit);
+  $('vm-template-form').addEventListener('submit', submitTemplate);
   $('vm-edit-nic-add').addEventListener('click', () => {
     const row = nicRow({});
     $('vm-edit-nics').append(row);

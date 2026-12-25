@@ -155,11 +155,11 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   - With two parity disks and one data disk missing, P and Q could be
     compared to tell whether parity there is actually torn, rather than
     treating all of it as in doubt.
-- **Memory grows with the number of data disks** (seen 2026-12-24). Each has up to 4 queues of 64
-  requests with a buffer of 512 KiB: 128 MiB, which stay taken once they were used. Five disks on the
-  test board took 291 MB; 24 could take 3 GB, though most wait for the same parity disk and gain
-  nothing from it. Fewer queues or requests where there are many disks, or buffers given back when a
-  disk is idle, would do. Planned for 1.1.0, with a measurement at 8, 16 and 24 disks.
+- **Memory grows with the number of data disks** (seen 2026-12-24): about 55 MB for each,
+  which stay taken once they were used. Measured in virtual machines, all disks written to and read
+  from at once: 742, 1137 and 1588 MiB with 8, 16 and 24 (0.7.0: 3169 with 24). Of the 55, 32 are the
+  buffers of requests; what the rest is, about 20 for each disk even when idle, is not known. Giving buffers back when a disk is
+  idle would do more, but libublk took that out again: it raced with the kernel.
 - **An array needs a parity disk from the start** (asked 2026-12-24; planned for 1.1.0). It is made of one parity
   and one data disk at least, though a parity disk can be added to it later. Starting with
   data disks alone, clearly said to be unprotected, would let someone begin with one disk, or copy an
@@ -421,7 +421,7 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   by-id path until the next start, where other rows show `/dev/sdX`; the
   path should be resolved, as at a start.
 - **A check's estimate is not in its notifications.** `paritas status`,
-  Storage › Parity Check and the side menu's tooltip show the time left
+  Storage › Settings and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
   minutes, not counting pauses and waits). The notification a scheduled
   check sends when it starts cannot say yet, and none follows once it is
@@ -894,6 +894,15 @@ which someone writing to the share could have made a link meanwhile.
 
 ## Docker
 
+- **The included stacks are run before a release only** (2026-12-24), by a part of the OS's boot test
+  that takes an hour (`stacks`): they start, stay up for 100 seconds, answer on their ports, and
+  their programs may write to the folders in shares. What they do after that is not looked at.
+  Their images are `latest`, so one that worked may stop to.
+- **No NVIDIA graphics in containers** (2026-12-24): it needs NVIDIA's own driver, built for the kernel, and
+  its container toolkit, as an optional package. Intel and AMD graphics are given by `/dev/dri`.
+- **One template for virtual machines** (2026-12-24), Home Assistant OS. A machine whose download was
+  cut short, as by a restart, has to be removed and made anew.
+- **The stacks' time zone is UTC** where they name one, not the server's.
 - **Docker is a first version.** Docker runs with the array, its data on
   one data disk, and Compose projects are kept with the settings and run
   from the web page or `paritas compose`. Not yet:
@@ -1020,10 +1029,10 @@ which someone writing to the share could have made a link meanwhile.
   - **A file opened between the last lease check and the unlink** (a
     moment) can be written after its copy was made: the lease is checked
     once more after the rename, which makes it unlikely, not impossible.
-  - **No TRIM**: the cache is mounted without `discard` and no `fstrim`
-    timer runs.
-  - **Docker's data cannot go on the cache** (it is a data disk, auto or
-    the stick), though that is where it would be fastest.
+  - **Virtual machines cannot be on the cache** (Docker can, since 2026-12-24), though they
+    would be fastest there.
+  - **Docker's data is not moved** when its place is changed: it starts afresh there. Moving
+    it with its volumes and the projects' folders would spare setting apps up again.
   - The mover runs at a fixed time; Unraid also runs it when the cache is
     past a percentage full, which the mover thread could do.
   - The format of the settings (`shares.json`) gained the cache without a

@@ -290,14 +290,14 @@ impl Shared<'_> {
         if docker.disk.as_deref() == Some(disk) && (docker.enabled || has_docker) {
             found.push(format!(
                 "Docker keeps its data on {disk}: move it to another disk first (Docker › \
-                 Settings)"
+                 Docker Settings)"
             ));
         }
         let vms = self.options.vms.info();
         if vms.disk.as_deref() == Some(disk) && (vms.enabled || !vms.machines.is_empty()) {
             found.push(format!(
                 "the virtual machines' disks are on {disk}: put them on another disk first \
-                 (Virtual Machines › Settings)"
+                 (VMs › VM Settings)"
             ));
         }
         found

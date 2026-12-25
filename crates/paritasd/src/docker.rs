@@ -72,33 +72,37 @@ pub enum Location {
     Auto,
     /// A filesystem image on the boot stick.
     Stick,
+    /// The cache, outside the array.
+    Cache,
     /// This data disk (by slot).
     Disk(usize),
 }
 
 impl Location {
-    /// From a user's words: `auto`, `usb` (or `stick`, `boot-usb`), or a
-    /// data disk such as `disk2`.
+    /// From a user's words: `auto`, `usb` (or `stick`, `boot-usb`),
+    /// `cache`, or a data disk such as `disk2`.
     pub fn parse(words: &str) -> Result<Location, String> {
         let w = words.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         match w.as_str() {
             "auto" => Ok(Location::Auto),
             "usb" | "stick" | "boot-usb" | "boot-stick" => Ok(Location::Stick),
+            "cache" => Ok(Location::Cache),
             _ => match crate::names::parse_member(words) {
                 Ok(Member::Data(slot)) => Ok(Location::Disk(slot)),
                 _ => Err(format!(
-                    "{words:?}: Docker's data goes on auto (a data disk chosen), usb (the boot \
-                     stick) or a data disk such as disk2"
+                    "{words:?}: Docker's data goes on auto (a data disk chosen), cache, usb (the \
+                     boot stick) or a data disk such as disk2"
                 )),
             },
         }
     }
 
-    /// As [`Location::parse`] takes it: `auto`, `usb`, `disk2`.
+    /// As [`Location::parse`] takes it: `auto`, `usb`, `cache`, `disk2`.
     pub fn value(&self) -> String {
         match self {
             Location::Auto => "auto".into(),
             Location::Stick => "usb".into(),
+            Location::Cache => "cache".into(),
             Location::Disk(slot) => format!("disk{}", slot + 1),
         }
     }
@@ -122,6 +126,9 @@ pub struct DockerConfig {
     /// Whether the registries are not asked for newer images.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_update_checks: bool,
+    /// Registries of one's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registries: Vec<crate::docker_registries::Registry>,
 }
 
 /// Docker as the server sees it.
@@ -132,7 +139,7 @@ pub struct DockerInfo {
     pub unavailable: Option<String>,
     /// Whether Docker runs while the array is started.
     pub enabled: bool,
-    /// Where its data is: `auto`, `usb` or a data disk, `disk2`.
+    /// Where its data is: `auto`, `usb`, `cache` or a data disk, `disk2`.
     pub location: String,
     /// The data disk holding its data (chosen, for `auto`), by name
     /// (`disk 2`); `None` on the stick, or before `auto` has chosen.
@@ -154,6 +161,15 @@ pub struct DockerInfo {
     /// Newer images for the containers.
     #[serde(default)]
     pub updates: UpdatesInfo,
+    /// Registries of one's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registries: Vec<crate::docker_registries::RegistryInfo>,
+    /// Whether containers can be given graphics (`/dev/dri`).
+    #[serde(default)]
+    pub graphics: bool,
+    /// Whether they can compute on an AMD card (`/dev/kfd`).
+    #[serde(default)]
+    pub rocm: bool,
 }
 
 /// What is known of newer images (see [`crate::docker_updates`]).
@@ -192,9 +208,16 @@ pub struct ProjectInfo {
     /// What is being done to it (`up`, `pull`…), if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<String>,
+    /// How far that is, in words, while images are downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
     /// Why the last thing done to it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The shares it names that there are none of, if it was not started
+    /// for that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_shares: Vec<String>,
 }
 
 /// A container of a project, as `docker ps` lists it.
@@ -241,12 +264,16 @@ pub fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// The engine's settings: its data on the disk, and logs kept by size.
-pub fn daemon_json(data_root: &Path) -> String {
-    let json = serde_json::json!({
+/// The engine's settings: its data on the disk, logs kept by size, and what
+/// it needs to know of `registries`.
+pub fn daemon_json(data_root: &Path, registries: &[crate::docker_registries::Registry]) -> String {
+    let mut json = serde_json::json!({
         "data-root": data_root,
         "log-driver": "local",
     });
+    for (key, value) in crate::docker_registries::engine_settings(registries) {
+        json[key] = value;
+    }
     serde_json::to_string_pretty(&json).expect("serialises") + "\n"
 }
 
@@ -305,6 +332,173 @@ pub fn parse_ps(text: &str) -> BTreeMap<String, Vec<Container>> {
     found
 }
 
+/// Where the shares are mounted, each in a folder of its name.
+const SHARES: &str = "/mnt/user";
+
+/// The folders under the shares that the services in `config` are given,
+/// from `docker compose config --format json`.
+pub(crate) fn share_folders(config: &str) -> BTreeSet<PathBuf> {
+    let config: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
+    let services = config["services"].as_object();
+    services
+        .into_iter()
+        .flat_map(|s| s.values())
+        .filter_map(|s| s["volumes"].as_array())
+        .flatten()
+        .filter(|v| v["type"] == "bind")
+        .filter_map(|v| v["source"].as_str().map(PathBuf::from))
+        .filter(|p| share_of(p).is_some())
+        .collect()
+}
+
+/// The folders under `own`, a project's folder, that services in `config`
+/// are given and want for a user of their own (their label `paritas.owner`,
+/// such as `1000:1000`): each, and that user and group.
+pub(crate) fn owned_folders(config: &str, own: &Path) -> Vec<(PathBuf, u32, u32)> {
+    let config: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
+    let mut found = Vec::new();
+    for service in config["services"].as_object().into_iter().flatten() {
+        let owner = service.1["labels"]["paritas.owner"].as_str();
+        let ids = owner
+            .and_then(|o| o.split_once(':'))
+            .and_then(|(u, g)| Some((u.parse::<u32>().ok()?, g.parse::<u32>().ok()?)));
+        let Some((user, group)) = ids else { continue };
+        for v in service.1["volumes"].as_array().into_iter().flatten() {
+            let Some(source) = v["source"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            let plain = source
+                .components()
+                .all(|c| !matches!(c, std::path::Component::ParentDir));
+            if v["type"] == "bind" && plain && source != own && source.starts_with(own) {
+                found.push((source, user, group));
+            }
+        }
+    }
+    found
+}
+
+/// The share a folder is in, by its name.
+fn share_of(path: &Path) -> Option<String> {
+    let inside = path.strip_prefix(SHARES).ok()?.components().next()?;
+    match inside {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// Docker's words for a port that something else has, in plainer ones.
+pub(crate) fn port_taken(said: &str) -> Option<String> {
+    if !said.contains("address already in use") && !said.contains("port is already allocated") {
+        return None;
+    }
+    let port: u16 = said
+        .split(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))
+        .filter_map(|w| w.trim_end_matches(':').rsplit_once(':')?.1.parse().ok())
+        .next_back()?;
+    let by = match port {
+        80 | 443 => "Paritas's own web page",
+        22 => "the server's SSH",
+        139 | 445 => "the server's shares (SMB)",
+        111 | 2049 => "the server's shares (NFS)",
+        _ => "another container, or the server itself",
+    };
+    Some(format!(
+        "port {port} is used already, by {by}. Choose another in the Compose file, on the left \
+         of the colon"
+    ))
+}
+
+/// Why a project is not started that names shares there are none of.
+pub fn no_such_shares(names: &[String]) -> String {
+    let list = |f: fn(&String) -> String| names.iter().map(f).collect::<Vec<_>>().join(", ");
+    let (these, them) = if names.len() == 1 {
+        ("share", "it")
+    } else {
+        ("shares", "them")
+    };
+    format!(
+        "there is no {these} {}, which it keeps files in ({}): what it wrote there would be in \
+         memory only, and lost at the next start. Make {them} first (Shares, or paritas share \
+         set), or name another folder",
+        list(|n| n.clone()),
+        list(|n| format!("{SHARES}/{n}")),
+    )
+}
+
+/// How far the download of a project's images is, from what `docker
+/// compose --progress plain` prints: a line for each change to a layer.
+#[derive(Default)]
+pub(crate) struct Pull {
+    /// The layers being downloaded or unpacked, by ID: how much of how much
+    /// is there, and whether it is being unpacked.
+    layers: BTreeMap<String, (u64, u64, bool)>,
+}
+
+impl Pull {
+    /// Takes a line, if it is about a layer.
+    pub(crate) fn hear(&mut self, line: &str) -> bool {
+        let Some((id, what)) = line.trim().split_once(' ') else {
+            return false;
+        };
+        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let amounts = || {
+            let (now, all) = what.rsplit(' ').next()?.split_once('/')?;
+            Some((size(now)?, size(all)?))
+        };
+        let layer = self.layers.entry(id.to_string()).or_default();
+        if what.starts_with("Downloading") {
+            if let Some((now, all)) = amounts() {
+                *layer = (now, all, false);
+            }
+        } else if what.starts_with("Extracting") {
+            if let Some((_, all)) = amounts() {
+                *layer = (all, all, true);
+            }
+        } else if what.starts_with("Download complete") || what.starts_with("Verifying") {
+            layer.0 = layer.1;
+        } else if what.starts_with("Pull complete") || what.starts_with("Already exists") {
+            *layer = (layer.1, layer.1, false);
+        }
+        true
+    }
+
+    /// In words: `downloading, 312 MB of 843 MB`, or `unpacking 843 MB`.
+    pub(crate) fn words(&self) -> Option<String> {
+        let sum = |f: fn(&(u64, u64, bool)) -> u64| {
+            let all = self.layers.values().map(f);
+            all.fold(0u64, u64::saturating_add)
+        };
+        let (now, all) = (sum(|l| l.0), sum(|l| l.1));
+        let mb = |b: u64| format!("{} MB", b.div_ceil(1_000_000));
+        if all == 0 {
+            None
+        } else if now < all {
+            Some(format!("downloading, {} of {}", mb(now), mb(all)))
+        } else if self.layers.values().any(|l| l.2) {
+            Some(format!("unpacking {}", mb(all)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Docker's way to write a size: `12.13MB`, `310.7kB`, `512B`.
+fn size(words: &str) -> Option<u64> {
+    let at = words.find(|c: char| c.is_ascii_alphabetic())?;
+    let number: f64 = words[..at].parse().ok()?;
+    let unit = match &words[at..] {
+        "B" => 1.0,
+        "kB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        _ => return None,
+    };
+    Some((number * unit) as u64)
+}
+
 /// Whether a filesystem is mounted at `point`, as the system sees it.
 fn mounted(point: &Path) -> bool {
     #[cfg(target_os = "linux")]
@@ -323,6 +517,29 @@ pub trait Programs: Send + Sync {
     /// The system's `path`, as the server reaches it.
     fn host(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
+    }
+    /// Makes the system's folder `path`, in one that is there, for all who
+    /// may use the shares; one that is there already is left as it is.
+    fn make_folder(&self, path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        return crate::shares::make_share_dir(path);
+        #[cfg(not(target_os = "linux"))]
+        Err(format!("{}: Linux only", path.display()))
+    }
+    /// Makes the system's folder `path` for a user and a group, by number;
+    /// one that is there already is left as it is.
+    fn make_owned(&self, path: &Path, user: u32, group: u32) -> Result<(), String> {
+        let at = self.host(path);
+        if at.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&at).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        std::os::unix::fs::chown(&at, Some(user), Some(group))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(not(unix))]
+        let _ = (user, group);
+        Ok(())
     }
     /// Whether a filesystem is mounted on the system's `point`.
     fn mounted(&self, point: &Path) -> bool;
@@ -348,9 +565,26 @@ pub trait Programs: Send + Sync {
     /// Asks the Docker engine for `path` of its API: the answer's body.
     fn engine(&self, path: &str) -> Result<String, String> {
         #[cfg(unix)]
-        return engine_get(&self.host(Path::new("/run/docker.sock")), path);
+        return engine_get(&self.host(Path::new("/run/docker.sock")), path, None);
         #[cfg(not(unix))]
         Err(format!("{path}: Linux only"))
+    }
+    /// The same, with what the engine logs in to a registry with.
+    fn engine_as(&self, path: &str, login: Option<&str>) -> Result<String, String> {
+        let _ = login;
+        self.engine(path)
+    }
+    /// Runs `program` with `args`, and has `hear` take each line it writes
+    /// to standard error as it comes; those it does not take say why it
+    /// failed.
+    fn listen(
+        &self,
+        program: &str,
+        args: &[&str],
+        hear: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        let _ = hear;
+        self.run(program, args).map(drop)
     }
     /// Runs `program` with `args`, telling it `input`: its output.
     fn feed(&self, program: &str, args: &[&str], input: &str) -> Result<String, String> {
@@ -386,13 +620,14 @@ pub trait Programs: Send + Sync {
 /// `GET path` from the engine listening on `socket`. HTTP/1.0, so that the
 /// answer is sent whole and the connection closed after it.
 #[cfg(unix)]
-fn engine_get(socket: &Path, path: &str) -> Result<String, String> {
+fn engine_get(socket: &Path, path: &str, login: Option<&str>) -> Result<String, String> {
     use std::io::{Read, Write};
     let why = |e: std::io::Error| format!("Docker does not answer: {e}");
     let mut s = std::os::unix::net::UnixStream::connect(socket).map_err(why)?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(60)))
         .map_err(why)?;
-    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").as_bytes())
+    let login = login.map_or_else(String::new, |l| format!("X-Registry-Auth: {l}\r\n"));
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: docker\r\n{login}\r\n").as_bytes())
         .map_err(why)?;
     let mut answer = Vec::new();
     s.read_to_end(&mut answer).map_err(why)?;
@@ -453,6 +688,19 @@ impl Programs for System {
     fn run(&self, program: &str, _: &[&str]) -> Result<String, String> {
         Err(format!("{program}: Linux only"))
     }
+    #[cfg(unix)]
+    fn engine_as(&self, path: &str, login: Option<&str>) -> Result<String, String> {
+        engine_get(&self.host(Path::new("/run/docker.sock")), path, login)
+    }
+    #[cfg(target_os = "linux")]
+    fn listen(
+        &self,
+        program: &str,
+        args: &[&str],
+        hear: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        crate::fs::host_listen(program, args, hear)
+    }
     fn write(&self, path: &Path, text: &str) -> Result<(), String> {
         let path = crate::shares::host_path(path);
         crate::record::save(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
@@ -507,8 +755,12 @@ struct State {
     error: Option<String>,
     /// What is being done to each project.
     busy: BTreeMap<String, String>,
+    /// How far that is, in words.
+    progress: BTreeMap<String, String>,
     /// Why the last thing done to each project failed.
     failed: BTreeMap<String, String>,
+    /// The shares each project named that there are none of.
+    missing: BTreeMap<String, Vec<String>>,
 }
 
 /// What is told of a failure: (subject, body).
@@ -527,6 +779,12 @@ pub struct Docker {
     tell_info: Mutex<Option<Tell>>,
     /// What is known of newer images.
     pub updates: crate::docker_updates::Updates,
+    /// Held while the registries are changed: one at a time.
+    pub(crate) changing_registries: Mutex<()>,
+    /// Held while the engine is started, stopped or moved: one at a time.
+    /// Else one moved while it starts would be found started already, and
+    /// go on with its data where it was.
+    engine_turn: Mutex<()>,
     state: Mutex<State>,
     /// Set while the array is being stopped: what is starting gives up.
     /// systemd starts nothing ordered after the server while that is being
@@ -568,6 +826,8 @@ pub fn answer(
             look_for_updates,
         } => done(docker.set(enabled, location.as_deref(), look_for_updates)),
         Request::LookForImages => done(docker.look_for_updates(crate::record::now())),
+        Request::SetRegistry { registry } => done(docker.set_registry(&registry)),
+        Request::RemoveRegistry { address } => done(docker.remove_registry(&address)),
         Request::ProjectEnv { name } => match docker.env_text(&name) {
             Ok(t) => Response::Text(t),
             Err(e) => Response::Error(e),
@@ -641,6 +901,8 @@ impl Docker {
             tell: Mutex::new(None),
             tell_info: Mutex::new(None),
             updates: Default::default(),
+            changing_registries: Mutex::new(()),
+            engine_turn: Mutex::new(()),
             state: Mutex::new(State::default()),
             cancelled: Default::default(),
         }
@@ -679,7 +941,7 @@ impl Docker {
         });
     }
 
-    fn config_file(&self) -> Result<&Path, String> {
+    pub(crate) fn config_file(&self) -> Result<&Path, String> {
         self.config
             .as_deref()
             .ok_or_else(|| NOT_MANAGED.to_string())
@@ -693,7 +955,7 @@ impl Docker {
             .unwrap_or_default()
     }
 
-    fn save_config(&self, config: &DockerConfig) -> Result<(), String> {
+    pub(crate) fn save_config(&self, config: &DockerConfig) -> Result<(), String> {
         let file = self.config_file()?;
         let text = serde_json::to_vec_pretty(config).expect("serialises");
         crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
@@ -747,8 +1009,108 @@ impl Docker {
         self.programs.engine(path)
     }
 
+    /// The same about `image`, logged in to its registry if there is a
+    /// login.
+    pub(crate) fn engine_of(&self, image: &str, path: &str) -> Result<String, String> {
+        self.programs
+            .engine_as(path, self.login_for(image).as_deref())
+    }
+
+    pub(crate) fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        self.programs.run(program, args)
+    }
+
+    pub(crate) fn feed(&self, program: &str, args: &[&str], said: &str) -> Result<String, String> {
+        self.programs.feed(program, args, said)
+    }
+
+    pub(crate) fn write(&self, path: &Path, text: &str) -> Result<(), String> {
+        self.programs.write(path, text)
+    }
+
+    pub(crate) fn host(&self, path: &Path) -> PathBuf {
+        self.programs.host(path)
+    }
+
+    /// Where the engine keeps its data, while it is started.
+    pub(crate) fn engine_root(&self) -> Option<PathBuf> {
+        let state = self.state.lock().unwrap();
+        state.running.as_ref().map(Running::data_dir)
+    }
+
+    /// The engine's settings anew, while it is started.
+    pub(crate) fn write_daemon_json(
+        &self,
+        registries: &[crate::docker_registries::Registry],
+    ) -> Result<(), String> {
+        let Some(root) = self.engine_root() else {
+            return Ok(());
+        };
+        self.write(Path::new(DAEMON_JSON), &daemon_json(&root, registries))
+    }
+
     /// `docker compose` for project `name`, with its folder if Docker runs.
     fn compose(&self, name: &str, args: &[&str]) -> Result<String, String> {
+        let all = self.compose_args(name, args);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        self.docker(&all)
+    }
+
+    /// The same for what downloads images: how far that is is kept for
+    /// [`Docker::info`].
+    fn compose_told(&self, name: &str, args: &[&str]) -> Result<(), String> {
+        let mut all = self.compose_args(name, args);
+        all.splice(1..1, ["--progress".to_string(), "plain".to_string()]);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let mut pull = Pull::default();
+        let done = self.programs.listen("docker", &all, &mut |line| {
+            let layer = pull.hear(line);
+            let mut state = self.state.lock().unwrap();
+            match pull.words() {
+                Some(words) => state.progress.insert(name.to_string(), words),
+                None => state.progress.remove(name),
+            };
+            // Compose starts the lines about its progress with a space.
+            layer || line.starts_with(' ')
+        });
+        self.state.lock().unwrap().progress.remove(name);
+        done
+    }
+
+    /// Makes the folders in shares that project `name` is given and are not
+    /// there yet, for all who may use the share: Docker would make them for
+    /// root alone. The shares there are none of, if any, instead: Docker
+    /// would make each as a folder in memory, where what the project writes
+    /// is lost at the next start.
+    fn make_folders(&self, name: &str) -> Result<Vec<String>, String> {
+        let config = self.compose(name, &["config", "--format", "json"]);
+        let config = config.unwrap_or_default();
+        let folders = share_folders(&config);
+        let missing: BTreeSet<String> = folders
+            .iter()
+            .filter_map(|f| share_of(f))
+            .filter(|s| !self.programs.mounted(&Path::new(SHARES).join(s)))
+            .collect();
+        if missing.is_empty() {
+            if let Some(own) = self.folder(name) {
+                for (folder, user, group) in owned_folders(&config, &own) {
+                    self.programs.make_owned(&folder, user, group)?;
+                }
+            }
+            for folder in &folders {
+                let mut upper: Vec<&Path> = folder.ancestors().collect();
+                upper.reverse();
+                // From below the share itself: `/`, `mnt`, `user`, the share.
+                for f in upper.into_iter().skip(4) {
+                    self.programs.make_folder(f)?;
+                }
+            }
+        }
+        Ok(missing.into_iter().collect())
+    }
+
+    /// The arguments of `docker` for `docker compose` and `args`.
+    fn compose_args(&self, name: &str, args: &[&str]) -> Vec<String> {
         let file = self.project_file(name);
         let folder = self.folder(name);
         let mut all: Vec<String> = vec!["compose".into(), "--project-name".into(), name.into()];
@@ -767,8 +1129,7 @@ impl Docker {
         }
         all.extend(["-f".into(), file.display().to_string()]);
         all.extend(args.iter().map(|a| a.to_string()));
-        let all: Vec<&str> = all.iter().map(String::as_str).collect();
-        self.docker(&all)
+        all
     }
 
     /// A project's folder on Docker's disk, while Docker runs.
@@ -822,18 +1183,23 @@ impl Docker {
             disk: match config.location {
                 Location::Disk(slot) => Some(slot),
                 Location::Auto => config.chosen,
-                Location::Stick => None,
+                Location::Stick | Location::Cache => None,
             }
             .map(|s| crate::names::member_name(Member::Data(s))),
+            registries: self.registries(),
+            graphics: self.has_graphics(),
+            rocm: self.has_graphics() && self.programs.host(Path::new("/dev/kfd")).exists(),
             ..DockerInfo::default()
         };
-        let (running, error, busy, failed) = {
+        let (running, error, busy, failed, progress, missing) = {
             let s = self.state.lock().unwrap();
             (
                 s.running.clone(),
                 s.error.clone(),
                 s.busy.clone(),
                 s.failed.clone(),
+                s.progress.clone(),
+                s.missing.clone(),
             )
         };
         info.error = error;
@@ -881,6 +1247,8 @@ impl Docker {
                     .map(|r| r.root.join(APPDATA).join(&name).display().to_string()),
                 containers: containers.remove(&name).unwrap_or_default(),
                 busy: busy.get(&name).cloned(),
+                progress: progress.get(&name).cloned(),
+                missing_shares: missing.get(&name).cloned().unwrap_or_default(),
                 error: failed.get(&name).cloned(),
                 name,
             })
@@ -897,6 +1265,7 @@ impl Docker {
         look_for_updates: Option<bool>,
     ) -> Result<String, String> {
         self.config_file()?;
+        let _turn = self.engine_turn.lock().unwrap();
         let before = self.config();
         let mut config = before.clone();
         if let Some(on) = look_for_updates {
@@ -955,6 +1324,7 @@ impl Docker {
     /// The array is started, its disks mounted under `mount_root`: starts
     /// Docker if it is on.
     pub fn array_started(self: &Arc<Self>, mount_root: &Path) {
+        let _turn = self.engine_turn.lock().unwrap();
         if self.cancelled() {
             return;
         }
@@ -988,6 +1358,7 @@ impl Docker {
     /// The array is stopping: stops Docker and its containers, which hold
     /// files on the disks.
     pub fn array_stopping(&self) -> Result<(), String> {
+        let _turn = self.engine_turn.lock().unwrap();
         self.stop_engine()?;
         self.state.lock().unwrap().mount_root = None;
         Ok(())
@@ -1005,6 +1376,7 @@ impl Docker {
                 .ok_or("the array is stopped")?;
             let running = match config.location {
                 Location::Stick => self.mount_stick()?,
+                Location::Cache => self.on_cache(&mount_root)?,
                 Location::Disk(slot) => self.on_disk(&mount_root, slot)?,
                 Location::Auto => {
                     let slot = self.choose_disk(&mount_root, config.chosen)?;
@@ -1022,8 +1394,11 @@ impl Docker {
                     let at = self.programs.host(dir);
                     std::fs::create_dir_all(&at).map_err(|e| format!("{}: {e}", dir.display()))?;
                 }
-                self.programs
-                    .write(Path::new(DAEMON_JSON), &daemon_json(&data))?;
+                self.programs.write(
+                    Path::new(DAEMON_JSON),
+                    &daemon_json(&data, &config.registries),
+                )?;
+                self.give_registries(&config.registries, &[], false)?;
                 self.engine_up()
                     .map_err(|e| format!("the engine did not start: {e}"))
             })();
@@ -1070,6 +1445,33 @@ impl Docker {
             slot: Some(slot),
             stick: false,
         })
+    }
+
+    /// Docker on the cache, which must be mounted.
+    fn on_cache(&self, mount_root: &Path) -> Result<Running, String> {
+        let root = crate::cache::mount_point(mount_root);
+        if !self.programs.mounted(&root) {
+            return Err("the cache, which holds Docker's data, is not there".into());
+        }
+        Ok(Running {
+            root,
+            slot: None,
+            stick: false,
+        })
+    }
+
+    /// Whether the server's graphics can render, not only show a picture.
+    fn has_graphics(&self) -> bool {
+        std::fs::read_dir(self.programs.host(Path::new("/dev/dri"))).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        })
+    }
+
+    /// Whether Docker's data is on the cache, also while it is off: its
+    /// share [`APPDATA`] is kept there then, and the cache is needed.
+    pub fn is_on_cache(&self) -> bool {
+        self.config.is_some() && self.config().location == Location::Cache
     }
 
     /// For [`Location::Auto`]: the disk chosen before if it is mounted,
@@ -1286,7 +1688,11 @@ impl Docker {
         if config.manual.remove(name) {
             self.save_config(&config)?;
         }
-        self.state.lock().unwrap().failed.remove(name);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.failed.remove(name);
+            state.missing.remove(name);
+        }
         Ok(format!(
             "{name} removed (its volumes, and its folder in {APPDATA}, are kept)"
         ))
@@ -1308,6 +1714,7 @@ impl Docker {
             }
             state.busy.insert(name.to_string(), action.to_string());
             state.failed.remove(name);
+            state.missing.remove(name);
         }
         let me = Arc::clone(self);
         let (name, action) = (name.to_string(), action.to_string());
@@ -1330,23 +1737,32 @@ impl Docker {
             std::fs::create_dir_all(self.programs.host(&folder))
                 .map_err(|e| format!("{}: {e}", folder.display()))?;
         }
+        if ["up", "restart", "update"].contains(&action) {
+            let missing = self.make_folders(name)?;
+            if !missing.is_empty() {
+                let why = no_such_shares(&missing);
+                let mut state = self.state.lock().unwrap();
+                state.missing.insert(name.to_string(), missing);
+                return Err(why);
+            }
+        }
         let up = ["up", "--detach", "--remove-orphans"];
         match action {
-            "up" => self.compose(name, &up),
-            "down" => self.compose(name, &["down", "--remove-orphans"]),
-            "restart" => self.compose(name, &["restart"]),
-            "pull" => self.compose(name, &["pull"]),
+            "up" => self.compose_told(name, &up),
+            "down" => self.compose(name, &["down", "--remove-orphans"]).map(drop),
+            "restart" => self.compose(name, &["restart"]).map(drop),
+            "pull" => self.compose_told(name, &["pull"]),
             _ => self
-                .compose(name, &["pull"])
-                .and_then(|_| self.compose(name, &up))
+                .compose_told(name, &["pull"])
+                .and_then(|_| self.compose_told(name, &up))
                 .inspect(|_| self.clear_replaced()),
         }
+        .map_err(|e| port_taken(&e).unwrap_or(e))
         .inspect(|_| {
             if ["up", "update"].contains(&action) {
                 self.settle_updates();
             }
         })
-        .map(drop)
     }
 
     /// The last `lines` lines of project `name`'s logs.
@@ -1373,12 +1789,17 @@ mod tests {
         ran: Arc<Mutex<Vec<String>>>,
         written: Arc<Mutex<Vec<(PathBuf, String)>>>,
         mounts: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
+        /// How long the engine takes to start.
+        starts_in: std::time::Duration,
     }
 
     impl Programs for Fake {
         fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
             let line = format!("{program} {}", args.join(" "));
             self.ran.lock().unwrap().push(line.clone());
+            if line.starts_with("systemctl start") {
+                std::thread::sleep(self.starts_in);
+            }
             if line.contains("config --quiet") {
                 let file = args[args.iter().position(|a| *a == "-f").unwrap() + 1];
                 let text = std::fs::read_to_string(file).unwrap();
@@ -1426,6 +1847,214 @@ mod tests {
         fn free(&self, path: &Path) -> Option<u64> {
             self.mounts.lock().unwrap().get(path).copied()
         }
+    }
+
+    #[test]
+    fn shares_a_project_names() {
+        let config = r#"{"services":{
+            "a":{"volumes":[
+                {"type":"bind","source":"/mnt/user/projects","target":"/p"},
+                {"type":"bind","source":"/mnt/user/media/music","target":"/m"},
+                {"type":"bind","source":"/mnt/disk1/appdata/a/config","target":"/c"},
+                {"type":"bind","source":"/mnt/users/x","target":"/x"},
+                {"type":"bind","source":"/mnt/user","target":"/all"},
+                {"type":"volume","source":"v","target":"/v"}]},
+            "b":{"volumes":[{"type":"bind","source":"/mnt/user/media","target":"/m"}]},
+            "c":{"image":"nginx"}}}"#;
+        let folders = share_folders(config);
+        let named: BTreeSet<String> = folders.iter().filter_map(|f| share_of(f)).collect();
+        assert_eq!(Vec::from_iter(named), ["media", "projects"]);
+        assert_eq!(folders.len(), 3, "{folders:?}");
+        assert!(share_folders("").is_empty() && share_folders("[]").is_empty());
+        assert_eq!(share_of(Path::new("/mnt/user/../etc")), None);
+    }
+
+    #[test]
+    fn how_far_a_download_is() {
+        let mut p = Pull::default();
+        for line in [" app Pulling ", "Container web-app-1  Starting", ""] {
+            assert!(!p.hear(line), "{line}");
+        }
+        assert_eq!(p.words(), None);
+        assert!(p.hear(" 95e67d9a68c4 Pulling fs layer "));
+        assert!(p.hear(" a60f705b6f2b Downloading [>     ]  500kB/1.25MB"));
+        assert!(p.hear(" 95e67d9a68c4 Downloading [=>    ]  2.5MB/29.93MB"));
+        assert_eq!(p.words().unwrap(), "downloading, 3 MB of 32 MB");
+        p.hear(" a60f705b6f2b Download complete ");
+        p.hear(" 95e67d9a68c4 Verifying Checksum ");
+        assert_eq!(p.words(), None);
+        p.hear(" 95e67d9a68c4 Extracting [=>    ]  2.5MB/29.93MB");
+        assert_eq!(p.words().unwrap(), "unpacking 32 MB");
+        p.hear(" 95e67d9a68c4 Pull complete ");
+        assert_eq!(p.words(), None);
+        assert_eq!(size("310.7kB"), Some(310_700));
+        assert_eq!(size("1.2GB"), Some(1_200_000_000));
+        assert_eq!(size("12"), None);
+    }
+
+    #[test]
+    fn folders_for_a_user_of_their_own() {
+        let config = r#"{"services":{
+            "a":{"labels":{"paritas.owner":"1000:100"},"volumes":[
+                {"type":"bind","source":"/mnt/disk1/appdata/web/data","target":"/d"},
+                {"type":"bind","source":"/mnt/disk1/appdata/web/../../etc","target":"/e"},
+                {"type":"bind","source":"/mnt/disk1/appdata/web","target":"/all"},
+                {"type":"bind","source":"/mnt/disk1/appdata/website","target":"/w"},
+                {"type":"volume","source":"v","target":"/v"}]},
+            "b":{"labels":{"paritas.owner":"root"},"volumes":[
+                {"type":"bind","source":"/mnt/disk1/appdata/web/b","target":"/b"}]},
+            "c":{"volumes":[{"type":"bind","source":"/mnt/disk1/appdata/web/c","target":"/c"}]}}}"#;
+        let own = Path::new("/mnt/disk1/appdata/web");
+        assert_eq!(owned_folders(config, own), [(own.join("data"), 1000, 100)]);
+    }
+
+    /// Found on 2026-12-24: moved in the seconds in which the array started
+    /// it, Docker stayed where it was, but was said to have moved.
+    #[test]
+    fn moved_while_it_starts() {
+        let dir = std::env::temp_dir().join(format!("paritas-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mount_root = dir.join("mnt");
+        let fake = Fake {
+            root: dir.clone(),
+            starts_in: std::time::Duration::from_millis(400),
+            ..Fake::default()
+        };
+        for slot in [0, 1] {
+            let at = crate::fs::mount_point(&mount_root, slot);
+            fake.mounts.lock().unwrap().insert(at, 1 << 40);
+        }
+        let ran = fake.ran.clone();
+        let docker = Arc::new(Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        ));
+        docker.set(Some(true), Some("disk1"), None).unwrap();
+        let engine = || {
+            let ran = ran.lock().unwrap();
+            let all = ran.iter().filter(|r| r.ends_with(" docker.service"));
+            let words = all.filter_map(|r| r.split(' ').nth(1));
+            Vec::from_iter(
+                words
+                    .filter(|w| ["start", "stop"].contains(w))
+                    .map(String::from),
+            )
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| docker.array_started(&mount_root));
+            while engine().is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            docker.set(None, Some("disk2"), None).unwrap();
+        });
+        assert_eq!(engine(), ["start", "stop", "start"]);
+        assert_eq!(docker.info().disk.as_deref(), Some("disk 2"));
+        docker.array_stopping().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ports_that_are_taken() {
+        let said = port_taken(
+            "docker: Error response from daemon: driver failed programming external connectivity \
+             on endpoint proxy-app-1 (a7d7b307): Error starting userland proxy: listen tcp4 \
+             0.0.0.0:443: bind: address already in use",
+        );
+        assert!(
+            said.unwrap()
+                .starts_with("port 443 is used already, by Paritas's own")
+        );
+        let said = port_taken("Bind for 0.0.0.0:8096 failed: port is already allocated");
+        assert!(
+            said.unwrap()
+                .starts_with("port 8096 is used already, by another container")
+        );
+        assert_eq!(port_taken("pull access denied"), None);
+    }
+
+    #[test]
+    fn a_registry_of_ones_own() {
+        use crate::docker_registries::NewRegistry;
+        let dir = std::env::temp_dir().join(format!("paritas-registry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let (written, ran) = (fake.written.clone(), fake.ran.clone());
+        let docker = Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        );
+        let new = |user: &str, password: Option<&str>| NewRegistry {
+            address: "https://Registry.example.com/".into(),
+            user: Some(user.into()),
+            password: password.map(String::from),
+            ..NewRegistry::default()
+        };
+        assert!(
+            docker.set_registry(&new("me", None)).is_err(),
+            "no password"
+        );
+        let said = docker.set_registry(&new("me", Some("pw"))).unwrap();
+        assert!(said.contains("used once Docker runs"), "{said}");
+        let shown = docker.info().registries;
+        assert_eq!(
+            (shown[0].address.as_str(), shown[0].user.as_str()),
+            ("registry.example.com", "me")
+        );
+        assert!(
+            !serde_json::to_string(&docker.info())
+                .unwrap()
+                .contains("pw")
+        );
+        // For the engine's own questions, and only about its images.
+        assert!(docker.login_for("registry.example.com/app:1").is_some());
+        assert!(docker.login_for("nginx").is_none());
+        // While the engine runs: read again, not started again.
+        docker.run_for_test();
+        written.lock().unwrap().clear();
+        let ca = "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----";
+        let own = NewRegistry {
+            address: "192.0.2.7:5000".into(),
+            insecure: Some(true),
+            ca: Some(ca.into()),
+            ..NewRegistry::default()
+        };
+        docker.set_registry(&own).unwrap();
+        let files = written.lock().unwrap().clone();
+        let text = |name: &str| {
+            files
+                .iter()
+                .find(|(p, _)| p.ends_with(name))
+                .map(|(_, t)| t.clone())
+        };
+        assert!(text("daemon.json").unwrap().contains("insecure-registries"));
+        assert_eq!(text("192.0.2.7:5000/ca.crt").unwrap(), format!("{ca}\n"));
+        assert!(
+            ran.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "systemctl reload docker.service")
+        );
+        assert!(
+            !ran.lock().unwrap().iter().any(|l| l.contains("pw")),
+            "on a command line"
+        );
+        let wrong = NewRegistry {
+            mirror: Some(true),
+            ..own
+        };
+        assert!(
+            docker.set_registry(&wrong).is_err(),
+            "a mirror that is not checked"
+        );
+        docker.remove_registry("192.0.2.7:5000").unwrap();
+        assert!(docker.remove_registry("192.0.2.7:5000").is_err());
+        assert_eq!(docker.info().registries.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An update removes the images it replaced; nothing else does.

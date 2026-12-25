@@ -84,6 +84,8 @@
 //! | `GET /api/docker/logs?name=<p>&lines=<n>` | `{"name":…,"logs":"…"}`: its containers' logs, the last `n` lines of each (200). Logged in. |
 //! | `GET /api/docker/env?name=<p>` | `{"name":…,"env":"…"}`: a project's variables (its `.env`), as they were written. Logged in. |
 //! | `POST /api/docker/project` | `{"name":"web","compose":"services: …","env":"PASSWORD=…","autostart":true}`: adds or changes a project, checked by Compose; without `env`, its variables stay as they are. Logged in. |
+//! | `POST /api/docker/registry` | A registry of images added or changed: `{"address":"registry.example.com","user":"me","password":"…","insecure":false,"ca":"…","mirror":false}`; what is not given stays. Logged in. |
+//! | `POST /api/docker/registry/remove` | `{"address":"registry.example.com"}`. Logged in. |
 //! | `POST /api/docker/updates` | Asks the registries now for newer images of the containers. Logged in. |
 //! | `POST /api/docker/project/remove` | `{"name":"web"}`: takes it down and removes it (volumes and folder kept). Logged in. |
 //! | `POST /api/docker/project/action` | `{"name":"web","action":"up"}` (`down`, `restart`, `pull`, `update`): in the background. Logged in. |
@@ -185,6 +187,7 @@ pub use server::Web;
 
 const INDEX: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
+const MARKDOWN_JS: &str = include_str!("../assets/markdown.js");
 const FILES_JS: &str = include_str!("../assets/files.js");
 const DOCKER_JS: &str = include_str!("../assets/docker.js");
 const DOCKER_TEMPLATES_JS: &str = include_str!("../assets/docker-templates.js");
@@ -202,6 +205,7 @@ const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
+const ACTIONS_JS: &str = include_str!("../assets/actions.js");
 const THEME_JS: &str = include_str!("../assets/theme.js");
 const STYLE: &str = include_str!("../assets/style.css");
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -618,6 +622,7 @@ impl<'a> App<'a> {
         match path {
             "/" | "/index.html" => Reply::new(200, "text/html; charset=utf-8", INDEX),
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
+            "/markdown.js" => Reply::new(200, "text/javascript; charset=utf-8", MARKDOWN_JS),
             "/files.js" => Reply::new(200, "text/javascript; charset=utf-8", FILES_JS),
             "/docker.js" => Reply::new(200, "text/javascript; charset=utf-8", DOCKER_JS),
             "/console.js" => Reply::new(200, "text/javascript; charset=utf-8", CONSOLE_JS),
@@ -637,6 +642,7 @@ impl<'a> App<'a> {
             "/fscheck.js" => Reply::new(200, "text/javascript; charset=utf-8", FSCHECK_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
+            "/actions.js" => Reply::new(200, "text/javascript; charset=utf-8", ACTIONS_JS),
             "/theme.js" => Reply::new(200, "text/javascript; charset=utf-8", THEME_JS),
             "/style.css" => Reply::new(200, "text/css; charset=utf-8", STYLE),
             "/icon.svg" => Reply::new(200, "image/svg+xml", ICON),
@@ -1095,6 +1101,8 @@ impl<'a> App<'a> {
             | "/api/docker/project"
             | "/api/docker/project/remove"
             | "/api/docker/updates"
+            | "/api/docker/registry"
+            | "/api/docker/registry/remove"
             | "/api/docker/project/action"
             | "/api/docker/container/action"
             | "/api/docker/network"
@@ -1720,6 +1728,8 @@ impl<'a> App<'a> {
                 | "/api/docker/project"
                 | "/api/docker/project/remove"
                 | "/api/docker/updates"
+                | "/api/docker/registry"
+                | "/api/docker/registry/remove"
                 | "/api/docker/project/action"
                 | "/api/docker/container/action"
                 | "/api/docker/network"
@@ -1951,8 +1961,15 @@ impl<'a> App<'a> {
                 else {
                     return Reply::error(400, "give member and disk");
                 };
-                log(req, &format!("replace {member} with {disk}"));
-                Reply::done(self.backend.replace(member, Path::new(disk)))
+                let erase = body["erase"].as_bool().unwrap_or(false);
+                log(
+                    req,
+                    &format!(
+                        "replace {member} with {disk}{}",
+                        if erase { ", erasing it" } else { "" }
+                    ),
+                );
+                Reply::done(self.backend.replace(member, Path::new(disk), erase))
             }
             "/api/create" => {
                 let paths = |key: &str| -> Option<Vec<PathBuf>> {
@@ -2516,6 +2533,24 @@ impl<'a> App<'a> {
                     body["env"].as_str(),
                     body["autostart"].as_bool(),
                 ))
+            }
+            "/api/docker/registry" => {
+                match serde_json::from_value::<paritasd::docker_registries::NewRegistry>(
+                    body.clone(),
+                ) {
+                    Ok(registry) => {
+                        log(req, &format!("set the registry {}", registry.address));
+                        Reply::done(self.backend.set_registry(registry))
+                    }
+                    Err(e) => Reply::error(400, &format!("a registry: {e}")),
+                }
+            }
+            "/api/docker/registry/remove" => {
+                let Some(address) = body["address"].as_str() else {
+                    return Reply::error(400, "give address");
+                };
+                log(req, &format!("remove the registry {address}"));
+                Reply::done(self.backend.remove_registry(address))
             }
             "/api/docker/updates" => {
                 log(req, "look for newer images");

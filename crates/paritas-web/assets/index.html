@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/theme.js"></script>
 <script src="/app.js" defer></script>
+<script src="/markdown.js" defer></script>
 <script src="/files.js" defer></script>
 <script src="/docker-templates.js" defer></script>
 <script src="/docker.js" defer></script>
@@ -17,6 +18,7 @@
 <script src="/fscheck.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
+<script src="/actions.js" defer></script>
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
 <script src="/remote.js" defer></script>
@@ -95,23 +97,13 @@
     <li class="group" data-group="storage">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
-        <li><a href="#/storage" data-route="storage" data-keywords="disks parity start stop replace format members boot startup automatic autostart wait missing"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span></a></li>
-        <li><a href="#/storage/assign" data-route="storage/assign" data-keywords="assign roles slots parity data disk drive add new create array configuration configure replace cache"><span class="side-text">Assign Disks</span></a></li>
-        <li><a href="#/storage/cache" data-route="storage/cache" data-keywords="cache ssd nvme fast mover pool write mirror raid btrfs trim"><span class="side-text">Cache</span><span class="mark" id="mark-cache" hidden></span></a></li>
-        <li><a href="#/storage/check" data-route="storage/check" data-keywords="checksums silent damage bit rot bitrot corruption hash sha-256 scrub scrub verify schedule mismatch smart self-test extended schedule"><span class="side-text">Parity Check</span><span class="mark" id="mark-check" hidden></span></a></li>
-        <li><a href="#/storage/spindown" data-route="storage/spindown" data-keywords="spin down standby sleep idle power noise"><span class="side-text">Spin Down</span></a></li>
+        <li><a href="#/storage" data-route="storage" data-keywords="status disks parity start stop format members boot startup automatic autostart wait missing assign assignment roles slots create cache ssd nvme mover pool mirror trim"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span><span class="mark" id="mark-cache" hidden></span></a></li>
+        <li><a href="#/storage/actions" data-route="storage/actions" data-keywords="guide wizard walk through help how to replace failing failed broken disk drive add new grow expand larger bigger upgrade capacity shrink remove take out second parity cache"><span class="side-text">Actions</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
+        <li><a href="#/storage/settings" data-route="storage/settings" data-keywords="parity check checksums silent damage bit rot bitrot corruption hash sha-256 scrub verify schedule mismatch smart self-test extended spin down standby sleep idle power noise"><span class="side-text">Settings</span><span class="mark" id="mark-check" hidden></span></a></li>
       </ul>
     </li>
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network size used space count files recycle bin trash deleted restore undelete"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
-    <li class="group" data-group="tools">
-      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-tools" title="Tools"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg><span class="side-text">Tools</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-tools-dot" hidden></span></button>
-      <ul class="sub-menu" id="menu-tools">
-        <li><a href="#/files" data-route="files" data-keywords="browse browser folders upload download copy move rename delete explorer files file browser"><span class="side-text">File Explorer</span><span class="mark" id="mark-files" hidden></span></a></li>
-        <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh schedule scheduled backup second copy offsite settings"><span class="side-text">File Transfer</span></a></li>
-        <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
-      </ul>
-    </li>
     <li><a href="#/users" data-route="users" title="Users" data-keywords="accounts smb password"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M16 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 20v-1a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg><span class="side-text">Users</span><span class="mark" id="mark-users" hidden></span></a></li>
     <li class="group" data-group="docker">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-docker" title="Docker"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="side-text">Docker</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-docker-dot" hidden></span></button>
@@ -123,28 +115,28 @@
         <li><a href="#/docker/images" data-route="docker/images" data-keywords="image space size clean up cleanup prune unused old remove"><span class="side-text">Images</span></a></li>
         <li><a href="#/docker/networks" data-route="docker/networks" data-keywords="vlan network bridge macvlan ipvlan subnet gateway"><span class="side-text">Networks</span></a></li>
         <li><a href="#/docker/volumes" data-route="docker/volumes" data-keywords="volume data storage persistent unused"><span class="side-text">Volumes</span></a></li>
-        <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location"><span class="side-text">Docker Settings</span></a></li>
+        <li><a href="#/docker/settings" data-route="docker/settings" data-keywords="engine enable disable disk images data location registry registries private login password token mirror harbor ghcr certificate insecure"><span class="side-text">Docker Settings</span></a></li>
       </ul>
     </li>
     <li class="group" data-group="vms">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-vms" title="VMs"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 5h18v11H3zM8 20h8M12 16v4M10 8.5v4l3.5-2z"/></svg><span class="side-text">VMs</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-vms-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-vms">
         <li><a href="#/vms" data-route="vms" data-keywords="vm virtual machine kvm qemu guest windows linux hypervisor screen vnc"><span class="side-text">Virtual Machines</span><span class="mark" id="mark-vms" hidden></span></a></li>
+        <li><a href="#/vms/templates" data-route="vms/templates" data-keywords="home assistant haos hassio homeassistant ready made install catalog"><span class="side-text">Templates</span></a></li>
         <li><a href="#/vms/settings" data-route="vms/settings" data-keywords="vm virtual machine enable disable disk location kvm virtualization"><span class="side-text">VM Settings</span></a></li>
       </ul>
     </li>
-    <li class="group" data-group="hardware">
-      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-hardware" title="Hardware"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg><span class="side-text">Hardware</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-hardware-dot" hidden></span></button>
-      <ul class="sub-menu" id="menu-hardware">
-        <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel"><span class="side-text">Overview</span></a></li>
-        <li><a href="#/hardware/pci" data-route="hardware/pci" data-keywords="lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module"><span class="side-text">PCI Devices</span></a></li>
-        <li><a href="#/hardware/usb" data-route="hardware/usb" data-keywords="lsusb usb devices hub external drive enclosure stick ups speed uas driver"><span class="side-text">USB Devices</span></a></li>
-        <li><a href="#/hardware/sas" data-route="hardware/sas" data-keywords="sas hba lsi broadcom avago firmware flash sas2flash sas3flash it mode ir 9211 9207 9300 controller card"><span class="side-text">SAS Cards</span></a></li>
-        <li><a href="#/hardware/kernel" data-route="hardware/kernel" data-keywords="dmesg kernel log messages driver errors warnings boot ring buffer"><span class="side-text">Kernel Log</span></a></li>
+    <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
+    <li class="group" data-group="tools">
+      <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-tools" title="Tools"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg><span class="side-text">Tools</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-tools-dot" hidden></span></button>
+      <ul class="sub-menu" id="menu-tools">
+        <li><a href="#/files" data-route="files" data-keywords="browse browser folders upload download copy move rename delete explorer files file browser"><span class="side-text">File Explorer</span><span class="mark" id="mark-files" hidden></span></a></li>
+        <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh schedule scheduled backup second copy offsite settings"><span class="side-text">File Transfer</span></a></li>
+        <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
+        <li><a href="#/packages" data-route="packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><span class="side-text">Packages</span></a></li>
+        <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module lsusb usb devices hub external drive enclosure stick ups speed uas sas lsi broadcom avago flash dmesg log messages errors warnings"><span class="side-text">Hardware</span></a></li>
       </ul>
     </li>
-    <li><a href="#/notifications" data-route="notifications" title="Notifications" data-keywords="alerts messages history"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></svg><span class="side-text">Notifications</span><span class="mark" id="mark-notes" hidden></span></a></li>
-    <li><a href="#/packages" data-route="packages" title="Packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h16v12H4zM4 8l2.5-4h11L20 8M12 4v4M9.5 12h5"/></svg><span class="side-text">Packages</span></a></li>
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
@@ -167,7 +159,6 @@
   <button type="button" class="side-open" id="side-open" aria-label="Open the menu" aria-controls="side" aria-expanded="false">
     <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
   </button>
-  <p class="meta" id="meta"></p>
   <div class="top-right">
     <a class="status-pill" id="status-pill" href="#/storage" title="Array health">
       <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
@@ -225,6 +216,7 @@
       <span id="dash-restore-text"></span>
       <a class="button small" href="#/settings/boot">Restore settings</a>
     </p>
+    <p class="callout warn" id="dash-doubt" hidden></p>
     <p class="callout warn" id="dash-slow" hidden></p>
     <section class="panel" id="dash-start" hidden>
       <div class="panel-head">
@@ -278,6 +270,12 @@
             <option value="top">from the top (such as 45Drives)</option>
           </select>
         </label>
+        <label id="chassis-upright-label">Drives
+          <select id="chassis-upright">
+            <option value="">lie flat</option>
+            <option value="upright">stand upright, side by side (most desktop NAS boxes)</option>
+          </select>
+        </label>
         <label>Bays <input type="number" id="chassis-bays" min="0" max="60" placeholder="as many as disks"></label>
         <label>Per row <input type="number" id="chassis-per-row" min="0" max="60" placeholder="auto"></label>
         <button type="submit" class="button small primary">Save</button>
@@ -316,6 +314,13 @@
 
   <!-- Storage: the array -->
   <div class="page" data-page="storage" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Array</h1>
+      </div>
+    </div>
+    <nav class="page-tabs" data-tabs="array" aria-label="Array"></nav>
     <section class="banner" id="banner" role="status" aria-live="polite">
       <div class="banner-mark" aria-hidden="true"></div>
       <div>
@@ -323,6 +328,8 @@
         <p class="banner-detail" id="banner-detail"></p>
       </div>
     </section>
+    <p class="meta array-meta" id="meta" hidden></p>
+    <p class="callout warn" id="storage-doubt" hidden></p>
     <p class="callout warn" id="storage-slow" hidden></p>
 
     <section class="stopped" id="stopped" hidden>
@@ -462,14 +469,29 @@
 
   </div>
 
-  <!-- Storage › Assign Disks: the array's slots and the disk in each -->
+  <!-- Storage › Actions: what is done to an array, step by step -->
+  <div class="page" data-page="storage/actions" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs" id="actions-crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1 id="actions-title">Actions</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to be led through these.</p>
+    </section>
+    <div class="stack" id="actions-body"></div>
+  </div>
+
+  <!-- Storage › Array › Assignment: the array's slots and the disk in each -->
   <div class="page" data-page="storage/assign" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Assign Disks</h1>
+        <h1>Array</h1>
       </div>
     </div>
+    <nav class="page-tabs" data-tabs="array" aria-label="Array"></nav>
     <section class="panel locked" id="assign-locked" hidden>
       <p>Log in to assign disks to the array.</p>
     </section>
@@ -522,12 +544,12 @@
     </section>
   </div>
 
-  <!-- Storage › Parity Check -->
-  <div class="page" data-page="storage/check" hidden>
+  <!-- Storage › Settings: parity checks, checksums, self-tests and spinning down -->
+  <div class="page" data-page="storage/settings" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Parity Check</h1>
+        <h1>Settings</h1>
       </div>
     </div>
     <section class="callout info" id="check-stopped" hidden>
@@ -536,9 +558,10 @@
     </section>
     <section class="panel" id="check-panel" hidden>
         <div class="panel-head">
-          <p class="note" id="check-summary"></p>
+          <h2>Parity Check</h2>
           <div class="actions" id="check-actions"></div>
         </div>
+        <p class="note" id="check-summary"></p>
         <div id="check-progress" hidden></div>
         <div class="table-wrap" id="check-history-wrap" hidden>
           <table>
@@ -584,7 +607,7 @@
       </div>
     </section>
     <section class="panel settings-form" id="self-tests-panel" hidden>
-      <h2>Disk self-tests</h2>
+      <h2>Disk Self-Tests</h2>
       <p class="note">An extended SMART self-test has a disk read its whole surface by itself, so failing
         sectors are found before a rebuild needs them. Disks take turns, never during a parity check or a
         rebuild; a notification tells how each went. Those that have no self-tests are left out.</p>
@@ -599,16 +622,33 @@
         </select>
       </div>
     </section>
+    <section class="panel" id="spin-panel">
+      <div class="panel-head"><h2>Spin Down</h2></div>
+      <p class="muted">A disk with no reads or writes for this long is spun down: it uses less power and runs cooler and quieter. It spins up again by itself at its next read or write, which then waits a few seconds. A write to any data disk also writes the parity disks.</p>
+      <p class="callout info" id="spin-stopped" hidden>The array is stopped: start it to see its disks.</p>
+      <div id="spin-body">
+        <div class="inline-form">
+          <label for="spin-default">All disks</label>
+          <select id="spin-default"></select>
+        </div>
+        <p class="form-error" id="spin-error" hidden></p>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col" aria-label="Actions"></th></tr></thead>
+          <tbody id="spin-disks"></tbody>
+        </table></div>
+      </div>
+    </section>
   </div>
 
-  <!-- Storage › Cache -->
+  <!-- Storage › Array › Cache -->
   <div class="page" data-page="storage/cache" hidden>
     <div class="page-head">
       <div>
         <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Cache</h1>
+        <h1>Array</h1>
       </div>
     </div>
+    <nav class="page-tabs" data-tabs="array" aria-label="Array"></nav>
     <div class="stack">
       <p class="callout info" id="cache-stopped" hidden>The array is stopped: the cache is used
         while it runs. Start it on the <a href="#/storage">Array</a> page.</p>
@@ -681,34 +721,6 @@
     </div>
   </div>
 
-  <!-- Storage › Spin Down -->
-  <div class="page" data-page="storage/spindown" hidden>
-    <div class="page-head">
-      <div>
-        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
-        <h1>Spin Down</h1>
-      </div>
-    </div>
-    <div class="stack">
-      <section class="panel">
-        <div class="panel-head"><h2>Idle disks</h2></div>
-        <p class="muted">A disk with no reads or writes for this long is spun down: it uses less power and runs cooler and quieter. It spins up again by itself at its next read or write, which then waits a few seconds. A write to any data disk also writes the parity disks.</p>
-        <p class="callout info" id="spin-stopped" hidden>The array is stopped: start it to see its disks.</p>
-        <div id="spin-body">
-          <div class="inline-form">
-            <label for="spin-default">All disks</label>
-            <select id="spin-default"></select>
-          </div>
-          <p class="form-error" id="spin-error" hidden></p>
-          <div class="table-wrap"><table class="table">
-            <thead><tr><th scope="col">Disk</th><th scope="col">Spins down</th><th scope="col">Now</th><th scope="col" aria-label="Actions"></th></tr></thead>
-            <tbody id="spin-disks"></tbody>
-          </table></div>
-        </div>
-      </section>
-    </div>
-  </div>
-
   <!-- Storage › Unassigned Disks -->
   <div class="page" data-page="storage/unassigned" hidden>
     <div class="page-head">
@@ -722,8 +734,7 @@
         <div>
           <p class="note">Disks attached to the server that are not in the array.</p>
           <p class="note" id="unassigned-add-note" hidden>To add one to the array, as a data or a
-            parity disk, use <a href="#/storage/assign">Storage › Assign Disks</a> (with the array
-            stopped: it starts again by itself).</p>
+            parity disk, follow <a href="#/storage/actions/add">Storage › Actions</a>.</p>
         </div>
         <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
       </div>
@@ -1434,12 +1445,29 @@
         <button type="submit" class="button primary" id="docker-save">Save</button>
       </div>
     </form>
+    <section class="panel" id="docker-registries-panel" hidden>
+      <div class="panel-head">
+        <h2>Registries</h2>
+        <button type="button" class="button small secondary" id="docker-registry-add">Add Registry…</button>
+      </div>
+      <p class="note">Where images come from besides Docker Hub: a registry of your own, or one that wants a login, such
+        as for private images. An image from it is named with its address, such as
+        <code>registry.example.com/app:1</code>.</p>
+      <div class="table-wrap" id="docker-registries-table">
+        <table>
+          <thead><tr><th scope="col">Address</th><th scope="col">Login</th><th scope="col">Reached</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="docker-registries"></tbody>
+        </table>
+      </div>
+      <p class="muted" id="docker-registries-none" hidden>None yet: images come from Docker Hub and from public registries.</p>
+    </section>
   </div>
 
   <!-- Packages: tools that stay installed -->
   <div class="page" data-page="packages" hidden>
     <div class="page-head">
       <div>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
         <h1>Packages</h1>
       </div>
     </div>
@@ -1525,8 +1553,31 @@
       <section class="panel" id="vm-none" hidden>
         <h2>No virtual machines yet</h2>
         <p class="muted">A virtual machine is a whole computer in software, with a system of its own:
-          Home Assistant, a Linux to try things on, Windows. Put its installer’s disc image (an
+          Home Assistant, a Linux to try things on, Windows. <a href="#/vms/templates">Templates</a> makes one
+          with Home Assistant for you. For others, put the installer’s disc image (an
           <code>.iso</code> file) in a share, then add a machine with it in its CD drive.</p>
+      </section>
+    </div>
+  </div>
+
+  <!-- VMs › Templates: machines made from a maker's own image -->
+  <div class="page" data-page="vms/templates" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/vms">VMs</a> <span aria-hidden="true">›</span></p>
+        <h1>Templates</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to make virtual machines.</p>
+    </section>
+    <div class="stack" data-vm-view hidden>
+      <p class="callout info" data-vm-state hidden></p>
+      <p class="form-error" data-vm-error hidden></p>
+      <section class="panel">
+        <p class="note">Each is a whole system in a virtual machine of its own. Its maker’s newest image is downloaded,
+          checked, and put on the machine’s disk.</p>
+        <div class="docker-templates" id="vm-templates"></div>
       </section>
     </div>
   </div>
@@ -1552,6 +1603,7 @@
         <section class="panel">
           <div class="panel-head"><h2>Status</h2><span id="vm-badge"></span></div>
           <p class="callout crit" id="vm-failed" hidden></p>
+          <div class="callout info" id="vm-template-note" hidden></div>
           <dl class="fb-dl docker-facts" id="vm-facts"></dl>
           <div class="form-actions" id="vm-actions"></div>
         </section>
@@ -1608,15 +1660,16 @@
     </form>
   </div>
 
-  <!-- Hardware › Overview -->
+  <!-- Tools › Hardware › Overview -->
   <div class="page" data-page="hardware" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs">Hardware <span aria-hidden="true">›</span></p>
-        <h1>Overview</h1>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Hardware</h1>
       </div>
       <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
     </div>
+    <nav class="page-tabs" data-tabs="hardware" aria-label="Hardware"></nav>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see the hardware.</p>
     </section>
@@ -1661,15 +1714,16 @@
     </div>
   </div>
 
-  <!-- Hardware › PCI Devices -->
+  <!-- Tools › Hardware › PCI Devices -->
   <div class="page" data-page="hardware/pci" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>PCI Devices</h1>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Hardware</h1>
       </div>
       <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
     </div>
+    <nav class="page-tabs" data-tabs="hardware" aria-label="Hardware"></nav>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see the hardware.</p>
     </section>
@@ -1702,15 +1756,16 @@
     </div>
   </div>
 
-  <!-- Hardware › USB Devices -->
+  <!-- Tools › Hardware › USB Devices -->
   <div class="page" data-page="hardware/usb" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>USB Devices</h1>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Hardware</h1>
       </div>
       <button type="button" class="button small secondary" data-hw-refresh>Refresh</button>
     </div>
+    <nav class="page-tabs" data-tabs="hardware" aria-label="Hardware"></nav>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see the hardware.</p>
     </section>
@@ -1744,14 +1799,15 @@
     </div>
   </div>
 
-  <!-- Hardware › SAS Cards: what they are, and their firmware -->
+  <!-- Tools › Hardware › SAS Cards: what they are, and their firmware -->
   <div class="page" data-page="hardware/sas" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>SAS Cards</h1>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Hardware</h1>
       </div>
     </div>
+    <nav class="page-tabs" data-tabs="hardware" aria-label="Hardware"></nav>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see the cards.</p>
     </section>
@@ -1825,14 +1881,15 @@
     </div>
   </div>
 
-  <!-- Hardware › Kernel Log -->
+  <!-- Tools › Hardware › Kernel Log -->
   <div class="page" data-page="hardware/kernel" hidden>
     <div class="page-head">
       <div>
-        <p class="crumbs"><a href="#/hardware">Hardware</a> <span aria-hidden="true">›</span></p>
-        <h1>Kernel Log</h1>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Hardware</h1>
       </div>
     </div>
+    <nav class="page-tabs" data-tabs="hardware" aria-label="Hardware"></nav>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see the kernel’s messages.</p>
     </section>
@@ -2615,6 +2672,16 @@
   </div>
 </main>
 
+<dialog id="release-dialog" class="wide" aria-labelledby="release-title">
+  <h2 id="release-title">Release Notes</h2>
+  <p class="muted" id="release-about"></p>
+  <div class="markdown" id="release-text" tabindex="0"></div>
+  <div class="dialog-actions">
+    <a class="button secondary" id="release-link" target="_blank" rel="noopener">See It on GitHub</a>
+    <button type="button" class="button primary" data-close>Close</button>
+  </div>
+</dialog>
+
 <dialog id="replace-dialog" aria-labelledby="replace-title">
   <form id="replace-form">
     <h2 id="replace-title">Replace a disk</h2>
@@ -2647,6 +2714,35 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="replace-submit">Replace and rebuild</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vm-template-dialog" aria-labelledby="vm-template-title">
+  <form id="vm-template-form" novalidate>
+    <h2 id="vm-template-title">Make a Machine</h2>
+    <p id="vm-template-text"></p>
+    <label for="vm-template-name">Name</label>
+    <input type="text" id="vm-template-name" autocomplete="off" spellcheck="false" maxlength="40">
+    <label for="vm-template-cpus">Processors</label>
+    <input type="number" id="vm-template-cpus" min="1" step="1">
+    <label for="vm-template-memory">Memory (GiB)</label>
+    <input type="number" id="vm-template-memory" min="1" step="0.5">
+    <p class="dialog-note" id="vm-template-memory-note"></p>
+    <label for="vm-template-disk">Disk (GiB)</label>
+    <input type="number" id="vm-template-disk" step="1">
+    <p class="dialog-note">It takes room only as it is filled, and can be made larger later.</p>
+    <label for="vm-template-network">Network</label>
+    <select id="vm-template-network">
+      <option value="lan">Your network: an address of its own from your router</option>
+      <option value="private">Private: only this server reaches it</option>
+    </select>
+    <label class="confirm"><input type="checkbox" id="vm-template-autostart" checked>
+      <span>Start it once it is ready, and with the array from then on</span></label>
+    <p class="form-error" id="vm-template-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="vm-template-submit">Make It</button>
     </div>
   </form>
 </dialog>
@@ -2973,6 +3069,36 @@
     <button type="button" class="button secondary" id="docker-logs-refresh">Refresh</button>
     <button type="button" class="button primary" data-close>Close</button>
   </div>
+</dialog>
+
+<dialog id="docker-registry-dialog" aria-labelledby="docker-registry-title">
+  <form id="docker-registry-form" novalidate>
+    <h2 id="docker-registry-title">Add Registry</h2>
+    <label for="docker-registry-address">Address</label>
+    <input type="text" id="docker-registry-address" autocomplete="off" spellcheck="false" placeholder="registry.example.com or 192.168.1.20:5000">
+    <p class="dialog-note">As the images are named by it. <code>docker.io</code> is Docker Hub.</p>
+    <label for="docker-registry-user">User</label>
+    <input type="text" id="docker-registry-user" autocomplete="off" spellcheck="false">
+    <label for="docker-registry-password">Password or access token</label>
+    <input type="password" id="docker-registry-password" autocomplete="new-password">
+    <p class="dialog-note" id="docker-registry-password-note"></p>
+    <details id="docker-registry-more">
+      <summary>Certificate and Docker Hub</summary>
+      <label for="docker-registry-ca">Certificate of its authority (PEM)</label>
+      <textarea id="docker-registry-ca" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+      <p class="dialog-note" id="docker-registry-ca-note"></p>
+      <label class="confirm"><input type="checkbox" id="docker-registry-insecure">
+        <span>Allow it without HTTPS, or with a certificate that is not checked. Only in a network you trust: the
+          password and the images can be read and changed on the way.</span></label>
+      <label class="confirm"><input type="checkbox" id="docker-registry-mirror">
+        <span>Ask it for Docker Hub’s images first: it is a mirror of Docker Hub</span></label>
+    </details>
+    <p class="form-error" id="docker-registry-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="docker-registry-submit">Save</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="docker-remove-dialog" aria-labelledby="docker-remove-title">

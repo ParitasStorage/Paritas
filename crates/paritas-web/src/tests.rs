@@ -467,7 +467,7 @@ fn status_api() {
         fn disks(&self) -> Result<Vec<paritasd::control::DiskInfo>, String> {
             unimplemented!()
         }
-        fn replace(&self, _: &str, _: &Path) -> Result<String, String> {
+        fn replace(&self, _: &str, _: &Path, _: bool) -> Result<String, String> {
             unimplemented!()
         }
         fn stop(&self) -> Result<String, String> {
@@ -1642,7 +1642,7 @@ fn cache() {
     assert!(paths.contains(&"/dev/nvme1n1"), "the old cache's disk is");
 }
 
-/// Hardware › Overview, PCI, USB and Kernel log.
+/// Tools › Hardware › Overview, PCI, USB and Kernel log.
 #[test]
 fn hardware() {
     let demo = Demo::new();
@@ -1747,7 +1747,7 @@ fn diagnostics() {
     }
 }
 
-/// Storage › Assign Disks and Settings › Boot Disk: their pages, adding a
+/// Storage › Array › Assignment and Settings › Boot Disk: their pages, adding a
 /// disk (as a data or a parity disk) only with the array stopped and every
 /// member active, and the boot stick's own details.
 #[test]

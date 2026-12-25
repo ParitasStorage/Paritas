@@ -129,14 +129,24 @@
   }
 
   // Published host ports as links to this server: "0.0.0.0:8096->8096/tcp".
-  function portLinks(ports, words) {
+  // A link only where a web page may be: not for a database's port, say.
+  const NOT_WEB = new Set(['21', '22', '53', '853', '1883', '3306', '5432', '6379', '6881', '22000', '27017']);
+  function portLinks(ports, words, image) {
     const seen = new Set();
     const out = [];
     for (const part of (ports || '').split(',')) {
       const m = part.trim().match(/:(\d+)->(\d+)\/tcp$/);
       if (!m || seen.has(m[1])) continue;
       seen.add(m[1]);
-      const scheme = m[2] === '443' || m[2] === '8443' ? 'https' : 'http';
+      if (NOT_WEB.has(m[2])) {
+        if (words) continue;
+        if (out.length) out.push(', ');
+        out.push(document.createTextNode(m[1]));
+        continue;
+      }
+      // code-server is on 8443 without HTTPS, unlike the others there.
+      const https = m[2] === '443' || (m[2] === '8443' && !/code-server/.test(image || ''));
+      const scheme = https ? 'https' : 'http';
       const a = el('a', { href: `${scheme}://${location.hostname}:${m[1]}/`, target: '_blank', rel: 'noopener' }, words || m[1]);
       if (out.length) out.push(', ');
       out.push(a);
@@ -157,9 +167,11 @@
     return el('span', { className: 'badge busy', title: `Newer images: ${p.newer.join(', ')}` }, 'Update available');
   }
 
+  const BUSY_WORDS = { up: 'Starting', down: 'Stopping', restart: 'Restarting', pull: 'Downloading', update: 'Updating' };
+
   function stackSummary(p) {
     const running = p.containers.filter((c) => c.state === 'running').length;
-    if (p.busy) return el('span', { className: 'badge busy' }, `${capitalise(p.busy)} under way`);
+    if (p.busy) return el('span', { className: 'badge busy' }, p.progress ? capitalise(p.progress) : `${BUSY_WORDS[p.busy] || capitalise(p.busy)}…`);
     if (!p.containers.length) return el('span', { className: 'badge off' }, 'Stopped');
     if (running === p.containers.length) return el('span', { className: 'badge ok' }, 'Running');
     return el('span', { className: 'badge warn' }, `${running} of ${p.containers.length} running`);
@@ -263,7 +275,21 @@
     for (let i = 2; ; i++) if (!names.has(`${base}-${i}`)) return `${base}-${i}`;
   }
 
-  function openTemplate(t) {
+  // The names of the shares there are, once read; and the share that `path`
+  // is in, if there is none of that name.
+  let shareNames = null;
+  function shareMissing(path) {
+    const m = path.match(/^\/mnt\/user\/([^/]+)/);
+    return m && shareNames && !shareNames.has(m[1]) ? m[1] : null;
+  }
+
+  async function openTemplate(t) {
+    try {
+      const response = await fetch('/api/shares', { cache: 'no-store' });
+      shareNames = response.ok ? new Set((await response.json()).shares.map((s) => s.config.name)) : null;
+    } catch {
+      shareNames = null;
+    }
     template = t;
     templateEdited = false;
     $('docker-template-title').textContent = `Deploy ${t.title}`;
@@ -273,11 +299,29 @@
     $('docker-template-autostart').checked = true;
     const fields = t.fields.map((f) => {
       const id = `docker-template-field-${f.key}`;
+      if (f.type === 'choice') {
+        const select = el('select', { id });
+        f.options.forEach((o, i) => {
+          const lacks = o.needs && !(info && info[o.needs]);
+          select.append(el('option', { value: String(i), disabled: Boolean(lacks) }, `${o.label}${lacks ? ' (not found in this server)' : ''}`));
+        });
+        select.dataset.key = f.key;
+        return el('div', { className: 'docker-template-field' }, el('label', { htmlFor: id }, f.label), select);
+      }
       const input = el('input', { type: 'text', id, value: f.type === 'secret' ? secret() : f.value || '', autocomplete: 'off', spellcheck: false });
       input.dataset.key = f.key;
       if (f.type === 'port') input.inputMode = 'numeric';
-      const note = f.type === 'path' ? 'A folder on this server: shares are under /mnt/user.' : f.type === 'secret' ? 'Made up here: note it if you will need it.' : f.type === 'port' ? 'The port on this server.' : '';
-      return el('div', { className: 'docker-template-field' }, el('label', { htmlFor: id }, f.label), input, note ? el('p', { className: 'dialog-note' }, note) : null);
+      const note = f.type === 'path' ? 'A folder on this server: shares are under /mnt/user.' : f.type === 'secret' ? 'Made up here: note it if you will need it.' : f.type === 'port' ? 'The port on this server.' : f.optional ? 'May be left empty.' : '';
+      const line = el('p', { className: 'dialog-note' }, note);
+      if (f.type === 'path') {
+        const say = () => {
+          const missing = shareMissing(input.value.trim());
+          line.textContent = missing ? `There is no share ${missing} yet: it is made too, and not shared over the network until you choose that.` : note;
+        };
+        input.addEventListener('input', say);
+        say();
+      }
+      return el('div', { className: 'docker-template-field' }, el('label', { htmlFor: id }, f.label), input, note ? line : null);
     });
     $('docker-template-fields').replaceChildren(...fields);
     fillTemplate();
@@ -287,7 +331,7 @@
 
   function templateValues() {
     const values = {};
-    for (const input of $('docker-template-fields').querySelectorAll('input')) values[input.dataset.key] = input.value.trim();
+    for (const input of $('docker-template-fields').querySelectorAll('input, select')) values[input.dataset.key] = input.value.trim();
     return values;
   }
 
@@ -297,7 +341,12 @@
     // A password is not in the Compose file, but in the variables beside it,
     // so that the file can be shown to others.
     const secrets = new Set(template.fields.filter((f) => f.type === 'secret').map((f) => f.key));
-    $('docker-template-compose').value = template.compose.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => (secrets.has(k) ? `\${${k}}` : values[k] ?? ''));
+    let text = template.compose;
+    for (const f of template.fields.filter((x) => x.type === 'choice')) {
+      const chosen = f.options[Number(values[f.key])].text;
+      text = text.replace(`{{${f.key}}}\n`, chosen ? `${chosen}\n` : '');
+    }
+    $('docker-template-compose').value = text.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => (secrets.has(k) ? `\${${k}}` : values[k] ?? ''));
     $('docker-template-secrets').hidden = !secrets.size;
   }
 
@@ -311,13 +360,25 @@
       .join('');
   }
 
+  // Who has a port of the server already, if anyone: the server itself, or
+  // a container.
+  const OWN_PORTS = { 22: 'the server’s SSH', 80: 'Paritas’s own web page', 111: 'the server’s shares', 139: 'the server’s shares', 443: 'Paritas’s own web page', 445: 'the server’s shares', 2049: 'the server’s shares' };
+  function portUser(port) {
+    if (OWN_PORTS[port]) return OWN_PORTS[port];
+    const has = (c) => new RegExp(`:${Number(port)}->`).test(c.ports || '');
+    const p = info && info.projects.find((x) => x.containers.some(has));
+    return p ? `the stack ${p.name}` : '';
+  }
+
   function checkTemplate() {
     const values = templateValues();
     for (const f of template.fields) {
       const v = values[f.key];
+      if (f.type === 'choice' || (f.optional && !v)) continue;
       if (!v) return `Give the ${f.label.toLowerCase()}.`;
       if (/["'\\\n\r$]|\{\{/.test(v)) return `${f.label}: no quotes, backslashes or $.`;
       if (f.type === 'port' && !(/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 65535)) return `${f.label}: a port is a number from 1 to 65535.`;
+      if (f.type === 'port' && portUser(v)) return `${f.label}: ${v} is used by ${portUser(v)}. Choose another.`;
       if (f.type === 'path' && !v.startsWith('/')) return `${f.label}: give a full path, starting with /.`;
     }
     return '';
@@ -333,6 +394,14 @@
       return;
     }
     $('docker-template-submit').disabled = true;
+    const values = templateValues();
+    const missing = templateEdited ? [] : template.fields.filter((f) => f.type === 'path').map((f) => shareMissing(values[f.key]));
+    const failed = await makeShares(new Set(missing.filter(Boolean)));
+    if (failed) {
+      $('docker-template-submit').disabled = false;
+      $('docker-template-error').textContent = capitalise(failed);
+      return;
+    }
     const [ok, res] = await post('/api/docker/project', { name, compose: $('docker-template-compose').value, autostart: $('docker-template-autostart').checked, ...(env ? { env } : {}) });
     $('docker-template-submit').disabled = false;
     if (!ok) {
@@ -356,7 +425,7 @@
     $('docker-stacks').replaceChildren(
       ...list.map((p) => {
         const running = p.containers.filter((c) => c.state === 'running').length;
-        const ports = joinNodes(p.containers.flatMap((c) => portLinks(c.ports)).filter((n) => n instanceof Node));
+        const ports = joinNodes(p.containers.flatMap((c) => portLinks(c.ports, null, c.image)).filter((n) => n instanceof Node));
         const failed = p.error ? el('span', { className: 'badge crit', title: p.error }, 'Failed') : null;
         return el('tr', {}, el('td', {}, stackLink(p.name), failed ? ' ' : null, failed, ' ', newerBadge(p)), el('td', {}, stackSummary(p)), el('td', {}, p.containers.length ? `${running} of ${p.containers.length}` : '—'), el('td', {}, p.autostart ? 'Yes' : 'No: by hand'), el('td', {}, ...ports));
       }),
@@ -388,11 +457,14 @@
     }
     const panel = el('section', { className: 'panel docker-project' }, el('div', { className: 'panel-head' }, el('h2', {}, 'Containers'), stackSummary(p)));
     panel.append(el('p', { className: 'muted' }, p.autostart ? 'Starts with Docker.' : 'Started by hand.', p.folder ? ' Relative paths: ' : '', p.folder ? el('code', {}, p.folder) : ''));
-    if (p.error) panel.append(el('p', { className: 'callout crit' }, `Failed: ${p.error}`));
+    if (p.missing_shares && p.missing_shares.length) panel.append(missingShares(p));
+    else if (p.error) panel.append(el('p', { className: 'callout crit' }, `Failed: ${p.error}`));
     if (p.newer && p.newer.length) panel.append(el('p', { className: 'callout info' }, 'Newer images are there for ', ...joinNodes(p.newer.map((i) => el('code', {}, i))), '. ', el('strong', {}, 'Update'), ' downloads them and makes the containers anew; what they keep in folders and volumes stays.'));
     if (p.variables && p.variables.length) panel.append(el('p', { className: 'muted' }, 'Variables: ', ...joinNodes(p.variables.map((v) => el('code', {}, v)))));
     if (p.containers.length) {
-      panel.append(table(th('Name', 'Service', 'Image', 'State', 'Status', 'Ports'), p.containers.map((c) => el('tr', {}, el('td', {}, containerLink(c.name)), el('td', {}, c.service), el('td', { className: 'mono' }, c.image), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, c.status), el('td', {}, ...portLinks(c.ports))))));
+      panel.append(table(th('Name', 'Service', 'Image', 'State', 'Status', 'Ports'), p.containers.map((c) => el('tr', {}, el('td', {}, containerLink(c.name)), el('td', {}, c.service), el('td', { className: 'mono' }, c.image), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, c.status), el('td', {}, ...portLinks(c.ports, null, c.image))))));
+    } else if (p.busy) {
+      panel.append(el('p', { className: 'note' }, p.progress ? `${capitalise(p.progress)}. ` : 'Being started. ', 'The first start downloads the images, which takes minutes, and longer on a slow disk.'));
     } else {
       panel.append(el('p', { className: 'note' }, 'Its containers are not made yet: start it to make them.'));
     }
@@ -412,6 +484,34 @@
     actions.append(logs, el('span', { className: 'spacer' }), edit, remove);
     panel.append(actions);
     box.replaceChildren(panel);
+  }
+
+  // Makes shares that a stack names: with the usual settings, and not on the
+  // network until that is chosen.
+  async function makeShares(names) {
+    for (const name of names) {
+      const [ok, res] = await post('/api/share', { name });
+      if (!ok) return res.error || `The share ${name} could not be made.`;
+    }
+    return '';
+  }
+
+  // A stack that names shares there are none of: they are made here.
+  function missingShares(p) {
+    const names = p.missing_shares;
+    const one = names.length === 1;
+    const make = el('button', { type: 'button', className: 'button small primary' }, one ? `Make ${names[0]} and Start` : 'Make Them and Start');
+    make.addEventListener('click', async () => {
+      make.disabled = true;
+      const problem = await makeShares(names);
+      if (problem) {
+        make.disabled = false;
+        showNotice('crit', capitalise(problem));
+        return;
+      }
+      await stackAction(p.name, 'up', make);
+    });
+    return el('div', { className: 'callout warn with-action' }, el('span', {}, `Not started: there ${one ? 'is no share' : 'are no shares'} `, ...joinNodes(names.map((n) => el('strong', {}, n))), ', where it keeps files. What it wrote there would be in memory only, and lost at the next start.'), make);
   }
 
   async function stackAction(name, action, button) {
@@ -692,7 +792,7 @@
       toolbar,
     );
     const ports = d.ports.map((p) => {
-      const open = p.host && /\/tcp$/.test(p.container) ? portLinks(`${p.host}->${p.container}`, 'Open') : [];
+      const open = p.host && /\/tcp$/.test(p.container) ? portLinks(`${p.host}->${p.container}`, 'Open', d.image) : [];
       return el('tr', {}, el('td', { className: 'mono' }, p.container), el('td', {}, el('span', { className: 'mono' }, p.host || 'Not published'), open.length ? ' ' : null, ...open));
     });
     const env = d.env.map((e) => {
@@ -952,6 +1052,7 @@
     settingsTouched = false;
     $('docker-settings').hidden = !d;
     if (!d) return;
+    drawRegistries(d);
     $('docker-unavailable').hidden = !d.unavailable;
     $('docker-unavailable').textContent = d.unavailable || '';
     $('docker-enabled').checked = d.enabled;
@@ -959,6 +1060,7 @@
     const disks = s ? s.devices.filter((v) => v.mount_point || v.filesystem) : [];
     const auto = d.location === 'auto' && d.disk ? `Auto (now ${d.disk})` : 'Auto (the data disk with the most free space)';
     const options = [el('option', { value: 'auto' }, auto), el('option', { value: 'usb' }, 'Boot USB')];
+    if ((s && s.cache && s.cache.config) || d.location === 'cache') options.splice(1, 0, el('option', { value: 'cache' }, 'Cache'));
     const diskOptions = disks.map((v) => el('option', { value: v.name.replace(' ', '') }, `${capitalise(v.name)}${v.space ? `, ${human(v.space.free)} free` : ''}`));
     // A disk set but not there now (missing, or the array stopped).
     if (/^disk/.test(d.location) && !diskOptions.some((o) => o.value === d.location)) diskOptions.unshift(el('option', { value: d.location }, capitalise(d.disk || d.location)));
@@ -972,12 +1074,97 @@
     for (const input of $('docker-settings').querySelectorAll('input, select, button')) input.disabled = Boolean(d.unavailable);
   }
 
+  // ----- Registries -----
+
+  function drawRegistries(d) {
+    const list = d.registries || [];
+    $('docker-registries-panel').hidden = Boolean(d.unavailable);
+    $('docker-registries-table').hidden = !list.length;
+    $('docker-registries-none').hidden = list.length > 0;
+    $('docker-registries').replaceChildren(
+      ...list.map((r) => {
+        const change = el('button', { type: 'button', className: 'button small secondary' }, 'Edit…');
+        change.addEventListener('click', () => openRegistry(r));
+        const remove = el('button', { type: 'button', className: 'button small danger-outline' }, 'Remove…');
+        remove.addEventListener('click', async () => {
+          if (!window.confirm(`Remove the registry ${r.address}, and its login? Images from it that are here stay.`)) return;
+          const [ok, res] = await post('/api/docker/registry/remove', { address: r.address });
+          showNotice(ok ? 'ok' : 'crit', capitalise(ok ? res.done : res.error || 'Not removed.'));
+          await refresh(true);
+          if (info) drawRegistries(info);
+        });
+        const how = [r.insecure ? 'Without a check' : r.own_ca ? 'HTTPS, a certificate of its own' : 'HTTPS', r.mirror ? 'mirror of Docker Hub' : ''].filter(Boolean).join(', ');
+        return el(
+          'tr',
+          {},
+          el('th', { scope: 'row', className: 'mono' }, r.address),
+          el('td', {}, r.user || el('span', { className: 'muted' }, 'None')),
+          el('td', {}, r.insecure ? el('span', { className: 'badge warn' }, how) : how),
+          el('td', { className: 'actions' }, change, ' ', remove),
+        );
+      }),
+    );
+  }
+
+  let registry = null;
+
+  // One to be changed, or `null` for a new one. Its password and its
+  // certificate are never sent here.
+  function openRegistry(r) {
+    registry = r;
+    $('docker-registry-title').textContent = r ? `Edit ${r.address}` : 'Add Registry';
+    $('docker-registry-address').value = r ? r.address : '';
+    $('docker-registry-address').disabled = Boolean(r);
+    $('docker-registry-user').value = r ? r.user : '';
+    $('docker-registry-password').value = '';
+    $('docker-registry-password-note').textContent = r && r.user ? 'Leave it empty to keep the one there is.' : 'Leave both empty if it wants no login. A token that may only read is safest.';
+    $('docker-registry-ca').value = '';
+    $('docker-registry-ca-note').textContent = r && r.own_ca ? 'There is one: leave this empty to keep it.' : 'Only if no public authority signed the registry’s own certificate.';
+    $('docker-registry-insecure').checked = Boolean(r && r.insecure);
+    $('docker-registry-mirror').checked = Boolean(r && r.mirror);
+    $('docker-registry-more').open = Boolean(r && (r.insecure || r.mirror || r.own_ca));
+    $('docker-registry-error').textContent = '';
+    $('docker-registry-dialog').showModal();
+    $(r ? 'docker-registry-user' : 'docker-registry-address').focus();
+  }
+
+  async function submitRegistry(event) {
+    event.preventDefault();
+    const body = {
+      address: $('docker-registry-address').value.trim(),
+      user: $('docker-registry-user').value.trim(),
+      insecure: $('docker-registry-insecure').checked,
+      mirror: $('docker-registry-mirror').checked,
+    };
+    if ($('docker-registry-password').value) body.password = $('docker-registry-password').value;
+    if ($('docker-registry-ca').value.trim()) body.ca = $('docker-registry-ca').value;
+    $('docker-registry-error').textContent = '';
+    $('docker-registry-submit').disabled = true;
+    $('docker-registry-submit').textContent = body.user ? 'Logging in…' : 'Saving…';
+    const [ok, res] = await post('/api/docker/registry', body);
+    $('docker-registry-submit').disabled = false;
+    $('docker-registry-submit').textContent = 'Save';
+    if (!ok) {
+      $('docker-registry-error').textContent = capitalise(res.error || 'Not saved.');
+      return;
+    }
+    $('docker-registry-dialog').close();
+    showNotice('ok', `${capitalise(res.done)}.`);
+    await refresh(true);
+    if (info) drawRegistries(info);
+  }
+
+  $('docker-registry-add').addEventListener('click', () => openRegistry(null));
+  $('docker-registry-form').addEventListener('submit', submitRegistry);
+
   // What the chosen place means, under the list.
   function drawLocationNote() {
     const v = $('docker-disk').value;
     $('docker-location-note').textContent =
       v === 'auto'
         ? 'Docker’s data goes on the data disk with the most free space when it first starts, and stays there while that disk is in the array; if it is gone, another is chosen and Docker starts afresh there.'
+        : v === 'cache'
+          ? 'Docker’s data goes on the cache, the fastest place, as no parity is written for it. So it is not protected by parity: only a cache on two disks survives losing one. The share appdata stays on the cache too, whatever it is set to, and the mover leaves it there.'
         : v === 'usb'
           ? `Docker’s data goes in an image file on the boot stick (docker.img, 4 GiB, the most the stick’s FAT allows in one file; the stick needs 16 GB or more), outside the array: not protected by parity, and lost with the stick. Images and containers write often, which wears a USB stick out: a good stick, or few containers, is best.`
           : 'Docker’s data goes on this disk, protected by parity like the rest.';

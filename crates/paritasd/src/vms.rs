@@ -57,6 +57,10 @@ const SWTPM: &str = "/usr/bin/swtpm";
 /// What a machine's TPM keeps, in its folder: with it goes what the guest
 /// locked with it, such as a disk's encryption.
 const TPM: &str = "tpm";
+/// What is being done to a machine whose disk is not there yet.
+const COPYING: &str = "copying its disk";
+const DOWNLOADING: &str = "downloading its disk";
+
 /// Memory left to the system, which runs from it, when one is started.
 const KEEP_FREE: u64 = 512 << 20;
 /// How long a machine has to shut down when asked.
@@ -93,7 +97,8 @@ pub struct VmSpec {
     /// Its disk's size, in GiB; it takes space as it is filled. 0 for none.
     pub disk_gib: u64,
     /// For a new machine: an image its disk is copied from
-    /// (`/mnt/user/isos/haos_ova.qcow2`). Not kept.
+    /// (`/mnt/user/isos/haos_ova.qcow2`), or `template:haos` for one that
+    /// is downloaded (see [`crate::vm_templates`]). Not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// An image in its CD drive (`/mnt/user/isos/debian.iso`), if any.
@@ -130,6 +135,9 @@ pub struct VmConfig {
     pub uuid: String,
     /// Its machine type.
     pub machine: String,
+    /// The template it was made from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// The settings of all machines.
@@ -255,6 +263,9 @@ pub struct VmsInfo {
     /// The guest tools there are for them.
     #[serde(default)]
     pub tools: GuestTools,
+    /// What machines can be made from (see [`crate::vm_templates`]).
+    #[serde(default)]
+    pub templates: Vec<crate::vm_templates::TemplateInfo>,
 }
 
 /// What can be done to a machine.
@@ -400,7 +411,10 @@ impl VmSpec {
             return Err("a disk is at most 64 TiB".into());
         }
         if let Some(image) = &self.image {
-            check_image(image)?;
+            match crate::vm_templates::named(image) {
+                Some(template) => drop(template?),
+                None => drop(check_image(image)?),
+            }
         }
         if self.disk_gib == 0 && self.iso.is_none() && self.image.is_none() {
             return Err("give it a disk, an image in its CD drive, or both".into());
@@ -1355,6 +1369,7 @@ impl Vms {
             })
             .collect();
         VmsInfo {
+            templates: crate::vm_templates::all(),
             unavailable: self.config.is_none().then(|| NOT_MANAGED.to_string()),
             enabled: settings.enabled,
             ready: ready.is_some(),
@@ -1597,7 +1612,7 @@ impl Vms {
         if let Some(words) = location {
             let new = Location::parse(words)
                 .ok()
-                .filter(|l| *l != Location::Stick)
+                .filter(|l| !matches!(l, Location::Stick | Location::Cache))
                 .ok_or_else(|| {
                     format!(
                         "{words:?}: the machines' disks go on auto or a data disk such as disk2"
@@ -1841,8 +1856,23 @@ impl Vms {
                 return Err(format!("{iso}: there is no such image"));
             }
         }
-        let image = spec.image.take();
+        let mut image = spec.image.take();
         let mut copied = None;
+        let mut template = None;
+        if let Some(t) = image.as_deref().and_then(crate::vm_templates::named) {
+            let t = t?;
+            if !new {
+                return Err("a machine is made from a template only when it is new".into());
+            }
+            if spec.memory_mib < t.least_mib {
+                return Err(format!("{} needs {} MiB of memory", t.title, t.least_mib));
+            }
+            spec.disk_gib = spec.disk_gib.max(t.disk_gib);
+            spec.uefi = true;
+            spec.secure = false;
+            image = None;
+            template = Some(t);
+        }
         if let Some(image) = image {
             if !new {
                 return Err("a machine gets its disk from an image only when it is made".into());
@@ -1874,6 +1904,7 @@ impl Vms {
                 spec,
                 uuid: new_uuid()?,
                 machine: MACHINE.into(),
+                template: template.map(|t| t.id.to_string()),
             },
         };
         let dir = ready.folder.join(&name);
@@ -1886,7 +1917,7 @@ impl Vms {
             ));
         }
         std::fs::create_dir_all(&host_dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if let Err(e) = self.make_files(&config, &dir, copied.is_none()) {
+        if let Err(e) = self.make_files(&config, &dir, copied.is_none() && template.is_none()) {
             if new {
                 let _ = std::fs::remove_dir_all(&host_dir);
             }
@@ -1899,6 +1930,13 @@ impl Vms {
         )
         .map_err(|e| format!("{}: {e}", file.display()))?;
         self.state.lock().unwrap().failed.remove(&name);
+        if let Some(t) = template {
+            self.fetch_disk(&config, t, dir)?;
+            return Ok(format!(
+                "{name} is made: {} is being downloaded for it",
+                t.title
+            ));
+        }
         if let Some((image, kind)) = copied {
             let gib = config.spec.disk_gib;
             self.copy_disk(&name, image.clone(), kind, dir, gib)?;
@@ -1972,27 +2010,13 @@ impl Vms {
             .lock()
             .unwrap()
             .busy
-            .insert(name.into(), "copying its disk".into());
+            .insert(name.into(), COPYING.into());
         let (me, name) = (Arc::clone(self), name.to_string());
         let work = move || {
-            let part = dir.join("disk.new");
-            let to = format!("{IMAGE_OUT}/disk.new");
-            let args = ["convert", "-q", "-f", kind, "-O", "qcow2", IMAGE_IN, &to];
-            let path = part.display().to_string();
-            let size = format!("{gib}G");
-            let resize = ["resize", "-q", "-f", "qcow2", &path, &size];
-            let done = me
-                .image_tool(&name, &image, Some(&dir), &args)
-                .and_then(|_| me.programs.run("qemu-img", &resize))
-                .and_then(|_| {
-                    let disk = dir.join("disk.qcow2");
-                    std::fs::rename(me.programs.host(&part), me.programs.host(&disk))
-                        .map_err(|e| format!("{}: {e}", disk.display()))
-                });
+            let done = me.convert(&name, &image, kind, &dir, gib);
             let mut s = me.state.lock().unwrap();
             s.busy.remove(&name);
             if let Err(e) = done {
-                let _ = std::fs::remove_file(me.programs.host(&part));
                 let why = format!(
                     "its disk was not copied from {image}: {e}. Remove the machine, and make it anew"
                 );
@@ -2008,6 +2032,142 @@ impl Vms {
             .map_err(|e| format!("cannot copy its disk: {e}"))
     }
 
+    /// Makes a machine's disk, of `gib`, of the image.
+    fn convert(
+        &self,
+        name: &str,
+        image: &str,
+        kind: &str,
+        dir: &Path,
+        gib: u64,
+    ) -> Result<(), String> {
+        let part = dir.join("disk.new");
+        let to = format!("{IMAGE_OUT}/disk.new");
+        let args = ["convert", "-q", "-f", kind, "-O", "qcow2", IMAGE_IN, &to];
+        let path = part.display().to_string();
+        let size = format!("{gib}G");
+        let resize = ["resize", "-q", "-f", "qcow2", &path, &size];
+        let done = self
+            .image_tool(name, image, Some(dir), &args)
+            .and_then(|_| self.programs.run("qemu-img", &resize))
+            .and_then(|_| {
+                let disk = dir.join("disk.qcow2");
+                std::fs::rename(self.programs.host(&part), self.programs.host(&disk))
+                    .map_err(|e| format!("{}: {e}", disk.display()))
+            });
+        if done.is_err() {
+            let _ = std::fs::remove_file(self.programs.host(&part));
+        }
+        done
+    }
+
+    /// Downloads a template's image to the machine's disk, in the background,
+    /// and starts the machine if it starts with the array.
+    fn fetch_disk(
+        self: &Arc<Self>,
+        config: &VmConfig,
+        template: &'static crate::vm_templates::Template,
+        dir: PathBuf,
+    ) -> Result<(), String> {
+        let (name, gib) = (config.spec.name.clone(), config.spec.disk_gib);
+        let start = config.spec.autostart;
+        let doing = |what: &str| format!("{DOWNLOADING} ({what})");
+        let first = doing("looking for the newest");
+        let mut s = self.state.lock().unwrap();
+        s.busy.insert(name.clone(), first);
+        drop(s);
+        let me = Arc::clone(self);
+        let work = move || {
+            let (list, packed, image) = (
+                dir.join("releases.json"),
+                dir.join("image.zip"),
+                dir.join("image.vmdk"),
+            );
+            // Told by the hundredth, and stopped when the disk is needed no
+            // more.
+            let step = |words: &'static str| {
+                let (me, name) = (&me, &name);
+                move |done: u64, of: u64| {
+                    let mut s = me.state.lock().unwrap();
+                    let percent = (done * 100).checked_div(of).unwrap_or(0).min(100);
+                    let words = format!("{DOWNLOADING} ({words}{percent}%)");
+                    s.busy.insert(name.clone(), words);
+                    s.ready.is_some() && !me.cancelled()
+                }
+            };
+            let run = || -> Result<(), String> {
+                let programs = &me.programs;
+                programs.download(
+                    &template.releases(),
+                    &list,
+                    crate::vm_templates::MAX_LIST,
+                    &|_, _| !me.cancelled(),
+                )?;
+                let text = std::fs::read_to_string(programs.host(&list))
+                    .map_err(|e| format!("the list of releases: {e}"))?;
+                let found = template.newest(&text)?;
+                // The image packed, unpacked, and the disk made of it.
+                let needed = found.bytes * 7;
+                if programs.free(&dir).is_some_and(|f| f < needed) {
+                    return Err(format!(
+                        "there is not enough room for it on the machines' data disk: {} GiB are \
+                         needed",
+                        needed.div_ceil(1 << 30)
+                    ));
+                }
+                programs.download(&found.url, &packed, found.bytes, &step(""))?;
+                if programs.sha256(&packed)? != found.sha256 {
+                    return Err(
+                        "what came is not the image its maker names: it was not used".into(),
+                    );
+                }
+                crate::vm_templates::unpack(
+                    &programs.host(&packed),
+                    &programs.host(&image),
+                    &step("unpacking, "),
+                )?;
+                let _ = std::fs::remove_file(programs.host(&packed));
+                let from = image.display().to_string();
+                let info = ["info", "--output=json", "-f", "vmdk", IMAGE_IN];
+                let bytes = image_size(&me.image_tool(&name, &from, None, &info)?)?;
+                let mut s = me.state.lock().unwrap();
+                s.busy.insert(name.clone(), COPYING.into());
+                drop(s);
+                me.convert(&name, &from, "vmdk", &dir, gib.max(bytes.div_ceil(1 << 30)))
+            };
+            let done = run();
+            for f in [&list, &packed, &image] {
+                let _ = std::fs::remove_file(me.programs.host(f));
+            }
+            me.state.lock().unwrap().busy.remove(&name);
+            let title = template.title;
+            match done {
+                Ok(()) if start => {
+                    if let Err(e) = me.start(&name) {
+                        let mut s = me.state.lock().unwrap();
+                        s.failed
+                            .insert(name, format!("it was made, but not started: {e}"));
+                    }
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    let why = format!(
+                        "{title} did not get on its disk: {e}. Remove the machine, and make it anew"
+                    );
+                    let mut s = me.state.lock().unwrap();
+                    s.failed.insert(name.clone(), why.clone());
+                    drop(s);
+                    me.tell(&format!("Virtual machine {name} has no disk"), &why);
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("paritas-vm-fetch".into())
+            .spawn(work)
+            .map(drop)
+            .map_err(|e| format!("cannot download it: {e}"))
+    }
+
     /// Ends the copying of disks, which holds the data disk, and waits for it.
     fn end_copies(&self) {
         let copying = || -> Vec<String> {
@@ -2015,7 +2175,7 @@ impl Vms {
             let copying = s
                 .busy
                 .iter()
-                .filter(|(_, what)| *what == "copying its disk");
+                .filter(|(_, what)| *what == COPYING || what.starts_with(DOWNLOADING));
             copying.map(|(name, _)| name.clone()).collect()
         };
         for name in copying() {
@@ -2258,6 +2418,11 @@ impl Vms {
         ] {
             let path = dir.join(file);
             if needed && !self.programs.host(&path).is_file() {
+                if file == "disk.qcow2" && config.template.is_some() {
+                    return Err(
+                        "its disk was not finished: remove the machine, and make it anew".into(),
+                    );
+                }
                 return Err(format!("{} is not there", path.display()));
             }
         }
@@ -2900,6 +3065,7 @@ mod tests {
             spec: spec("web"),
             uuid: "0123abcd-4567-4abc-8def-0123456789ab".into(),
             machine: MACHINE.into(),
+            template: None,
         };
         c.spec.nics[0].mac = "52:54:00:00:00:01".into();
         let line = |c: &VmConfig, kvm| {

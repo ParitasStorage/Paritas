@@ -30,7 +30,7 @@ pub trait Backend: Send + Sync {
     fn disks(&self) -> Result<Vec<DiskInfo>, String>;
     /// Replaces a missing member with a disk, which must be blank or that
     /// member's own disk (never forced from the web).
-    fn replace(&self, member: &str, disk: &Path) -> Result<String, String>;
+    fn replace(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String>;
     /// Stops the array.
     fn stop(&self) -> Result<String, String>;
     /// Accepts out-of-date data disks as they are and starts the stopped
@@ -297,6 +297,17 @@ pub trait Backend: Send + Sync {
     }
     /// Looks for newer images of the containers now.
     fn look_for_images(&self) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Adds a registry of images, or changes one.
+    fn set_registry(
+        &self,
+        _registry: paritasd::docker_registries::NewRegistry,
+    ) -> Result<String, String> {
+        Err(DOCKER_HERE.into())
+    }
+    /// Forgets a registry.
+    fn remove_registry(&self, _address: &str) -> Result<String, String> {
         Err(DOCKER_HERE.into())
     }
     /// A Compose project's variables, as they were written.
@@ -712,7 +723,7 @@ pub trait Backend: Send + Sync {
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Err(HARDWARE_HERE.into())
     }
-    /// The kernel's messages (Hardware › Kernel Log).
+    /// The kernel's messages (Tools › Hardware › Kernel Log).
     fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
         Err(HARDWARE_HERE.into())
     }
@@ -882,11 +893,11 @@ mod socket {
             })
         }
 
-        fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
+        fn replace(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String> {
             self.done(&Request::Replace {
                 member: member.into(),
                 disk: disk.into(),
-                force: false,
+                force: erase,
             })
         }
 
@@ -1283,6 +1294,19 @@ mod socket {
 
         fn look_for_images(&self) -> Result<String, String> {
             self.done(&Request::LookForImages)
+        }
+
+        fn set_registry(
+            &self,
+            registry: paritasd::docker_registries::NewRegistry,
+        ) -> Result<String, String> {
+            self.done(&Request::SetRegistry { registry })
+        }
+
+        fn remove_registry(&self, address: &str) -> Result<String, String> {
+            self.done(&Request::RemoveRegistry {
+                address: address.into(),
+            })
         }
 
         fn save_project(
@@ -1944,7 +1968,7 @@ impl Backend for SocketBackend {
         Err("needs Linux".into())
     }
 
-    fn replace(&self, _: &str, _: &Path) -> Result<String, String> {
+    fn replace(&self, _: &str, _: &Path, _: bool) -> Result<String, String> {
         Err("needs Linux".into())
     }
 

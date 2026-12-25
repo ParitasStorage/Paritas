@@ -53,6 +53,7 @@ fn machine(n: u8, state: &'static str, mut spec: VmSpec) -> (String, Machine) {
                 spec,
                 uuid: format!("00000000-0000-4000-a000-0000000000{n:02x}"),
                 machine: "pc-q35-10.0".into(),
+                template: None,
             },
         },
     )
@@ -214,6 +215,7 @@ impl DemoVms {
             .map(|m| m.config.spec.memory_mib)
             .sum();
         VmsInfo {
+            templates: paritasd::vm_templates::all(),
             unavailable: None,
             enabled: s.enabled,
             ready,
@@ -338,7 +340,19 @@ impl DemoVms {
             }
             (None, true) => {
                 let n = s.machines.len() as u8 + 10;
-                s.machines.extend([machine(n, "stopped", spec)]);
+                let template = spec
+                    .image
+                    .take()
+                    .and_then(|i| i.strip_prefix("template:").map(String::from));
+                // One from a template is there at once in the demo, and runs.
+                let state = if template.is_some() && spec.autostart {
+                    "running"
+                } else {
+                    "stopped"
+                };
+                let (at, mut made) = machine(n, state, spec);
+                made.config.template = template;
+                s.machines.insert(at, made);
                 Ok(format!("{name} is made"))
             }
         }
@@ -475,6 +489,8 @@ struct Screen {
     /// How far the greeting got.
     step: u8,
     drawn: bool,
+    /// Whether the last picture is out of date.
+    stale: bool,
     /// Moves a square, so that typing is seen to do something.
     typed: usize,
 }
@@ -523,6 +539,7 @@ impl Screen {
             }
         }
         self.drawn = true;
+        self.stale = false;
     }
 
     /// Takes one message from what the page sent, if all of it has come.
@@ -568,7 +585,9 @@ impl Screen {
                     3 if !self.drawn || self.took[1] == 0 => self.draw(),
                     4 | 255 => {
                         self.typed += 1;
-                        self.draw();
+                        // One picture for all that was typed until the last
+                        // one has gone out: each is a megabyte.
+                        self.stale = true;
                     }
                     _ => {}
                 }
@@ -586,8 +605,11 @@ impl Terminal for DemoScreen {
         let s = self.0.lock().unwrap();
         let (mut s, _) = self
             .1
-            .wait_timeout_while(s, wait, |s| s.out.is_empty())
+            .wait_timeout_while(s, wait, |s| s.out.is_empty() && !s.stale)
             .unwrap();
+        if s.out.is_empty() && s.stale {
+            s.draw();
+        }
         if s.out.is_empty() {
             return Ok(None);
         }

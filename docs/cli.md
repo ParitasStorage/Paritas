@@ -435,30 +435,42 @@ notification says when it is done.
   change has to be started again.
 - A *missing* disk is replaced instead (`paritas replace`), as there is nothing to copy.
 
-The web page has it on **Storage › Assign Disks**, as *Change…* beside each disk.
+The web page has it on **Storage › Array › Assignment**, as *Change…* beside each disk.
 
 ### `paritas web [--listen <ADDRESS:PORT>] [--tls auto|on|off] [--cert <PATH> --key <PATH>] [--password-file <PATH>] [--redirect <ADDRESS:PORT>] [--demo]`
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
-groups that open and close: **Dashboard**; **Storage** (**Array**,
-**Assign Disks**, **Cache**, **Parity Check**, **Spin Down**, **Unassigned Disks**); **Shares**; **Tools** (**File Explorer**, **File Transfer**, **Console**); **Users**;
-**Docker** (**Overview**, **Templates**, **Stacks**, **Containers**,
-**Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **VM Settings**); **Hardware** (**Overview**,
-**PCI Devices**, **USB Devices**, **Kernel Log**); **Notifications**; **Packages**; and **Settings** (**System**, **Network**, **Boot Disk**, **Notification
-Delivery**, **Update**, **Logs**, **Diagnostics**). Each disk on the Array page leads to its own page (**Storage
+groups that open and close: **Dashboard**; **Storage** (**Array**, with the tabs *Status*, *Assignment*
+and *Cache*; **Actions**; **Unassigned Disks**; **Settings**: parity checks, file checksums, self-tests and spinning
+down); **Shares**; **Users**;
+**Docker** (**Overview**, **Templates**, **Stacks**, **Containers**, **Images**,
+**Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **Templates**, **VM Settings**);
+**Notifications**; **Tools** (**File Explorer**, **File Transfer**, **Console**, **Packages**, and **Hardware**, with the tabs
+*Overview*, *PCI Devices*, *USB Devices*, *SAS Cards* and *Kernel Log*); and **Settings** (**System**, **Network**, **Remote Access**,
+**UPS**, **Boot Disk**, **Notification
+Delivery**, **Update**, **Logs**, **Diagnostics**).
+
+**Storage › Actions** leads through what is done to an array, step by step: replacing a disk
+(rebuilt if it is missing, copied if it still works), adding one, moving to a larger one, taking one out, a second
+parity disk, and a cache. Each step looks at how things are, so a guide goes on where it was after a
+restart; what was chosen is kept in the browser.
+
+Each disk on the Array page leads to its own page (**Storage
 › Disk 2**, logged in). Beside its entries the menu shows what needs
-attention: the array's state when it is stopped, degraded or rebuilding,
+attention, a closed group too: the array's state when it is stopped, degraded, rebuilding or a disk is added or removed,
 a parity check's progress, how many disks are unassigned, how many
 Docker projects failed (as of logging in, or the Docker pages) and how many
 notifications are unread. The button at its top collapses it to a rail of
 icons (names on hover, a dot on a group that needs attention), which the
 browser remembers; on a phone it is a drawer opened from the header.
+The array's identity, its generation and how many regions are being written to are on the
+Array page; parity that a crash left in doubt is told of there and on the Dashboard.
 *Find a page* (or `/`) narrows the menu to the pages whose name or
 keywords match ("ssh" finds System) and Enter opens the first. The header
 keeps the array's health and the notification bell on every page; the bell
 shows how many notifications are unread and opens the latest few, with
 *Mark all read* and a link to the **Notifications** page. Each page has
-its own address (`#/storage`, `#/storage/check`, `#/storage/unassigned`,
+its own address (`#/storage`, `#/storage/actions/replace`, `#/storage/settings`, `#/storage/unassigned`,
 `#/settings/system`, `#/hardware/usb`, `#/disk/disk2`, `#/files/share%2Fmedia/photos`,
 `#/notifications`, …; `#/main`, of
 earlier versions, leads to the Array page), so it can be bookmarked and
@@ -483,9 +495,10 @@ outline, with each disk's size, space used and any problem; and the
 **Chassis view**, a drawing of the server with each disk in a labelled bay
 and a light for its state. *Chassis…* sets whether drives go in from the
 front (most towers and rack servers: drawn from the front) or from the top
-(such as 45Drives' servers: drawn from above), how many bays there are and
+(such as 45Drives' servers: drawn from above), whether they lie flat or
+stand upright side by side (as in most desktop NAS boxes), how many bays there are and
 how many are in a row; the disks fill the bays in order, data disks, then
-parity, then the cache disk (*C*, leading to **Storage › Cache**), until *Arrange* puts them where they are: click a disk then a bay
+parity, then the cache disk (*C*, leading to **Storage › Array › Cache**), until *Arrange* puts them where they are: click a disk then a bay
 (or the arrow keys and Enter), or drag a disk to a bay, to swap them;
 *Back to the default order* undoes that. A disk that is not in the chassis
 (in a USB enclosure, say) goes in the dashed **External** area beside it:
@@ -584,7 +597,7 @@ for array disks, without waking a disk that spun down; not for a disk in
 use or unreadable) and what is on it: blank, data, a
 member of this or another array, in use, or unreadable. The boot stick
 is not listed: it is the system's own, shown on **Settings › Boot Disk**;
-nor is the cache's disk, shown on **Storage › Cache** (making an array,
+nor is the cache's disk, shown on **Storage › Array › Cache** (making an array,
 adding a disk, mounting it or writing an image to it is refused too, until
 `paritas cache remove`). *Look for new disks* asks the controllers to look again, as
 `paritas rescan` does. The list is shown with the array stopped, or with
@@ -617,7 +630,7 @@ the current one, or with `paritas web-password`, which needs no code.
 
 Logged in, it can also:
 
-- **Assign disks to the array**, on **Storage › Assign Disks**: a row a
+- **Assign disks to the array**, on **Storage › Array › Assignment**: a row a
   slot, parity P and Q, each data disk and the cache, with the disk in it,
   its size used and its state.
   - **With no array yet** (*Create array…* on Storage leads there), each
@@ -639,7 +652,7 @@ Logged in, it can also:
     says how much of a larger disk is used. The array then starts by itself
     and brings the disk in in the background. A missing member has
     *Replace…* (below), and an empty cache slot, with the array running,
-    takes a disk as the cache (formatted XFS, as on Storage › Cache). Disks
+    takes a disk as the cache (formatted XFS, as on Storage › Array › Cache). Disks
     cannot be taken out of the array yet.
 - **Add a data disk**, with the array stopped, from Storage › Unassigned
   disks too: each unassigned disk has an *Add to array…* button, which says
@@ -989,7 +1002,7 @@ a virtual disk; nothing is sent over USB but the ATA command, as some USB
 bridges take a stop for an eject) is not tried again until the server
 restarts; `spin-down`, the status and a notification say why. The health
 reading leaves a spun-down disk alone. `paritas status` marks a spun-down
-disk `spun down`; the web page's **Storage › Spin Down** shows the same and
+disk `spun down`; the web page's **Storage › Settings** shows the same and
 sets the delays.
 
 ### `paritas stop [--exit]`
@@ -1093,7 +1106,7 @@ as for `replace`: `disk2`, `P`, `parity Q`, ….
 | --- | --- |
 | `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), every SMART attribute the disk reports (as `smartctl -A`: for ATA disks the normalised value, worst and threshold besides the raw value, and which have failed), and its health history. |
 | `test <MEMBER>` | Start a short self-test (a couple of minutes). |
-| `schedule --every <DAYS>` | How often each disk of the array runs an extended self-test by itself: from 7 to 365 days, 90 at first, `0` for never. Disks take turns, one at a time, and never while the array checks or rebuilds; a disk seen for the first time waits a week. A disk under test is not spun down, which would end the test. A notification tells how each went. Also on the web page, on Storage › Parity Check. Needs `paritas serve`. |
+| `schedule --every <DAYS>` | How often each disk of the array runs an extended self-test by itself: from 7 to 365 days, 90 at first, `0` for never. Disks take turns, one at a time, and never while the array checks or rebuilds; a disk seen for the first time waits a week. A disk under test is not spun down, which would end the test. A notification tells how each went. Also on the web page, on Storage › Settings. Needs `paritas serve`. |
 | `ack <MEMBER>` | Acknowledge the disk's warning counts as they are now (reallocated and pending sectors, link CRC errors): while they stay the same, they no longer warn, light the bell or the banner, and `show` lists them as acknowledged; one that grows warns and notifies again. Counts that mean failing (uncorrectable sectors, media errors) cannot be acknowledged. Kept by the disk's serial number in the state folder (`health-acks.json`), so they follow the disk. Needs `paritas serve`. |
 | `ack <MEMBER> --undo` | Forget that: the counts warn again. |
 | `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
@@ -1292,7 +1305,8 @@ it in `/mnt/cache/media`), and unmounted at stop.
   place of one of the two that are there. The disk is erased, and has to be as
   large as the cache's partition. The cache is used meanwhile; `show` follows it.
 - **`remove`** stops using it: the shares no longer see its files, and it
-  is unmounted; its files stay on its disk. Refused while the mover runs,
+  is unmounted; its files stay on its disk. Refused while Docker keeps its data
+  there, while the mover runs,
   and while it holds files of shares (in their folders): set those shares
   to `--cache yes` and run the mover first, or pass `--force`, and their
   files on it are no longer seen.
@@ -1340,7 +1354,7 @@ links are moved as links; other special files are left. Writes to the
 data disks go through the array, so parity follows. A stop waits up to
 30 seconds for the file being moved, then says the mover is busy.
 
-The web page's **Storage › Cache** does the same: it makes the cache from
+The web page's **Storage › Array › Cache** does the same: it makes the cache from
 the unassigned disks (with a confirmation to erase one that is not blank),
 shows its space, what waits for the mover and the mover's runs, has *Move
 now* and *Stop*, the settings, and *Stop using it…*. A share's settings
@@ -1464,6 +1478,10 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   - **`auto`** (the default): on the data disk with the most free space
     when Docker first starts, kept while that disk is mounted; if it is
     not, another is chosen the same way, and Docker starts afresh there.
+  - **`cache`**: on the cache, the fastest place, as no parity is written for it: so
+    only a cache on two disks survives losing one. In `/mnt/cache/.paritas/docker`, with the
+    projects' folders in the share `appdata`, whose new files stay on the cache too while
+    Docker's data is there, whatever the share is set to: the mover leaves them alone.
   - **`usb`**: on the boot stick, in a filesystem image of its own
     (`docker.img` at the stick's top, ext4, mounted on
     `/run/paritas/docker`; the stick's FAT cannot hold Docker's data):
@@ -1481,7 +1499,7 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   downloaded again, and volumes stay where they were. If Docker cannot
   start at the new place (a stick too small, a disk not mounted), it is
   started again where it was, and the setting is not changed. Also on the web
-  page, as **Data on**: *Auto*, *Boot USB* or a disk.
+  page, as **Data on**: *Auto*, *Cache*, *Boot USB* or a disk.
 - **`disable`** stops it and its containers, and no longer starts it.
 - **`updates`** asks the images' registries (Docker Hub and the like) which
   containers have a newer image, and lists them. Paritas does so by itself
@@ -1490,7 +1508,16 @@ size (Docker's `local` log driver). Needs `paritas serve`.
   does that. What is compared is what the image's tag names now: `10` or
   `latest` move on, but a new version under another tag is not told of, nor
   are images made here or named by their digest. A registry that asks for a
-  login is not looked up.
+  login is looked up if its login is known (`registry`).
+- **`registry list | set <ADDRESS> | remove <ADDRESS>`**: registries of your own, or that want a login. An image comes from
+  one if its name begins with the address (`registry.example.com/app:1`). `set` adds one or changes it, keeping what is
+  not given: `--user <NAME>` (the password or access token is asked for, or read from standard input with
+  `--stdin`; `''` for no login), `--ca <FILE|none>` (the certificate of the authority that signed the registry's own),
+  `--insecure` (without HTTPS, or without checking the certificate: only in a network you trust) and
+  `--mirror` (asked for Docker Hub's images first). The address `docker.io` is Docker Hub. While Docker runs, the login
+  is tried, and nothing is changed if it does not work; no container is stopped. They are kept with Docker's
+  settings on the stick, passwords too, and in its backups; the passwords are not shown again. Also under
+  **Docker › Docker Settings › Registries**.
 - **`images`** lists the images: the size of each, the containers using it,
   or what it takes alone if none does, and what they take together.
 - **`prune`** removes the images that lost their name to a newer one, which
@@ -1512,7 +1539,12 @@ disk (`/mnt/disk2/appdata/<name>`); absolute ones such as
 `/mnt/user/media` reach the shares. Names are up to 40 lowercase letters,
 digits, `-` and `_`. Needs `paritas serve`.
 
-- **`list`** shows each project, how many of its containers run, and
+A project that names a share there is none of (`/mnt/user/projects`) is not started, and
+says so: Docker would make the folder in memory, where what the project writes is lost at the
+next start. On the web page the share can be made at once.
+
+- **`list`** shows each project, how many of its containers run (or how far the download of
+  its images is), and
   each container's service, image, status and published ports.
 - **`show <NAME>`** prints its Compose file, and **`env <NAME>`** its
   variables, passwords and all.
@@ -1614,7 +1646,9 @@ like the rest, which takes space as it is filled.
   later, never smaller; 0 for none), `--image` (with `create`: copy its disk
   from this image in a share, `.qcow2`, `.vmdk`, `.vdi`, `.vhdx`, `.vhd`, `.img`
   or `.raw`, which stays as it is; the disk is at least as large as the
-  image's, and one that needs further files is refused), `--iso` (a disc image
+  image's, and one that needs further files is refused; `--image template:haos` downloads the newest image
+  of Home Assistant OS instead, from its maker's releases, checks its SHA-256, and starts the machine if it has
+  `--autostart`), `--iso` (a disc image
   in a share, by full path; `none` takes it out), `--bios` (rather than UEFI), `--secure`
   (Secure Boot and a TPM 2.0, both of which Windows 11 asks for; its TPM is
   kept with its disk, and `--secure false` takes both away),
@@ -1780,13 +1814,13 @@ Needs `paritas serve`.
 
 Each disk has its list on itself, in `.paritas/checksums`. A file that is moved to
 another disk or folder counts as new. The web page has the same on **Storage ›
-Parity Check**.
+Settings**.
 
 ### `paritas sas show | take <FOLDER> | update <CARD> <FIRMWARE> [--bios <FILE>] [--yes] | remove <FILE>`
 
 SAS cards (HBAs) with an LSI, Avago or Broadcom chip: `show` gives each one's
 model, chip, firmware, SAS address and disks, as its driver tells. The web page
-has the same on **Hardware › SAS Cards**.
+has the same on **Tools › Hardware › SAS Cards**.
 
 Their firmware is updated with Broadcom's own programs, `sas2flash` (SAS2
 chips) and `sas3flash` (SAS3, up to the SAS33xx). Broadcom's terms do not let
@@ -2114,7 +2148,7 @@ disagreed with the data. The last 50 checks are kept.
 | `--cancel` | Cancel it; what it found so far is kept in the history. |
 | `--every <DAYS>` | Run a check every `DAYS` days, counted from the last one that finished (`0`: never). The default is every 30 days. Scheduled checks only report. |
 
-The web page's **Storage › Parity Check** page shows the same,
+The web page's **Storage › Settings** page shows the same,
 with *Check parity* (report only, or repair), *Pause*, *Resume*,
 *Cancel*, the history and the schedule.
 

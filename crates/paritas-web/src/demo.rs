@@ -69,6 +69,18 @@ fn demo_clock(state: &State) -> u64 {
     (paritasd::notify::now() as i64 + state.clock_offset.unwrap_or(-243 * 86400)) as u64
 }
 
+/// The disks outside the array that may come into it, and their size in TB
+/// (see [`Demo::disks`]).
+const SPARES: [(&str, u64); 7] = [
+    ("/dev/sdg", 8),
+    ("/dev/sdh", 2),
+    ("/dev/sdi", 4),
+    ("/dev/sdj", 4),
+    ("/dev/sdk", 8),
+    ("/dev/sdl", 2),
+    ("/dev/sdn", 10),
+];
+
 #[derive(Clone, Debug, Default)]
 struct State {
     /// The certificate gotten for the page, and since when.
@@ -109,6 +121,8 @@ struct State {
     /// Data disks added in the demo: each disk, the bytes it uses, and
     /// when (folded in over a minute).
     added: Vec<(PathBuf, u64, Instant)>,
+    /// The filesystems made on those, by the disk's name.
+    formatted_added: std::collections::BTreeMap<String, String>,
     /// The filesystem made on disk 4, if any.
     formatted: Option<String>,
     /// Shares with settings, and whether each has files.
@@ -558,6 +572,16 @@ const DEMO_RUNNING: &str = "0.1.0";
 const DEMO_PREVIOUS: &str = "0.0.9";
 
 impl Demo {
+    /// The names of the shares, and of the one kept for Docker's projects.
+    fn share_names(&self) -> std::collections::BTreeSet<String> {
+        let shares = self.shares().ok().flatten().unwrap_or_default();
+        shares
+            .into_iter()
+            .map(|s| s.config.name)
+            .chain([paritasd::docker::APPDATA.to_string()])
+            .collect()
+    }
+
     /// A demo array with disk 3 missing.
     pub fn new() -> Demo {
         let demo = Demo::default();
@@ -956,10 +980,11 @@ impl Backend for Demo {
             // Made-up serial numbers; disk 4 is on a slow link.
             about: Some(paritasd::control::DiskAbout {
                 model: None,
-                serial: Some(format!(
-                    "DEMO{:04}",
-                    name.bytes().map(u32::from).sum::<u32>()
-                )),
+                // Of a spare that took a member's place: the spare's own.
+                serial: Some(match SPARES.iter().find(|(path, _)| *path == disk) {
+                    Some((path, tb)) => format!("DEMO{}{tb}", path[5..].to_uppercase()),
+                    None => format!("DEMO{:04}", name.bytes().map(u32::from).sum::<u32>()),
+                }),
                 transport: Some(if name == "disk 4" { "usb" } else { "sata" }.into()),
                 link_mbps: (name == "disk 4").then_some(480),
             }),
@@ -1122,14 +1147,22 @@ impl Backend for Demo {
             })
             .collect();
         for (k, (_, bytes, _)) in state.added.iter().enumerate() {
+            let name = format!("disk {}", 5 + k);
+            let filesystem = state.formatted_added.get(&name).cloned();
             devices.push(DeviceStatus {
-                name: format!("disk {}", 5 + k),
                 path: format!("/dev/ublkb{}", 4 + k).into(),
                 bytes: *bytes,
                 emulated: false,
-                mount_point: None,
-                space: None,
-                filesystem: None,
+                mount_point: filesystem
+                    .as_ref()
+                    .map(|_| format!("/mnt/disk{}", 5 + k).into()),
+                space: filesystem.as_ref().map(|_| paritasd::fs::Space {
+                    bytes: *bytes,
+                    used: 0,
+                    free: *bytes,
+                }),
+                name,
+                filesystem,
                 mount_error: None,
                 fs_check: None,
                 unknown_data: false,
@@ -1346,7 +1379,7 @@ impl Backend for Demo {
         Ok(added.words(disk, None))
     }
 
-    fn replace(&self, member: &str, disk: &Path) -> Result<String, String> {
+    fn replace(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String> {
         let spares = self.disks()?;
         let mut state = self.state.lock().unwrap();
         let member = paritasd::names::parse_member(member)?;
@@ -1359,7 +1392,7 @@ impl Backend for Demo {
         let Some(spare) = spares.iter().find(|d| d.path == disk) else {
             return Err(format!("{}: no such disk", disk.display()));
         };
-        if spare.contents != DiskContents::Blank {
+        if spare.contents != DiskContents::Blank && !erase {
             return Err(format!(
                 "{} is not blank; pass --force to destroy its contents",
                 disk.display()
@@ -2018,6 +2051,17 @@ impl Backend for Demo {
         self.docker.look()
     }
 
+    fn set_registry(
+        &self,
+        registry: paritasd::docker_registries::NewRegistry,
+    ) -> Result<String, String> {
+        self.docker.set_registry(&registry)
+    }
+
+    fn remove_registry(&self, address: &str) -> Result<String, String> {
+        self.docker.remove_registry(address)
+    }
+
     fn project_env(&self, name: &str) -> Result<String, String> {
         self.docker.env(name)
     }
@@ -2033,7 +2077,9 @@ impl Backend for Demo {
         env: Option<&str>,
         autostart: Option<bool>,
     ) -> Result<String, String> {
-        self.docker.save(name, compose, env, autostart)
+        let said = self.docker.save(name, compose, env, autostart)?;
+        self.docker.check_shares(name, &self.share_names());
+        Ok(said)
     }
 
     fn remove_project(&self, name: &str) -> Result<String, String> {
@@ -2041,7 +2087,9 @@ impl Backend for Demo {
     }
 
     fn project_action(&self, name: &str, action: &str) -> Result<String, String> {
-        self.docker.act(name, action)
+        let said = self.docker.act(name, action)?;
+        self.docker.check_shares(name, &self.share_names());
+        Ok(said)
     }
 
     fn project_logs(&self, name: &str, lines: u32) -> Result<String, String> {
@@ -2999,6 +3047,13 @@ impl Backend for Demo {
             "disk 4" => state.formatted.clone(),
             "disk 2" => Some("btrfs".into()),
             "disk 1" | "disk 3" => Some("xfs".into()),
+            _ if name
+                .strip_prefix("disk ")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > 4 && n <= 4 + state.added.len()) =>
+            {
+                state.formatted_added.get(&name).cloned()
+            }
             _ => return Err(format!("{name} is not served")),
         };
         if let Some(fs) = held {
@@ -3006,9 +3061,16 @@ impl Backend for Demo {
                 "{name} already holds a {fs} filesystem; to format it anyway, erase it first"
             ));
         }
-        state.formatted = Some(filesystem.into());
+        if name == "disk 4" {
+            state.formatted = Some(filesystem.into());
+        } else {
+            state
+                .formatted_added
+                .insert(name.clone(), filesystem.into());
+        }
         Ok(format!(
-            "{name} formatted ({filesystem}) and mounted on /mnt/disk4"
+            "{name} formatted ({filesystem}) and mounted on /mnt/{}",
+            name.replace(' ', "")
         ))
     }
 }
@@ -3178,18 +3240,18 @@ mod tests {
         assert_eq!(s.members[2].state, "missing");
         assert!(s.devices[2].emulated);
         assert!(
-            demo.replace("disk3", Path::new("/dev/sdi")).is_err(),
+            demo.replace("disk3", Path::new("/dev/sdi"), false).is_err(),
             "not blank"
         );
         assert!(
-            demo.replace("disk3", Path::new("/dev/sdh")).is_err(),
+            demo.replace("disk3", Path::new("/dev/sdh"), false).is_err(),
             "too small"
         );
         assert!(
-            demo.replace("disk1", Path::new("/dev/sdg")).is_err(),
+            demo.replace("disk1", Path::new("/dev/sdg"), false).is_err(),
             "not missing"
         );
-        demo.replace("disk3", Path::new("/dev/sdg")).unwrap();
+        demo.replace("disk3", Path::new("/dev/sdg"), false).unwrap();
         let s = demo.status().unwrap().unwrap();
         assert_eq!(s.members[2].state, "rebuilding");
         assert_eq!(s.rebuilding, ["disk 3"]);
@@ -3201,7 +3263,7 @@ mod tests {
                 .any(|d| d.path == Path::new("/dev/sdg"))
         );
         assert!(
-            demo.replace("disk3", Path::new("/dev/sdg")).is_err(),
+            demo.replace("disk3", Path::new("/dev/sdg"), false).is_err(),
             "only once"
         );
         demo.stop().unwrap();
@@ -3231,7 +3293,7 @@ mod tests {
         assert!(!paths(&demo).contains(&PathBuf::from("/dev/sde")));
         demo.rescan().unwrap();
         assert!(paths(&demo).contains(&PathBuf::from("/dev/sdk")));
-        demo.replace("disk3", Path::new("/dev/sdk")).unwrap();
+        demo.replace("disk3", Path::new("/dev/sdk"), false).unwrap();
         assert!(!paths(&demo).contains(&PathBuf::from("/dev/sdk")));
     }
 }

@@ -1,4 +1,4 @@
-// Storage › Assign Disks: every slot of the array (parity P and Q, the
+// Storage › Array › Assignment: every slot of the array (parity P and Q, the
 // data disks, the cache) with the disk in it, and a choice of disk for each
 // empty one. With no array yet, the roles chosen make it (/api/create);
 // with one, an empty slot takes a new disk (/api/add, with the array
@@ -281,7 +281,7 @@
     if (running) lastCache = lastStatus.status.cache || null;
     const cache = lastCache;
     if (cache && (cache.device || cache.config)) {
-      const link = el('a', { href: '#/storage/cache' }, 'Storage › Cache');
+      const link = el('a', { href: '#/storage/cache' }, 'Storage › Array › Cache');
       return row('Cache', el('span', { className: 'mono' }, cache.disk || cache.device || 'Not found'),
         cache.space ? human(cache.space.bytes) : '—', stateBadge(cache.mount_point ? 'active' : 'missing'), link);
     }

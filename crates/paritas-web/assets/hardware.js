@@ -1,4 +1,4 @@
-// Hardware › Overview, PCI devices, USB devices and Kernel log, and
+// Tools › Hardware › Overview, PCI devices, USB devices and Kernel log, and
 // Settings › Diagnostics. Read when a page is opened (and on Refresh), not
 // polled. Loaded after app.js, whose helpers ($, el, human, capitalise,
 // plural, session, route) it uses. Everything from the server is inserted

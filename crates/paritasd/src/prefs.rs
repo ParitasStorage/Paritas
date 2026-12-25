@@ -137,6 +137,10 @@ pub struct Chassis {
     /// Front or top.
     #[serde(default)]
     pub layout: ChassisLayout,
+    /// Whether the drives stand upright, side by side, as in many desktop
+    /// NAS boxes; seen from the front only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upright: bool,
     /// How many bays it has; 0 for as many as the array has disks. The
     /// disks fill them in order: data disks, then parity.
     #[serde(default)]
@@ -271,6 +275,7 @@ mod tests {
         assert_eq!(Prefs::new(Some(file.clone())).get(), p);
         p.dashboard_view = DashboardView::Chassis;
         p.chassis = Chassis {
+            upright: true,
             layout: ChassisLayout::Top,
             bays: 15,
             per_row: 5,
