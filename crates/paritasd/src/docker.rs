@@ -1617,12 +1617,38 @@ impl Docker {
                 return Err(format!("Docker did not stop: {e}"));
             }
         }
+        self.end_containers(&running.data_dir());
         if running.stick && self.programs.mounted(Path::new(STICK_MOUNT)) {
             self.programs
                 .run("umount", &[STICK_MOUNT])
                 .map_err(|e| format!("Docker's image on the stick did not unmount: {e}"))?;
         }
         Ok(())
+    }
+
+    /// The engine ends its containers, but not if it was itself ended for
+    /// taking too long: one that is left would hold the disk, which could then
+    /// not be unmounted, nor the array be stopped.
+    fn end_containers(&self, data: &Path) {
+        const SCOPES: &str = "docker-*.scope";
+        let left = ["list-units", "--no-legend", "--plain", SCOPES];
+        let left = self.programs.run("systemctl", &left).unwrap_or_default();
+        if !left.contains("docker-") {
+            return;
+        }
+        // Not a job, which systemd refuses while the system goes down.
+        let _ = self
+            .programs
+            .run("systemctl", &["kill", "--signal=SIGKILL", SCOPES]);
+        eprintln!("paritasd: containers that Docker left running were ended");
+        std::thread::sleep(self.programs.patience(std::time::Duration::from_secs(1)));
+        let mounts = self.programs.host(Path::new("/proc/1/mountinfo"));
+        let mounts = std::fs::read_to_string(mounts).unwrap_or_default();
+        for point in crate::fs::mounted_below(&mounts, data) {
+            let _ = self
+                .programs
+                .run("umount", &["-l", &point.display().to_string()]);
+        }
     }
 
     pub(crate) fn need_engine(&self) -> Result<(), String> {

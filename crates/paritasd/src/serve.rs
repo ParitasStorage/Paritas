@@ -4121,6 +4121,9 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
 /// while the devices of a server that just exited are being removed).
 const ADD_RETRY: Duration = Duration::from_secs(5);
 
+/// How long a dead device may be held before it is said to be in the way.
+const LETS_GO: Duration = Duration::from_secs(30);
+
 /// A ublk error, with the system error behind it (libublk's own message
 /// leaves it out).
 fn ublk_error(e: &libublk::UblkError) -> String {
@@ -4166,6 +4169,19 @@ fn serve_slot(
             .build()
     };
     let first = Instant::now();
+    while !taken && takeover::occupied(info.slot) {
+        if first.elapsed() > LETS_GO {
+            let _ = ready.send(Err(Error::State(format!(
+                "the device /dev/ublkb{0} of a server that ended is still held by a program that \
+                 had its files open (such as a container, or a shell in /mnt/disk{1}): end that, or \
+                 restart the system",
+                info.slot,
+                info.slot + 1
+            ))));
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     let ctrl = loop {
         match build() {
             Ok(c) => break c,

@@ -143,7 +143,34 @@ pub(super) fn take(array: &Array, slots: &[SlotInfo], queues: u16) -> bool {
 pub fn give_up() -> bool {
     let waiting = waiting();
     remove(&waiting);
+    if !waiting.is_empty() && crate::system::managed() {
+        end_guests();
+    }
     !waiting.is_empty()
+}
+
+/// Ends the virtual machines, Docker and its containers: their files are gone,
+/// and as long as one holds some open, the kernel keeps the dead device, whose
+/// number the next server needs. That starts them again.
+fn end_guests() {
+    let units = [
+        "stop",
+        "paritas-vm-*.service",
+        "docker.socket",
+        "docker.service",
+        // They outlive Docker, each in its own.
+        "docker-*.scope",
+    ];
+    if let Err(e) = crate::fs::host_run("systemctl", &units.map(std::ffi::OsStr::new)) {
+        eprintln!("paritasd: {e}");
+    }
+}
+
+/// Whether the kernel has a device with this number, also one that is gone and
+/// that something still holds. The library must not be asked to make one then:
+/// it removes the one that is there, and waits for that for ever.
+pub(super) fn occupied(slot: usize) -> bool {
+    UblkCtrl::new_simple(slot as i32).is_ok()
 }
 
 fn remove(slots: &BTreeSet<usize>) {

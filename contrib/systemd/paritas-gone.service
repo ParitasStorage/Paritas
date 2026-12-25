@@ -1,6 +1,8 @@
 # Started by paritas.service when that is given up: removes the devices that a
 # server which died left for the next one. What uses them gets errors then,
-# rather than waiting for a server that does not come.
+# rather than waiting for a server that does not come. On the Paritas OS, Docker
+# and the virtual machines are ended too: their disks are gone, and what they
+# hold open would keep the old devices from going. The server starts them again.
 
 [Unit]
 Description=Paritas parity array: devices nobody serves

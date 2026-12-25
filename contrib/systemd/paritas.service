@@ -32,6 +32,8 @@ After=systemd-udev-settle.service systemd-modules-load.service
 StartLimitIntervalSec=10min
 StartLimitBurst=5
 OnFailure=paritas-gone.service
+# Started again by hand meanwhile: once that has removed the old devices.
+After=paritas-gone.service
 
 [Service]
 Type=simple
