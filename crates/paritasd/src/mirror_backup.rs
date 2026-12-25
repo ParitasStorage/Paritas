@@ -331,8 +331,14 @@ pub fn said(line: &str) -> Option<Said> {
     let number = |k: &str| v[k].as_u64().unwrap_or(0);
     match v["message_type"].as_str()? {
         "status" => Some(Said::Progress {
-            done: number("bytes_done"),
+            // The one of a copy, the other of what is restored.
+            done: number("bytes_done").max(number("bytes_restored")),
             total: number("total_bytes"),
+        }),
+        "summary" if v["snapshot_id"].is_null() => Some(Said::Done {
+            version: String::new(),
+            added: number("bytes_restored"),
+            files: number("files_restored"),
         }),
         "summary" => Some(Said::Done {
             version: v["snapshot_id"].as_str()?.to_string(),
@@ -530,6 +536,13 @@ mod tests {
             said(line),
             Some(Said::Error("Fatal: wrong password".into()))
         );
+        let line = r#"{"message_type":"summary","total_files":3,"files_restored":3,"total_bytes":30,"bytes_restored":30}"#;
+        let done = Said::Done {
+            version: String::new(),
+            added: 30,
+            files: 3,
+        };
+        assert_eq!(said(line), Some(done));
         assert_eq!(said("not JSON"), None);
         assert_eq!(said(r#"{"message_type":"verbose_status"}"#), None);
     }

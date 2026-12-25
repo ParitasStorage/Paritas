@@ -32,14 +32,18 @@ pub const KEY_FILE: &str = "mirror-key.json";
 const RUN: &str = "/run/paritas";
 /// Where it finds the share: the same each time, as restic goes by it.
 pub(super) const SHARE: &str = "/share";
+/// Where it puts what it gets back.
+pub(super) const TARGET: &str = "/target";
+/// Root's powers a unit has: to read files whoever owns them, or to write them
+/// as they were, with owner, mode and time.
+pub(super) const READS: &str = "CAP_DAC_READ_SEARCH";
+pub(super) const WRITES: &str = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID";
 /// The most servers, and the most copies.
 const MOST: usize = 50;
 
-/// What every unit is kept to. Root's power to read files whoever owns them is
-/// all it has of root's.
-const SANDBOX: [&str; 22] = [
+/// What every unit is kept to, but for the powers it has of root's.
+const SANDBOX: [&str; 21] = [
     "NoNewPrivileges=yes",
-    "CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
     "ProtectSystem=strict",
     "ProtectHome=yes",
     "PrivateTmp=yes",
@@ -171,6 +175,8 @@ pub struct SendingInfo {
 pub struct Version {
     /// Its name there.
     pub id: String,
+    /// The share it is of.
+    pub share: String,
     /// When it was made, as restic writes it.
     pub time: String,
     /// The bytes in it.
@@ -183,8 +189,9 @@ pub struct Version {
 /// `mount_root` is where the disks are mounted, if they are.
 #[cfg(target_os = "linux")]
 pub fn answer(
-    sending: &Sending,
+    sending: &std::sync::Arc<Sending>,
     packages: &Packages,
+    jobs: &std::sync::Arc<crate::files::FileJobs>,
     mount_root: Option<&Path>,
     req: crate::control::Request,
 ) -> Result<crate::control::Response, Box<crate::control::Request>> {
@@ -216,7 +223,16 @@ pub fn answer(
         }
         Request::ForgetMirrorCopy { share, to } => done(sending.unplan(&share, &to)),
         Request::SendMirrorCopy { share, to } => done(sending.ask_for(&share, &to)),
-        Request::MirrorVersions { share, to } => match sending.versions(&share, &to) {
+        Request::RestoreMirror {
+            to,
+            version,
+            path,
+            into,
+        } => done(match mount_root {
+            Some(root) => restore_in_background(sending, jobs, root, &to, version, path, &into),
+            None => Err("this server mounts no disks (started with --no-mount)".into()),
+        }),
+        Request::MirrorVersions { share, to } => match sending.versions(share.as_deref(), &to) {
             Ok(v) => Response::MirrorVersions(v),
             Err(e) => Response::Error(e),
         },
@@ -232,6 +248,64 @@ pub fn answer(
         }
         other => return Err(Box::new(other)),
     })
+}
+
+/// Gets a version back into a new folder of the share `into`, as a job.
+#[cfg(target_os = "linux")]
+fn restore_in_background(
+    sending: &std::sync::Arc<Sending>,
+    jobs: &std::sync::Arc<crate::files::FileJobs>,
+    root: &Path,
+    to: &str,
+    version: String,
+    path: String,
+    into: &str,
+) -> Result<String, String> {
+    sending.check_restore(to, &version, &path)?;
+    let share = root.join(crate::shares::USER_DIR).join(into);
+    if into.is_empty() || into.contains('/') || !crate::shares::is_mount_point(&share) {
+        return Err(format!("there is no share {into}"));
+    }
+    // Never among what is there: nothing is overwritten.
+    let name = format!("Restored {version}");
+    let free = |n: &u32| {
+        !sending
+            .programs
+            .host(&share.join(numbered(&name, *n)))
+            .exists()
+    };
+    let name = numbered(
+        &name,
+        (1..1000).find(free).ok_or("too many restored before")?,
+    );
+    let target = share.join(&name);
+    sending.programs.make_folder(&target)?;
+    let what = format!("Mirror Backup: getting files back to {into}/{name}");
+    let (id, stop) = jobs.start(crate::files::OpKind::Transfer, what);
+    let (me, jobs, to) = (sending.clone(), jobs.clone(), to.to_string());
+    std::thread::Builder::new()
+        .name("paritas-restore".into())
+        .spawn(move || {
+            let (state, message, _) = me
+                .restore(&to, &version, &path, &target, &jobs, id, &stop)
+                .unwrap_or_else(|why| (crate::files::JobState::Failed, why, 0));
+            // Nothing came: nothing is left of it.
+            let _ = std::fs::remove_dir(me.programs.host(&target));
+            jobs.end(id, state, message);
+        })
+        .map_err(|e| format!("cannot start the job: {e}"))?;
+    Ok(format!(
+        "the files are being put in {into}/{name} (job {id})"
+    ))
+}
+
+/// `name`, or `name (2)` and so on.
+#[cfg(target_os = "linux")]
+fn numbered(name: &str, n: u32) -> String {
+    if n < 2 {
+        return name.to_string();
+    }
+    format!("{name} ({n})")
 }
 
 /// Sends the copies.
@@ -385,6 +459,43 @@ pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String
     args
 }
 
+/// What is asked of restic to get back what is at `path` in a share.
+pub(super) fn restore(server: &Invitation, version: &str, path: &str) -> Vec<String> {
+    let mut args = restic(server);
+    let path = path.trim_matches('/');
+    let from = match path {
+        "" => format!("{version}:{SHARE}"),
+        path => format!("{version}:{SHARE}/{path}"),
+    };
+    args.extend(
+        [
+            "restore",
+            "--no-lock",
+            "--no-cache",
+            // Notes of the shares' own, which only the system may write.
+            "--exclude-xattr=trusted.*",
+            "--exclude-xattr=security.*",
+        ]
+        .map(String::from),
+    );
+    args.push(format!("--target={TARGET}"));
+    args.push("--".into());
+    args.push(from);
+    args
+}
+
+/// Whether `path` stays in the share, and `version` is one's name.
+fn restorable(version: &str, path: &str) -> Result<(), String> {
+    if !(4..=64).contains(&version.len()) || !version.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("there is no such version".into());
+    }
+    let odd = |p: &str| p == ".." || p == "." || p.chars().any(char::is_control);
+    if path.split('/').any(odd) {
+        return Err("give the file or folder as it is named in the share".into());
+    }
+    Ok(())
+}
+
 /// The versions in what `restic snapshots --json` says, the newest first.
 fn versions_in(text: &str) -> Result<Vec<Version>, String> {
     let all: Vec<Value> =
@@ -393,8 +504,13 @@ fn versions_in(text: &str) -> Result<Vec<Version>, String> {
         .iter()
         .filter_map(|v| {
             let number = |k: &str| v["summary"][k].as_u64().unwrap_or(0);
+            let tags = v["tags"].as_array().into_iter().flatten();
+            let share = tags
+                .filter_map(|t| t.as_str()?.strip_prefix("share="))
+                .next()?;
             Some(Version {
                 id: v["short_id"].as_str()?.to_string(),
+                share: share.to_string(),
                 time: v["time"].as_str()?.to_string(),
                 bytes: number("total_bytes_processed"),
                 files: number("total_files_processed"),
@@ -616,11 +732,12 @@ impl Sending {
     }
 
     /// What `systemd-run` is told of a unit, but for the command in it.
-    pub(super) fn unit(given: &Given, more: &[String]) -> Vec<String> {
+    pub(super) fn unit(given: &Given, powers: &str, more: &[String]) -> Vec<String> {
         let mut args: Vec<String> = ["--pipe", "--wait", "--collect", "--quiet"]
             .map(String::from)
             .to_vec();
         args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
+        args.push(format!("--property=CapabilityBoundingSet={powers}"));
         let dir = &given.name;
         args.push(format!("--property=EnvironmentFile={dir}/login"));
         args.push(format!(
@@ -637,7 +754,7 @@ impl Sending {
     fn ask(&self, given: &Given, server: &Invitation, what: &[&str]) -> Result<String, String> {
         // It tries for a quarter of an hour what cannot work, such as another
         // certificate.
-        let mut args = Sending::unit(given, &["--property=RuntimeMaxSec=90".into()]);
+        let mut args = Sending::unit(given, "", &["--property=RuntimeMaxSec=90".into()]);
         args.extend(restic(server));
         args.push("--no-cache".into());
         args.extend(what.iter().map(|w| w.to_string()));
@@ -772,16 +889,26 @@ impl Sending {
         }
     }
 
-    /// The versions of `share` at a server, the newest first.
-    pub fn versions(&self, share: &str, to: &str) -> Result<Vec<Version>, String> {
+    /// Checks what is to be got back, before a job is made of it.
+    pub fn check_restore(&self, to: &str, version: &str, path: &str) -> Result<(), String> {
+        self.config.as_ref().ok_or(NOT_MANAGED)?;
+        if !self.kept().servers.iter().any(|s| s.name == to) {
+            return Err("there is no such server".into());
+        }
+        restorable(version, path)
+    }
+
+    /// The versions a server has, of `share` or of every one, the newest first.
+    pub fn versions(&self, share: Option<&str>, to: &str) -> Result<Vec<Version>, String> {
         let kept = self.kept();
         let server = kept.servers.iter().find(|s| s.name == to);
         let server = server.ok_or("there is no such server")?;
         let key = kept.key.as_deref().ok_or("there is no key")?;
         let given = self.give(server, Sending::reach(server)?, key)?;
-        let tag = format!("--tag=share={share}");
-        let text = self.ask(&given, server, &["snapshots", "--no-lock", &tag]);
-        versions_in(&text.map_err(|e| plainer(&e))?)
+        let text = self.ask(&given, server, &["snapshots", "--no-lock"]);
+        let mut all = versions_in(&text.map_err(|e| plainer(&e))?)?;
+        all.retain(|v| share.is_none_or(|s| v.share == s));
+        Ok(all)
     }
 }
 
@@ -1019,13 +1146,43 @@ mod tests {
     }
 
     #[test]
+    fn what_is_got_back() {
+        let i = super::super::tests::invitation();
+        let args = restore(&i, "5e6f2d59", "/my films/one: \"two\"/");
+        let end = [
+            "--target=/target",
+            "--",
+            "5e6f2d59:/share/my films/one: \"two\"",
+        ];
+        assert_eq!(args[args.len() - 3..], end);
+        assert_eq!(
+            restore(&i, "5e6f2d59", "").last().unwrap(),
+            "5e6f2d59:/share"
+        );
+        assert!(restorable("5e6f2d59", "a/b c/ü").is_ok());
+        for (version, path) in [
+            ("latest", ""),
+            ("--help", ""),
+            ("", ""),
+            ("5e6f2d59", "../other"),
+            ("5e6f2d59", "a/../../b"),
+            ("5e6f2d59", "a\nb"),
+        ] {
+            assert!(restorable(version, path).is_err(), "{version} {path}");
+        }
+    }
+
+    #[test]
     fn what_it_answers() {
         let text = r#"[
-            {"time":"2026-12-25T09:50:03-06:00","short_id":"5e6f2d59",
+            {"time":"2026-12-25T09:50:03-06:00","short_id":"5e6f2d59","tags":["share=media"],
              "summary":{"total_bytes_processed":10,"total_files_processed":2}},
-            {"time":"2026-12-26T09:50:03-06:00","short_id":"7c5f0e5f"}]"#;
+            {"time":"2026-12-26T09:50:03-06:00","short_id":"7c5f0e5f","tags":["share=my=films"]},
+            {"time":"2026-12-26T09:50:03-06:00","short_id":"00000000"}]"#;
         let v = versions_in(text).unwrap();
         assert_eq!((v[0].id.as_str(), v[1].files), ("7c5f0e5f", 2));
+        // One that someone made with restic by hand is not of a share.
+        assert_eq!((v.len(), v[0].share.as_str()), (2, "my=films"));
         assert!(versions_in("nothing").is_err());
         let told = |m: &str| {
             plainer(&format!(

@@ -1,7 +1,10 @@
 //! Sending a copy: restic in its unit, with what it says turned into a job's
 //! progress, and how it went kept.
 
-use super::sending::{Copy, Kept, Past, SHARE, Sending, Sent, backup, name_of, plainer};
+use super::sending::{
+    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, name_of, plainer,
+    restore,
+};
 use super::{Said, said};
 use crate::files::{FileJobs, JobState};
 use crate::plans::{Ended, Local};
@@ -193,8 +196,97 @@ impl Sending {
             "--property=TimeoutStopSec=30".into(),
         ];
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        let mut args = Sending::unit(&given, &more);
-        args.extend(backup(server, copy, host.trim()));
+        let args = [
+            Sending::unit(&given, READS, &more),
+            backup(server, copy, host.trim()),
+        ];
+        let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
+        let new = ran.done.map_or(0, |(added, _)| added);
+        if stop.load(Ordering::SeqCst) && ran.done.is_none() {
+            return Ok((
+                JobState::Cancelled,
+                "stopped: what was sent is there, and the next time goes on from it".into(),
+                new,
+            ));
+        }
+        let Some((added, files)) = ran.done else {
+            return Err(plainer(&ran.said()));
+        };
+        let mut words = format!(
+            "{files} files are there as they are now; {} of them were new or changed",
+            crate::notify::human_bytes(added)
+        );
+        if ran.code == Some(SOME_LEFT_OUT) {
+            words.push_str(&format!(
+                ". Some files could not be read, and are not in it: {}",
+                ran.first_error()
+            ));
+            return Ok((JobState::Failed, words, added));
+        }
+        Ok((JobState::Done, words, added))
+    }
+
+    /// Gets a version of `share` back from a server, all of it or what is at
+    /// `path` in it, into the empty folder `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        &self,
+        to: &str,
+        version: &str,
+        path: &str,
+        target: &Path,
+        jobs: &FileJobs,
+        id: u64,
+        stop: &AtomicBool,
+    ) -> Result<Outcome, String> {
+        let kept = self.kept();
+        let server = kept.servers.iter().find(|s| s.name == to);
+        let server = server.ok_or("there is no such server")?;
+        let key = kept.key.as_deref().ok_or("there is no key")?;
+        let given = self.give(server, Sending::reach(server)?, key)?;
+        let unit = format!("paritas-mirror-restoring-{id}.service");
+        let more = [
+            format!("--unit={unit}"),
+            "--description=Paritas: Mirror Backup, getting files back".into(),
+            format!(
+                "--property=BindPaths={}",
+                quoted(&[target, Path::new(TARGET)])
+            ),
+            "--setenv=RESTIC_PROGRESS_FPS=0.5".into(),
+            "--property=TimeoutStopSec=30".into(),
+        ];
+        let args = [
+            Sending::unit(&given, WRITES, &more),
+            restore(server, version, path),
+        ];
+        let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
+        if stop.load(Ordering::SeqCst) && ran.done.is_none() {
+            let words = "stopped: some of the files are there, and the last one may not be whole";
+            return Ok((JobState::Cancelled, words.into(), 0));
+        }
+        let Some((bytes, files)) = ran.done else {
+            return Err(plainer(&ran.said()));
+        };
+        let mut words = format!(
+            "{files} files, {}, are back",
+            crate::notify::human_bytes(bytes)
+        );
+        if ran.code != Some(0) {
+            words.push_str(&format!(". Not all went well: {}", ran.first_error()));
+            return Ok((JobState::Failed, words, bytes));
+        }
+        Ok((JobState::Done, words, bytes))
+    }
+
+    /// Runs `systemd-run` with `args`, whose unit is called `unit`, to its end.
+    fn run_to_end(
+        &self,
+        unit: &str,
+        args: &[String],
+        jobs: &FileJobs,
+        id: u64,
+        stop: &AtomicBool,
+    ) -> Result<Ran, String> {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
         let mut child = crate::fs::host_command("systemd-run")?
             .args(&args)
@@ -206,15 +298,13 @@ impl Sending {
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let (out, err) = (out.expect("piped"), err.expect("piped"));
         let ended = AtomicBool::new(false);
-        let mut done = None;
-        let mut errors: Vec<String> = Vec::new();
-        let mut complaints = String::new();
+        let mut ran = Ran::default();
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !ended.load(Ordering::SeqCst) {
                     // Again until it has: the unit may not be there yet.
                     if stop.load(Ordering::SeqCst) {
-                        let _ = self.programs.run("systemctl", &["stop", &unit]);
+                        let _ = self.programs.run("systemctl", &["stop", unit]);
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -228,52 +318,47 @@ impl Sending {
                         kept.push(line);
                     }
                 }
-                kept.join("\n")
+                kept
             });
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 match said(&line) {
                     Some(Said::Progress { done, total }) => {
                         jobs.update(id, |j| (j.bytes_done, j.bytes_total) = (done, total));
                     }
-                    Some(Said::Done { added, files, .. }) => done = Some((added, files)),
-                    Some(Said::Error(e)) if errors.len() < 20 => errors.push(e),
+                    Some(Said::Done { added, files, .. }) => ran.done = Some((added, files)),
+                    Some(Said::Error(_)) if ran.errors.len() < 20 => ran.errors.push(line),
                     _ => {}
                 }
             }
-            complaints = said_there.join().unwrap_or_default();
+            ran.errors.extend(said_there.join().unwrap_or_default());
             ended.store(true, Ordering::SeqCst);
         });
-        let code = child.wait().ok().and_then(|s| s.code());
-        let new = done.map_or(0, |(added, _)| added);
-        if stop.load(Ordering::SeqCst) && done.is_none() {
-            return Ok((
-                JobState::Cancelled,
-                "stopped: what was sent is there, and the next time goes on from it".into(),
-                new,
-            ));
-        }
-        let Some((added, files)) = done else {
-            return Err(plainer(&format!("{}\n{complaints}", errors.join("\n"))));
-        };
-        let mut words = format!(
-            "{files} files are there as they are now; {} of them were new or changed",
-            crate::notify::human_bytes(added)
-        );
-        if code == Some(SOME_LEFT_OUT) {
-            let first = complaints
-                .lines()
-                .find_map(|l| match said(l) {
-                    Some(Said::Error(e)) => Some(e),
-                    _ => None,
-                })
-                .or_else(|| errors.first().cloned())
-                .unwrap_or_default();
-            words.push_str(&format!(
-                ". Some files could not be read, and are not in it: {first}"
-            ));
-            return Ok((JobState::Failed, words, added));
-        }
-        Ok((JobState::Done, words, added))
+        ran.code = child.wait().ok().and_then(|s| s.code());
+        Ok(ran)
+    }
+}
+
+/// How restic ended.
+#[derive(Debug, Default)]
+struct Ran {
+    /// The bytes and the files of its summary, if it came to one.
+    done: Option<(u64, u64)>,
+    code: Option<i32>,
+    /// What it complained of, as it said it.
+    errors: Vec<String>,
+}
+
+impl Ran {
+    fn said(&self) -> String {
+        self.errors.join("\n")
+    }
+
+    fn first_error(&self) -> String {
+        let told = self.errors.iter().find_map(|l| match said(l) {
+            Some(Said::Error(e)) => Some(e),
+            _ => None,
+        });
+        told.unwrap_or_else(|| plainer(&self.said()))
     }
 }
 

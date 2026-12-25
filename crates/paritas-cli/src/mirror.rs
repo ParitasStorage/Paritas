@@ -58,10 +58,25 @@ pub enum MirrorCommand {
         #[arg(long, conflicts_with_all = ["at", "days", "limit", "now", "pause"])]
         stop: bool,
     },
-    /// List the versions of a share that a server has.
+    /// Get files back from a server, into a new folder of a share here. Nothing
+    /// that is there is overwritten.
+    Restore {
+        /// The version, as `paritas mirror versions` names it.
+        version: String,
+        /// The share the new folder is made in.
+        #[arg(long, value_name = "SHARE")]
+        into: String,
+        /// Only this file or folder of it.
+        #[arg(long)]
+        path: Option<String>,
+        /// The server, if there is more than one.
+        #[arg(long, value_name = "SERVER")]
+        from: Option<String>,
+    },
+    /// List the versions a server has, of a share or of every one.
     Versions {
         /// The share.
-        share: String,
+        share: Option<String>,
         /// The server, if there is more than one.
         #[arg(long, value_name = "SERVER")]
         to: Option<String>,
@@ -347,14 +362,31 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
             };
             return send(share, to.as_deref(), change, now);
         }
+        MirrorCommand::Restore {
+            version,
+            into,
+            path,
+            from,
+        } => {
+            let to = login_of(&sending_info()?, from.as_deref())?;
+            done(ask(Request::RestoreMirror {
+                to,
+                version,
+                path: path.unwrap_or_default(),
+                into,
+            })?)?;
+            println!("the File Explorer on the web page shows how far it is");
+            return Ok(());
+        }
         MirrorCommand::Versions { share, to } => {
             let to = login_of(&sending_info()?, to.as_deref())?;
             return match ask(Request::MirrorVersions { share, to })? {
                 Response::MirrorVersions(all) => {
                     for v in all {
                         println!(
-                            "{}  {}  {} files, {}",
+                            "{}  {}  {}  {} files, {}",
                             v.id,
+                            v.share,
                             v.time.get(..16).unwrap_or(&v.time).replace('T', " "),
                             v.files,
                             paritasd::notify::human_bytes(v.bytes)

@@ -761,10 +761,23 @@ pub enum Request {
         /// The login there.
         to: String,
     },
-    /// The versions of a share that a server has.
+    /// Get a version of a share back from a server, into a new folder.
+    RestoreMirror {
+        /// The login there.
+        to: String,
+        /// The version's name.
+        version: String,
+        /// The file or folder in the share; all of it if empty.
+        #[serde(default)]
+        path: String,
+        /// The share here that the folder is made in.
+        into: String,
+    },
+    /// The versions that a server has.
     MirrorVersions {
-        /// The share.
-        share: String,
+        /// Of this share only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share: Option<String>,
         /// The login there.
         to: String,
     },
@@ -1109,6 +1122,7 @@ impl Request {
                 | Request::SaveMirrorCopy { .. }
                 | Request::ForgetMirrorCopy { .. }
                 | Request::SendMirrorCopy { .. }
+                | Request::RestoreMirror { .. }
                 | Request::SaveConnection { .. }
                 | Request::ForgetConnection { .. }
                 | Request::MakeTransferKey

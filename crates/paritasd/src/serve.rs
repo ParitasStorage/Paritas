@@ -890,6 +890,7 @@ fn answer_common(
     let req = match crate::mirror_backup::sending::answer(
         &options.sending,
         &options.packages,
+        &options.files,
         options.mount_root.as_deref(),
         req,
     ) {
@@ -2384,6 +2385,7 @@ impl Shared<'_> {
             | Request::SaveMirrorCopy { .. }
             | Request::ForgetMirrorCopy { .. }
             | Request::SendMirrorCopy { .. }
+            | Request::RestoreMirror { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }
@@ -5072,6 +5074,7 @@ impl Idle<'_> {
             | Request::SaveMirrorCopy { .. }
             | Request::ForgetMirrorCopy { .. }
             | Request::SendMirrorCopy { .. }
+            | Request::RestoreMirror { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }
