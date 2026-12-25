@@ -1377,6 +1377,19 @@ test('without parity, no file is said to be made from it', async () => {
   assert.match(await d.text('ol.guide'), /Put It in Its Place/);
   assert.doesNotMatch(await d.text('ol.guide'), /Rebuil/);
   await d.press('ol.guide', 'Back');
+  // It can be taken out as it is, there and on its own page: there is nothing to move.
+  await d.go('storage/actions/shrink');
+  await d.until('document.querySelector("input[name=guide-shrink][value=\'disk 2\']")');
+  await d.click('input[name=guide-shrink][value="disk 2"]');
+  await d.until('/its files are away with it[^]*Its files stay on it/.test(document.querySelector("ol.guide").innerText)');
+  assert.match(await d.text('ol.guide li.now'), /Take It Out/);
+  await d.js('localStorage.removeItem("paritas.guide.shrink")');
+  await d.go('disk/disk2');
+  await d.until('/its files are away with it/.test(document.getElementById("empty-body").innerText)');
+  await d.click('#take-out');
+  assert.match(await d.text('#take-out-text'), /which stay on the disk/);
+  assert.equal(await d.js('document.getElementById("take-out-note").hidden'), true);
+  await d.js('document.getElementById("take-out-dialog").close()');
   // Nor is there anything to check, or to repair a damaged file from.
   await d.go('storage/settings');
   await d.until('/no parity disk, so there is nothing to check/.test(document.getElementById("check-summary").textContent) && document.querySelector("#sums-files li")');

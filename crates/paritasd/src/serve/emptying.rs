@@ -120,6 +120,16 @@ impl Shared<'_> {
         if to.contains(&slot) {
             return Err("a disk cannot be emptied onto itself".into());
         }
+        if let Some(why) = self.away(slot) {
+            return Err(format!(
+                "{why}, so its files cannot be moved: put it back first{}",
+                if self.array.superblock().has_parity() {
+                    ""
+                } else {
+                    ", or take it out of the array as it is (paritas remove)"
+                }
+            ));
+        }
         let order = order.map(Allocation::parse).transpose()?;
         if let Some(s) = self.emptying().filter(|s| s.phase == Phase::Moving) {
             return Err(format!("{} is being emptied: stop that first", s.disk));
@@ -663,7 +673,10 @@ impl Shared<'_> {
             let empty = emptying
                 .as_ref()
                 .is_some_and(|s| s.slot == slot && s.phase == Phase::Empty);
-            if !empty && !with_files {
+            // Without parity the files of a missing disk are on that alone,
+            // and stay there: nothing is lost with it.
+            let away = !self.array.superblock().has_parity() && self.away(slot).is_some();
+            if !empty && !with_files && !away {
                 return Err(format!(
                     "{name} was not emptied: empty it first, or its files leave the shares with \
                      it (paritas remove --with-files)"

@@ -1961,8 +1961,12 @@ fn replace(
         force,
     };
     if let Some(response) = ask_server(&request)? {
+        // Without parity there is nothing to wait for.
+        let rebuilding = matches!(&response, Response::Done(d) if d.contains("rebuilding"));
         done(response)?;
-        println!("`paritas status` shows its progress");
+        if rebuilding {
+            println!("`paritas status` shows its progress");
+        }
         return Ok(());
     }
     // Check everything that can be checked before starting the array, which

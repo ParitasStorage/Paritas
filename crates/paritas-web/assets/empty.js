@@ -10,6 +10,8 @@
   let lastKey = '';
 
   const status = () => (lastStatus && lastStatus.running ? lastStatus.status : null);
+  // An array without a parity disk.
+  const alone = () => Boolean(status()) && !status().members.some((m) => m.name.startsWith('parity'));
   const files = (n) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;
   const isPage = (name) => route === 'disk' && routeArg && cliName(name).toLowerCase() === cliName(decodeURIComponent(routeArg)).toLowerCase();
 
@@ -35,7 +37,10 @@
     b.addEventListener('click', () => {
       leaving = name;
       $('take-out-title').textContent = `Take ${capitalise(name)} Out`;
-      $('take-out-text').textContent = missing
+      $('take-out-note').hidden = alone();
+      $('take-out-text').textContent = missing && alone()
+        ? `${capitalise(name)} is missing. The array goes on without it and without its files, which stay on the disk. If it still works, put it back instead.`
+        : missing
         ? `${capitalise(name)} is missing. The array goes on without it, whole again, and with the space it gave gone.`
         : `${capitalise(name)} leaves the array, and the space it gave with it. Then it can be pulled out, or used for something else.`;
       $('take-out-error').textContent = '';
@@ -152,7 +157,7 @@
       el(
         'p',
         { className: 'note' },
-        'Each copy is read back and compared before the original is deleted, and parity protects the files throughout. The shares can be used meanwhile, but put no new files on this disk. It goes on by itself after a restart.',
+        `Each copy is read back and compared before the original is deleted${alone() ? '' : ', and parity protects the files throughout'}. The shares can be used meanwhile, but put no new files on this disk. It goes on by itself after a restart.`,
       ),
     );
     const go = button(`Empty ${capitalise(e.disk)}`, 'primary', { action: 'start' });
@@ -212,12 +217,17 @@
     const e = s.emptying || null;
     const here = e && e.disk === device.name;
     // The form is drawn once, so that what is chosen in it stays.
-    const key = JSON.stringify(here ? e : [device.name, device.mount_point, e && e.disk, e && e.phase, s.devices.map((d) => [d.name, d.mount_point])]);
+    const key = JSON.stringify(here ? e : [device.name, device.mount_point, device.emulated, e && e.disk, e && e.phase, s.devices.map((d) => [d.name, d.mount_point])]);
     if (key === lastKey && !force) return;
     lastKey = key;
     let parts;
     if (!device.mount_point && !device.filesystem) parts = [el('p', {}, 'This disk has no filesystem, so there are no files to move.'), el('div', { className: 'panel-actions' }, takeOut(device.name, device.emulated))];
-    else if (!device.mount_point) parts = [el('p', { className: 'muted' }, 'This disk is not mounted, so its files cannot be moved.')];
+    else if (device.emulated && alone()) {
+      parts = [
+        el('p', {}, 'This disk is missing, and its files are away with it, as there is no parity disk. If it still works, put it back: it is used again as it is. If it is gone for good, replace it, or take it out of the array.'),
+        el('div', { className: 'panel-actions' }, takeOut(device.name, true)),
+      ];
+    } else if (!device.mount_point) parts = [el('p', { className: 'muted' }, 'This disk is not mounted, so its files cannot be moved.')];
     else if (here && e.phase === 'planning') parts = [el('p', {}, 'Counting the files on this disk…'), el('div', { className: 'panel-actions' }, button('Cancel', 'secondary', { action: 'stop' }))];
     else if (here && e.phase === 'planned') parts = planned(e);
     else if (here && e.phase === 'moving') parts = moving(e);

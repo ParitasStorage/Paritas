@@ -425,7 +425,9 @@
     const e = s && s.emptying && s.emptying.disk === g.member ? s.emptying : null;
     const leaving = Boolean(m && /foldingout/.test(m.state));
     const gone = Boolean(g.leaving && !m);
-    const bare = Boolean(m && device(m.name) && !device(m.name).filesystem);
+    // Without parity, a missing disk has its files with it.
+    const away = Boolean(m && m.state === 'missing' && noParity());
+    const bare = away || Boolean(m && device(m.name) && !device(m.name).filesystem);
     const data = members().filter((x) => !isParity(x));
     const count = (n) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;
     const act = (words, action) =>
@@ -450,7 +452,7 @@
       {
         title: 'Move Its Files Away',
         done: leaving || gone || bare || Boolean(e && e.phase === 'empty'),
-        said: bare ? 'It has no filesystem, so no files' : 'It holds no files of any share',
+        said: away ? 'It is missing, and its files are away with it' : bare ? 'It has no filesystem, so no files' : 'It holds no files of any share',
         body: () => {
           const other = s && s.emptying && s.emptying.disk !== g.member && !['planning', 'planned'].includes(s.emptying.phase) ? s.emptying : null;
           if (other) return [callout('warn', p(link(diskHref(other.disk), capitalise(other.disk)), ' is being emptied, or was, and gets no new files. Finish with that one first, or use it again.'))];
@@ -488,7 +490,8 @@
           leaving
             ? [progress('Taking it out', m.checkpoint || 0, m.bytes, opTime(m)), p('Parity is changed to do without it. ', el('strong', {}, 'Leave the disk plugged in until this is done.')), note('It goes on by itself after a restart: this page can be closed.')]
             : [
-                p(`${capitalise(g.member)} leaves the array, and the room it gave with it. That takes about as long as a parity check, and the array stays protected.`),
+                away ? callout('warn', 'Its files stay on it, and leave the shares for good. If it still works, put it back instead: it is used again as it is.') : null,
+                p(`${capitalise(g.member)} leaves the array, and the room it gave with it.${noParity() ? '' : ' That takes about as long as a parity check, and the array stays protected.'}`),
                 buttons(
                   button('Take It Out', () =>
                     doing('Starting…', async () => {

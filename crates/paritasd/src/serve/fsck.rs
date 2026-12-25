@@ -51,6 +51,9 @@ impl Shared<'_> {
             .filter(|_| self.has_slot(slot))
             .map(|(_, p)| p.clone())
             .ok_or_else(|| format!("{name} is not served, or is being checked already"))?;
+        if let Some(why) = self.away(slot) {
+            return Err(format!("{why}: put it back first"));
+        }
         if let Some((other, _)) = self.fs_check_running() {
             return Err(format!(
                 "{} is being checked: that has to end first",

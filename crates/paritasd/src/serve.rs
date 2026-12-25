@@ -2843,6 +2843,9 @@ impl Shared<'_> {
         let Some((_, path)) = served.filter(|_| self.has_slot(slot)) else {
             return Err(format!("{name} is not served"));
         };
+        if let Some(why) = self.away(slot) {
+            return Err(format!("{why}: put it back, or replace it, first"));
+        }
         {
             let mut formatting = self.formatting.lock().unwrap();
             if formatting.is_some() {
@@ -2915,6 +2918,15 @@ impl Shared<'_> {
     fn has_slot(&self, slot: usize) -> bool {
         self.devices.iter().any(|(s, _)| *s == slot)
             && !self.leaving.lock().unwrap().contains(&slot)
+    }
+
+    /// Says so if data disk `slot` is missing with nothing to stand in for it:
+    /// nothing of it can be read or written now.
+    fn away(&self, slot: usize) -> Option<String> {
+        let slots = self.array.data_slots();
+        let away = slots.iter().any(|i| i.slot == slot && !i.readable);
+        let name = member_name(Member::Data(slot));
+        away.then(|| format!("{name} is missing, and nothing stands in for it"))
     }
 
     /// Counts a step of an operation into its members' pace.

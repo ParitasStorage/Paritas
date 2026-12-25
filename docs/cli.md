@@ -1209,17 +1209,20 @@ missing disk's device can be formatted too, through parity. Linux only.
 
 Checks the filesystem of a data disk, such as `disk2`, and waits for it, showing
 the last lines the filesystem's own tool said (`xfs_repair`, `e2fsck`, `btrfs
-check`). Nothing is changed without `--repair`. Needs `paritas serve`.
+check`). Nothing is changed without `--repair`, but for what the filesystem's own
+log still holds, which is put in effect first by mounting it, as at every mount.
+Needs `paritas serve`.
 
 The disk is unmounted meanwhile, and mounted again after it: its files are not
 in the shares, which go on with the other disks. Refused while something on the
-disk is in use, or Docker or a machine keeps its data there. It works on the
+disk is in use, or Docker or a machine keeps its data there, and while the disk is
+missing with nothing to stand in for it. It works on the
 array's device, so what a repair writes is in parity too. It may use half of the
 memory that is free.
 
 | Option | Meaning |
 | --- | --- |
-| `--repair` | Repair what is damaged. What cannot be kept is removed, or moved to `lost+found` at the top of the disk. XFS changes that are still in its log are put in effect first, by mounting it. Not for Btrfs, whose developers advise against it: copy its files and format it. |
+| `--repair` | Repair what is damaged. What cannot be kept is removed, or moved to `lost+found` at the top of the disk. Not for Btrfs, whose developers advise against it: copy its files and format it. |
 | `--drop-log` | For XFS, when a repair says that its log cannot be put in effect: repair it without. The last files written before it failed may be lost or incomplete. |
 
 A notification tells how it ended. The web page has it on each disk's page,
@@ -1483,7 +1486,9 @@ does not ask.
   partition. (Should it fail or be pulled out before, the rest of the work
   is done without it.)
 - A missing disk can be taken out too: with no disk to replace it, the
-  array is whole again without it.
+  array is whole again without it. Where there is no parity disk, its files
+  are on it alone and stay there, so it needs neither to be emptied nor
+  `--with-files`.
 - Every other disk has to be in use: rebuilds and other changes end first,
   and other missing disks are replaced first. The last data disk stays.
 - Its number is free for the next disk added. Shares set to use certain
