@@ -218,11 +218,11 @@
     // The next parity row, empty.
     if (parity.length < MAX_PARITY) {
       const name = `Parity ${parityName(parity.length)}`;
-      rows.push(emptyRow('parity', name, `a parity disk at least as large as the largest data disk (${human(largestData)})${parity.length < 2 ? '' : '. Rarely needed: only for arrays of very many disks'}`, blocked, taken, (d) => {
+      rows.push(emptyRow('parity', name, `a parity disk at least as large as the largest data disk (${human(largestData)})`, blocked, taken, (d) => {
         if (dataBytes(d) < largestData) return `Too small: parity must hold ${human(largestData)}.`;
         if (dataBytes(d) > largestParity) return `Uses ${human(largestParity)} of its ${human(dataBytes(d))}: as much as the largest parity disk.`;
         return null;
-      }, (d) => Math.min(dataBytes(d), largestParity)));
+      }, (d) => Math.min(dataBytes(d), largestParity), parity.length > 1 ? 'Rarely needed: for arrays of very many disks.' : ''));
     }
     for (const m of data) rows.push(...memberRow(m));
     const next = data.length + 1;
@@ -268,8 +268,9 @@
     return row('New disk', el('span', { className: 'mono' }, c.disk), human(c.total), el('span', { className: 'badge busy' }, `Copying, ${pct.toFixed(0)}%`), cancel, left);
   }
 
-  // An empty slot: a disk to put in it, and what it would use.
-  function emptyRow(role, label, what, blocked, taken, judge, used) {
+  // An empty slot: a disk to put in it, and what it would use. `rare` says
+  // when it is wanted at all.
+  function emptyRow(role, label, what, blocked, taken, judge, used, rare) {
     const id = `assign-${role}-new`;
     const value = pending && pending.role === role ? pending.disk : '';
     const select = picker(id, `Disk for ${label}`, value, new Set());
@@ -277,7 +278,7 @@
     select.dataset.assignLabel = label;
     select.disabled = select.disabled || !!blocked;
     const d = byPath(value);
-    const note = d ? judge(d) : blocked ? null : `Empty: choose ${what}.`;
+    const note = d ? judge(d) : [rare, blocked ? '' : `Empty: choose ${what}.`].filter(Boolean).join(' ') || null;
     return row(`${label} (empty)`, select, d ? human(used(d)) : '—', el('span', { className: 'badge' }, 'Empty'), null, note);
   }
 
