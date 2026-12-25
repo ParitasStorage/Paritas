@@ -584,7 +584,7 @@ impl Shared<'_> {
 
     /// Removes the snapshot of `time` on every disk. Its files are deleted by
     /// the thread, later.
-    fn drop_snapshot(&self, share: &str, time: u64) -> std::result::Result<(), String> {
+    pub(super) fn drop_snapshot(&self, share: &str, time: u64) -> std::result::Result<(), String> {
         let mut problem = None;
         for p in self.snapshot_places() {
             if let Err(e) = snapshots::discard(&p.top, share, Some(&name_of(time))) {

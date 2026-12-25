@@ -5,9 +5,65 @@ use crate::{CmdResult, done};
 use clap::Subcommand;
 use paritasd::control::{Request, Response};
 use paritasd::mirror_backup::receiving::{self, ReceivingInfo};
+use paritasd::mirror_backup::sending::{self, Copy, SendingInfo};
+use paritasd::plans::Ended;
 
 #[derive(Subcommand)]
 pub enum MirrorCommand {
+    /// Show the servers this one sends copies to, and how that goes.
+    Show,
+    /// The key the copies are encrypted with. Without it nobody can read them,
+    /// you neither: write it down, and keep it somewhere else than here.
+    Key {
+        /// Type the key in, from the paper: as proof that it is there, or on a
+        /// new server, to read the copies of an earlier one. It is read from
+        /// standard input.
+        #[arg(long)]
+        enter: bool,
+    },
+    /// Accept another server's invitation, read from standard input.
+    Accept,
+    /// Send nothing more to a server, and forget it. The copies there stay.
+    Forget {
+        /// Its name, as shown.
+        server: String,
+    },
+    /// Send a share to a server on a schedule, or change that; what is not
+    /// given stays.
+    Send {
+        /// The share.
+        share: String,
+        /// The server, if there is more than one.
+        #[arg(long, value_name = "SERVER")]
+        to: Option<String>,
+        /// The time of day (02:00).
+        #[arg(long, value_name = "HH:MM")]
+        at: Option<String>,
+        /// The days: mon, tue, wed, thu, fri, sat, sun, with commas between,
+        /// or "every".
+        #[arg(long)]
+        days: Option<String>,
+        /// The most it may send, in KiB a second; 0 for no limit.
+        #[arg(long, value_name = "KIB")]
+        limit: Option<u32>,
+        /// Send it now too.
+        #[arg(long)]
+        now: bool,
+        /// Let it wait, or go on (`--pause false`).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        pause: Option<bool>,
+        /// Send it no more. The copies there stay.
+        #[arg(long, conflicts_with_all = ["at", "days", "limit", "now", "pause"])]
+        stop: bool,
+    },
+    /// List the versions of a share that a server has.
+    Versions {
+        /// The share.
+        share: String,
+        /// The server, if there is more than one.
+        #[arg(long, value_name = "SERVER")]
+        to: Option<String>,
+    },
     /// Take in the copies of other servers: encrypted there, this one cannot
     /// read them.
     Receive {
@@ -57,6 +113,153 @@ pub fn serve_receiving() -> receiving::Receiving {
     receiving::Receiving::new(config)
 }
 
+/// Copies to other servers, for `paritas serve`.
+#[cfg(target_os = "linux")]
+pub fn serve_sending(past: std::path::PathBuf) -> sending::Sending {
+    match crate::machines::managed() {
+        true => sending::Sending::new(Some(sending::DEFAULT_CONFIG.into()), Some(past)),
+        false => sending::Sending::default(),
+    }
+}
+
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// Days as typed, 0 for Monday; none for every day.
+fn days(text: &str) -> Result<Vec<u8>, String> {
+    if text == "every" {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|d| {
+            let d = d.trim().to_lowercase();
+            let at = DAYS.iter().position(|n| d.starts_with(n));
+            at.map(|n| n as u8)
+                .ok_or_else(|| format!("there is no day {d:?}: use mon, tue, … or every"))
+        })
+        .collect()
+}
+
+fn sending_info() -> Result<SendingInfo, Box<dyn std::error::Error>> {
+    match ask(Request::MirrorSending)? {
+        Response::MirrorSending(info) => Ok(info),
+        Response::Error(e) => Err(e.into()),
+        _ => Err("unexpected answer from paritas serve".into()),
+    }
+}
+
+/// The login of the server called `server`, or of the only one.
+fn login_of(info: &SendingInfo, server: Option<&str>) -> Result<String, String> {
+    let mut called = info
+        .servers
+        .iter()
+        .filter(|s| server.is_none_or(|n| s.name == n || s.label == n));
+    match (called.next(), called.next(), server) {
+        (Some(s), None, _) => Ok(s.name.clone()),
+        (Some(_), Some(_), None) => Err("there is more than one server: say which (--to)".into()),
+        (Some(_), Some(_), Some(n)) => Err(format!(
+            "more than one is called {n}: give the login shown beside it"
+        )),
+        (None, _, Some(n)) => Err(format!("nothing is sent to a server called {n}")),
+        (None, _, None) => Err(
+            "no server takes copies yet: accept an invitation first (paritas mirror accept)".into(),
+        ),
+    }
+}
+
+/// All that is typed or piped in.
+fn typed(what: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::{IsTerminal, Read};
+    let mut text = String::new();
+    if std::io::stdin().is_terminal() {
+        eprintln!("{what}, then press Enter:");
+        std::io::stdin().read_line(&mut text)?;
+    } else {
+        std::io::stdin().take(16 * 1024).read_to_string(&mut text)?;
+    }
+    Ok(text)
+}
+
+fn show_sending(i: &SendingInfo) {
+    match (i.key, i.key_noted) {
+        (false, _) => println!("key        none yet: it is made with the first server"),
+        (true, false) => println!(
+            "key        not typed back yet: nothing is sent before that (paritas mirror key)"
+        ),
+        (true, true) => println!("key        written down, as you said"),
+    }
+    if i.servers.is_empty() {
+        println!("server     none: accept an invitation (paritas mirror accept)");
+    }
+    for s in &i.servers {
+        println!("server     {}  {}", s.label, s.name);
+    }
+    for c in &i.copies {
+        let to = i.servers.iter().find(|s| s.name == c.copy.to);
+        let days = match c.copy.days.as_slice() {
+            [] => "every day".to_string(),
+            some => some
+                .iter()
+                .filter_map(|d| DAYS.get(usize::from(*d)))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        let state = match (c.running, c.copy.paused) {
+            (true, _) => "is being sent",
+            (_, true) => "waits",
+            _ => "",
+        };
+        println!(
+            "share      {}  to {}, {days} at {}  {state}",
+            c.copy.share,
+            to.map_or("?", |s| s.label.as_str()),
+            c.copy.at
+        );
+        if let Some(r) = c.runs.first() {
+            let how = match r.result {
+                Ended::Done => "sent",
+                Ended::Failed => "failed",
+                Ended::Cancelled => "cancelled",
+                Ended::CutShort => "cut short",
+            };
+            println!("           last {how}: {}", r.message);
+        }
+    }
+}
+
+fn send(
+    share: String,
+    to: Option<&str>,
+    change: impl FnOnce(&mut Copy) -> Result<(), String>,
+    now: bool,
+) -> CmdResult {
+    let info = sending_info()?;
+    let to = login_of(&info, to)?;
+    let old = info
+        .copies
+        .iter()
+        .find(|c| c.copy.share == share && c.copy.to == to);
+    let mut copy = old.map_or_else(
+        || Copy {
+            share: share.clone(),
+            to: to.clone(),
+            at: "02:00".into(),
+            ..Copy::default()
+        },
+        |c| c.copy.clone(),
+    );
+    change(&mut copy)?;
+    // Only to send it now, nothing has to change.
+    if old.is_none_or(|c| c.copy != copy) {
+        done(ask(Request::SaveMirrorCopy { copy })?)?;
+    }
+    if now {
+        done(ask(Request::SendMirrorCopy { share, to })?)?;
+        println!("`paritas mirror show` says how it went");
+    }
+    Ok(())
+}
+
 fn info() -> Result<ReceivingInfo, Box<dyn std::error::Error>> {
     match ask(Request::MirrorReceiving)? {
         Response::MirrorReceiving(info) => Ok(info),
@@ -67,7 +270,93 @@ fn info() -> Result<ReceivingInfo, Box<dyn std::error::Error>> {
 
 /// `paritas mirror`.
 pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
-    let MirrorCommand::Receive { action } = action;
+    let action = match action {
+        MirrorCommand::Receive { action } => action,
+        MirrorCommand::Show => {
+            show_sending(&sending_info()?);
+            return Ok(());
+        }
+        MirrorCommand::Key { enter: true } => {
+            let key = typed("type the key from the paper")?;
+            return done(ask(Request::EnterMirrorKey { key })?);
+        }
+        MirrorCommand::Key { enter: false } => {
+            return match ask(Request::MirrorKey)? {
+                Response::MirrorKey(key) => {
+                    println!("{key}");
+                    eprintln!(
+                        "\nWithout this key nobody can read the copies, you neither. Write it down, \
+                         keep it somewhere else than this server, and then type it in: paritas mirror \
+                         key --enter"
+                    );
+                    Ok(())
+                }
+                other => done(other),
+            };
+        }
+        MirrorCommand::Accept => {
+            let invitation = typed("paste the other server's invitation")?;
+            done(ask(Request::AcceptMirror { invitation })?)?;
+            if !sending_info()?.key_noted {
+                println!("next, write down the key: paritas mirror key");
+            }
+            return Ok(());
+        }
+        MirrorCommand::Forget { server } => {
+            let name = login_of(&sending_info()?, Some(&server))?;
+            return done(ask(Request::ForgetMirror { name })?);
+        }
+        MirrorCommand::Send {
+            share,
+            to,
+            stop: true,
+            ..
+        } => {
+            let to = login_of(&sending_info()?, to.as_deref())?;
+            return done(ask(Request::ForgetMirrorCopy { share, to })?);
+        }
+        MirrorCommand::Send {
+            share,
+            to,
+            at,
+            days: on,
+            limit,
+            now,
+            pause,
+            stop: false,
+        } => {
+            let change = |c: &mut Copy| {
+                c.at = at.unwrap_or(std::mem::take(&mut c.at));
+                if let Some(on) = on {
+                    c.days = days(&on)?;
+                }
+                if let Some(l) = limit {
+                    c.limit = Some(l).filter(|l| *l > 0);
+                }
+                c.paused = pause.unwrap_or(c.paused);
+                Ok(())
+            };
+            return send(share, to.as_deref(), change, now);
+        }
+        MirrorCommand::Versions { share, to } => {
+            let to = login_of(&sending_info()?, to.as_deref())?;
+            return match ask(Request::MirrorVersions { share, to })? {
+                Response::MirrorVersions(all) => {
+                    for v in all {
+                        println!(
+                            "{}  {}  {} files, {}",
+                            v.id,
+                            v.time.get(..16).unwrap_or(&v.time).replace('T', " "),
+                            v.files,
+                            paritasd::notify::human_bytes(v.bytes)
+                        );
+                    }
+                    Ok(())
+                }
+                other => done(other),
+            };
+        }
+    };
     match action {
         ReceiveCommand::Show => {
             show(&info()?);

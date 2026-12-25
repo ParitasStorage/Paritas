@@ -39,6 +39,7 @@ mod growing;
 mod mirroring;
 mod mounting;
 mod recycling;
+mod sending;
 mod snapping;
 mod sticking;
 mod takeover;
@@ -161,6 +162,8 @@ pub struct ServeOptions {
     pub tailscale: Arc<crate::tailscale::Tailscale>,
     /// Takes in the copies of other servers.
     pub receiving: Arc<crate::mirror_backup::receiving::Receiving>,
+    /// Sends copies to other servers.
+    pub sending: Arc<crate::mirror_backup::sending::Sending>,
     /// The web page's certificate, gotten and renewed.
     pub acme: Arc<crate::acme::Acme>,
     /// The checksums of the files on the data disks.
@@ -223,6 +226,7 @@ impl Default for ServeOptions {
             packages: Arc::default(),
             tailscale: Arc::default(),
             receiving: Arc::default(),
+            sending: Arc::default(),
             acme: Arc::default(),
             ups: Arc::default(),
             history: Arc::default(),
@@ -880,6 +884,15 @@ fn answer_common(
     };
     // These two before the packages, some of which are theirs.
     let req = match crate::acme::answer(&options.acme, &options.packages, &options.notifier, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::mirror_backup::sending::answer(
+        &options.sending,
+        &options.packages,
+        options.mount_root.as_deref(),
+        req,
+    ) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2353,6 +2366,9 @@ impl Shared<'_> {
             | Request::RemovePackage { .. }
             | Request::Tailscale
             | Request::MirrorReceiving
+            | Request::MirrorSending
+            | Request::MirrorKey
+            | Request::MirrorVersions { .. }
             | Request::Acme
             | Request::SetAcme { .. }
             | Request::ForgetAcme
@@ -2362,6 +2378,12 @@ impl Shared<'_> {
             | Request::SetMirrorReceiving { .. }
             | Request::InviteMirror { .. }
             | Request::EndMirror { .. }
+            | Request::EnterMirrorKey { .. }
+            | Request::AcceptMirror { .. }
+            | Request::ForgetMirror { .. }
+            | Request::SaveMirrorCopy { .. }
+            | Request::ForgetMirrorCopy { .. }
+            | Request::SendMirrorCopy { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }
@@ -4489,6 +4511,7 @@ pub fn serve(
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || mirroring::run(shared));
                 s.spawn(move || mounting::run(shared));
+                s.spawn(move || sending::run(shared));
                 s.spawn(move || checksums::run(shared));
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
@@ -5031,6 +5054,9 @@ impl Idle<'_> {
             | Request::RemovePackage { .. }
             | Request::Tailscale
             | Request::MirrorReceiving
+            | Request::MirrorSending
+            | Request::MirrorKey
+            | Request::MirrorVersions { .. }
             | Request::Acme
             | Request::SetAcme { .. }
             | Request::ForgetAcme
@@ -5040,6 +5066,12 @@ impl Idle<'_> {
             | Request::SetMirrorReceiving { .. }
             | Request::InviteMirror { .. }
             | Request::EndMirror { .. }
+            | Request::EnterMirrorKey { .. }
+            | Request::AcceptMirror { .. }
+            | Request::ForgetMirror { .. }
+            | Request::SaveMirrorCopy { .. }
+            | Request::ForgetMirrorCopy { .. }
+            | Request::SendMirrorCopy { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }

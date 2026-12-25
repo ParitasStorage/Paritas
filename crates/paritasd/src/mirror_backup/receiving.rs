@@ -150,7 +150,7 @@ impl Default for Receiving {
 }
 
 /// A certificate for [`CERTIFICATE_NAME`] and its key, as PEM.
-fn make_certificate() -> Result<(String, String), String> {
+pub(super) fn make_certificate() -> Result<(String, String), String> {
     let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
     let mut params = rcgen::CertificateParams::new(vec![CERTIFICATE_NAME.to_string()])
         .map_err(|e| e.to_string())?;
@@ -162,7 +162,7 @@ fn make_certificate() -> Result<(String, String), String> {
 }
 
 /// A certificate's bytes, of its PEM.
-fn der(pem: &str) -> Result<Vec<u8>, String> {
+pub(super) fn der(pem: &str) -> Result<Vec<u8>, String> {
     let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
         .map_err(|_| "the certificate kept for Mirror Backup is damaged".to_string())?;
     Ok(block.contents)
@@ -701,7 +701,8 @@ mod tests {
         let given = rig
             .root
             .join("run/paritas/mirror-receiving/certificate.pem");
-        assert!(a.is_from(&der(&std::fs::read_to_string(given).unwrap()).unwrap()));
+        let given = der(&std::fs::read_to_string(given).unwrap());
+        assert_eq!(der(&a.certificate_pem().unwrap()), given);
 
         let at = rig.begins(&a);
         let info = rig.r.info(shares);
