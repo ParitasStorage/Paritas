@@ -180,7 +180,10 @@ impl Walk {
         let mut names = Vec::new();
         for e in std::fs::read_dir(path_of(&self.root, &folder))? {
             let name = bytes_of(&e?.file_name());
-            if !(folder.is_empty() && name == OWN.as_bytes()) {
+            let left_out = [OWN, crate::snapshots::DIR]
+                .iter()
+                .any(|d| name == d.as_bytes());
+            if !(folder.is_empty() && left_out) {
                 names.push(name);
             }
         }
@@ -1366,6 +1369,7 @@ mod tests {
                 "a.txt",
                 "a b",
                 ".paritas/own",
+                ".snapshots/x/y",
                 "x/.paritas/not",
             ] {
                 d.file(f, "x");

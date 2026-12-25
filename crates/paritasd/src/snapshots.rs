@@ -1,7 +1,7 @@
 //! Snapshots of a share: how it was at earlier times.
 //!
 //! A share's folder on each disk is copied beside it, file by file, into
-//! `.paritas/snapshots/<share>/<time>` on the same disk, as copies that share
+//! `.snapshots/<share>/<time>` on the same disk, as copies that share
 //! their data (reflinks): only what is changed in the share later takes room.
 //! A file that is as it was in the snapshot before is not copied again but is
 //! the same file there (a hard link). XFS, which data disks have by default,
@@ -23,8 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// Where they are, on each disk.
-pub const DIR: &str = ".paritas/snapshots";
+/// Where they are, on each disk. Not in `.paritas`, which is root's: a share
+/// is read with the rights of whoever asks (mergerfs sees to that), who has to
+/// be able to pass through.
+pub const DIR: &str = ".snapshots";
 /// What an unfinished one is called.
 pub const UNFINISHED: &str = "unfinished";
 
@@ -587,6 +589,11 @@ mod tree {
         go: Go,
     ) -> io::Result<Taken> {
         std::fs::create_dir_all(snapshots)?;
+        if let Some(all) = snapshots.parent() {
+            // To pass through, not to see whose there are.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(all, std::fs::Permissions::from_mode(0o711))?;
+        }
         remove(snapshots, UNFINISHED, go)?;
         let (unfinished, whole) = (snapshots.join(UNFINISHED), snapshots.join(name));
         if whole.exists() {
@@ -777,7 +784,7 @@ mod tests {
             let id = std::process::id();
             let top = std::env::temp_dir().join(format!("paritas-snap-{called}-{id}"));
             let _ = fs::remove_dir_all(&top);
-            let (share, snaps) = (top.join("media"), top.join("snapshots"));
+            let (share, snaps) = (top.join("media"), top.join(".snapshots/media"));
             fs::create_dir_all(share.join("a/b")).unwrap();
             (Place(top), share, snaps)
         }
@@ -835,6 +842,8 @@ mod tests {
             let done = take(&share, &snaps, &second, before, COPY, &mut || true).unwrap();
             assert_eq!((done.copied, done.same), (1, 2), "the link is made anew");
             assert_eq!(fs::metadata(&snaps).unwrap().mode() & 0o7777, 0o750);
+            let above = fs::metadata(snaps.parent().unwrap()).unwrap();
+            assert_eq!(above.mode() & 0o7777, 0o711);
             assert_eq!(
                 ino(one.join("a/one")),
                 ino(snaps.join(&second).join("a/one"))
