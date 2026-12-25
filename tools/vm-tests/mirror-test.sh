@@ -24,7 +24,7 @@ head -c 3M /dev/urandom > "$work/share/film"; echo hello > "$work/share/note"
 restic-rest-server --append-only --private-repos --tls --listen=127.0.0.1:$port --tls-cert="$work/certificate.pem" \
   --tls-key="$work/key.pem" --htpasswd-file="$work/logins" --path="$work/copies" > "$work/log" 2>&1 &
 server=$!
-trap "kill $server 2> /dev/null; rm -rf \"$work\"" EXIT
+trap "kill \$server 2> /dev/null; wait; rm -rf \"$work\"" EXIT
 sleep 1
 kill -0 $server 2> /dev/null || { cat "$work/log"; exit 1; }
 export RESTIC_PASSWORD_FILE=$work/secret RESTIC_CACHE_DIR=$work/cache
@@ -52,4 +52,31 @@ check "nothing sent can be removed" stays
 # (Its folders belong to users that this namespace does not have.)
 to one restore latest --target "$work/back" || true
 check "it reads back the same, every byte" diff -r "$work/share" "$work/back$work/share"
+# Two shares, each seen as /share: a copy is compared with the last one of the same share.
+mkdir "$work/films" "$work/music" "$work/seen"; for i in 1 2 3 4 5; do head -c 1M /dev/urandom > "$work/films/$i"; head -c 1M /dev/urandom > "$work/music/$i.mp3"; done
+sends() { local share=$1; shift; mount --bind "$work/$share" "$work/seen"; to one backup --json --ignore-inode --group-by=tags "--host=$RANDOM" "--tag=share=$share" "$work/seen" "$@" || true; umount "$work/seen"; }
+sends films; sends music; cp -a "$work/films" "$work/new"; rm -r "$work/films"; mv "$work/new" "$work/films"; sends films
+check "files made anew with the same size and time are not read again, whatever was sent between" grep -q "\"files_unmodified\":5" "$work/out"
+# A run that is killed: what it sent is not lost, once its lock is gone and it is listed.
+head -c 80M /dev/urandom > "$work/films/big"
+size() { du -sm "$work/copies/$(cut -d: -f1 "$work/one")/data" | cut -f1; }
+before=$(size); mount --bind "$work/films" "$work/seen"
+RESTIC_REST_USERNAME=$(cut -d: -f1 "$work/one") RESTIC_REST_PASSWORD=$(cut -d: -f2 "$work/one") restic --cacert "$work/certificate.pem" -r "rest:https://mirror.paritas.internal:$port/$(cut -d: -f1 "$work/one")/" \
+  backup -q --group-by=tags --tag=share=films -o rest.connections=2 --limit-upload 8000 "$work/seen" > /dev/null 2>&1 & killed=$!
+for i in $(seq 1 60); do [ $(size) -ge $((before + 30)) ] && break; sleep 0.5; done
+kill -9 $killed; wait $killed 2> /dev/null || true; umount "$work/seen"
+check "a killed run is in the way of listing what it sent" no to one repair index
+check "but its lock can be taken away, by who may only add" to one unlock
+to one repair index || true
+sends films
+check "and then no more is sent again than was under way" test $(($(size) - before)) -le 85
+check "a file with special characters is got back alone" eval '"'"'echo a > "$work/films/we[i]rd*"; echo b > "$work/films/weird1"; sends films; to one restore --no-lock "--include=/we\\[i\\]rd\\*" --target "$work/only" -- "latest:$work/seen" || true; test "$(ls "$work/only")" = "we[i]rd*"'"'"'
+# No more room.
+kill $server; wait $server 2> /dev/null || true
+restic-rest-server --append-only --private-repos --tls --listen=127.0.0.1:$port --tls-cert="$work/certificate.pem" --tls-key="$work/key.pem" --htpasswd-file="$work/logins" --path="$work/copies" --max-size=$(($(du -sb "$work/copies" | cut -f1) + 20000000)) > "$work/log" 2>&1 &
+server=$!; sleep 1
+head -c 60M /dev/urandom > "$work/films/more"; mount --bind "$work/films" "$work/seen"
+full() { (sleep 12; pkill -9 -P $$ -x restic) & to one backup --json "$work/seen" || true; grep -q "(507)" "$work/out"; }
+check "a full receiver says 507" full
+umount "$work/seen"
 exit $failed'
