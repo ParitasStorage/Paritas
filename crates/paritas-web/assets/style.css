@@ -886,7 +886,7 @@ dialog.wide { width: min(860px, calc(100vw - 2rem)); }
 .assign-table td { vertical-align: middle; }
 #stick-copy select, .assign-table select { margin: 0; width: 100%; max-width: 26rem; min-width: 12rem; padding: 0.3rem 0.45rem; }
 .assign-table td.assign-disk { min-width: 14rem; }
-.assign-note { display: block; margin-top: 0.25rem; max-width: 34rem; font-size: 0.85rem; color: var(--muted); }
+.assign-note { display: block; margin-top: 0.25rem; max-width: 26rem; white-space: normal; font-size: 0.85rem; color: var(--muted); }
 #assign-plan { margin-top: 0.9rem; }
 @media (max-width: 640px) {
   .assign-table select { min-width: 9rem; }
