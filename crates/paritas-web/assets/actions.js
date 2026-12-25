@@ -212,7 +212,7 @@
   function copyStep(id, words) {
     const x = moved(id);
     if (x.changing) {
-      return [progress(words, x.changing.done, x.changing.total, x.changing.seconds_left ? timeLeft(x.changing.seconds_left) : 'Estimating the time left…'), p('The shares can be used, and the array stays protected. It goes on by itself after a restart: this page can be closed.'), buttons(cancelChange(id))];
+      return [progress(words, x.changing.done, x.changing.total, x.changing.seconds_left ? timeLeft(x.changing.seconds_left) : 'Estimating the time left…'), p(`The shares can be used${noParity() ? '' : ', and the array stays protected'}. It goes on by itself after a restart: this page can be closed.`), buttons(cancelChange(id))];
     }
     if (x.rebuilding) {
       return [progress(words, x.m.checkpoint || 0, x.m.bytes, opTime(x.m)), p('The shares can be used meanwhile. It goes on by itself after a restart: this page can be closed.'), note('Until it is done, another disk failing can cost files, so do not take any disk out.')];
@@ -227,6 +227,9 @@
     const g = chosen(id);
     const x = moved(id);
     const missing = x.m && x.m.state === 'missing';
+    // Nothing makes the files of a missing one then: the new one is empty.
+    const alone = noParity();
+    const bare = Boolean(x.done && device(x.m.name) && !device(x.m.name).filesystem);
     const list = members();
     return [
       {
@@ -235,7 +238,7 @@
         said: x.m && `${capitalise(x.m.name)}${g.old ? ` (${g.old})` : ''}`,
         body: () => [
           p('One that is missing, or that Paritas warns of. A disk that still works but is getting worse can be replaced too: that is the safest time.'),
-          chooseMember(id, list, (m) => (m.state === 'missing' ? 'its files are made from the other disks meanwhile' : ''), (m) => (['active', 'missing'].includes(m.state) ? '' : 'Something is being done with it already.')),
+          chooseMember(id, list, (m) => (m.state !== 'missing' ? '' : alone ? 'its files are away with it' : 'its files are made from the other disks meanwhile'), (m) => (['active', 'missing'].includes(m.state) ? '' : 'Something is being done with it already.')),
         ],
       },
       {
@@ -243,14 +246,15 @@
         done: x.under || x.done,
         said: g.disk,
         body: () => [
-          p(`It has to hold at least ${human(x.m.bytes)}.`, missing ? '' : ` ${capitalise(x.m.name)} stays in use until everything is copied, so nothing is unprotected.`),
+          missing && alone ? callout('warn', `There is no parity disk to make the files of ${x.m.name} from, so the new disk begins empty. If the old one still works, put it back instead: it is used again as it is.`) : null,
+          p(`It has to hold at least ${human(x.m.bytes)}.`, missing ? '' : ` ${capitalise(x.m.name)} stays in use until everything is copied${alone ? '' : ', so nothing is unprotected'}.`),
           chooseDisk(id, x.m.bytes, (d) => (!isParity(x.m) && holds(d) > smallestParity() ? `Of its ${human(holds(d))}, ${human(smallestParity())} are used: no more than the smallest parity disk.` : '')),
-          missing
+          missing || alone
             ? null
             : note('No free place for a second disk? Shut the server down, take the old disk out and put the new one in. The array then starts without the old one, and this guide goes on from there: until the new one is filled, another failure can cost files.'),
           buttons(
-            Object.assign(button(missing ? 'Rebuild onto It' : 'Copy to It', () =>
-              doing(missing ? 'Starting the rebuild…' : 'Starting the copy…', async () => {
+            Object.assign(button(!missing ? 'Copy to It' : alone ? 'Put It in Its Place' : 'Rebuild onto It', () =>
+              doing(!missing ? 'Starting the copy…' : alone ? 'Putting it in…' : 'Starting the rebuild…', async () => {
                 await ask(missing ? '/api/replace' : '/api/change', { member: missing ? cliName(x.m.name) : x.m.name, disk: g.disk, erase: Boolean(g.erase) });
                 keep(id, { started: true, copied: !missing });
               })), { disabled: Boolean(busy) || !ready(id) }),
@@ -258,14 +262,16 @@
           ),
         ],
       },
-      { title: missing || x.rebuilding || (g.started && !g.copied) ? 'It Is Rebuilt' : 'It Is Copied', done: x.done, body: () => copyStep(id, x.rebuilding ? 'Rebuilding' : 'Copying') },
+      { title: !(missing || x.rebuilding || (g.started && !g.copied)) ? 'It Is Copied' : alone ? 'It Is in Use' : 'It Is Rebuilt', done: x.done, body: () => copyStep(id, x.rebuilding ? 'Rebuilding' : 'Copying') },
       {
         title: 'Take the Old Disk Out',
         done: false,
         body: () => [
-          p(`${capitalise(g.member)} is on its new disk, and the array is protected.`),
+          p(`${capitalise(g.member)} is on its new disk${alone ? '' : ', and the array is protected'}.`),
+          bare ? p('It is empty, and needs a filesystem before files can go on it.') : null,
+          bare ? buttons(button('Format…', () => openFormat(x.m.name))) : null,
           p(g.old ? ['The old one is ', el('strong', {}, g.old), ': compare that with its label, and take it out with the server off, or from a hot-swap bay.'].reduce((s, w) => (s.append(w), s), el('span')) : 'The old one can be taken out.'),
-          note('Keep it as it is for a few weeks: most of it can often still be read. A parity check tells that all is well: Storage › Settings.'),
+          note(`Keep it as it is for a few weeks: most of it can often still be read.${alone ? '' : ' A parity check tells that all is well: Storage › Settings.'}`),
         ],
         last: true,
       },
@@ -350,7 +356,7 @@
         done: Boolean(x.m),
         said: x.m && `${capitalise(x.m.name)}, ${human(g.size || x.m.bytes)}`,
         body: () => [
-          p('No data disk can be larger than the smallest parity disk. So to use larger disks, begin with parity: every parity disk first, then the data disks.'),
+          noParity() ? null : p('No data disk can be larger than the smallest parity disk. So to use larger disks, begin with parity: every parity disk first, then the data disks.'),
           chooseMember(id, members(), (m) => (isParity(m) && m.bytes === smallestParity() ? 'begin here for larger data disks' : ''), (m) => (m.state === 'active' ? '' : m.state === 'missing' ? 'It is missing: use Replace a Failing Disk.' : 'Something is being done with it already.')),
         ],
       },
@@ -362,7 +368,7 @@
           const n = byPath(g.disk);
           const capped = n && !parity && holds(n) > smallestParity();
           return [
-            p('Both disks have to be in the server at once, as one is copied to the other. The shares can be used meanwhile, and nothing is unprotected.'),
+            p(`Both disks have to be in the server at once, as one is copied to the other. The shares can be used meanwhile${noParity() ? '' : ', and nothing is unprotected'}.`),
             chooseDisk(id, x.m.bytes, (y) => (holds(y) === x.m.bytes ? 'It is as large as the old one: there is no more room afterwards.' : '')),
             capped
               ? callout('warn', p(`Only ${human(smallestParity())} of its ${human(holds(n))} would be used, as parity is no larger.`, smallestParity() <= x.m.bytes ? ' So it would give no more room.' : '', ' Give parity a larger disk first to use all of it.'))
@@ -432,7 +438,7 @@
         done: Boolean(m) || gone,
         said: g.member && `${capitalise(g.member)}${g.old ? ` (${g.old})` : ''}`,
         body: () => [
-          p('Its files are moved to the other data disks first, so they need the room. The array stays protected and in use all the while.'),
+          p(`Its files are moved to the other data disks first, so they need the room. The array stays ${noParity() ? '' : 'protected and '}in use all the while.`),
           data.length < 2
             ? callout('info', 'The array has one data disk only, which has to stay.')
             : chooseMember(id, data, (x) => {
@@ -572,9 +578,9 @@
   const firstParity = () => hasArray() && (noParity() || (chosen('parity').started && members().filter(isParity).length === 1));
 
   const GUIDES = [
-    { id: 'replace', title: 'Replace a Failing Disk', text: 'A disk is missing, or getting worse. Its files stay available while a new one takes its place.', steps: replaceSteps },
+    { id: 'replace', title: 'Replace a Failing Disk', get text() { return `A disk is missing, or getting worse. ${noParity() ? 'A new one takes its place, with its files if it still works.' : 'Its files stay available while a new one takes its place.'}`; }, steps: replaceSteps },
     { id: 'add', title: 'Add a Disk', text: 'More room for files: a new data disk beside the others.', steps: () => addSteps(false) },
-    { id: 'larger', title: 'Move to a Larger Disk', text: 'A small disk makes way for a larger one, with its files. Parity goes first.', steps: largerSteps },
+    { id: 'larger', title: 'Move to a Larger Disk', get text() { return `A small disk makes way for a larger one, with its files.${noParity() ? '' : ' Parity goes first.'}`; }, steps: largerSteps },
     { id: 'shrink', title: 'Take a Disk Out', text: 'Fewer disks: one is emptied onto the others, and leaves the array.', steps: shrinkSteps },
     { id: 'parity', get title() { return firstParity() ? 'Add a Parity Disk' : 'Add a Second Parity Disk'; }, get text() { return firstParity() ? 'So that a disk can fail without losing a file. Nothing protects them now.' : 'So that any two disks can fail at once. Wise from about five data disks on.'; }, steps: () => addSteps(true), not: () => (members().filter(isParity).length > 1 && !chosen('parity').started ? 'There are two parity disks already.' : ''), instead: ['That is the most there can be: any two disks may fail at once. To use larger ones, follow ', link('#/storage/actions/larger', 'Move to a Larger Disk'), '.'] },
     { id: 'cache', title: 'Add a Cache', text: 'An SSD that takes new files quickly, or two that mirror each other.', steps: cacheSteps, not: () => (running() && running().cache && running().cache.config && !chosen('cache').disk ? 'There is a cache already.' : ''), instead: ['It is on ', link('#/storage/cache', 'Storage › Array › Cache'), ', where it can also be mirrored on a second disk, or given up to make another.'] },

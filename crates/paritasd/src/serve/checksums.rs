@@ -140,6 +140,12 @@ impl Shared<'_> {
     fn mend_file(&self, path: &Path) -> std::result::Result<Option<String>, String> {
         use crate::mend::Outcome;
         use crate::sums::{known, stamp, sum_on_disk};
+        if !self.array.superblock().has_parity() {
+            return Err(
+                "there is no parity disk to make its old contents from: put it back from a backup"
+                    .into(),
+            );
+        }
         let disks = self.mounted_disks();
         let (slot, at) = disks
             .iter()
@@ -233,7 +239,8 @@ impl Shared<'_> {
                     .filter(|d| !known.contains(&d.path))
                     .collect();
                 if !new.is_empty() {
-                    let (title, body) = crate::sums::told(&name, &new);
+                    let parity = self.array.superblock().has_parity();
+                    let (title, body) = crate::sums::told(&name, &new, parity);
                     self.options
                         .notifier
                         .notify(crate::notify::Level::Alert, title, body);

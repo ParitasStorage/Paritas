@@ -1110,7 +1110,7 @@ function took(seconds) {
 
 const CHECK_OUTCOME = { finished: 'Finished', cancelled: 'Cancelled', failed: 'Failed' };
 
-function renderCheck(c) {
+function renderCheck(c, parity) {
   const run = c.running;
   const button = (label, action, cls = 'secondary') => {
     const b = el('button', { type: 'button', className: `button ${cls}` }, label);
@@ -1122,7 +1122,7 @@ function renderCheck(c) {
     if (run) {
       actions.push(run.paused ? button('Resume', 'resume', 'primary') : button('Pause', 'pause'));
       actions.push(button('Cancel', 'cancel', 'danger-outline'));
-    } else {
+    } else if (parity) {
       actions.push(button('Check parity', 'start', 'primary'));
     }
   }
@@ -1158,7 +1158,9 @@ function renderCheck(c) {
   } else {
     $('check-progress').hidden = true;
     const last = (c.history || [])[0];
-    $('check-summary').textContent = last
+    $('check-summary').textContent = !parity
+      ? 'There is no parity disk, so there is nothing to check.'
+      : last
       ? `Last check: ${CHECK_OUTCOME[last.outcome].toLowerCase()} ${when(last.ended)}, ` +
         `${last.found.mismatched ? `${last.found.mismatched} mismatched byte(s)` : 'no errors'}.`
       : 'Parity has not been checked yet. A check reads every disk and compares parity with the data; ' +
@@ -1183,7 +1185,7 @@ function renderCheck(c) {
   );
 
   const schedule = c.every_days
-    ? `Parity is checked every ${c.every_days} days${c.next_due ? `; the next check starts around ${when(c.next_due)}` : ''}.`
+    ? `Parity is checked every ${c.every_days} days${!parity ? ', once there is a parity disk' : c.next_due ? `; the next check starts around ${when(c.next_due)}` : ''}.`
     : 'No checks are scheduled.';
   const change = session.logged_in ? el('button', { type: 'button', className: 'button small', id: 'check-every' }, 'Change…') : null;
   $('check-schedule').replaceChildren(schedule, change || '');
@@ -1265,6 +1267,13 @@ async function submitSchedule(event) {
 let lastStatus = null;
 let lastRendered = '';
 
+// How many disks can fail, in a word and a few.
+function protection(spare, parity) {
+  if (!parity) return ['None', 'there is no parity disk'];
+  if (spare === null || spare === undefined) return ['Lost', 'data is unrecoverable'];
+  return [plural(spare, 'disk', 'disks'), 'can fail without data loss'];
+}
+
 function render(body) {
   document.body.classList.remove('stale');
   lastStatus = body;
@@ -1303,10 +1312,14 @@ function render(body) {
   const parity = s.members.filter((m) => m.name.startsWith('parity'));
   const data = s.members.filter((m) => !m.name.startsWith('parity'));
   const devices = new Map(s.devices.map((d) => [d.name, d]));
-  $('parity').replaceChildren(...parity.map((m) => memberRow(m)));
+  $('parity').replaceChildren(
+    ...(parity.length
+      ? parity.map((m) => memberRow(m))
+      : [el('tr', {}, el('td', { colSpan: 6, className: 'muted' }, 'None yet: add one under ', el('a', { href: '#/storage/actions/parity' }, 'Storage › Actions'), '.'))]),
+  );
   $('data').replaceChildren(...data.map((m) => memberRow(m, devices.get(m.name) || null)));
 
-  renderCheck(s.parity_check || {});
+  renderCheck(s.parity_check || {}, parity.length > 0);
 
   const capacity = s.devices.reduce((sum, d) => sum + d.bytes, 0);
   const emulated = s.devices.filter((d) => d.emulated).length;
@@ -1318,11 +1331,7 @@ function render(body) {
     : `across ${plural(s.devices.length, 'array device', 'array devices')}`;
 
   const r = s.spare_redundancy;
-  $('t-protection').textContent = r === null || r === undefined ? 'Lost' : plural(r, 'disk', 'disks');
-  $('t-protection-note').textContent =
-    r === null || r === undefined
-      ? parity.length ? 'data is unrecoverable' : 'a disk is missing, and there is no parity disk'
-      : 'can fail without data loss';
+  [$('t-protection').textContent, $('t-protection-note').textContent] = protection(r, parity.length > 0);
 
   const missing = s.members.filter((m) => STATES[m.state]?.tone === 'crit').length;
   $('t-disks').textContent = `${data.length} + ${parity.length}`;
@@ -1706,9 +1715,8 @@ function renderDashboard() {
       : 'no data disk has a filesystem yet';
 
     const r = s.spare_redundancy;
-    $('d-protection').textContent = r === null || r === undefined ? 'Lost' : plural(r, 'disk', 'disks');
-    $('d-protection-note').textContent =
-      r === null || r === undefined ? 'data is unrecoverable' : 'can fail without data loss';
+    const hasParity = s.members.some((m) => m.name.startsWith('parity'));
+    [$('d-protection').textContent, $('d-protection-note').textContent] = protection(r, hasParity);
 
     const attention = s.members.filter(
       (m) =>

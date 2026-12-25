@@ -4531,7 +4531,11 @@ fn print_live(s: &ArrayStatus) {
             human(s.parity_in_doubt)
         );
     }
-    print_check(&s.parity_check);
+    if s.members.iter().any(|m| m.name.starts_with("parity")) {
+        print_check(&s.parity_check);
+    } else {
+        println!("check      there is no parity disk, so there is nothing to check");
+    }
     if let Some(c) = &s.changing {
         let left = c
             .seconds_left

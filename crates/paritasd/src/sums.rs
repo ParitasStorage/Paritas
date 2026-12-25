@@ -1035,7 +1035,7 @@ impl Watch for Pass<'_> {
 }
 
 /// What is told of files newly found damaged on a disk.
-pub fn told(disk: &str, found: &[Damaged]) -> (String, String) {
+pub fn told(disk: &str, found: &[Damaged], parity: bool) -> (String, String) {
     const NAMED: usize = 8;
     let mut names: Vec<String> = found
         .iter()
@@ -1059,11 +1059,15 @@ pub fn told(disk: &str, found: &[Damaged]) -> (String, String) {
             if n == 1 { "" } else { "s" }
         ),
         format!(
-            "Their contents are not what they were, though nobody wrote to them: {}. Have them \
-             repaired from parity (Storage › Settings, or paritas checksums mend), or put them back \
-             from a backup. Then look for the cause: the disk's health, its cable, and the \
-             server's memory.",
-            names.join(", ")
+            "Their contents are not what they were, though nobody wrote to them: {}. {}. Then look \
+             for the cause: the disk's health, its cable, and the server's memory.",
+            names.join(", "),
+            if parity {
+                "Have them repaired from parity (Storage › Settings, or paritas checksums mend), \
+                 or put them back from a backup"
+            } else {
+                "Put them back from a backup: there is no parity disk to repair them from"
+            }
         ),
     )
 }
@@ -1321,9 +1325,11 @@ mod tests {
             sums.change(true, |s| s.damaged.push(gone.clone()));
             sums.act(true, "accept", None, Some(&gone.path)).unwrap();
             assert!(sums.info().damaged.is_empty() && sums.info().accepted.len() == 1);
-            let (title, text) = told("disk 2", &[gone]);
+            let (title, text) = told("disk 2", &[gone], true);
             assert_eq!(title, "1 damaged file on disk 2");
             assert!(text.contains("/a. Have them repaired"));
+            let (_, text) = told("disk 2", &[], false);
+            assert!(!text.contains("repaired") && text.contains("from a backup"));
             let _ = std::fs::remove_dir_all(&d.0);
         }
 

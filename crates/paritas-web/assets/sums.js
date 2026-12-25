@@ -49,7 +49,9 @@
   const count = (n) => n.toLocaleString();
 
   function draw() {
-    const key = JSON.stringify(info);
+    const members = ((lastStatus && lastStatus.status) || {}).members || [];
+    const parity = members.some((m) => m.name.startsWith('parity'));
+    const key = JSON.stringify([info, parity]);
     if (key === drawn) return;
     drawn = key;
     const run = info.running;
@@ -72,6 +74,9 @@
     }
     const damaged = info.damaged || [];
     $('sums-damaged').hidden = !damaged.length;
+    $('sums-how').textContent = parity
+      ? 'Repair them from parity, or put them back from a backup.'
+      : 'Put them back from a backup: there is no parity disk to repair them from.';
     $('sums-files').replaceChildren(
       ...damaged.map((d) => {
         const accept = el('button', { type: 'button', className: 'button small ghost' }, 'It Is Right');
@@ -90,7 +95,7 @@
           {},
           el('span', { className: 'mono' }, d.path),
           el('span', { className: 'muted' }, how),
-          d.mending ? null : mend,
+          d.mending || !parity ? null : mend,
           d.wrong === 'changed' && !d.mending ? accept : null,
           d.not_mended ? el('span', { className: 'crit-text' }, `Not repaired: ${d.not_mended}.`) : null,
         );

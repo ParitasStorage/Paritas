@@ -2492,6 +2492,10 @@ impl Shared<'_> {
             .status(&status.array_uuid)
             .map(Box::new);
         status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
+        if !self.array.superblock().has_parity() {
+            // Left out until there is something to check.
+            status.parity_check.next_due = None;
+        }
         if status.parity_check.running.is_some() {
             status.parity_check.waiting_for = self.array.check_blocked();
             status.parity_check.waiting = status.parity_check.waiting_for.is_some();

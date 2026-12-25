@@ -1343,6 +1343,11 @@ test('without parity, no file is said to be made from it', async () => {
     const member = (n, state) => ({ name: 'disk ' + n, state, disk: state === 'active' ? '/dev/sdb' : null, bytes: 1e12, read_errors: 0, write_errors: 0 });
     window.stopped = false;
     window.fetch = async (u, o) => {
+      if (/\\/api\\/checksums/.test(u)) {
+        const now = await (await f(u, o)).json();
+        now.checksums.damaged = [{ path: '/mnt/disk1/photos/a.jpg', wrong: 'changed', found: 1790000000 }];
+        return say(now);
+      }
       if (!/\\/api\\/status/.test(u)) return f(u, o);
       if (window.stopped) return say({ running: false, stopped: { array_uuid: 'a', spare_redundancy: null, clean: false, members: [member(1, 'active'), member(2, 'missing')], not_found: [], returning: [], problem: 'disk 2 not there' } });
       const now = await (await f(u, o)).json();
@@ -1354,9 +1359,32 @@ test('without parity, no file is said to be made from it', async () => {
   await d.go('storage/array');
   await d.until('/no parity disk/.test(document.getElementById("t-protection-note").textContent)');
   assert.doesNotMatch(await d.js('document.getElementById("t-disks-note").textContent'), /emulated/);
+  assert.equal(await d.text('#t-protection'), 'None');
+  assert.match(await d.text('#parity'), /None yet: add one/);
   await d.js('openReplace("disk 2")');
   assert.match(await d.js('document.getElementById("replace-intro").textContent'), /There is no parity disk .* the new disk is empty/);
   await d.js('document.getElementById("replace-dialog").close()');
+  await d.go('dashboard');
+  await d.until('/no parity disk/.test(document.getElementById("d-protection-note").textContent)');
+  // The guide says what a new disk in its place is, and what is to be done.
+  await d.go('storage/actions');
+  await d.until('/A new one takes its place, with its files if it still works/.test(document.querySelector(".page[data-page=\'storage/actions\']").innerText)');
+  await d.go('storage/actions/replace');
+  await d.until('document.querySelector("input[name=guide-replace][value=\'disk 2\']")');
+  assert.match(await d.text('ol.guide'), /its files are away with it/);
+  await d.click('input[name=guide-replace][value="disk 2"]');
+  await d.until('/the new disk begins empty/.test(document.querySelector("ol.guide").innerText)');
+  assert.match(await d.text('ol.guide'), /Put It in Its Place/);
+  assert.doesNotMatch(await d.text('ol.guide'), /Rebuil/);
+  await d.press('ol.guide', 'Back');
+  // Nor is there anything to check, or to repair a damaged file from.
+  await d.go('storage/settings');
+  await d.until('/no parity disk, so there is nothing to check/.test(document.getElementById("check-summary").textContent) && document.querySelector("#sums-files li")');
+  assert.equal(await d.js('document.querySelectorAll("#check-actions button").length'), 0);
+  assert.match(await d.js('document.getElementById("check-schedule").textContent'), /once there is a parity disk/);
+  assert.match(await d.text('#sums-damaged'), /Put them back from a backup: there is no parity disk/);
+  assert.doesNotMatch(await d.text('#sums-files'), /Repair from Parity/);
+  await d.go('storage/array');
   // Stopped, it can be started without the disk, and what that means is said.
   await d.js('window.stopped = true; window.asked = []; window.confirm = (t) => { asked.push(t); return false; }; undefined');
   await d.until('document.getElementById("start-array").textContent === "Start without them…"');
