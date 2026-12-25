@@ -891,6 +891,7 @@ fn answer_common(
         &options.sending,
         &options.packages,
         &options.files,
+        &options.notifier,
         options.mount_root.as_deref(),
         req,
     ) {

@@ -296,9 +296,9 @@ to try, and not to build:
   (with fencing, and only as current as the last replication). The
   servers must agree on time.
 
-  **A first copy of more than 2 to 3 TB gets slower each night it goes on** (measured 2026-12-25): what was sent is
-  not sent again, but read again from the start, as a run that was stopped leaves no version. Sending it
-  in parts, each a version of its own, would end that.
+  The first copy of a large share is sent in parts, each a version of its own: what a stopped run had read would have
+  to be read again otherwise, and a copy of more than 4 TB, stopped each morning, would never have ended (measured
+  2026-12-25). A folder with very many files in it is one part.
 - **ublk device numbers are the slot numbers.** Another ublk user holding
   `/dev/ublkb0` stops the array from serving. Choose free ids and publish a
   stable name (for example a udev symlink per slot).

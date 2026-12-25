@@ -197,6 +197,7 @@ impl DemoMirror {
                     time: time.into(),
                     bytes,
                     files,
+                    part: false,
                 };
                 let mut all = vec![
                     version(

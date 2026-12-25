@@ -25,6 +25,13 @@ const SOME_LEFT_OUT: i32 = 3;
 /// of an hour, and say little.
 const IN_VAIN: Duration = Duration::from_secs(5 * 60);
 
+/// How much a part of the first copy has: what is sent in some hours.
+fn part_bytes(limit: Option<u32>) -> u64 {
+    let most = 50 << 30;
+    let sent = |kib: u32| u64::from(kib) * 1024 * 4 * 3600;
+    limit.map_or(most, sent).clamp(1 << 30, most)
+}
+
 /// Whether a line of restic's says what trying again does not help against.
 fn hopeless(line: &str) -> bool {
     [
@@ -174,6 +181,9 @@ impl Sending {
         let known: &mut Past = past.entry(name).or_default();
         known.again = run.result == Ended::CutShort;
         known.unlisted = run.result != Ended::Done;
+        if run.result == Ended::Done {
+            (known.whole, known.upto) = (true, None);
+        }
         if !known.again {
             known.day = crate::plans::turn(&copy.days, &copy.at, known.day, began);
         }
@@ -247,9 +257,41 @@ impl Sending {
             }
         }
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let host = host.trim();
+        let name = name_of(&copy.share, &copy.to);
+        let mut parts = 0;
+        let mut sent = 0;
+        while let Some(part) = self.next_part(copy, source)? {
+            let file = given.dir.join("without");
+            std::fs::write(&file, super::parts::exclude_file(SHARE, &part.without))
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            let file = format!("{}/without", given.name);
+            let args = [
+                Sending::unit(&given, READS, &more),
+                backup(server, copy, host, Some(&file)),
+            ];
+            let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
+            let Some((added, _)) = ran.done else {
+                if stop.load(Ordering::SeqCst) {
+                    let words = match parts {
+                        0 => "stopped: what was sent is there, and the next time goes on from it"
+                            .into(),
+                        1 => "stopped: one more part of the first copy is there".into(),
+                        n => format!("stopped: {n} more parts of the first copy are there"),
+                    };
+                    return Ok((JobState::Cancelled, words, sent));
+                }
+                return Err(ran.why());
+            };
+            parts += 1;
+            sent += added;
+            let mut past = self.past.lock().unwrap();
+            past.entry(name.clone()).or_default().upto = Some(super::parts::kept(&part.upto));
+            self.keep_past(&past);
+        }
         let args = [
             Sending::unit(&given, READS, &more),
-            backup(server, copy, host.trim()),
+            backup(server, copy, host, None),
         ];
         let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
         let new = ran.done.map_or(0, |(added, _)| added);
@@ -263,6 +305,7 @@ impl Sending {
         let Some((added, files)) = ran.done else {
             return Err(ran.why());
         };
+        let added = added + sent;
         let mut words = format!(
             "{files} files are there as they are now; {} of them were new or changed",
             crate::notify::human_bytes(added)
@@ -275,6 +318,26 @@ impl Sending {
             return Ok((JobState::Failed, words, added));
         }
         Ok((JobState::Done, words, added))
+    }
+
+    /// The next part of the first copy, as long as there is no whole one.
+    fn next_part(&self, copy: &Copy, source: &Path) -> Result<Option<super::parts::Part>, String> {
+        let known = {
+            let past = self.past.lock().unwrap();
+            let known = past.get(&name_of(&copy.share, &copy.to));
+            known.cloned().unwrap_or_default()
+        };
+        // Those that were sent before there were parts were whole.
+        if known.whole || known.runs.iter().any(|r| r.result == Ended::Done) {
+            return Ok(None);
+        }
+        let from = known.upto.as_deref().and_then(super::parts::read);
+        super::parts::next(
+            &self.programs.host(source),
+            from.as_deref(),
+            part_bytes(copy.limit),
+        )
+        .map_err(|e| format!("share {}: {e}", copy.share))
     }
 
     /// Gets a version of `share` back from a server, all of it or what is at
@@ -453,6 +516,14 @@ impl Ran {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_is_some_hours_long() {
+        assert_eq!(part_bytes(None), 50 << 30);
+        assert_eq!(part_bytes(Some(1000)), 14_745_600_000);
+        assert_eq!(part_bytes(Some(16)), 1 << 30);
+        assert_eq!(part_bytes(Some(u32::MAX)), 50 << 30);
+    }
 
     #[test]
     fn what_trying_again_does_not_help_against() {
