@@ -342,8 +342,8 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   (some ITE and Nuvoton chips), none are shown. Disks' own temperatures
   are on their pages (SMART), not here.
 
-- **Scheduled self-tests are for the array's disks only** (added
-  2026-12-22): not the cache's, nor unassigned ones. All share one interval,
+- **Scheduled self-tests are for the array's disks and the cache's only** (added
+  2026-12-22): not unassigned ones. All share one interval,
   and only extended tests are scheduled. Not yet seen run on a real disk by
   the schedule: the test board's disks report no self-tests.
 - **Temperatures are kept for three days, in memory.** The disk's page shows them, read every 30

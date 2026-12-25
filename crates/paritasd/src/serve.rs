@@ -2634,15 +2634,23 @@ impl Shared<'_> {
         if at_work || !options.self_tests.lock().unwrap().is_empty() {
             return;
         }
-        let known: Vec<(String, &(String, PathBuf))> = disks
+        let mut known: Vec<(String, (String, PathBuf))> = disks
             .iter()
             .filter_map(|d| {
                 let m = status.members.iter().find(|m| m.name == d.0)?;
                 let of_health = m.health.as_ref().and_then(|h| h.serial.clone());
                 let serial = of_health.or_else(|| m.about.as_ref()?.serial.clone())?;
-                Some((serial, d))
+                Some((serial, d.clone()))
             })
             .collect();
+        // The cache's too: what was written last is on them alone.
+        for (i, disk) in self.cache_disks().into_iter().enumerate() {
+            let name = if i == 0 { "cache" } else { "cache 2" };
+            let health = options.health.lock().unwrap().get(name).cloned();
+            if let Some(serial) = health.and_then(|h| h.serial) {
+                known.push((serial, (name.into(), disk)));
+            }
+        }
         let serials: Vec<String> = known.iter().map(|(s, _)| s.clone()).collect();
         let schedule = &options.self_test_schedule;
         let now = now_secs();
