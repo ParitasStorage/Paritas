@@ -1381,7 +1381,7 @@ test('without parity, no file is said to be made from it', async () => {
   await d.go('storage/actions/shrink');
   await d.until('document.querySelector("input[name=guide-shrink][value=\'disk 2\']")');
   await d.click('input[name=guide-shrink][value="disk 2"]');
-  await d.until('/its files are away with it[^]*Its files stay on it/.test(document.querySelector("ol.guide").innerText)');
+  await d.until('/its files are away with it[^]*another Linux computer can read them/.test(document.querySelector("ol.guide").innerText)');
   assert.match(await d.text('ol.guide li.now'), /Take It Out/);
   await d.js('localStorage.removeItem("paritas.guide.shrink")');
   await d.go('disk/disk2');

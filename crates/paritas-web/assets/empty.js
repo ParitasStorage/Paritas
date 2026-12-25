@@ -39,7 +39,7 @@
       $('take-out-title').textContent = `Take ${capitalise(name)} Out`;
       $('take-out-note').hidden = alone();
       $('take-out-text').textContent = missing && alone()
-        ? `${capitalise(name)} is missing. The array goes on without it and without its files, which stay on the disk. If it still works, put it back instead.`
+        ? `${capitalise(name)} is missing. The array goes on without it and without its files, which stay on the disk: another Linux computer can read them, this server cannot. If it still works, put it back instead.`
         : missing
         ? `${capitalise(name)} is missing. The array goes on without it, whole again, and with the space it gave gone.`
         : `${capitalise(name)} leaves the array, and the space it gave with it. Then it can be pulled out, or used for something else.`;

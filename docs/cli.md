@@ -1488,7 +1488,9 @@ does not ask.
 - A missing disk can be taken out too: with no disk to replace it, the
   array is whole again without it. Where there is no parity disk, its files
   are on it alone and stay there, so it needs neither to be emptied nor
-  `--with-files`.
+  `--with-files`. Plugged in again it counts as a disk that was replaced:
+  its files (on its second partition, an ordinary filesystem) can be read on
+  another Linux computer.
 - Every other disk has to be in use: rebuilds and other changes end first,
   and other missing disks are replaced first. The last data disk stays.
 - Its number is free for the next disk added. Shares set to use certain

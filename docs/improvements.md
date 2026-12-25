@@ -172,6 +172,11 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   that disk ends at the first such place, though a disk that is getting worse is the reason to change it
   (`paritas empty` moves its other files to the other disks). It could go on as a rebuild does, with the
   place recorded as lost.
+- **The files of a disk that was replaced cannot be looked at here** (seen 2026-12-25). A data disk whose place
+  another one took, or that was taken out of the array while it was missing, is an array's disk still:
+  *Mount to browse* refuses it, and the files are read on another computer. It is no danger to the
+  array. Its partition is read-only (a udev rule), and its filesystem's log may not be in effect yet, so it would
+  be mounted without that (`norecovery`), or be made an ordinary disk first, as one is that is taken out while it is there.
 - **A program holds up a disk that came back** (2026-12-24). Where nothing stood in for a missing disk, its
   filesystem has to be unmounted and mounted anew once it is back, which waits for every program that
   uses it: Docker with its data on that disk, or a virtual machine, has to be stopped by hand (a

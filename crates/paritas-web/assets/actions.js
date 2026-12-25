@@ -490,7 +490,7 @@
           leaving
             ? [progress('Taking it out', m.checkpoint || 0, m.bytes, opTime(m)), p('Parity is changed to do without it. ', el('strong', {}, 'Leave the disk plugged in until this is done.')), note('It goes on by itself after a restart: this page can be closed.')]
             : [
-                away ? callout('warn', 'Its files stay on it, and leave the shares for good. If it still works, put it back instead: it is used again as it is.') : null,
+                away ? callout('warn', 'Its files leave the shares for good. They stay on it, where another Linux computer can read them, but not this server. If it still works, put it back instead: it is used again as it is.') : null,
                 p(`${capitalise(g.member)} leaves the array, and the room it gave with it.${noParity() ? '' : ' That takes about as long as a parity check, and the array stays protected.'}`),
                 buttons(
                   button('Take It Out', () =>
