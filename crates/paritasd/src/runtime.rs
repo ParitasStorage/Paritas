@@ -4627,6 +4627,14 @@ mod tests {
         drop(array);
         let (array, report) = start(&[0, 1, 2], false).unwrap();
         assert!(!report.was_clean && !report.bitmap_lost && report.dirty_regions == 0);
+        array.plan_resync(true, false);
+        assert!(array.catching_up().is_some(), "to tell of the crash");
+        let status = crate::control::ArrayStatus::of(&array, &[]);
+        assert_eq!(status.catching_up, None, "there is no parity to recompute");
+        assert_eq!(
+            array.catch_up().unwrap().map(|e| e != CatchUpEvent::Step),
+            Some(true)
+        );
         array.stop().unwrap();
 
         // A disk is not there: not started unasked, and the others go on.

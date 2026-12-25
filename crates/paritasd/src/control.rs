@@ -1991,7 +1991,12 @@ impl ArrayStatus {
             emptying: None,
             changing: None,
         };
-        status.catching_up = array.catching_up().map(|(what, done, total)| {
+        // After a crash without parity there is nothing to recompute.
+        let alone = !status.members.iter().any(|m| m.name.starts_with("parity"));
+        let catching_up = array
+            .catching_up()
+            .filter(|(what, ..)| !alone || *what != crate::runtime::CatchingUp::Resyncing);
+        status.catching_up = catching_up.map(|(what, done, total)| {
             let pct = if total == 0 {
                 0.0
             } else {
@@ -2017,13 +2022,13 @@ impl ArrayStatus {
                     }
                     CatchUpStatus {
                         what: "bringing back".into(),
-                        text: if status.members.iter().any(|m| m.name.starts_with("parity")) {
+                        text: if alone {
+                            format!("{list} {is} back and being taken into use")
+                        } else {
                             format!(
                                 "{list} {is} back and being brought up to date ({pct:.1}%): \
                                  until then {its} data is read from parity"
                             )
-                        } else {
-                            format!("{list} {is} back and being taken into use")
                         },
                         members,
                         done,
