@@ -64,6 +64,7 @@ pub mod serve;
 pub mod settings_format;
 pub mod shares;
 pub mod sizes;
+pub mod snapshots;
 pub mod spindown;
 pub mod stick;
 pub mod sums;
