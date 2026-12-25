@@ -14,6 +14,9 @@
 //! - What `restic` is asked for, and what it says ([`Said`]).
 
 pub mod receiving;
+#[cfg(target_os = "linux")]
+mod running;
+pub mod sending;
 
 use crate::snapshots::Keep;
 use base64::Engine;
@@ -63,7 +66,8 @@ pub struct Invitation {
     pub addresses: Vec<String>,
     /// The port there.
     pub port: u16,
-    /// The SHA-256 of its certificate, in hexadecimal: another is refused.
+    /// Its certificate (DER, in base64): it answers with this one or is not
+    /// it. The whole of it, so that nothing has to be fetched and believed.
     pub certificate: String,
     /// The login, which is the folder's name there too.
     pub name: String,
@@ -90,7 +94,7 @@ impl Invitation {
             server: server.to_string(),
             addresses,
             port,
-            certificate: hex(&sha256(certificate)),
+            certificate: STANDARD.encode(certificate),
             name: format!("m{}", hex(&random::<8>())),
             password: URL_SAFE_NO_PAD.encode(random::<24>()),
         }
@@ -146,8 +150,7 @@ impl Invitation {
                 .iter()
                 .all(|a| word(a, ".-:", 253) && !a.starts_with('-'))
             && self.port != 0
-            && self.certificate.len() == 64
-            && word(&self.certificate, "", 64)
+            && self.certificate_pem().is_some()
             && word(&self.name, "", 32)
             && word(&self.password, "-_", 64)
             && self.password.len() >= 20;
@@ -166,9 +169,25 @@ impl Invitation {
         format!("{}:{{SHA}}{}\n", self.name, STANDARD.encode(sum))
     }
 
-    /// Whether `certificate`, as DER, is the one it was made with.
-    pub fn is_from(&self, certificate: &[u8]) -> bool {
-        hex(&sha256(certificate)) == self.certificate
+    /// The certificate as restic reads it, if it is one.
+    pub fn certificate_pem(&self) -> Option<String> {
+        use x509_parser::prelude::FromDer;
+        let der = STANDARD.decode(&self.certificate).ok()?;
+        let (rest, _) = x509_parser::certificate::X509Certificate::from_der(&der).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        // Written anew, in lines: nothing else that was in it gets on.
+        let text = STANDARD.encode(der);
+        let lines: Vec<&str> = text
+            .as_bytes()
+            .chunks(64)
+            .map(|l| std::str::from_utf8(l).expect("ASCII"))
+            .collect();
+        Some(format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        ))
     }
 }
 
@@ -347,12 +366,13 @@ pub fn said(line: &str) -> Option<Said> {
 mod tests {
     use super::*;
 
-    fn invitation() -> Invitation {
+    pub(super) fn invitation() -> Invitation {
+        let (pem, _) = receiving::make_certificate().unwrap();
         Invitation::new(
             "attic",
             vec!["192.0.2.7".into(), "fd00::7".into(), "attic.example".into()],
             PORT,
-            b"a certificate",
+            &receiving::der(&pem).unwrap(),
         )
     }
 
@@ -371,7 +391,10 @@ mod tests {
             Invitation::read(&(lines.join("\r\n") + " ")),
             Ok(made.clone())
         );
-        assert!(made.is_from(b"a certificate") && !made.is_from(b"another"));
+        // The certificate is the same one after it.
+        let pem = made.certificate_pem().unwrap();
+        let there = STANDARD.encode(receiving::der(&pem).unwrap());
+        assert_eq!(there, made.certificate);
         // Each has a login of its own, and does not tell it to a log.
         let other = invitation();
         assert!(other.name != made.name && other.password != made.password);
@@ -414,6 +437,7 @@ mod tests {
         assert!(with(|i| i.addresses = vec!["a.example/x?y@z".into()]).is_err());
         assert!(with(|i| i.addresses.clear()).is_err());
         assert!(with(|i| i.certificate = "00".into()).is_err());
+        assert!(with(|i| i.certificate.insert_str(0, "AAAA")).is_err());
         assert!(with(|i| i.port = 0).is_err());
         assert!(with(|i| i.server = "a\nb".into()).is_err());
     }

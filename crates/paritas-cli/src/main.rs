@@ -1153,6 +1153,9 @@ fn done(response: Response) -> CmdResult {
         | Response::Tailscale(_)
         | Response::MirrorReceiving(_)
         | Response::MirrorInvitation(_)
+        | Response::MirrorSending(_)
+        | Response::MirrorKey(_)
+        | Response::MirrorVersions(_)
         | Response::Ups(_)
         | Response::Sas(_)
         | Response::Checksums(_)
@@ -2334,6 +2337,7 @@ fn serve(
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
         receiving: Arc::new(mirror::serve_receiving()),
+        sending: Arc::new(mirror::serve_sending(state_dir.join("mirror-runs.json"))),
         acme: Arc::new(paritasd::acme::Acme::new(
             machines::managed().then(|| paritasd::acme::DEFAULT_CONFIG.into()),
         )),

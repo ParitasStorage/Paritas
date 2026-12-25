@@ -717,6 +717,53 @@ pub enum Request {
         /// What it is to be called here.
         label: String,
     },
+    /// The copies of shares that are sent to other servers (see
+    /// [`crate::mirror_backup::sending`]).
+    MirrorSending,
+    /// The key they are encrypted with, to be written down; made if there is
+    /// none.
+    MirrorKey,
+    /// The key, typed in by someone who has it on paper.
+    EnterMirrorKey {
+        /// It.
+        key: String,
+    },
+    /// Accept another server's invitation.
+    AcceptMirror {
+        /// Its text.
+        invitation: String,
+    },
+    /// Send nothing more to a server, and forget it.
+    ForgetMirror {
+        /// The login there.
+        name: String,
+    },
+    /// Send a share to a server on a schedule, or change that.
+    SaveMirrorCopy {
+        /// What, where to and when.
+        copy: crate::mirror_backup::sending::Copy,
+    },
+    /// Send a share to a server no more.
+    ForgetMirrorCopy {
+        /// The share.
+        share: String,
+        /// The login there.
+        to: String,
+    },
+    /// Send a share now.
+    SendMirrorCopy {
+        /// The share.
+        share: String,
+        /// The login there.
+        to: String,
+    },
+    /// The versions of a share that a server has.
+    MirrorVersions {
+        /// The share.
+        share: String,
+        /// The login there.
+        to: String,
+    },
     /// Let a server send no more.
     EndMirror {
         /// Its login, as in [`Request::MirrorReceiving`]'s answer.
@@ -1052,6 +1099,12 @@ impl Request {
                 | Request::SetMirrorReceiving { .. }
                 | Request::InviteMirror { .. }
                 | Request::EndMirror { .. }
+                | Request::EnterMirrorKey { .. }
+                | Request::AcceptMirror { .. }
+                | Request::ForgetMirror { .. }
+                | Request::SaveMirrorCopy { .. }
+                | Request::ForgetMirrorCopy { .. }
+                | Request::SendMirrorCopy { .. }
                 | Request::SaveConnection { .. }
                 | Request::ForgetConnection { .. }
                 | Request::MakeTransferKey
@@ -1102,6 +1155,9 @@ impl Request {
                 | Request::Packages
                 | Request::Tailscale
                 | Request::MirrorReceiving
+                | Request::MirrorSending
+                | Request::MirrorKey
+                | Request::MirrorVersions { .. }
                 | Request::Acme
                 | Request::Transfers
                 | Request::IdentifyHost { .. }
@@ -1217,6 +1273,12 @@ pub enum Response {
     /// The answer to [`Request::InviteMirror`]: the text to carry over. It is
     /// told this once.
     MirrorInvitation(String),
+    /// The answer to [`Request::MirrorSending`].
+    MirrorSending(crate::mirror_backup::sending::SendingInfo),
+    /// The answer to [`Request::MirrorKey`].
+    MirrorKey(String),
+    /// The answer to [`Request::MirrorVersions`], the newest first.
+    MirrorVersions(Vec<crate::mirror_backup::sending::Version>),
     /// The answer to [`Request::Snapshots`].
     Snapshots(crate::snapshots::ShareSnapshots),
     /// The answer to [`Request::Checksums`].

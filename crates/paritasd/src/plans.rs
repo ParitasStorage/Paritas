@@ -157,19 +157,10 @@ impl Plan {
         Ok(())
     }
 
-    fn on_day(&self, day: i64) -> bool {
-        self.days.is_empty() || self.days.contains(&Local::weekday(day))
-    }
-
     /// The day whose turn it is at `now`, if the last one taken is `last`:
     /// today's from its time on, or one missed.
     fn due(&self, last: i64, now: Local) -> Option<i64> {
-        let at = crate::cache::parse_time(&self.at).ok()?;
-        // More than a week back is the same as a week: once is enough.
-        (last.max(now.day - 7) + 1..=now.day)
-            .rev()
-            .filter(|d| *d < now.day || now.time >= at)
-            .find(|d| self.on_day(*d))
+        due(&self.days, &self.at, last, now)
     }
 
     /// Days from `now` to its next turn.
@@ -177,15 +168,37 @@ impl Plan {
         if self.paused {
             return None;
         }
-        if self.due(last, now).is_some() {
-            return Some(0);
-        }
-        let at = crate::cache::parse_time(&self.at).ok()?;
-        (0..=7).find(|n| {
-            let day = now.day + i64::from(*n);
-            self.on_day(day) && day > last && (*n > 0 || now.time < at)
-        })
+        next(&self.days, &self.at, last, now)
     }
+}
+
+/// Whether day `day` is one of `days`, which are every day if empty.
+fn on_day(days: &[u8], day: i64) -> bool {
+    days.is_empty() || days.contains(&Local::weekday(day))
+}
+
+/// The day whose turn it is at `now`, for what is done on `days` at the time
+/// `at`, if the last one taken is `last`: today's from its time on, or one
+/// missed.
+pub(crate) fn due(days: &[u8], at: &str, last: i64, now: Local) -> Option<i64> {
+    let at = crate::cache::parse_time(at).ok()?;
+    // More than a week back is the same as a week: once is enough.
+    (last.max(now.day - 7) + 1..=now.day)
+        .rev()
+        .filter(|d| *d < now.day || now.time >= at)
+        .find(|d| on_day(days, *d))
+}
+
+/// Days from `now` to its next turn.
+pub(crate) fn next(days: &[u8], at: &str, last: i64, now: Local) -> Option<u32> {
+    if due(days, at, last, now).is_some() {
+        return Some(0);
+    }
+    let time = crate::cache::parse_time(at).ok()?;
+    (0..=7).find(|n| {
+        let day = now.day + i64::from(*n);
+        on_day(days, day) && day > last && (*n > 0 || now.time < time)
+    })
 }
 
 /// The name a backup of the settings is sent by on day `day`: one for each
