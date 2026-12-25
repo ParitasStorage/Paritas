@@ -310,8 +310,10 @@
     let text;
     if (pending.role === 'data') {
       const used = Math.min(dataBytes(d), smallestParity);
-      text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, and the disk is folded into parity in the ` +
-        'background; it can be formatted and used at once.' +
+      text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, ` +
+        (smallestParity === Infinity
+          ? 'and the disk can be formatted and used. Nothing protects it until a parity disk is added.'
+          : 'and the disk is folded into parity in the background; it can be formatted and used at once.') +
         (used < dataBytes(d) ? ` It uses ${human(used)} of its ${human(dataBytes(d))}; the rest is unused until parity is on larger disks.` : '');
     } else if (pending.role === 'parity') {
       text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, and it is computed from the data disks in the ` +
@@ -326,7 +328,7 @@
         return;
       }
       text = `${capitalise(pending.member)} is copied to ${d.path} in the background, which takes hours for a large disk. ` +
-        'The shares stay available, and nothing is unprotected meanwhile. Then the old disk is free' +
+        `The shares stay available${smallestParity === Infinity ? '' : ', and nothing is unprotected meanwhile'}. Then the old disk is free` +
         (pending.member.startsWith('parity')
           ? (dataBytes(d) > m.bytes ? `, and data disks of up to ${human(dataBytes(d))} can be used, once every parity disk is as large.` : '.')
           : ', with its files still on it.' + (dataBytes(d) > m.bytes ? ' The larger size is there after the array was stopped and started once.' : ''));

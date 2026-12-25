@@ -1337,6 +1337,35 @@ nodeTest('a guide takes a disk out', { timeout: 300000 }, async () => {
   assert.deepEqual(own.errors, []);
 });
 
+test('without parity, no file is said to be made from it', async () => {
+  await d.load('dashboard');
+  await d.js(`(() => { const f = window.fetch; const say = (x) => new Response(JSON.stringify(x), { headers: { 'Content-Type': 'application/json' } });
+    const member = (n, state) => ({ name: 'disk ' + n, state, disk: state === 'active' ? '/dev/sdb' : null, bytes: 1e12, read_errors: 0, write_errors: 0 });
+    window.stopped = false;
+    window.fetch = async (u, o) => {
+      if (!/\\/api\\/status/.test(u)) return f(u, o);
+      if (window.stopped) return say({ running: false, stopped: { array_uuid: 'a', spare_redundancy: null, clean: false, members: [member(1, 'active'), member(2, 'missing')], not_found: [], returning: [], problem: 'disk 2 not there' } });
+      const now = await (await f(u, o)).json();
+      now.status.members = [member(1, 'active'), member(2, 'missing')];
+      now.status.spare_redundancy = null;
+      now.status.devices = now.status.devices.slice(0, 2).map((v, i) => ({ ...v, name: 'disk ' + (i + 1), emulated: i === 1 }));
+      return say(now);
+    }; })()`);
+  await d.go('storage/array');
+  await d.until('/no parity disk/.test(document.getElementById("t-protection-note").textContent)');
+  assert.doesNotMatch(await d.js('document.getElementById("t-disks-note").textContent'), /emulated/);
+  await d.js('openReplace("disk 2")');
+  assert.match(await d.js('document.getElementById("replace-intro").textContent'), /There is no parity disk .* the new disk is empty/);
+  await d.js('document.getElementById("replace-dialog").close()');
+  // Stopped, it can be started without the disk, and what that means is said.
+  await d.js('window.stopped = true; window.asked = []; window.confirm = (t) => { asked.push(t); return false; }; undefined');
+  await d.until('document.getElementById("start-array").textContent === "Start without them…"');
+  await d.js('document.getElementById("start-array").click()');
+  await d.until('asked.length === 1');
+  assert.match(await d.js('asked[0]'), /^Start without disk 2\? There is no parity disk: the other disks and their files are served/);
+  await d.load('dashboard');
+});
+
 test('an array without parity is made only when that is agreed to', async () => {
   await d.load('dashboard');
   await d.js(`(() => { const f = window.fetch; window.sent = []; const say = (x) => new Response(JSON.stringify(x), { headers: { 'Content-Type': 'application/json' } });

@@ -2017,10 +2017,14 @@ impl ArrayStatus {
                     }
                     CatchUpStatus {
                         what: "bringing back".into(),
-                        text: format!(
-                            "{list} {is} back and being brought up to date ({pct:.1}%): until \
-                             then {its} data is read from parity"
-                        ),
+                        text: if status.members.iter().any(|m| m.name.starts_with("parity")) {
+                            format!(
+                                "{list} {is} back and being brought up to date ({pct:.1}%): \
+                                 until then {its} data is read from parity"
+                            )
+                        } else {
+                            format!("{list} {is} back and being taken into use")
+                        },
                         members,
                         done,
                         total,

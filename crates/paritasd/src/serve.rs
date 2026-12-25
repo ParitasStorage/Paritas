@@ -4533,8 +4533,8 @@ impl Find {
         status.not_found = a.missing.iter().map(|&m| member_name(m)).collect();
         let returning = crate::runtime::returning_members(a);
         status.returning = returning.iter().map(|&m| member_name(m)).collect();
-        status.spare_redundancy =
-            crate::runtime::health_with_returning(a, &returning).spare_redundancy;
+        let health = crate::runtime::health_with_returning(a, &returning);
+        status.spare_redundancy = health.spare_redundancy;
         if status.spare_redundancy.is_none() {
             let stale: Vec<String> = a
                 .stale
@@ -4543,7 +4543,23 @@ impl Find {
                 .filter(|m| !returning.contains(m))
                 .map(|&m| member_name(m))
                 .collect();
-            status.problem = Some(if stale.is_empty() {
+            status.problem = Some(if stale.is_empty() && !sb.has_parity() {
+                let gone: Vec<String> = health
+                    .unavailable_data
+                    .iter()
+                    .map(|&s| member_name(Member::Data(s)))
+                    .collect();
+                let (is, it) = if gone.len() == 1 {
+                    ("is", "it")
+                } else {
+                    ("are", "them")
+                };
+                format!(
+                    "{} {is} not there, and there is no parity disk to stand in for {it}: put \
+                     {it} back, or start without {it} (paritas start --force) to serve the others",
+                    capitalise_first(&crate::names::list(&gone)),
+                )
+            } else if stale.is_empty() {
                 "more disks are unavailable than parity can cover: find the missing disks, \
                  or start without them (paritas start --force) to serve the others"
                     .into()
@@ -6604,11 +6620,15 @@ fn take_back_found(
                 shared.options.notifier.notify(
                     crate::notify::Level::Info,
                     format!("{name} was found again"),
-                    format!(
-                        "Its disk ({}) is back. What was written to it while it was gone is \
-                         being rebuilt; until then its data is read from parity.",
-                        path.display()
-                    ),
+                    if sb.has_parity() {
+                        format!(
+                            "Its disk ({}) is back. What was written to it while it was gone \
+                             is being rebuilt; until then its data is read from parity.",
+                            path.display()
+                        )
+                    } else {
+                        format!("Its disk ({}) is back.", path.display())
+                    },
                 );
             }
             Ok(None) => {}

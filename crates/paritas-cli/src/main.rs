@@ -1695,7 +1695,7 @@ fn wait_for_members(
 #[cfg(target_os = "linux")]
 /// Why the array was held back at boot, for `gone`, the disks in use at
 /// the last stop that were not found.
-fn held_message(gone: &[Member]) -> String {
+fn held_message(gone: &[Member], parity: bool) -> String {
     let names: Vec<String> = gone
         .iter()
         .map(|&m| capitalise_first(&member_name(m)))
@@ -1710,8 +1710,13 @@ fn held_message(gone: &[Member]) -> String {
         "{} {was} not found at boot, so the array was not started. Put {it} back and start \
          the array, or start it without {it} (paritas start --force, or Start on the web \
          page): \
-         {they_are} then marked missing, {their} data emulated from parity until {they_are} back.",
-        names.join(" and ")
+         {they_are} then marked missing, {} until {they_are} back.",
+        names.join(" and "),
+        if parity {
+            format!("{their} data emulated from parity")
+        } else {
+            format!("and {their} files cannot be read, as there is no parity disk,")
+        }
     )
 }
 
@@ -2415,9 +2420,12 @@ fn serve(
                 probe_all(&devices_or_scan(devices.to_vec()).map_err(|e| e.to_string())?),
                 array,
             );
-            let gone = inspection.map(|i| i.newly_missing()).unwrap_or_default();
+            let (gone, parity) = inspection
+                .map(|i| (i.newly_missing(), i.assembly.superblock.has_parity()))
+                .unwrap_or_default();
             if !gone.is_empty() {
-                return Err(paritasd::serve::StartFailure::Held(held_message(&gone)));
+                let why = held_message(&gone, parity);
+                return Err(paritasd::serve::StartFailure::Held(why));
             }
         }
         let (started, notices) =
@@ -2518,6 +2526,10 @@ fn serve(
 fn report_health(array: &Array) {
     let h = array.health();
     match h.spare_redundancy {
+        None if !array.superblock().has_parity() => println!(
+            "health: data unavailable: a disk is missing, and there is no parity disk (put it \
+             back to read what it holds)"
+        ),
         None => println!(
             "health: data unavailable: more disks are missing than parity can cover \
              (put them back to read what they hold)"
@@ -4364,8 +4376,13 @@ fn print_summary(s: &paritasd::control::HealthSummary) {
     }
 }
 
-fn print_health(spare_redundancy: Option<usize>, rebuilding: &[String]) {
+fn print_health(spare_redundancy: Option<usize>, rebuilding: &[String], parity: bool) {
     match spare_redundancy {
+        None if !parity => println!(
+            "health     data unavailable: a disk is missing, and there is no parity disk (put it \
+             back to read what it holds)"
+        ),
+        Some(0) if !parity => println!("health     unprotected: there is no parity disk"),
         None => println!(
             "health     data unavailable: more disks are missing than parity can cover \
              (put them back to read what they hold)"
@@ -4622,6 +4639,9 @@ fn print_live(s: &ArrayStatus) {
             match (d.emulated, s.spare_redundancy.is_some()) {
                 (false, _) => "",
                 (true, true) => "  (emulated from parity)",
+                (true, false) if !s.members.iter().any(|m| m.name.starts_with("parity")) => {
+                    "  (cannot be read: its disk is missing)"
+                }
                 (true, false) => "  (cannot be read: more disks missing than parity covers)",
             }
         );
@@ -4678,6 +4698,8 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
         "stopped    {}",
         if sb.clean {
             "cleanly"
+        } else if !sb.has_parity() {
+            "uncleanly"
         } else {
             "uncleanly (parity resync needed)"
         }
@@ -4717,7 +4739,7 @@ fn status(array: Option<String>, devices: Vec<PathBuf>) -> CmdResult {
     println!();
     let h = paritasd::runtime::health_with_returning(a, &returning);
     let rebuilding: Vec<String> = h.rebuilding.iter().map(|&m| member_name(m)).collect();
-    print_health(h.spare_redundancy, &rebuilding);
+    print_health(h.spare_redundancy, &rebuilding, sb.has_parity());
     if !returning.is_empty() {
         let names: Vec<String> = returning.iter().map(|&m| member_name(m)).collect();
         println!(

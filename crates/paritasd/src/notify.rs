@@ -2029,7 +2029,10 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
             (None, Some(_)) => false,
             (Some(a), Some(b)) => b < a,
         };
-        if worse {
+        if new.parity == 0 {
+            // Nothing is protected with or without the disk; that it is
+            // missing, or back, is told below.
+        } else if worse {
             out.push(match new.redundancy {
                 None => (
                     Level::Alert,
@@ -2068,7 +2071,9 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
             out.push((
                 Level::Info,
                 format!("{} was taken out of the array", capitalised(&o.name)),
-                if is_missing(&o.state) {
+                if new.parity == 0 {
+                    "Its place is free for another disk.".into()
+                } else if is_missing(&o.state) {
                     "Parity no longer counts on it: the array is whole again without it.".into()
                 } else {
                     "Parity no longer counts on it. It can be pulled out, or used for something \
@@ -2098,6 +2103,10 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                         "Without it, parity no longer covers the missing data disks. Put it \
                          back if it still works."
                     }
+                    (false, false) if new.parity == 0 => {
+                        "The array has no parity disk, so its files cannot be read until it \
+                         is back. Put it back if it still works."
+                    }
                     (false, false) => {
                         "More disks are missing than parity can cover, so its data cannot be \
                          read. Put it back if it still works."
@@ -2114,6 +2123,8 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
                     format!("{name}: rebuild started"),
                     String::new(),
                 ));
+            } else if m.state == "active" && is_missing(&o.state) && new.parity == 0 {
+                // Back as it was: told where it is taken back.
             } else if m.state == "active" && (o.state == "rebuilding" || is_missing(&o.state)) {
                 // From missing too: a short rebuild can start and end between
                 // two looks.
@@ -2441,6 +2452,28 @@ mod tests {
         s.members[2].state = "missing".into();
         let c = changes(None, &s, &Settings::default());
         assert!(c[0].2.ends_with("Replace or put back the missing disk."));
+    }
+
+    /// Nothing is said of parity, or of protection, where there is none.
+    #[test]
+    fn a_disk_comes_and_goes_without_parity() {
+        let settings = Settings::default();
+        let mut alone = snap();
+        alone.members.retain(|m| !m.name.starts_with("parity"));
+        (alone.parity, alone.redundancy) = (0, Some(0));
+        assert!(changes(None, &alone, &settings).is_empty());
+        let mut short = alone.clone();
+        short.members[1].state = "missing".into();
+        short.redundancy = None;
+        let c = changes(Some(&alone), &short, &settings);
+        assert_eq!(subjects(&c), ["alert: Disk 2 is missing"]);
+        assert!(c[0].2.starts_with("The array has no parity disk"), "{c:?}");
+        assert!(changes(Some(&short), &alone, &settings).is_empty());
+        let mut less = alone.clone();
+        less.members.pop();
+        let c = changes(Some(&short), &less, &settings);
+        assert_eq!(subjects(&c), ["info: Disk 2 was taken out of the array"]);
+        assert!(!c[0].2.contains("Parity"), "{c:?}");
     }
 
     #[test]

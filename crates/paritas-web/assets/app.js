@@ -358,6 +358,7 @@ function renderStopped(stopped) {
   $('stopped-problems').replaceChildren(
     ...notes.map(([tone, text]) => el('p', { className: tone === 'crit' ? 'crit-text' : 'warn-text' }, text)),
   );
+  const parity = stopped.members.some((m) => m.name.startsWith('parity'));
   // More disks unavailable than parity covers: it can still be started,
   // serving the other disks.
   const lost = stopped.problem && stopped.array_uuid && stopped.spare_redundancy == null;
@@ -368,6 +369,8 @@ function renderStopped(stopped) {
   } else if (session.logged_in) {
     $('stopped-text').textContent = stopped.clean
       ? 'It was stopped cleanly.'
+      : !parity
+      ? 'It was not stopped cleanly: what was being written then may not be whole.'
       : 'It was not stopped cleanly: parity is checked over the regions being written when it starts.';
     $('start-array').hidden = false;
   } else {
@@ -445,7 +448,10 @@ async function startArray() {
     const which = gone.length ? gone.join(' and ') : 'the lost disks';
     if (
       !window.confirm(
-        `Start without ${which}? More disks are unavailable than parity covers: the other disks and ` +
+        `Start without ${which}? ` +
+          (stopped.members.some((m) => m.name.startsWith('parity'))
+            ? 'More disks are unavailable than parity covers: the other disks and '
+            : 'There is no parity disk: the other disks and ') +
           `their files are served, but the files on ${which} cannot be read until ` +
           `${gone.length === 1 ? 'it is' : 'they are'} back. Putting ${gone.length === 1 ? 'it' : 'them'} ` +
           'back and starting again brings them up to date.',
@@ -1314,12 +1320,14 @@ function render(body) {
   const r = s.spare_redundancy;
   $('t-protection').textContent = r === null || r === undefined ? 'Lost' : plural(r, 'disk', 'disks');
   $('t-protection-note').textContent =
-    r === null || r === undefined ? 'data is unrecoverable' : 'can fail without data loss';
+    r === null || r === undefined
+      ? parity.length ? 'data is unrecoverable' : 'a disk is missing, and there is no parity disk'
+      : 'can fail without data loss';
 
   const missing = s.members.filter((m) => STATES[m.state]?.tone === 'crit').length;
   $('t-disks').textContent = `${data.length} + ${parity.length}`;
   $('t-disks-note').textContent = missing
-    ? `data + parity · ${missing} missing${emulated ? `, ${emulated} emulated` : ''}`
+    ? `data + parity · ${missing} missing${emulated && r !== null && r !== undefined ? `, ${emulated} emulated` : ''}`
     : 'data + parity';
 
   const errors = s.members.reduce((sum, m) => sum + m.read_errors, 0);
