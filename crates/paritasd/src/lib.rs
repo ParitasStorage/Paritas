@@ -49,6 +49,7 @@ pub mod logs;
 pub mod member;
 pub mod mend;
 pub mod mirror;
+pub mod mirror_backup;
 pub mod names;
 pub mod notify;
 pub mod pace;

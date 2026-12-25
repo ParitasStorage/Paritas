@@ -1,0 +1,796 @@
+//! Taking in the copies of other servers.
+//!
+//! `restic-rest-server` runs in a unit of its own that sees one folder of one
+//! share, and its own certificate and logins. It only ever adds: a server that
+//! was broken into cannot remove the copies it sent before. Each sending server
+//! has a login that opens its own folder there and no other.
+//!
+//! A login is made with the invitation that carries it ([`Invitation`]). One
+//! that nobody used within [`WAITS`] is forgotten.
+
+use super::{Invitation, PACKAGE, PORT};
+use crate::docker::Programs;
+use crate::packages::Packages;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Where what is set is kept by default.
+pub const DEFAULT_CONFIG: &str = "/etc/paritas/mirror-receiving.json";
+/// The unit it runs in.
+const UNIT: &str = "paritas-mirror-receiving.service";
+/// What the unit is given: the certificate, its key and the logins.
+const GIVEN: &str = "/run/paritas/mirror-receiving";
+/// The folder in the share.
+pub const FOLDER: &str = "Mirror Backups";
+/// The name in the certificate, whatever address the server has: the sending
+/// server knows it by this one.
+pub const CERTIFICATE_NAME: &str = "mirror.paritas.internal";
+/// How long an invitation is good for, in seconds.
+pub const WAITS: u64 = 24 * 3600;
+/// The most servers that send here.
+const MOST: usize = 32;
+
+/// Said where it is not managed.
+pub const NOT_MANAGED: &str = "Mirror Backup is there on the Paritas OS only";
+
+/// What the unit may do: little. It is root without any of its powers, as the
+/// copies are root's.
+const SANDBOX: [&str; 22] = [
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectProc=invisible",
+    "RestrictSUIDSGID=yes",
+    "RestrictNamespaces=yes",
+    "RestrictAddressFamilies=AF_INET AF_INET6",
+    "LockPersonality=yes",
+    "UMask=0077",
+    "InaccessiblePaths=-/etc/paritas -/boot -/var/lib/paritas -/etc/shadow",
+    "TemporaryFileSystem=/mnt /run/paritas",
+    "Nice=10",
+    "Restart=on-failure",
+    "RestartSec=5",
+];
+
+/// What is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReceivingSettings {
+    /// Whether copies are taken in.
+    pub enabled: bool,
+    /// The share they are kept in.
+    pub share: String,
+    /// The room for all of them together, in GiB, if it is limited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<u64>,
+}
+
+/// A server that sends here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Sender {
+    /// The login, and its folder's name.
+    name: String,
+    /// What it is called here.
+    label: String,
+    /// Its line in the list of logins.
+    login: String,
+    /// When it was invited.
+    invited: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    #[serde(flatten)]
+    settings: ReceivingSettings,
+    /// As PEM; made the first time.
+    certificate: String,
+    key: String,
+    senders: Vec<Sender>,
+}
+
+/// A server that sends here, as shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderInfo {
+    /// Its login, by which it is named in requests.
+    pub name: String,
+    /// What it is called.
+    pub label: String,
+    /// When it was invited, in seconds since 1970.
+    pub invited: u64,
+    /// Whether it has begun to send; an invitation still, if not.
+    pub used: bool,
+}
+
+/// How it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivingInfo {
+    /// What is chosen.
+    pub settings: ReceivingSettings,
+    /// Whether it takes copies in now.
+    pub running: bool,
+    /// Why not, if it should.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who sends here, in the order they were invited.
+    pub senders: Vec<SenderInfo>,
+}
+
+/// Takes the copies in.
+pub struct Receiving {
+    config: Option<PathBuf>,
+    programs: Box<dyn Programs>,
+    /// What went wrong last; held while something is changed.
+    error: Mutex<Option<String>>,
+    /// When it was last tidied.
+    tidied: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for Receiving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Receiving")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Receiving {
+    fn default() -> Receiving {
+        Receiving::new(None)
+    }
+}
+
+/// A certificate for [`CERTIFICATE_NAME`] and its key, as PEM.
+fn make_certificate() -> Result<(String, String), String> {
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let mut params = rcgen::CertificateParams::new(vec![CERTIFICATE_NAME.to_string()])
+        .map_err(|e| e.to_string())?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Paritas Mirror Backup");
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// A certificate's bytes, of its PEM.
+fn der(pem: &str) -> Result<Vec<u8>, String> {
+    let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+        .map_err(|_| "the certificate kept for Mirror Backup is damaged".to_string())?;
+    Ok(block.contents)
+}
+
+fn label_ok(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control) {
+        return Err("give the other server a name of up to 64 characters".into());
+    }
+    Ok(label.to_string())
+}
+
+/// Where another server may reach this one: the addresses of its network cards,
+/// and those it has in a Tailscale network.
+fn addresses(ip_json: &str, tailscale: Vec<String>) -> Vec<String> {
+    let cards = crate::system::interfaces_in(ip_json);
+    let mut out: Vec<String> = cards.into_iter().flat_map(|i| i.addresses).collect();
+    out.extend(tailscale);
+    for a in &mut out {
+        a.truncate(a.find('/').unwrap_or(a.len()));
+    }
+    // Good on their own cable only.
+    out.retain(|a| !a.starts_with("fe80:") && !a.starts_with("169.254."));
+    // Short ones first: IPv4, which more routers get right.
+    out.sort_by_key(|a| a.contains(':'));
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|a| seen.insert(a.clone()));
+    out.truncate(16);
+    out
+}
+
+/// Answers a request about copies that are taken in, or gives it back.
+/// `mount_root` is where the disks are mounted, if they are.
+pub fn answer(
+    receiving: &Receiving,
+    packages: &Packages,
+    tailscale: &crate::tailscale::Tailscale,
+    mount_root: Option<&Path>,
+    req: crate::control::Request,
+) -> Result<crate::control::Response, Box<crate::control::Request>> {
+    use crate::control::{Request, Response};
+    let shares = mount_root
+        .unwrap_or(Path::new(crate::fs::DEFAULT_MOUNT_ROOT))
+        .join(crate::shares::USER_DIR);
+    let done = |r: Result<String, String>| match r {
+        Ok(m) => Response::Done(m),
+        Err(e) => Response::Error(e),
+    };
+    Ok(match req {
+        Request::MirrorReceiving => Response::MirrorReceiving(receiving.info(&shares)),
+        Request::SetMirrorReceiving { settings } => {
+            done(receiving.set(packages, settings, &shares))
+        }
+        Request::InviteMirror { label } => {
+            let args = ["-d", "-j", "address", "show"];
+            let found = receiving.programs.run("ip", &args).unwrap_or_default();
+            let at = addresses(&found, tailscale.info().addresses);
+            let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            match receiving.invite(&label, name.trim(), at, crate::record::now()) {
+                Ok(text) => Response::MirrorInvitation(text),
+                Err(e) => Response::Error(e),
+            }
+        }
+        Request::EndMirror { name, delete } => done(receiving.end(&name, delete, &shares)),
+        // Its program stays while it is on.
+        Request::RemovePackage { name } if name == PACKAGE && receiving.kept().settings.enabled => {
+            Response::Error(
+                "copies of other servers are taken in: turn that off first (paritas mirror \
+                 receive off)"
+                    .into(),
+            )
+        }
+        other => return Err(Box::new(other)),
+    })
+}
+
+impl Receiving {
+    /// With what is set kept in `config` (`None`: not managed).
+    pub fn new(config: Option<PathBuf>) -> Receiving {
+        Receiving::with_programs(config, crate::docker::system_programs())
+    }
+
+    /// The same, with the system reached by `programs`.
+    pub fn with_programs(config: Option<PathBuf>, programs: Box<dyn Programs>) -> Receiving {
+        Receiving {
+            config,
+            programs,
+            error: Mutex::new(None),
+            tidied: Default::default(),
+        }
+    }
+
+    fn kept(&self) -> Kept {
+        self.config
+            .as_deref()
+            .and_then(crate::record::load)
+            .unwrap_or_default()
+    }
+
+    fn save(&self, kept: &Kept) -> Result<(), String> {
+        let file = self.config.as_deref().ok_or(NOT_MANAGED)?;
+        let text = serde_json::to_vec_pretty(kept).expect("serialises");
+        crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    fn active(&self) -> bool {
+        self.programs
+            .run("systemctl", &["is-active", "--quiet", UNIT])
+            .is_ok()
+    }
+
+    /// The folder of the copies in its share, of those mounted in `shares`.
+    fn folder(settings: &ReceivingSettings, shares: &Path) -> PathBuf {
+        shares.join(&settings.share).join(FOLDER)
+    }
+
+    /// Whether this one has begun: its repository is there.
+    fn used(&self, kept: &Kept, sender: &Sender, shares: &Path) -> bool {
+        let folder = Receiving::folder(&kept.settings, shares).join(&sender.name);
+        self.programs.host(&folder.join("config")).exists()
+    }
+
+    /// How it is. `shares` is where the shares are mounted.
+    pub fn info(&self, shares: &Path) -> ReceivingInfo {
+        let kept = self.kept();
+        ReceivingInfo {
+            running: kept.settings.enabled && self.active(),
+            error: self.error.lock().unwrap().clone(),
+            senders: kept
+                .senders
+                .iter()
+                .map(|s| SenderInfo {
+                    name: s.name.clone(),
+                    label: s.label.clone(),
+                    invited: s.invited,
+                    used: self.used(&kept, s, shares),
+                })
+                .collect(),
+            settings: kept.settings,
+        }
+    }
+
+    /// Writes the logins where the program reads them; it looks again by
+    /// itself when they change.
+    fn give_logins(&self, kept: &Kept) -> Result<(), String> {
+        let list: String = kept.senders.iter().map(|s| s.login.as_str()).collect();
+        self.give("logins", list.as_bytes())
+    }
+
+    fn give(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let file = self.programs.host(&Path::new(GIVEN).join(name));
+        crate::record::save(&file, bytes).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn run(&self, kept: &Kept, shares: &Path) -> Result<(), String> {
+        let share = shares.join(&kept.settings.share);
+        if !self.programs.mounted(&share) {
+            return Err(format!(
+                "the share {} is not there: copies are taken in once it is",
+                kept.settings.share
+            ));
+        }
+        let folder = Receiving::folder(&kept.settings, shares);
+        // Root's alone: who may use the share has no business in there.
+        self.programs.make_owned(&folder, 0, 0)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(self.programs.host(&folder), private)
+                .map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        self.give("certificate.pem", kept.certificate.as_bytes())?;
+        self.give("key.pem", kept.key.as_bytes())?;
+        self.give_logins(kept)?;
+        let _ = self.programs.run("systemctl", &["stop", UNIT]);
+        let _ = self.programs.run("systemctl", &["reset-failed", UNIT]);
+        let mut args: Vec<String> = vec![
+            format!("--unit={UNIT}"),
+            "--collect".into(),
+            "--quiet".into(),
+            "--description=Paritas: Mirror Backup, copies of other servers".into(),
+        ];
+        args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
+        // A folder with a space: quoted, for systemd.
+        args.push(format!("--property=BindPaths=\"{}\"", folder.display()));
+        args.push(format!("--property=BindReadOnlyPaths={GIVEN}"));
+        args.extend(
+            [
+                "--",
+                "/usr/bin/restic-rest-server",
+                "--append-only",
+                "--private-repos",
+                "--tls",
+            ]
+            .map(String::from),
+        );
+        args.push(format!("--listen=:{PORT}"));
+        args.push(format!("--tls-cert={GIVEN}/certificate.pem"));
+        args.push(format!("--tls-key={GIVEN}/key.pem"));
+        args.push(format!("--htpasswd-file={GIVEN}/logins"));
+        args.push(format!("--path={}", folder.display()));
+        if let Some(room) = kept.settings.room {
+            args.push(format!("--max-size={}", room << 30));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.programs.run("systemd-run", &args).map(drop)
+    }
+
+    /// Once the shares are mounted: takes copies in, if that is chosen.
+    /// Returns what to tell the user, if it does not work.
+    pub fn start(&self, shares: &Path) -> Option<String> {
+        self.config.as_ref()?;
+        let mut error = self.error.lock().unwrap();
+        let kept = self.kept();
+        if !kept.settings.enabled {
+            return None;
+        }
+        *error = self.run(&kept, shares).err();
+        error.clone()
+    }
+
+    /// Before the shares are unmounted.
+    pub fn stop(&self) {
+        let _held = self.error.lock().unwrap();
+        if self.config.is_some() && self.active() {
+            let _ = self.programs.run("systemctl", &["stop", UNIT]);
+        }
+    }
+
+    /// Changes what is chosen, and turns it on or off.
+    pub fn set(
+        &self,
+        packages: &Packages,
+        mut settings: ReceivingSettings,
+        shares: &Path,
+    ) -> Result<String, String> {
+        self.config.as_ref().ok_or(NOT_MANAGED)?;
+        settings.share = settings.share.trim().to_string();
+        if settings.room.is_some_and(|r| !(1..=1 << 30).contains(&r)) {
+            return Err("give the room in GiB, 1 or more".into());
+        }
+        let mut error = self.error.lock().unwrap();
+        let mut kept = self.kept();
+        let moved = kept.settings.share != settings.share;
+        if moved && kept.senders.iter().any(|s| self.used(&kept, s, shares)) {
+            return Err(format!(
+                "there are copies in the share {} already: they are not moved. End those first, or \
+                 keep the share",
+                kept.settings.share
+            ));
+        }
+        if !settings.enabled {
+            kept.settings = settings;
+            self.save(&kept)?;
+            *error = None;
+            if self.active() {
+                self.programs.run("systemctl", &["stop", UNIT])?;
+            }
+            return Ok("no copies are taken in any more: those that are there stay".into());
+        }
+        if settings.share.is_empty() || settings.share.contains(['/', '"', '\\']) {
+            return Err("choose the share the copies are kept in".into());
+        }
+        let there = packages.info().packages;
+        if !there.iter().any(|p| p.package.name == PACKAGE && p.active) {
+            packages.install(PACKAGE)?;
+        }
+        if kept.certificate.is_empty() {
+            (kept.certificate, kept.key) = make_certificate()?;
+        }
+        kept.settings = settings;
+        self.run(&kept, shares)?;
+        self.save(&kept)?;
+        *error = None;
+        Ok(format!(
+            "copies are taken in, in the share {}",
+            kept.settings.share
+        ))
+    }
+
+    /// Invites a server, called `label` here: the text to carry to it.
+    /// `server` is what this one is called, and `addresses` where it is reached.
+    pub fn invite(
+        &self,
+        label: &str,
+        server: &str,
+        addresses: Vec<String>,
+        now: u64,
+    ) -> Result<String, String> {
+        self.config.as_ref().ok_or(NOT_MANAGED)?;
+        let label = label_ok(label)?;
+        let _held = self.error.lock().unwrap();
+        let mut kept = self.kept();
+        if !kept.settings.enabled {
+            return Err("take copies in first".into());
+        }
+        if kept.senders.len() >= MOST {
+            return Err(format!("at most {MOST} servers can send here"));
+        }
+        let made = Invitation::new(server, addresses, PORT, &der(&kept.certificate)?);
+        made.check()?;
+        kept.senders.push(Sender {
+            name: made.name.clone(),
+            label,
+            login: made.login(),
+            invited: now,
+        });
+        self.save(&kept)?;
+        self.give_logins(&kept)?;
+        Ok(made.text())
+    }
+
+    /// Lets a server send no more. What it sent stays, unless `delete`.
+    pub fn end(&self, name: &str, delete: bool, shares: &Path) -> Result<String, String> {
+        self.config.as_ref().ok_or(NOT_MANAGED)?;
+        let _held = self.error.lock().unwrap();
+        let mut kept = self.kept();
+        let at = kept
+            .senders
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or("there is no such server")?;
+        let sender = kept.senders.remove(at);
+        self.save(&kept)?;
+        self.give_logins(&kept)?;
+        if delete {
+            let folder = Receiving::folder(&kept.settings, shares).join(&sender.name);
+            match std::fs::remove_dir_all(self.programs.host(&folder)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", folder.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(format!(
+            "{} sends no more{}",
+            sender.label,
+            if delete {
+                ", and its copies are deleted"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    /// Now and then: forgets the invitations nobody used in time. Not while
+    /// the share is away, as who has begun cannot be told then.
+    pub fn tidy(&self, shares: &Path, now: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // It is asked every few seconds, and the settings are on the stick.
+        let last = self.tidied.load(Relaxed);
+        if self.config.is_none() || (last..last.saturating_add(600)).contains(&now) {
+            return;
+        }
+        self.tidied.store(now, Relaxed);
+        let _held = self.error.lock().unwrap();
+        let mut kept = self.kept();
+        if kept.senders.is_empty() || !self.programs.mounted(&shares.join(&kept.settings.share)) {
+            return;
+        }
+        let stays: Vec<Sender> = kept
+            .senders
+            .iter()
+            .filter(|s| now < s.invited.saturating_add(WAITS) || self.used(&kept, s, shares))
+            .cloned()
+            .collect();
+        if stays.len() < kept.senders.len() {
+            kept.senders = stays;
+            if self.save(&kept).is_ok() {
+                let _ = self.give_logins(&kept);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A system in a folder: the share `safe` is mounted.
+    struct Fake {
+        root: PathBuf,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Programs for Fake {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let line = format!("{program} {}", args.join(" "));
+            let ran = &mut *self.ran.lock().unwrap();
+            let last = |w: &str| ran.iter().rposition(|l| l.contains(w));
+            if line.contains("is-active") {
+                let on = last("systemd-run") > last(&format!("stop {UNIT}"));
+                return on.then(String::new).ok_or_else(|| "inactive".into());
+            }
+            ran.push(line);
+            Ok(String::new())
+        }
+        fn write(&self, _: &Path, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn host(&self, path: &Path) -> PathBuf {
+            self.root.join(path.strip_prefix("/").unwrap_or(path))
+        }
+        fn make_owned(&self, path: &Path, _: u32, _: u32) -> Result<(), String> {
+            std::fs::create_dir_all(self.host(path)).map_err(|e| e.to_string())
+        }
+        fn mounted(&self, point: &Path) -> bool {
+            point.ends_with("safe") && self.host(point).exists()
+        }
+        fn free(&self, _: &Path) -> Option<u64> {
+            None
+        }
+    }
+
+    struct Rig {
+        r: Receiving,
+        root: PathBuf,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const SHARES: &str = "/mnt/user";
+
+    fn rig(name: &str) -> Rig {
+        let name = format!("paritas-receiving-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mnt/user/safe")).unwrap();
+        let ran = Arc::<Mutex<Vec<String>>>::default();
+        let fake = Fake {
+            root: root.clone(),
+            ran: ran.clone(),
+        };
+        let r = Receiving::with_programs(Some(root.join("stick/receiving.json")), Box::new(fake));
+        // As `set` leaves it, which needs the package.
+        let (certificate, key) = make_certificate().unwrap();
+        let settings = ReceivingSettings {
+            enabled: true,
+            share: "safe".into(),
+            room: Some(500),
+        };
+        let kept = Kept {
+            settings,
+            certificate,
+            key,
+            senders: Vec::new(),
+        };
+        r.save(&kept).unwrap();
+        Rig { r, root, ran }
+    }
+
+    impl Rig {
+        fn logins(&self) -> String {
+            std::fs::read_to_string(self.root.join("run/paritas/mirror-receiving/logins")).unwrap()
+        }
+        fn invite(&self, label: &str, now: u64) -> Invitation {
+            let at = vec!["192.0.2.7".to_string()];
+            Invitation::read(&self.r.invite(label, "attic", at, now).unwrap()).unwrap()
+        }
+        /// As restic does with its first copy.
+        fn begins(&self, i: &Invitation) -> PathBuf {
+            let at = self.root.join("mnt/user/safe").join(FOLDER).join(&i.name);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("config"), "x").unwrap();
+            at
+        }
+    }
+
+    #[test]
+    fn where_it_is_reached() {
+        let ip = r#"[
+            {"ifname":"enp1s0","link_type":"ether","address":"x","operstate":"UP","addr_info":[
+                {"family":"inet6","local":"2001:db8::7","prefixlen":64,"scope":"global"},
+                {"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"},
+                {"family":"inet","local":"192.0.2.7","prefixlen":24,"scope":"global"}]},
+            {"ifname":"docker0","link_type":"ether","linkinfo":{"info_kind":"bridge"},"addr_info":[
+                {"family":"inet","local":"172.17.0.1","prefixlen":16,"scope":"global"}]}]"#;
+        let at = addresses(ip, vec!["100.64.0.5".into(), "192.0.2.7".into()]);
+        assert_eq!(at, ["192.0.2.7", "100.64.0.5", "2001:db8::7"]);
+    }
+
+    #[test]
+    fn it_runs_with_little_in_sight() {
+        let rig = rig("runs");
+        let shares = Path::new(SHARES);
+        assert!(!rig.r.info(shares).running);
+        assert_eq!(rig.r.start(shares), None);
+        assert!(rig.r.info(shares).running);
+        let ran = rig.ran.lock().unwrap().clone();
+        let line = ran.iter().find(|l| l.starts_with("systemd-run")).unwrap();
+        for has in [
+            "--append-only",
+            "--private-repos",
+            "--tls ",
+            "--max-size=536870912000",
+            "--property=CapabilityBoundingSet= ",
+            "--property=BindPaths=\"/mnt/user/safe/Mirror Backups\"",
+            "--path=/mnt/user/safe/Mirror Backups",
+        ] {
+            assert!(line.contains(has), "{has}: {line}");
+        }
+        rig.r.stop();
+        assert!(!rig.r.info(shares).running);
+        // Without its share it says why, and writes nothing into the place
+        // where it belongs.
+        std::fs::remove_dir_all(rig.root.join("mnt/user/safe")).unwrap();
+        assert!(
+            rig.r
+                .start(shares)
+                .unwrap()
+                .contains("share safe is not there")
+        );
+        assert!(!rig.root.join("mnt/user/safe").exists());
+        assert!(rig.r.info(shares).error.is_some());
+    }
+
+    #[test]
+    fn who_is_invited_can_log_in_until_it_ends() {
+        let rig = rig("invites");
+        let shares = Path::new(SHARES);
+        rig.r.start(shares);
+        let (a, b) = (rig.invite("Ann's", 1000), rig.invite("Attic", 1000));
+        assert_eq!(rig.logins(), a.login() + &b.login());
+        // Neither the file kept nor the list has the passwords.
+        let kept = std::fs::read_to_string(rig.root.join("stick/receiving.json")).unwrap();
+        assert!(!kept.contains(&a.password) && !rig.logins().contains(&a.password));
+        // It is the certificate the unit answers with.
+        let given = rig
+            .root
+            .join("run/paritas/mirror-receiving/certificate.pem");
+        assert!(a.is_from(&der(&std::fs::read_to_string(given).unwrap()).unwrap()));
+
+        let at = rig.begins(&a);
+        let info = rig.r.info(shares);
+        let used: Vec<_> = info
+            .senders
+            .iter()
+            .map(|s| (s.label.as_str(), s.used))
+            .collect();
+        assert_eq!(used, [("Ann's", true), ("Attic", false)]);
+
+        // One nobody used is forgotten, but only when that can be told.
+        rig.r.tidy(shares, 1000 + WAITS - 1);
+        assert_eq!(rig.r.info(shares).senders.len(), 2);
+        let (here, away) = (
+            rig.root.join("mnt/user/safe"),
+            rig.root.join("mnt/user/away"),
+        );
+        std::fs::rename(&here, &away).unwrap();
+        rig.r.tidy(shares, 1000 + WAITS + 600);
+        assert_eq!(rig.r.info(shares).senders.len(), 2);
+        std::fs::rename(&away, &here).unwrap();
+        // Not looked at again at once.
+        rig.r.tidy(shares, 1000 + WAITS + 601);
+        assert_eq!(rig.r.info(shares).senders.len(), 2);
+        rig.r.tidy(shares, 1000 + WAITS + 1200);
+        assert_eq!(rig.logins(), a.login());
+
+        // Its copies stay when it ends, unless that is asked for.
+        assert!(rig.r.end("mffff", false, shares).is_err());
+        rig.r.end(&a.name, false, shares).unwrap();
+        assert!(rig.logins().is_empty() && at.exists());
+        let c = rig.invite("Again", 5000);
+        let at = rig.begins(&c);
+        rig.r.end(&c.name, true, shares).unwrap();
+        assert!(!at.exists());
+    }
+
+    /// For tools/vm-tests/mirror-test.sh: what the real programs are given.
+    #[test]
+    #[ignore = "writes files for a test with the real programs"]
+    fn files_for_the_real_programs() {
+        let to = PathBuf::from(std::env::var_os("MIRROR_TEST_DIR").expect("MIRROR_TEST_DIR"));
+        let (certificate, key) = make_certificate().unwrap();
+        let at = vec!["127.0.0.1".to_string()];
+        let one = Invitation::new("attic", at.clone(), PORT, &der(&certificate).unwrap());
+        let two = Invitation::new("attic", at, PORT, &der(&certificate).unwrap());
+        for (name, text) in [
+            ("certificate.pem", certificate),
+            ("key.pem", key),
+            ("logins", one.login()),
+            ("logins-of-two", one.login() + &two.login()),
+            ("one", format!("{}:{}", one.name, one.password)),
+            ("two", format!("{}:{}", two.name, two.password)),
+            ("secret", super::super::Key::new().text().to_string()),
+        ] {
+            std::fs::write(to.join(name), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_refused() {
+        let rig = rig("refused");
+        let (shares, packages) = (Path::new(SHARES), Packages::default());
+        let at = || vec!["192.0.2.7".to_string()];
+        assert!(rig.r.invite(" ", "attic", at(), 0).is_err());
+        assert!(rig.r.invite("a\nb", "attic", at(), 0).is_err());
+        assert!(rig.r.invite("Ann", "attic", Vec::new(), 0).is_err());
+        assert!(rig.r.info(shares).senders.is_empty());
+        // The copies do not move to another share by themselves.
+        let i = rig.invite("Ann", 0);
+        rig.begins(&i);
+        let other = ReceivingSettings {
+            enabled: true,
+            share: "other".into(),
+            room: None,
+        };
+        let why = rig.r.set(&packages, other, shares).unwrap_err();
+        assert!(why.contains("not moved"), "{why}");
+        // Off: nobody is invited, and who was stays known.
+        let off = ReceivingSettings {
+            share: "safe".into(),
+            ..ReceivingSettings::default()
+        };
+        rig.r.set(&packages, off, shares).unwrap();
+        assert!(rig.r.invite("Bob", "attic", at(), 0).is_err());
+        assert_eq!(rig.r.info(shares).senders.len(), 1);
+        // Elsewhere than on the Paritas OS.
+        let none = Receiving::default();
+        assert_eq!(none.invite("Ann", "a", at(), 0), Err(NOT_MANAGED.into()));
+        assert_eq!(none.start(shares), None);
+    }
+}

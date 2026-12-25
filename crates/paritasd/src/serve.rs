@@ -159,6 +159,8 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// Takes in the copies of other servers.
+    pub receiving: Arc<crate::mirror_backup::receiving::Receiving>,
     /// The web page's certificate, gotten and renewed.
     pub acme: Arc<crate::acme::Acme>,
     /// The checksums of the files on the data disks.
@@ -220,6 +222,7 @@ impl Default for ServeOptions {
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            receiving: Arc::default(),
             acme: Arc::default(),
             ups: Arc::default(),
             history: Arc::default(),
@@ -877,6 +880,16 @@ fn answer_common(
     };
     // These two before the packages, some of which are theirs.
     let req = match crate::acme::answer(&options.acme, &options.packages, &options.notifier, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::mirror_backup::receiving::answer(
+        &options.receiving,
+        &options.packages,
+        &options.tailscale,
+        options.mount_root.as_deref(),
+        req,
+    ) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2339,12 +2352,16 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::MirrorReceiving
             | Request::Acme
             | Request::SetAcme { .. }
             | Request::ForgetAcme
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::SetMirrorReceiving { .. }
+            | Request::InviteMirror { .. }
+            | Request::EndMirror { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }
@@ -2827,11 +2844,15 @@ impl Shared<'_> {
         let (docker, vms) = (self.options.docker.clone(), self.options.vms.clone());
         docker.allow_start();
         vms.allow_start();
+        let receiving = Arc::clone(&self.options.receiving);
         let turn = Arc::clone(&self.options.guests);
         let _ = thread::Builder::new()
             .name("paritas-guests".into())
             .spawn(move || {
                 let _turn = turn.lock().unwrap();
+                if let Some(why) = receiving.start(&root.join(crate::shares::USER_DIR)) {
+                    eprintln!("paritasd: Mirror Backup takes no copies in: {why}");
+                }
                 // Usable at once: Docker may take a while.
                 vms.disks_mounted(&root);
                 docker.array_started(&root);
@@ -2848,6 +2869,7 @@ impl Shared<'_> {
         docker.cancel_start();
         vms.cancel_start();
         let _turn = self.options.guests.lock().unwrap();
+        self.options.receiving.stop();
         [vms.array_stopping(), docker.array_stopping()]
             .into_iter()
             .filter_map(|r| r.err())
@@ -4504,6 +4526,9 @@ pub fn serve(
                         shared.options.vms.watch_usb();
                         shared.options.vms.return_pci();
                         shared.options.tailscale.keep();
+                        if let Some(shares) = shared.user_root() {
+                            shared.options.receiving.tidy(&shares, crate::record::now());
+                        }
                         for _ in 0..8 {
                             if shared.finished.load(Ordering::SeqCst) {
                                 break;
@@ -5005,12 +5030,16 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::MirrorReceiving
             | Request::Acme
             | Request::SetAcme { .. }
             | Request::ForgetAcme
             | Request::SetTailscale { .. }
             | Request::TailscaleLogin { .. }
             | Request::TailscaleLogout
+            | Request::SetMirrorReceiving { .. }
+            | Request::InviteMirror { .. }
+            | Request::EndMirror { .. }
             | Request::Ups
             | Request::SetUps { .. }
             | Request::History { .. }

@@ -1445,6 +1445,7 @@ dependencies = [
  "libc",
  "libublk",
  "paritas-core",
+ "rcgen",
  "ring",
  "serde",
  "serde_json",

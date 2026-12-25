@@ -191,7 +191,7 @@ is for tests or other platforms only.
 | rand_core | 0.6.4 | crates.io | MIT OR Apache-2.0 | password-hash | normal | all | yes |
 | rand_core | 0.9.5 | crates.io | MIT OR Apache-2.0 | rand, rand_chacha, rand_xorshift | normal | all | no |
 | rand_xorshift | 0.4.0 | crates.io | MIT OR Apache-2.0 | proptest | normal | all | no |
-| rcgen | 0.14.7 | crates.io | MIT OR Apache-2.0 | paritas-web | normal | all | yes |
+| rcgen | 0.14.7 | crates.io | MIT OR Apache-2.0 | paritas-web, paritasd | normal | all | yes |
 | regex | 1.13.2 | crates.io | MIT OR Apache-2.0 | bindgen, libublk-rs-sys | build, normal | all | build |
 | regex-automata | 0.4.19 | crates.io | MIT OR Apache-2.0 | regex | normal | all | build |
 | regex-syntax | 0.8.12 | crates.io | MIT OR Apache-2.0 | proptest, regex, regex-automata | normal | all | build |
@@ -709,6 +709,23 @@ paritas-cli v0.1.0
 |   |   |           |-- quote v1.0.47 (*)
 |   |   |           `-- syn v2.0.119 (*)
 |   |   |-- paritas-core v0.1.0
+|   |   |-- rcgen v0.14.7
+|   |   |   |-- aws-lc-rs v1.20.0 (*)
+|   |   |   |-- pem v3.0.6
+|   |   |   |   `-- base64 v0.22.1
+|   |   |   |-- rustls-pki-types v1.16.0 (*)
+|   |   |   |-- time v0.3.47
+|   |   |   |   |-- deranged v0.5.9
+|   |   |   |   |   `-- powerfmt v0.2.1
+|   |   |   |   |-- itoa v1.0.19
+|   |   |   |   |-- num-conv v0.2.2
+|   |   |   |   |-- powerfmt v0.2.1
+|   |   |   |   |-- time-core v0.1.8
+|   |   |   |   `-- time-macros v0.2.27 (proc-macro)
+|   |   |   |       |-- num-conv v0.2.2
+|   |   |   |       `-- time-core v0.1.8
+|   |   |   `-- yasna v0.5.2
+|   |   |       `-- time v0.3.47 (*)
 |   |   |-- ring v0.17.14
 |   |   |   |-- cfg-if v1.0.5
 |   |   |   |-- getrandom v0.2.17
@@ -760,16 +777,7 @@ paritas-cli v0.1.0
 |   |   |   |   |       |-- proc-macro2 v1.0.107 (*)
 |   |   |   |   |       |-- quote v1.0.47 (*)
 |   |   |   |   |       `-- syn v3.0.10 (*)
-|   |   |   |   `-- time v0.3.47
-|   |   |   |       |-- deranged v0.5.9
-|   |   |   |       |   `-- powerfmt v0.2.1
-|   |   |   |       |-- itoa v1.0.19
-|   |   |   |       |-- num-conv v0.2.2
-|   |   |   |       |-- powerfmt v0.2.1
-|   |   |   |       |-- time-core v0.1.8
-|   |   |   |       `-- time-macros v0.2.27 (proc-macro)
-|   |   |   |           |-- num-conv v0.2.2
-|   |   |   |           `-- time-core v0.1.8
+|   |   |   |   `-- time v0.3.47 (*)
 |   |   |   |-- data-encoding v2.11.1
 |   |   |   |-- der-parser v10.0.0
 |   |   |   |   |-- asn1-rs v0.7.2 (*)
@@ -809,14 +817,7 @@ paritas-cli v0.1.0
 |   |           |-- crc32fast v1.5.6 (*)
 |   |           |-- log v0.4.35
 |   |           `-- simd-adler32 v0.3.10
-|   |-- rcgen v0.14.7
-|   |   |-- aws-lc-rs v1.20.0 (*)
-|   |   |-- pem v3.0.6
-|   |   |   `-- base64 v0.22.1
-|   |   |-- rustls-pki-types v1.16.0 (*)
-|   |   |-- time v0.3.47 (*)
-|   |   `-- yasna v0.5.2
-|   |       `-- time v0.3.47 (*)
+|   |-- rcgen v0.14.7 (*)
 |   |-- rustls v0.23.49 (*)
 |   |-- serde_json v1.0.157 (*)
 |   |-- tokio v1.54.2 (*)

@@ -273,6 +273,11 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
     fetching all of it.
   - Either direction, and one server receiving from several.
 
+  **Begun 2026-12-25** ([ADR 0006](adr/0006-mirror-backup.md)): a server takes copies in
+  (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`). Not yet: all of
+  the sending side, the web page, removing old versions, a notification where the
+  receiver is full, and following the share the copies are in when that is renamed.
+
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby
   serving the replica at the primary's address when it stops answering

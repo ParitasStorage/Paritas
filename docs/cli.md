@@ -1880,6 +1880,31 @@ as `paritas-settings-<day of the week>.tar`. They are kept in
 `/etc/paritas/transfer-plans.json`, with the password for the other computer if
 it needs one: readable by root only, never shown again.
 
+### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> | end <NAME> [--delete [--yes]]`
+
+Mirror Backup: this server takes in the encrypted copies of other Paritas
+servers. (Sending copies is not there yet.) The Paritas OS only; needs
+`paritas serve`. `on` installs the package `restic`, which does the work.
+
+- `on --share backups` keeps the copies in the folder *Mirror Backups* of
+  that share, which only root can open. `--room` is the most all of them
+  together may take, in GiB; 0 for no limit. While there are copies, they
+  stay in their share.
+- `invite "Ann's"` prints a text to give to the other server: this one's
+  addresses, the fingerprint of its certificate, and a login made for that
+  server alone. Who has the text can send copies here until it ends, so give
+  it in a way nobody else reads. It is shown this once, and forgotten after a
+  day if it was not used.
+- `show` lists who sends, by name and login, and whether they have begun.
+- `end` takes a server's login away. Its copies stay, unless `--delete`.
+- `off` takes no more copies in, and keeps everything that is there.
+
+The copies are encrypted on the server that sends them. This one sees their
+sizes and times, and cannot read names or contents. A server that sends can
+add copies only: it cannot change or remove what it sent before, nor see those
+of another. They are taken in on port 8480, on every network the server is in;
+do not open that port to the internet.
+
 ### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
 
 Reaching the server from anywhere over [Tailscale](https://tailscale.com/),

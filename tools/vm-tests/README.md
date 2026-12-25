@@ -23,6 +23,7 @@ work on a throwaway array of RAM-backed loop devices (about 1.8 GB of
 | `crash-test.sh` | Kills the server mid-write, restarts, and checks that parity is consistent. |
 | `grow-test.sh` | On an array and a server of its own, on loop devices: parity is changed for a larger disk, a data disk with files on it then uses all of its own disk (`paritas grow`), and a parity check agrees; a disk with partitions and a data disk's filesystem are erased (`paritas erase`), and what must not be is refused. Needs ublk. |
 | `hours-test.sh` | On an array and a server of its own, on loop devices: a scheduled parity check begins, pauses and goes on in the hours chosen for it (`paritas check --hours`), also over a restart. Needs ublk. |
+| `mirror-test.sh` | What Mirror Backup gives restic and its server, tried with the real ones: its certificate, logins and key; one server cannot see another's copies, nor remove its own; a login added while it runs; a copy read back. No root, no array; needs `restic` and `restic-rest-server`. |
 | `fail-disk.sh` | Fails one of the throwaway disks (device-mapper `error` target). |
 | `teardown-dm-array.sh` | Removes the throwaway array, unmounting its disks (`/mnt/ft<N>`, and `/mnt/disk<N>` where they hold array devices) and stopping its server and web interface. |
 

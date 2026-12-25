@@ -1,6 +1,6 @@
 # ADR 0006: Mirror Backup keeps restic repositories on another Paritas server
 
-- **Status:** Accepted: restic (2026-12-25, by the maintainer). Tried, not built yet
+- **Status:** Accepted: restic (2026-12-25, by the maintainer). The receiving side is built
 - **Date:** 2026-12-25
 
 ## Context
@@ -27,9 +27,11 @@ There are snapshots of shares now, a private network between homes (Tailscale), 
 restic (option 3), with its own server, as a package like rclone. Nobody has to trust encryption that was made for Paritas, and a
 backup can be read without Paritas, with any restic and the key.
 
-1. **Pairing.** The receiving server makes a code, good once and for ten minutes. Typed in on the sending one, it
-   gives the address, the certificate's fingerprint, a name and a password for that pair. No SSH, no shell, and never
-   the web password. The receiver chooses a share for it, and how much room to give.
+1. **Pairing.** The receiving server makes an *invitation*, a text to paste on the sending one. It has the
+   addresses, the certificate's fingerprint, and a login for that pair alone. No SSH, no shell, never the web
+   password, and no new way into the web page: the login opens one folder of the receiving program. An invitation
+   nobody used is forgotten after a day. (A short code typed in within minutes was the first idea. It would have
+   needed something on the web page that answers without a login.)
 2. **The receiver** runs `restic-rest-server --append-only --private-repos` in a unit of its own, which sees
    its share's folder and nothing else. It listens on the home network and Tailscale, never on the internet.
 3. **The key** is made on the sending server and shown once, to print or to keep in a password manager. The page

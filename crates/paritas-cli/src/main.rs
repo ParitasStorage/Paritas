@@ -10,6 +10,7 @@ mod containers;
 mod empty;
 mod erase;
 mod machines;
+mod mirror;
 mod remote;
 mod sas;
 mod sums;
@@ -701,6 +702,12 @@ enum Command {
         #[command(subcommand)]
         action: remote::TransfersCommand,
     },
+    /// Mirror Backup: encrypted copies of shares on another Paritas server.
+    /// The Paritas OS only; needs paritas serve.
+    Mirror {
+        #[command(subcommand)]
+        action: mirror::MirrorCommand,
+    },
     /// Tailscale: reach the server from anywhere, over a private network of
     /// your own devices. The Paritas OS only; needs paritas serve.
     Tailscale {
@@ -950,6 +957,7 @@ fn main() -> ExitCode {
         Command::Vm { action } => machines::vm_cmd(action),
         Command::Package { action } => machines::package_cmd(action),
         Command::Transfers { action } => remote::transfers_cmd(action),
+        Command::Mirror { action } => mirror::mirror_cmd(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
@@ -1143,6 +1151,8 @@ fn done(response: Response) -> CmdResult {
         | Response::Shares(_)
         | Response::Users(_)
         | Response::Tailscale(_)
+        | Response::MirrorReceiving(_)
+        | Response::MirrorInvitation(_)
         | Response::Ups(_)
         | Response::Sas(_)
         | Response::Checksums(_)
@@ -2323,6 +2333,7 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        receiving: Arc::new(mirror::serve_receiving()),
         acme: Arc::new(paritasd::acme::Acme::new(
             machines::managed().then(|| paritasd::acme::DEFAULT_CONFIG.into()),
         )),

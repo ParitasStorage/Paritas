@@ -703,6 +703,28 @@ pub enum Request {
     },
     /// Take the server out of its Tailscale network.
     TailscaleLogout,
+    /// The copies of other servers that are taken in (see
+    /// [`crate::mirror_backup::receiving`]).
+    MirrorReceiving,
+    /// Take copies in, or not, or change where they are kept.
+    SetMirrorReceiving {
+        /// All that is chosen.
+        settings: crate::mirror_backup::receiving::ReceivingSettings,
+    },
+    /// Invite a server to send its copies here: answered with
+    /// [`Response::MirrorInvitation`].
+    InviteMirror {
+        /// What it is to be called here.
+        label: String,
+    },
+    /// Let a server send no more.
+    EndMirror {
+        /// Its login, as in [`Request::MirrorReceiving`]'s answer.
+        name: String,
+        /// Delete what it sent too.
+        #[serde(default)]
+        delete: bool,
+    },
     /// Change the disk of a member that is in use for another, as large or
     /// larger, with the array protected meanwhile.
     ChangeDisk {
@@ -1027,6 +1049,9 @@ impl Request {
                 | Request::SetTailscale { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
+                | Request::SetMirrorReceiving { .. }
+                | Request::InviteMirror { .. }
+                | Request::EndMirror { .. }
                 | Request::SaveConnection { .. }
                 | Request::ForgetConnection { .. }
                 | Request::MakeTransferKey
@@ -1076,6 +1101,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::MirrorReceiving
                 | Request::Acme
                 | Request::Transfers
                 | Request::IdentifyHost { .. }
@@ -1186,6 +1212,11 @@ pub enum Response {
     Acme(crate::acme::AcmeInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::MirrorReceiving`].
+    MirrorReceiving(crate::mirror_backup::receiving::ReceivingInfo),
+    /// The answer to [`Request::InviteMirror`]: the text to carry over. It is
+    /// told this once.
+    MirrorInvitation(String),
     /// The answer to [`Request::Snapshots`].
     Snapshots(crate::snapshots::ShareSnapshots),
     /// The answer to [`Request::Checksums`].
