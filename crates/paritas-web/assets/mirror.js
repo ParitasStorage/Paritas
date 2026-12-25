@@ -76,6 +76,7 @@
     $('mirror-accept').textContent = none ? 'Enter an Invitation…' : 'Add a Server…';
     $('mirror-key-note').hidden = !s.key || s.key_noted;
     $('mirror-key').hidden = !s.key;
+    $('mirror-key-missing').hidden = none || s.key;
     $('mirror-enter-old').hidden = !none || (s.key && s.key_noted);
     $('mirror-send').hidden = none || !s.key_noted;
     $('mirror-restore').hidden = none;
@@ -91,7 +92,7 @@
           ' ',
           button('Forget…', 'danger-outline', (b) => {
             const used = s.copies.filter((c) => c.to === x.name).length;
-            const more = used ? ` ${used === 1 ? 'One share is' : `${used} shares are`} not sent any more then.` : '';
+            const more = used ? ` ${used === 1 ? 'One share' : `${used} shares`} will no longer be sent.` : '';
             if (window.confirm(`Forget ${x.label}?${more} The copies there stay, until they are deleted there.`)) act(b, '/api/mirror/forget', { name: x.name });
           }),
         ),
@@ -107,7 +108,7 @@
     return `Next ${day} at ${c.at}.`;
   }
 
-  const RESULTS = { done: ['ok', 'Sent'], failed: ['crit', 'Failed'], cancelled: ['off', 'Cancelled'], cut_short: ['busy', 'Goes on'] };
+  const RESULTS = { done: ['ok', 'Sent'], failed: ['crit', 'Failed'], cancelled: ['off', 'Cancelled'], cut_short: ['busy', 'Will Continue'] };
 
   function copyCard(c) {
     const last = c.runs[0];
@@ -131,7 +132,7 @@
         button('Change…', 'secondary', () => openCopy(plan)),
         button(c.paused ? 'Resume' : 'Pause', 'secondary', (b) => act(b, '/api/mirror/copy', { ...plan, paused: !c.paused })),
         button('Stop Sending…', 'danger-outline', (b) => {
-          if (window.confirm(`Send ${share} to ${labelOf(to)} no more? The copies there stay.`)) act(b, '/api/mirror/copy/forget', { share, to });
+          if (window.confirm(`Stop sending ${share} to ${labelOf(to)}? The copies there stay.`)) act(b, '/api/mirror/copy/forget', { share, to });
         }),
       ),
     );
@@ -163,6 +164,7 @@
   $('mirror-key').addEventListener('click', () => openKey(false));
   $('mirror-key-now').addEventListener('click', () => openKey(false));
   $('mirror-enter-old').addEventListener('click', () => openKey(true));
+  $('mirror-key-again').addEventListener('click', () => openKey(true));
   $('mirror-key-next').addEventListener('click', () => openKey(true));
   $('mirror-key-print').addEventListener('click', () => {
     document.body.classList.add('print-key');
@@ -347,7 +349,7 @@
           'li',
           { className: 'tf-plan' },
           el('div', { className: 'tf-plan-head' }, el('strong', {}, x.label), badge(x.used ? 'ok' : 'busy', x.used ? 'Sends here' : 'Invited')),
-          el('p', { className: 'muted' }, x.used ? `Since ${when(x.invited)}` : `Invited ${when(x.invited)}. An invitation is good for a day.`),
+          el('p', { className: 'muted' }, x.used ? (x.last ? `Last copy ${when(x.last)}` : 'No copy has come to its end yet') : `Invited ${when(x.invited)}. An invitation is good for a day.`),
           el(
             'div',
             { className: 'panel-actions' },
@@ -356,7 +358,9 @@
           ),
         ),
       ),
-      ...(r.left || []).map((name) => el('li', { className: 'tf-plan' }, el('div', { className: 'tf-plan-head' }, el('strong', { className: 'mono' }, name), badge('off', 'Copies kept')), el('p', { className: 'muted' }, 'Of a server that sends no more.'), el('div', { className: 'panel-actions' }, on ? again(name, '') : null))),
+      ...(r.left || []).map((name) => el('li', { className: 'tf-plan' }, el('div', { className: 'tf-plan-head' }, el('strong', { className: 'mono' }, name), badge('off', 'Copies kept')), el('p', { className: 'muted' }, 'From a server that no longer sends.'), el('div', { className: 'panel-actions' }, on ? again(name, '') : null, button('Delete…', 'danger-outline', (b) => {
+        if (window.confirm(`Delete these copies? They may be the last ones there are, and nobody can bring them back.`)) act(b, '/api/mirror/end', { name, delete: true });
+      })))),
     );
   }
 
@@ -388,7 +392,7 @@
     }
   });
   $('mirror-in-off').addEventListener('click', () => {
-    if (window.confirm('Take no more copies in? Those that are here stay, and the other servers are told that this one is not reached.')) act($('mirror-in-off'), '/api/mirror/receiving', { ...info.receiving.settings, enabled: false });
+    if (window.confirm('Stop taking copies in? Those already here stay. The other servers will report that they cannot reach this one.')) act($('mirror-in-off'), '/api/mirror/receiving', { ...info.receiving.settings, enabled: false });
   });
 
   function openInvite(again, label) {

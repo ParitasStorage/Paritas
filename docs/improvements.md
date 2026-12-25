@@ -289,10 +289,6 @@ to try, and not to build:
   - The first copy on a disk that is carried over, and a folder instead of a whole share.
   - Reading back now and then what is there.
   - A notification where the receiver is full, and following the share the copies are in when that is renamed.
-  - Settings that a scheduled transfer sent have the other server, and not the key. A server restored from them
-    says that the key typed in is not the right one, until the other server is forgotten.
-  - Copies whose server was ended without deleting them cannot be deleted by Paritas, only by hand or by inviting a
-    server in their place and ending that.
 
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby

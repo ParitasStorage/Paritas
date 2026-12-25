@@ -844,15 +844,20 @@
       <div class="stack" id="mirror-parts">
         <section class="panel">
           <h2>Copies of This Server</h2>
-          <p class="note">Shares kept a second time on another Paritas server: your own at another place, or a friend’s.
+          <p class="note">Shares kept a second time on another Paritas server: your own in another place, or a friend’s.
             They are encrypted here before they leave, so that nobody there can read them. They help where parity
             does not: after a fire, a theft, or files deleted by mistake.</p>
           <div class="callout warn with-action" id="mirror-key-note" hidden>
-            <p>Nothing is sent before the key was written down. Without it nobody can read the copies, not even you.</p>
+            <p>Nothing is sent until you have written the key down. Without it nobody can read the copies, not even you.</p>
             <button type="button" class="button small primary" id="mirror-key-now">Write the Key Down…</button>
           </div>
-          <p id="mirror-none" hidden>No server takes copies of this one yet. On the other server, open this page and choose
-            <strong>Invite a Server</strong>. Then enter the invitation here.</p>
+          <div class="callout warn with-action" id="mirror-key-missing" hidden>
+            <p>The key is not here: this server’s settings were restored without it. Nothing is sent, and nothing can be read
+              there, until you enter it.</p>
+            <button type="button" class="button small primary" id="mirror-key-again">Enter the Key…</button>
+          </div>
+          <p id="mirror-none" hidden>No server takes copies of this one yet. On the other server, open this page, take
+            copies in, and choose <strong>Invite a Server</strong>. Then enter the invitation here.</p>
           <ul class="mirror-servers" id="mirror-servers" aria-label="Servers"></ul>
           <p class="muted" id="mirror-copies-none" hidden>No share is sent yet.</p>
           <ul class="tf-plans" id="mirror-copies" aria-label="Shares that are sent"></ul>
@@ -866,16 +871,16 @@
         </section>
         <section class="panel">
           <div class="panel-head"><h2>Copies of Other Servers</h2><span id="mirror-in-badge"></span></div>
-          <p class="note">Other Paritas servers can keep their copies here. You see how large they are and when they came,
-            and cannot read them. A server can add copies only: not change or delete what it sent before.</p>
+          <p class="note">Other Paritas servers can keep their copies here. You cannot read them. A server can only
+            add copies: it cannot change or delete what it sent before.</p>
           <p class="callout crit" id="mirror-in-error" hidden></p>
           <form id="mirror-in-form" class="settings-form" novalidate>
             <div class="field-grid">
               <label for="mirror-in-share">Kept in the share</label>
               <div>
                 <select id="mirror-in-share"></select>
-                <p class="field-note">Best one of its own, not shared over the network: who may write to a share can
-                  rename the folders in it.</p>
+                <p class="field-note">Best a share of its own, not shared over the network: anyone who can write to a share
+                  can rename its folders.</p>
               </div>
               <label for="mirror-in-room">Room for all of them, in GiB</label>
               <div>
@@ -2970,14 +2975,14 @@
       <p>All copies of this server are encrypted with this key. <strong>Without it nobody can read them, not even you</strong>,
         and nobody can make it again.</p>
       <p class="mirror-key mono" id="mirror-key-text"></p>
-      <p class="note">Write it down as it is, with the lines and in capitals, or print it. Keep it somewhere else than this
-        server, such as in a password manager or with your papers at another place: after a fire, it is what gets
-        your files back. Never give it to whoever keeps the copies.</p>
+      <p class="note">Write it down exactly as shown, in capitals and with the hyphens, or print it. Keep it
+        somewhere else than this server, such as in a password manager or with your papers somewhere else: after a fire,
+        it is what gets your files back. Never give it to whoever keeps the copies.</p>
     </div>
     <div id="mirror-key-enter" hidden>
-      <label for="mirror-key-typed">Type the key from where you wrote it</label>
+      <label for="mirror-key-typed">Type the key as you wrote it down</label>
       <input type="text" id="mirror-key-typed" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
-      <p class="note">This proves that what you have is right, before anything depends on it. On a new server, enter the key of
+      <p class="note">This checks what you wrote down, before anything depends on it. On a new server, enter the key of
         the old one: its copies can be read here then.</p>
     </div>
     <p class="form-error" id="mirror-key-error" role="alert"></p>
@@ -2995,8 +3000,8 @@
     <h2 id="mirror-accept-title">Enter an Invitation</h2>
     <label for="mirror-accept-text">The other server’s invitation</label>
     <textarea id="mirror-accept-text" class="mono" rows="6" autocomplete="off" spellcheck="false" placeholder="paritas-mirror-1.…"></textarea>
-    <p class="note">Both servers have to reach each other: in the same network, or in the same Tailscale network
-      (<a href="#/settings/remote">Settings › Remote Access</a>).</p>
+    <p class="note">This server has to reach the other one: in the same network, in the same Tailscale network, or with
+      that one shared to you in Tailscale (<a href="#/settings/remote">Settings › Remote Access</a>).</p>
     <p class="form-error" id="mirror-accept-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
@@ -3019,10 +3024,10 @@
     <label for="mirror-copy-at">At</label>
     <input type="time" id="mirror-copy-at" value="02:00" required>
     <label for="mirror-copy-limit">At most, in KiB a second</label>
-    <input type="number" id="mirror-copy-limit" min="16" step="1" placeholder="As fast as it goes">
-    <p class="note">The first time everything is sent, which can take days over a home’s internet connection. After that only
-      what is new or changed is. If the server is off at that time, it is done once it is back. You are told when it
-      fails.</p>
+    <input type="number" id="mirror-copy-limit" min="16" step="1" placeholder="As fast as possible">
+    <p class="note">The first time, everything is sent, which can take days over a home’s internet connection. After that,
+      only what is new or changed. If the server is off at that time, the share is sent once it is back on. You are told
+      if it fails.</p>
     <p class="form-error" id="mirror-copy-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
@@ -3064,8 +3069,8 @@
       <label for="mirror-invite-text">The invitation</label>
       <textarea id="mirror-invite-text" class="mono" rows="6" readonly></textarea>
       <button type="button" class="button small secondary" id="mirror-invite-copy">Copy</button>
-      <p class="note">Send it to whoever has the other server, in a way that nobody else reads: who has it can send copies
-        here. It is entered there under <em>Tools › Mirror Backup</em>. It is good for a day, and shown this once.</p>
+      <p class="note">Send it to whoever has the other server, in a way that nobody else reads: anyone who has it can
+        send copies here. It is entered there under <em>Tools › Mirror Backup</em>. It is good for a day, and shown this once.</p>
     </div>
     <p class="form-error" id="mirror-invite-error" role="alert"></p>
     <div class="dialog-actions">
@@ -3078,10 +3083,10 @@
 <dialog id="mirror-end-dialog" class="mirror-dialog" aria-labelledby="mirror-end-title">
   <form id="mirror-end-form" novalidate>
     <h2 id="mirror-end-title">End the Copies</h2>
-    <p>That server cannot send any more, nor get anything back. Its copies stay here, and a new invitation in its place
-      opens them again.</p>
+    <p>That server can no longer send copies or get files back. Its copies stay here, and a new invitation in
+      its place gives access to them again.</p>
     <label class="confirm"><input type="checkbox" id="mirror-end-delete"> <span>Delete its copies too. They may be the last
-      there is.</span></label>
+      ones there are.</span></label>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="mirror-end-submit">End</button>

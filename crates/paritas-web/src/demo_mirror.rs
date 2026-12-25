@@ -91,6 +91,7 @@ impl Default for DemoMirror {
                 label: "Ann’s server".into(),
                 invited: paritasd::notify::now() - 40 * DAY,
                 used: true,
+                last: Some(paritasd::notify::now() - DAY / 3),
             }],
             ..ReceivingInfo::default()
         };
@@ -258,6 +259,7 @@ impl DemoMirror {
                     label,
                     invited: paritasd::notify::now(),
                     used: false,
+                    last: None,
                 });
                 Ok(json!(format!("paritas-mirror-1.demo-{name}")))
             }
