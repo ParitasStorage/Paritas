@@ -149,10 +149,14 @@ impl Shared<'_> {
             String::new()
         };
         let message = format!(
-            "{} is being copied to {}; the old disk is used, and the array protected, until that \
-             is done{more}",
+            "{} is being copied to {}; the old disk is used{} until that is done{more}",
             member_name(member),
-            disk.display()
+            disk.display(),
+            if self.array.superblock().has_parity() {
+                ", and the array protected,"
+            } else {
+                ""
+            }
         );
         eprintln!("paritasd: {message}");
         Ok(message)

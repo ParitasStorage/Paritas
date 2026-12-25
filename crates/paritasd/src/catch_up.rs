@@ -71,10 +71,8 @@ pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<Strin
     (notice, left)
 }
 
-/// The notifications for a finished resync: after an unclean stop, and if
-/// parity is still in doubt because a data disk is missing.
-pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
-    let mut notices = Vec::new();
+/// The notification that the array was not stopped cleanly.
+fn unclean(done: &Resynced, parity: bool) -> Notice {
     let skipped = if done.found.skipped.is_empty() {
         String::new()
     } else {
@@ -83,7 +81,9 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
             done.found.skipped.len()
         )
     };
-    if done.unclean {
+    let what = if !parity {
+        "What was being written then may not be whole.".to_string()
+    } else {
         let what = if done.bitmap_lost {
             "No record of the writes survived, so all parity was checked".to_string()
         } else {
@@ -92,15 +92,27 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
                 done.dirty_regions
             )
         };
-        notices.push((
-            Level::Warning,
-            "The array was not stopped cleanly".to_string(),
-            format!(
-                "Power was lost, the system crashed, or the server ended without stopping \
-                 the array. {what}: {} parity byte(s) corrected{skipped}.",
-                done.found.mismatched
-            ),
-        ));
+        format!(
+            "{what}: {} parity byte(s) corrected{skipped}.",
+            done.found.mismatched
+        )
+    };
+    (
+        Level::Warning,
+        "The array was not stopped cleanly".to_string(),
+        format!(
+            "Power was lost, the system crashed, or the server ended without stopping the \
+             array. {what}"
+        ),
+    )
+}
+
+/// The notifications for a finished resync: after an unclean stop, and if
+/// parity is still in doubt because a data disk is missing.
+pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    if done.unclean {
+        notices.push(unclean(done, array.superblock().has_parity()));
     }
     let left = done.doubted_after;
     if done.doubted_before > 0 && left == 0 {
@@ -145,4 +157,27 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
         ));
     }
     notices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unclean_stop_in_words() {
+        let done = Resynced {
+            unclean: true,
+            dirty_regions: 3,
+            ..Resynced::default()
+        };
+        let (_, _, body) = unclean(&done, true);
+        assert!(
+            body.ends_with(
+                "The 3 region(s) being written were checked: 0 parity byte(s) corrected."
+            )
+        );
+        // Nothing is said of parity where there is none.
+        let (_, _, body) = unclean(&done, false);
+        assert!(body.ends_with("may not be whole.") && !body.contains("parity"));
+    }
 }
