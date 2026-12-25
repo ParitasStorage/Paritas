@@ -3552,11 +3552,7 @@ fn update(action: Option<UpdateCommand>) -> CmdResult {
                         Some(Response::Error(e)) => return Err(e.into()),
                         _ => return Err("unexpected answer from paritas serve".into()),
                     };
-                    let newest = list
-                        .into_iter()
-                        .find(|r| r.newer && !r.prerelease && r.zip_url.is_some())
-                        .ok_or(format!("{} is the newest release", s.running))?;
-                    Some(newest.version)
+                    Some(newest_of(&list, &s.running)?)
                 }
             };
             let file = file
@@ -4915,8 +4911,48 @@ fn parse_uuid(s: &str) -> Option<paritas_core::format::Uuid> {
     Some(paritas_core::format::Uuid(b))
 }
 
+/// The release to install where none was named: the newest, but never a test
+/// release unasked. Why there is none, if so.
+fn newest_of(list: &[paritasd::update::Release], running: &str) -> Result<String, String> {
+    let mut newer = list.iter().filter(|r| r.newer && r.zip_url.is_some());
+    let test = newer.clone().next();
+    match (newer.find(|r| !r.prerelease), test) {
+        (Some(r), _) => Ok(r.version.clone()),
+        (None, Some(r)) => Err(format!(
+            "{0} is newer than {running}, but a test release, which is installed only by its name: \
+             `paritas system update install {0}`",
+            r.version
+        )),
+        (None, None) => Err(format!("{running} is the newest release")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_newer_test_release_is_told_of() {
+        let release = |version: &str, newer, prerelease| paritasd::update::Release {
+            version: version.into(),
+            newer,
+            prerelease,
+            zip_url: Some("https://example.com/x.zip".into()),
+            ..Default::default()
+        };
+        let old = release("0.8.0", false, true);
+        let test = release("0.9.9", true, true);
+        let list = [test.clone(), old.clone()];
+        let why = newest_of(&list, "0.8.0").unwrap_err();
+        assert!(why.contains("install 0.9.9`"), "{why}");
+        let list = [
+            release("1.1.0-rc.1", true, true),
+            release("1.0.0", true, false),
+            test,
+        ];
+        assert_eq!(newest_of(&list, "0.8.0"), Ok("1.0.0".into()));
+        let why = newest_of(&[old], "0.8.0").unwrap_err();
+        assert_eq!(why, "0.8.0 is the newest release");
+    }
+
     use super::*;
 
     use paritas_core::format::DEFAULT_REGION_SIZE;
