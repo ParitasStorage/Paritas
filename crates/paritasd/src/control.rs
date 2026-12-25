@@ -771,6 +771,11 @@ pub enum Request {
         /// All its settings.
         settings: crate::ups::UpsSettings,
     },
+    /// What the server was doing of late (see [`crate::history`]).
+    History {
+        /// How far back.
+        range: crate::history::Range,
+    },
     /// What each running container and virtual machine takes of the
     /// processor and the memory (see [`crate::usage`]).
     Usage,
@@ -1148,6 +1153,8 @@ pub enum Response {
     Sas(Box<crate::sas::SasInfo>),
     /// The answer to [`Request::Ups`].
     Ups(Box<crate::ups::UpsInfo>),
+    /// The answer to [`Request::History`].
+    History(Box<crate::history::HistoryInfo>),
     /// The answer to [`Request::Usage`].
     Usage(crate::usage::UsageInfo),
     /// The answer to [`Request::Transfers`].

@@ -1037,8 +1037,14 @@ which someone writing to the share could have made a link meanwhile.
   drives in columns, are not drawn. Replacing a disk could also say which
   bay to open, now that the bays are known.
 - **The Dashboard is fixed.** Its parts cannot be moved, hidden or added
-  to (Synology and UGREEN let widgets be chosen), and it shows no history
-  (network or disk throughput, CPU, memory).
+  to (Synology and UGREEN let widgets be chosen).
+- **The Dashboard's history is short and in memory** (added 2026-12-24). It goes back a day, and begins
+  anew when the server starts, as writing it to the stick would wear it. It could be kept on the cache or
+  a data disk that spins anyway, for weeks. A day's values are averages of 4 minutes, so a short peak
+  does not show; the most in each could be kept too. The disks are added up: neither each disk's nor each
+  network interface's own is shown, nor a cache's apart from the array's. It, and what containers and
+  machines take, were tried with unit tests and in the demo; the boot test looks at them on the OS, but was
+  not run yet since.
 - **A disk with another OS on it is only "has data".** The ZimaBoard's
   eMMC holds Home Assistant OS; it is refused as an array disk without
   `--force` like any disk with data, but naming what is on it (an OS, by

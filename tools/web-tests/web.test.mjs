@@ -190,6 +190,72 @@ test('a dark theme and a light one', async () => {
   await d.js('paritasTheme.set("light")');
 });
 
+test('the Dashboard shows what the server was doing', async () => {
+  await d.go('dashboard');
+  await d.until('!document.getElementById("dash-history").hidden && document.querySelectorAll("#dash-history path.series").length === 6');
+  assert.match(await d.text('#history-cpu figcaption'), /^Processor\s*[\d.]+%$/);
+  assert.match(await d.text('#history-memory figcaption'), /^Memory\s*[\d.]+ GiB of 15\.3 GiB$/);
+  assert.match(await d.text('#history-network .chart-legend'), /^In\s+[\d.]+ \w+\/s\s+Out\s+[\d.]+ \w+\/s$/);
+  // Two lines are told apart without their colours too.
+  const dashes = await d.js('[1, 2].map((n) => getComputedStyle(document.querySelector(`#history-disks path.series-${n}`)).strokeDasharray)');
+  assert.equal(dashes[0], 'none');
+  assert.notEqual(dashes[1], 'none');
+
+  // The values under the pointer, which stay as it is drawn again.
+  const at = await d.js('(() => { const p = document.querySelector("#history-disks .chart-plot"); p.scrollIntoView({ block: "center" }); const b = p.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + 60 }; })()');
+  await d.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+  await d.until('/Read[^]*Written[^]*\\d:\\d\\d/.test(document.querySelector("#history-disks .chart-tip").innerText)');
+  await d.js('paritasHistory.show()');
+  await sleep(500);
+  assert.equal(await d.js('document.querySelector("#history-disks .chart-tip").hidden'), false);
+  await d.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 });
+  await d.until('document.querySelector("#history-disks .chart-tip").hidden');
+
+  // And with the keyboard.
+  await d.js('document.querySelector("[data-history=day]").focus()');
+  await d.key('Tab', 'Tab', 9);
+  const plot = 'document.querySelector("#history-cpu svg[role=slider]")';
+  assert.equal(await d.js(`document.activeElement === ${plot}`), true);
+  const spoken = () => d.js(`[${plot}.getAttribute("aria-valuenow"), ${plot}.getAttribute("aria-valuetext")]`);
+  const [last, words] = await spoken();
+  assert.equal(last, '359');
+  assert.match(words, /^[\d.]+%, .*\d:\d\d/);
+  await d.key('ArrowLeft', 'ArrowLeft', 37);
+  assert.equal((await spoken())[0], '358');
+  await d.key('Home', 'Home', 36);
+  assert.equal((await spoken())[0], '0');
+  assert.equal(await d.js('document.querySelector("#history-cpu .chart-tip").hidden'), false);
+  await d.key('Escape', 'Escape', 27);
+  assert.equal(await d.js('document.querySelector("#history-cpu .chart-tip").hidden'), true);
+
+  // A day, which is kept; and in numbers.
+  await d.click('[data-history=day]');
+  await d.load('dashboard');
+  await d.until('document.querySelector("[data-history=day]").getAttribute("aria-pressed") === "true" && document.querySelector("#history-cpu path.series")');
+  await d.click('#history-table summary');
+  await d.until('document.querySelectorAll("#history-rows tr").length === 24');
+  assert.match(await d.text('#history-rows tr'), /%\s+[\d.]+ GiB\s+[\d.]+ \w+\/s/);
+  await d.click('[data-history=hour]');
+  await d.until('document.querySelectorAll("#history-rows tr").length === 12');
+  await d.click('#history-table summary');
+});
+
+test('a chart breaks off where nothing is known, and says when it has nothing', async () => {
+  const drawn = (values) => d.js(`(() => {
+    const figure = document.createElement('figure');
+    figure.className = 'chart';
+    document.querySelector('[data-page=dashboard]').append(figure);
+    paritasCharts.draw(figure, { title: 'Test', times: [10, 20, 30, 40, 50], series: [{ values: ${JSON.stringify(values)} }], format: String, label: String, when: String, lo: 0, hi: 10, ticks: [0, 10], empty: 'Nothing yet.' });
+    const said = [figure.querySelector('path.series')?.getAttribute('d').match(/M/g).length || 0, figure.innerText];
+    figure.remove();
+    return said;
+  })()`);
+  assert.equal((await drawn([1, 2, null, 4, 5]))[0], 2);
+  const [lines, words] = await drawn([null, null, null, null, 5]);
+  assert.equal(lines, 0);
+  assert.match(words, /Nothing yet\./);
+});
+
 test('what containers and machines take is shown, and a dash for one that is stopped', async () => {
   const uses = (row) => d.js(`[...${row}.querySelectorAll('.usage')].map((u) => u.textContent)`);
   const row = (body, name) => `[...document.querySelectorAll('${body} tr')].find((r) => r.innerText.includes('${name}'))`;

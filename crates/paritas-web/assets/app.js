@@ -954,6 +954,7 @@ function showRoute() {
   if (window.paritasCertificate) window.paritasCertificate.show();
   if (window.paritasSas) window.paritasSas.show();
   if (window.paritasSums) window.paritasSums.show();
+  if (window.paritasHistory) window.paritasHistory.show();
   if (window.paritasTransfer) window.paritasTransfer.show();
   if (window.paritasConsole) window.paritasConsole.show();
   if (route === 'disk') {
@@ -999,6 +1000,7 @@ function renderLocks() {
     window.paritasCertificate?.clear();
     window.paritasSas?.clear();
     window.paritasSums?.clear();
+    window.paritasHistory?.clear();
     window.paritasTransfer?.clear();
     window.paritasConsole?.clear();
     $('dash-notes').replaceChildren();
@@ -1385,6 +1387,7 @@ async function loadSession() {
   window.paritasCertificate?.show();
   window.paritasSas?.show();
   window.paritasSums?.show();
+  window.paritasHistory?.show();
   window.paritasTransfer?.show();
   window.paritasConsole?.show();
   if (isDockerPage()) window.paritasDocker?.show();
@@ -4855,70 +4858,29 @@ function svg(tag, attrs, ...children) {
   return node;
 }
 
-// One series over time: a 2px line, a recessive grid, the last value
-// labelled, and a crosshair with the reading under the pointer.
+// One series over time, on an axis from about its least to its most.
 function lineChart(figure, points, value, title, format, stepped) {
   const data = points.map((r) => ({ t: r.time, v: value(r) })).filter((p) => p.v != null);
-  figure.replaceChildren(el('figcaption', {}, title));
-  if (data.length < 2) {
-    figure.append(el('p', { className: 'muted chart-empty' }, 'Not read often enough to draw.'));
-    return;
-  }
-  const W = 560, H = 150, L = 44, R = 14, T = 10, B = 24;
-  const t0 = data[0].t, t1 = data[data.length - 1].t;
-  let lo = Math.min(...data.map((p) => p.v)), hi = Math.max(...data.map((p) => p.v));
+  const times = data.map((p) => p.t);
+  const values = data.map((p) => p.v);
+  let lo = Math.min(...values), hi = Math.max(...values);
   if (hi === lo) { hi += 1; lo = Math.max(0, lo - 1); }
   const pad = (hi - lo) * 0.15;
   lo = Math.max(0, Math.floor(lo - pad)); hi = Math.ceil(hi + pad);
-  const x = (t) => L + ((t - t0) / Math.max(1, t1 - t0)) * (W - L - R);
-  const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
-  const chart = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${title}: from ${format(data[0].v)} to ${format(data[data.length - 1].v)}` });
-  for (const v of [lo, (lo + hi) / 2, hi]) {
-    const rounded = Math.round(v);
-    chart.append(
-      svg('line', { x1: L, x2: W - R, y1: y(rounded), y2: y(rounded), class: 'grid' }),
-      svg('text', { x: L - 6, y: y(rounded) + 4, 'text-anchor': 'end', class: 'tick' }, format(rounded)),
-    );
-  }
   // With the time of day, over a few days only.
-  const short = t1 - t0 < 4 * 86400;
-  const day = (t) => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', ...(short ? { hour: 'numeric', minute: '2-digit' } : {}) });
-  chart.append(
-    svg('text', { x: L, y: H - 6, class: 'tick' }, day(t0)),
-    svg('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'tick' }, day(t1)),
-  );
-  // A count holds until the next reading: drawn in steps.
-  const path = data
-    .map((p, i) => {
-      const at = `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`;
-      if (!i) return `M${at}`;
-      return stepped ? `H${x(p.t).toFixed(1)}V${y(p.v).toFixed(1)}` : `L${at}`;
-    })
-    .join('');
-  chart.append(svg('path', { d: path, class: 'series' }));
-  const last = data[data.length - 1];
-  chart.append(svg('circle', { cx: x(last.t), cy: y(last.v), r: 4, class: 'dot' }));
-  const cross = svg('line', { y1: T, y2: H - B, class: 'cross', visibility: 'hidden' });
-  const mark = svg('circle', { r: 4.5, class: 'dot', visibility: 'hidden' });
-  const hit = svg('rect', { x: L, y: 0, width: W - L - R, height: H, class: 'hit' });
-  chart.append(cross, mark, hit);
-  const tip = el('div', { className: 'chart-tip', hidden: true });
-  const hide = () => { cross.setAttribute('visibility', 'hidden'); mark.setAttribute('visibility', 'hidden'); tip.hidden = true; };
-  hit.addEventListener('pointermove', (event) => {
-    const box = chart.getBoundingClientRect();
-    const px = ((event.clientX - box.left) / box.width) * W;
-    const near = data.reduce((a, b) => (Math.abs(x(b.t) - px) < Math.abs(x(a.t) - px) ? b : a));
-    const cx = x(near.t), cy = y(near.v);
-    cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
-    mark.setAttribute('cx', cx); mark.setAttribute('cy', cy); mark.setAttribute('visibility', 'visible');
-    tip.replaceChildren(el('strong', {}, format(near.v)), el('span', {}, new Date(near.t * 1000).toLocaleString()));
-    tip.hidden = false;
-    const left = (cx / W) * box.width;
-    tip.style.left = `${Math.min(Math.max(left, 70), box.width - 70)}px`;
-    tip.style.top = `${(cy / H) * box.height}px`;
+  const short = times.at(-1) - times[0] < 4 * 86400;
+  window.paritasCharts.draw(figure, {
+    title,
+    times,
+    series: [{ values }],
+    format,
+    stepped,
+    lo,
+    hi,
+    ticks: [lo, Math.round((lo + hi) / 2), hi],
+    label: (t) => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', ...(short ? { hour: 'numeric', minute: '2-digit' } : {}) }),
+    when: (t) => new Date(t * 1000).toLocaleString(),
   });
-  hit.addEventListener('pointerleave', hide);
-  figure.append(el('div', { className: 'chart-plot' }, chart, tip));
 }
 
 async function acknowledgeHealth(undo) {

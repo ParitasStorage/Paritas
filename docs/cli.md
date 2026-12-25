@@ -517,6 +517,16 @@ so the Dashboard opens with them on every computer; the browser also
 remembers the view it drew last, so a reload draws it at once rather than
 the other view until the server's preferences arrive.
 
+**Activity** on the Dashboard shows what the server was doing over the last hour or the last 24 hours:
+how busy the processor is, all its cores together; the memory in use, without the files the system only
+keeps in case they are read again; what goes in and out over the network, counted at the physical
+interfaces only, so that containers, virtual machines and VLANs do not count twice; and what the array's
+disks and the cache's read and write, parity too. Each chart says what it is now. The values of a time are shown
+under the pointer, or with the arrow keys once a chart is chosen with Tab; *As a table* has them in
+numbers. The server reads the kernel's counters every 5 seconds, which wakes no disk, and keeps
+averages of 10 seconds for the hour and of 4 minutes for the day. They are in memory only, so as not
+to wear the boot stick: they begin anew when the server starts.
+
 **File Explorer** browses the shares, the array's disks one by one, and the
 unassigned disks mounted to browse them, picked on its left (with each
 one's free space); the path above the list leads back up. The list shows

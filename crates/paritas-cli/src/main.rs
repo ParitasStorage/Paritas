@@ -1089,6 +1089,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Sas(_)
         | Response::Checksums(_)
         | Response::Snapshots(_)
+        | Response::History(_)
         | Response::Usage(_)
         | Response::Transfers(_)
         | Response::Acme(_)
@@ -2219,6 +2220,10 @@ fn serve(
                 notifier.notify(level, subject.to_string(), body.to_string());
             });
         });
+    }
+    {
+        let history = Arc::clone(&options.history);
+        std::thread::spawn(move || history.watch());
     }
     {
         let (watch, notifier) = (

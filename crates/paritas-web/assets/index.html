@@ -9,6 +9,8 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/theme.js"></script>
 <script src="/app.js" defer></script>
+<script src="/charts.js" defer></script>
+<script src="/history.js" defer></script>
 <script src="/usage.js" defer></script>
 <script src="/markdown.js" defer></script>
 <script src="/files.js" defer></script>
@@ -293,6 +295,31 @@
       </p>
       <div id="disk-view"></div>
       <ul class="disk-legend" id="disk-legend" aria-label="Colours"></ul>
+    </section>
+    <section class="panel history-panel" id="dash-history" hidden>
+      <div class="panel-head">
+        <h2>Activity</h2>
+        <div class="segmented" role="group" aria-label="How far back">
+          <button type="button" data-history="hour" aria-pressed="true">1 hour</button>
+          <button type="button" data-history="day" aria-pressed="false">24 hours</button>
+        </div>
+      </div>
+      <div class="activity-charts">
+        <figure class="chart" id="history-cpu"></figure>
+        <figure class="chart" id="history-memory"></figure>
+        <figure class="chart" id="history-network"></figure>
+        <figure class="chart" id="history-disks"></figure>
+      </div>
+      <details id="history-table">
+        <summary>As a table</summary>
+        <p class="note" id="history-table-note"></p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Until</th><th scope="col" class="num">Processor</th><th scope="col" class="num">Memory</th><th scope="col" class="num">Network in</th><th scope="col" class="num">Network out</th><th scope="col" class="num">Disks read</th><th scope="col" class="num">Disks written</th></tr></thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+      </details>
     </section>
     <div class="dash-grid">
       <section class="panel" id="dash-disks-panel" hidden>

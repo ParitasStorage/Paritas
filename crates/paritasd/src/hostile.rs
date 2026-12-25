@@ -253,6 +253,12 @@ fn hostile_docker_and_templates() {
             assert!(!a.is_empty() && !a.contains(['/', '\\', ' ', '@']) && a != ".." && a != ".");
         }
     });
+    let counters = [
+        "cpu  100 20 80 700 60 10 30 0 50 5\ncpu0 1 2 3 4\n",
+        "MemTotal:        8000000 kB\nMemAvailable:    6000000 kB\n",
+        "  189403 27419 2059 1899014 510618 480168 2691 162563466 0 3356160",
+    ];
+    try_text(&counters, crate::history::read_anything);
     let id = "4a1b".repeat(16);
     let (scope, stat) = (
         format!("docker-{id}.scope\nusage_usec 55322575\n"),

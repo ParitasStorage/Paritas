@@ -42,6 +42,7 @@ pub mod fscheck;
 pub mod gpt;
 pub mod hardware;
 pub mod health;
+pub mod history;
 pub mod hotplug;
 pub mod logs;
 pub mod member;

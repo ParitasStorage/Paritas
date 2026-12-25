@@ -2246,6 +2246,18 @@ impl Backend for Demo {
         self.ups.set(settings)
     }
 
+    fn history(
+        &self,
+        range: paritasd::history::Range,
+    ) -> Result<paritasd::history::HistoryInfo, String> {
+        let started = !self.state.lock().unwrap().stopped;
+        Ok(crate::demo_history::history(
+            range,
+            paritasd::notify::now(),
+            started,
+        ))
+    }
+
     fn usage(&self) -> Result<paritasd::usage::UsageInfo, String> {
         // Docker's demo has none to tell of while it is off.
         let containers = self.docker_objects().map(|o| o.containers);

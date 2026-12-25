@@ -163,6 +163,8 @@ pub struct ServeOptions {
     pub sas: Arc<crate::sas::Sas>,
     /// The UPS the server is plugged into.
     pub ups: Arc<crate::ups::Ups>,
+    /// What the server was doing of late.
+    pub history: Arc<crate::history::History>,
     /// What containers and virtual machines take.
     pub usage: Arc<crate::usage::Meter>,
     /// Copying files from and to other computers.
@@ -213,6 +215,7 @@ impl Default for ServeOptions {
             tailscale: Arc::default(),
             acme: Arc::default(),
             ups: Arc::default(),
+            history: Arc::default(),
             usage: Arc::default(),
             sas: Arc::default(),
             snapshots: Arc::default(),
@@ -883,6 +886,10 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::usage::answer(&options.usage, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::history::answer(&options.history, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2303,6 +2310,7 @@ impl Shared<'_> {
             | Request::TailscaleLogout
             | Request::Ups
             | Request::SetUps { .. }
+            | Request::History { .. }
             | Request::Usage
             | Request::Checksums
             | Request::ChecksumsAct { .. }
@@ -4855,6 +4863,7 @@ impl Idle<'_> {
             | Request::TailscaleLogout
             | Request::Ups
             | Request::SetUps { .. }
+            | Request::History { .. }
             | Request::Usage
             | Request::Checksums
             | Request::ChecksumsAct { .. }
@@ -5932,6 +5941,9 @@ fn watch(shared: &Shared<'_>) {
             .into_iter()
             .filter(|(_, p)| !testing.contains(p))
             .collect();
+        let counted = shared.array.devices().into_iter().map(|(_, p)| p);
+        let history = &shared.options.history;
+        history.count_disks(counted.chain(shared.cache_disks()));
         for event in shared.options.spin_down.look(&disks) {
             match event {
                 crate::spindown::Event::SpunDown(name) => {
@@ -5973,6 +5985,7 @@ fn watch(shared: &Shared<'_>) {
             thread::sleep(Duration::from_millis(500));
         }
     }
+    shared.options.history.count_disks([]);
 }
 
 /// Sets how often parity checks are run.

@@ -124,6 +124,7 @@
 //! | `POST /api/sas/update` | `{"slot":"0000:01:00.0","firmware":"2118it.bin"}`, with `"bios"` too if wanted. Logged in. |
 //! | `GET /api/ups` | `{"ups":{…}}` ([`UpsInfo`](paritasd::ups::UpsInfo)). Logged in. |
 //! | `POST /api/ups` | A [`UpsSettings`](paritasd::ups::UpsSettings), all of it. Logged in. |
+//! | `GET /api/history?range=<hour or day>` | `{"history":{…}}` ([`HistoryInfo`](paritasd::history::HistoryInfo)): the processor, the memory, the network and the array's disks, now and over the last hour or day. Logged in. |
 //! | `GET /api/usage` | `{"usage":{"containers":{"0123456789ab":{"cpu":34,"memory":…}},"machines":{…}}}` ([`UsageInfo`](paritasd::usage::UsageInfo)): what each running container (by ID) and virtual machine (by name) takes, the processor in tenths of a percent. Logged in. |
 //! | `POST /api/tailscale/login`, `/api/tailscale/logout` | `{}`, or `{"key":"tskey-…"}` to log in with a key. Logged in. |
 //! | `GET /api/transfers` | `{"transfers":{…}}` ([`TransfersInfo`](paritasd::transfers::TransfersInfo)): the connections to other computers. Logged in. |
@@ -171,6 +172,7 @@ mod demo_docker;
 mod demo_empty;
 mod demo_files;
 mod demo_hardware;
+mod demo_history;
 mod demo_sas;
 mod demo_sums;
 mod demo_tailscale;
@@ -205,6 +207,8 @@ const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
+const CHARTS_JS: &str = include_str!("../assets/charts.js");
+const HISTORY_JS: &str = include_str!("../assets/history.js");
 const USAGE_JS: &str = include_str!("../assets/usage.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
@@ -635,6 +639,8 @@ impl<'a> App<'a> {
             "/ups.js" => Reply::new(200, "text/javascript; charset=utf-8", UPS_JS),
             "/certificate.js" => Reply::new(200, "text/javascript; charset=utf-8", CERTIFICATE_JS),
             "/sas.js" => Reply::new(200, "text/javascript; charset=utf-8", SAS_JS),
+            "/charts.js" => Reply::new(200, "text/javascript; charset=utf-8", CHARTS_JS),
+            "/history.js" => Reply::new(200, "text/javascript; charset=utf-8", HISTORY_JS),
             "/usage.js" => Reply::new(200, "text/javascript; charset=utf-8", USAGE_JS),
             "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
@@ -967,6 +973,20 @@ impl<'a> App<'a> {
                     Err(why) => Reply::error(502, &why),
                 }
             }
+            "/api/history" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let q = query(req.url);
+                    let range = param(&q, "range").unwrap_or("hour");
+                    let Some(range) = paritasd::history::Range::parse(range) else {
+                        return Reply::error(400, "range is hour or day");
+                    };
+                    match self.backend.history(range) {
+                        Ok(h) => Reply::json(200, json!({ "history": h })),
+                        Err(why) => Reply::error(502, &why),
+                    }
+                }
+            },
             "/api/docker/objects" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.docker_objects() {

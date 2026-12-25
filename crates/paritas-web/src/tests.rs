@@ -2628,6 +2628,39 @@ fn usage_of_containers_and_machines() {
     assert_eq!((count("containers"), count("machines")), (0, 0));
 }
 
+/// The charts' values: for whoever is logged in only.
+#[test]
+fn history_of_the_server() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/history?range=hour")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let history = |range: &str| {
+        let answer = get_in(&app, &format!("/api/history?range={range}"));
+        (answer.status, json(&answer)["history"].clone())
+    };
+    for (range, seconds) in [("hour", 3600), ("day", 86_400)] {
+        let (status, h) = history(range);
+        assert_eq!(status, 200);
+        let number = |v: &Value| v.as_u64().unwrap();
+        assert_eq!(number(&h["step"]) * number(&h["slots"]), seconds);
+        assert!(number(&h["now"]["memory"]) < number(&h["memory_total"]));
+        for of in ["cpu", "memory", "received", "sent", "read", "written"] {
+            assert_eq!(h["values"][of].as_array().unwrap().len(), 360, "{of}");
+        }
+        assert!(h["now"]["read"].is_u64());
+    }
+    assert_eq!(history("year").0, 400);
+    // The disks are not counted while the array is stopped.
+    let stopped = app.respond(&HttpRequest {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        ..post("/api/stop", "{}")
+    });
+    assert_eq!(stopped.status, 200);
+    assert_eq!(history("hour").1["now"]["read"], Value::Null);
+}
+
 /// File transfers: for whoever is logged in only, checked, and never with a
 /// password in a connection that is kept.
 #[test]
