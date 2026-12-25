@@ -1625,12 +1625,15 @@ async function readJson(response) {
 }
 let dashReadAt = 0;
 const DASH_EVERY_MS = 60000;
+// How often the preferences were saved from here.
+let prefsSaved = 0;
 
 async function refreshDashboard(force) {
   // Settings offers to bring Getting started back, so it reads the same.
   if ((route !== 'dashboard' && route !== 'settings') || !session.logged_in) return;
   if (!force && Date.now() - dashReadAt < DASH_EVERY_MS) return;
   dashReadAt = Date.now();
+  const saves = prefsSaved;
   try {
     const [notify, system, prefs, stick] = await Promise.all([
       fetch('/api/notify', { cache: 'no-store' }),
@@ -1641,7 +1644,9 @@ async function refreshDashboard(force) {
     if (!session.logged_in) return;
     dashStick = stick.ok ? (await stick.json()).stick : null;
     dashNotify = notify.ok ? (await notify.json()).notify : null;
-    dashPrefs = prefs.ok ? (await prefs.json()).prefs : { getting_started_hidden: false, skipped_steps: [] };
+    const read = prefs.ok ? (await prefs.json()).prefs : { getting_started_hidden: false, skipped_steps: [] };
+    // Read before something was saved since, it would show the old again.
+    if (saves === prefsSaved) dashPrefs = read;
     syncConsoleMenu();
     dashSystem = system.ok ? (await system.json()).system : null;
     if (dashSystem) $('side-host').textContent = dashSystem.hostname;
@@ -2410,6 +2415,7 @@ async function savePrefs(change) {
     showNotice('crit', body.error || 'The change was not kept.');
     return;
   }
+  prefsSaved += 1;
   dashPrefs = body.prefs;
   renderDashboard();
 }

@@ -872,6 +872,14 @@ test('the drives in the chassis stand upright, and that is kept', async () => {
   await d.load('dashboard');
   await d.until('document.querySelector(".chassis.upright")', 'after a reload');
   await save('');
+  // What was read before a save, and comes after it, does not undo it.
+  await d.delay('/api/stick', 1200);
+  await d.js('void refreshDashboard(true)');
+  await save('upright');
+  await sleep(1500);
+  assert.equal(await first(), true);
+  await d.delay('', 0);
+  await save('');
 });
 
 test('a machine is made from a template', async () => {
