@@ -253,6 +253,12 @@ fn hostile_docker_and_templates() {
             assert!(!a.is_empty() && !a.contains(['/', '\\', ' ', '@']) && a != ".." && a != ".");
         }
     });
+    let id = "4a1b".repeat(16);
+    let (scope, stat) = (
+        format!("docker-{id}.scope\nusage_usec 55322575\n"),
+        "paritas-vm-web.service\nusage_usec 5\ninactive_file 120\n16625664",
+    );
+    try_text(&[&id, &scope, stat], crate::usage::read_anything);
     let template = &crate::vm_templates::TEMPLATES[0];
     let list = format!(
         r#"[{{"tag_name":"18.4","prerelease":false,"assets":[{{"name":"haos_ova-18.4.vmdk.zip",

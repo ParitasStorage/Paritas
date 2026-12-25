@@ -896,8 +896,10 @@ which someone writing to the share could have made a link meanwhile.
     array is started, though its data does not need it.
   - The web pages follow Portainer's (Templates, Stacks, Containers,
     Networks, Volumes, added 2026-12-21; Images and a container's console,
-    2026-12-22), but there is no live resource use (*Stats*), a way to make a single container outside a stack
+    2026-12-22), but there is no way to make a single container outside a stack
     (Portainer's *Add container*), or bulk actions on stacks.
+  - What containers take is shown as it is now (added 2026-12-24), of the processor and the memory only: not
+    their network and disk use, no history, and no sum for a stack.
   - Containers, networks and volumes have no `paritas` commands: only the
     web pages and the control socket reach them.
   - The templates are built into the page: no list fetched from a URL
@@ -969,7 +971,9 @@ which someone writing to the share could have made a link meanwhile.
     disk (its network cards can be changed): nothing moves it to virtio. The disc's version is fixed in
     `vm_tools.rs`, to be raised by hand (`cargo test the_disc_is_there --
     --ignored` checks it).
-  - No limit on a machine's processor or disk use, and no graphs.
+  - No limit on a machine's processor or disk use. What it takes of the processor and the memory is shown
+    as it is now (added 2026-12-24), without a history; the memory is what QEMU has of the server, not what the
+    machine's own system says it uses.
   - The screen is sent as drawn, not compressed as video: fine for
     installing and administering, not for films. No clipboard, no sound.
 

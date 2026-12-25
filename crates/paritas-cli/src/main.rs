@@ -1089,6 +1089,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Sas(_)
         | Response::Checksums(_)
         | Response::Snapshots(_)
+        | Response::Usage(_)
         | Response::Transfers(_)
         | Response::Acme(_)
         | Response::HostKeys(_)

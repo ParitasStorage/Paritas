@@ -439,6 +439,10 @@ pub trait Backend: Send + Sync {
     fn set_ups(&self, _settings: paritasd::ups::UpsSettings) -> Result<String, String> {
         Err(paritasd::ups::NOT_MANAGED.into())
     }
+    /// What each container and virtual machine takes now.
+    fn usage(&self) -> Result<paritasd::usage::UsageInfo, String> {
+        Err("the array's server does not tell what containers and machines take".into())
+    }
     /// The connections to other computers.
     fn transfers(&self) -> Result<paritasd::transfers::TransfersInfo, String> {
         Err(paritasd::transfers::NOT_MANAGED.into())
@@ -1454,6 +1458,15 @@ mod socket {
 
         fn set_ups(&self, settings: paritasd::ups::UpsSettings) -> Result<String, String> {
             self.done(&Request::SetUps { settings })
+        }
+
+        fn usage(&self) -> Result<paritasd::usage::UsageInfo, String> {
+            match self.ask(&Request::Usage)? {
+                Some(Response::Usage(u)) => Ok(u),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
         }
 
         fn acme(&self) -> Result<paritasd::acme::AcmeInfo, String> {

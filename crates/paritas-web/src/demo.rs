@@ -2246,6 +2246,17 @@ impl Backend for Demo {
         self.ups.set(settings)
     }
 
+    fn usage(&self) -> Result<paritasd::usage::UsageInfo, String> {
+        // Docker's demo has none to tell of while it is off.
+        let containers = self.docker_objects().map(|o| o.containers);
+        let machines = self.vms()?.machines;
+        Ok(crate::demo_usage::usage(
+            paritasd::notify::now(),
+            &containers.unwrap_or_default(),
+            &machines,
+        ))
+    }
+
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Ok(self.tailscale.info())
     }

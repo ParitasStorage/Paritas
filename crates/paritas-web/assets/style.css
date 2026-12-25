@@ -1169,6 +1169,10 @@ dialog::backdrop { background: rgb(8 10 18 / 0.45); -webkit-backdrop-filter: blu
 .chart-tip span { color: var(--muted); }
 .chart-empty { font-size: 0.85rem; }
 
+/* What containers and virtual machines take */
+th.usage-col, td.usage-col { text-align: right; padding-right: 1.6rem; }
+.usage { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
 /* SMART attributes, folded by default */
 .attributes > summary { display: flex; align-items: baseline; gap: 0.3rem; cursor: pointer; list-style: none; }
 .attributes > summary::-webkit-details-marker { display: none; }

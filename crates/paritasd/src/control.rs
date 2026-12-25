@@ -771,6 +771,9 @@ pub enum Request {
         /// All its settings.
         settings: crate::ups::UpsSettings,
     },
+    /// What each running container and virtual machine takes of the
+    /// processor and the memory (see [`crate::usage`]).
+    Usage,
     /// The connections to other computers (see [`crate::transfers`]).
     Transfers,
     /// Keep a connection.
@@ -1145,6 +1148,8 @@ pub enum Response {
     Sas(Box<crate::sas::SasInfo>),
     /// The answer to [`Request::Ups`].
     Ups(Box<crate::ups::UpsInfo>),
+    /// The answer to [`Request::Usage`].
+    Usage(crate::usage::UsageInfo),
     /// The answer to [`Request::Transfers`].
     Transfers(crate::transfers::TransfersInfo),
     /// The answer to [`Request::IdentifyHost`].

@@ -76,6 +76,7 @@ pub mod transfers;
 pub mod units;
 pub mod update;
 pub mod ups;
+pub mod usage;
 pub mod users;
 pub mod vm_nics;
 pub mod vm_pci;

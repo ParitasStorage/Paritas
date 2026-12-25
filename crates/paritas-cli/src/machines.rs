@@ -401,6 +401,11 @@ fn print_vms(info: &VmsInfo) {
     if info.machines.is_empty() {
         println!("no machines (make one with paritas vm create NAME)");
     }
+    let used = if info.machines.iter().any(|m| m.state != "stopped") {
+        crate::containers::usage().machines
+    } else {
+        Default::default()
+    };
     for m in &info.machines {
         let s = &m.config.spec;
         let addresses: Vec<&str> = m.addresses.iter().map(|a| a.address.as_str()).collect();
@@ -436,6 +441,10 @@ fn print_vms(info: &VmsInfo) {
         }
         if m.tools_disc {
             println!("  the guest tools' disc is in its CD drive");
+        }
+        let takes = used.get(&s.name).map(crate::containers::use_words);
+        if let Some(words) = takes.filter(|w| !w.is_empty()) {
+            println!("  uses {words}");
         }
         if let Some(e) = &m.error {
             println!("  failed: {e}");

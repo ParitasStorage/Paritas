@@ -7,6 +7,7 @@ use clap::Subcommand;
 use paritasd::control::{Request, Response};
 use paritasd::docker::DockerInfo;
 use paritasd::docker_images::DockerImages;
+use paritasd::usage::{UsageInfo, Use};
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
@@ -442,6 +443,24 @@ fn print_engine(info: &DockerInfo) {
     }
 }
 
+/// What containers and machines take now. Nothing if it cannot be told: the
+/// lists it goes in say enough without.
+pub fn usage() -> UsageInfo {
+    match ask(Request::Usage) {
+        Ok(Response::Usage(u)) => u,
+        _ => UsageInfo::default(),
+    }
+}
+
+/// What one takes, in words: "3.4% of the processor, 512.0 MiB".
+pub fn use_words(takes: &Use) -> String {
+    let cpu = takes
+        .cpu
+        .map(|t| format!("{}.{}% of the processor", t / 10, t % 10));
+    let words: Vec<String> = cpu.into_iter().chain(takes.memory.map(human)).collect();
+    words.join(", ")
+}
+
 /// Where Docker's data is, in words: "auto: disk 2 (/mnt/disk2/.paritas/docker)".
 pub fn location_words(info: &DockerInfo) -> String {
     let at = info
@@ -466,6 +485,12 @@ fn print_projects(info: &DockerInfo) {
         println!("no Compose projects (add one with paritas compose set NAME FILE)");
         return;
     }
+    let up = |c: &paritasd::docker::Container| c.state == "running";
+    let used = if info.projects.iter().any(|p| p.containers.iter().any(up)) {
+        usage().containers
+    } else {
+        Default::default()
+    };
     for p in &info.projects {
         let running = p.containers.iter().filter(|c| c.state == "running").count();
         let mut line = format!(
@@ -495,7 +520,30 @@ fn print_projects(info: &DockerInfo) {
             } else {
                 format!("  {}", c.ports)
             };
-            println!("  {:<16} {:<28} {}{ports}", c.service, c.image, c.status);
+            let takes = match used.get(&c.id).map(use_words) {
+                Some(words) if !words.is_empty() => format!("  {words}"),
+                _ => String::new(),
+            };
+            println!(
+                "  {:<16} {:<28} {}{takes}{ports}",
+                c.service, c.image, c.status
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_one_takes() {
+        let words = |cpu, memory| use_words(&Use { cpu, memory });
+        assert_eq!(
+            words(Some(34), Some(512 << 20)),
+            "3.4% of the processor, 512.0 MiB"
+        );
+        assert_eq!(words(None, Some(1 << 30)), "1.0 GiB");
+        assert_eq!(words(None, None), "");
     }
 }

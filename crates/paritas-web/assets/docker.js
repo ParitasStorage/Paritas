@@ -185,6 +185,8 @@
   }
 
   const stackLink = (name) => (name ? el('a', { href: `#/docker/stacks/${encodeURIComponent(name)}` }, name) : el('span', { className: 'muted' }, '—'));
+  // What a container takes, filled in as it changes (usage.js).
+  const usage = (c) => ['cpu', 'memory'].map((of) => el('td', { className: 'usage-col' }, window.paritasUsage.value('containers', c.id || '', of)));
   const containerLink = (name) => el('a', { href: `#/docker/containers/${encodeURIComponent(name)}` }, name);
 
   function joinNodes(nodes) {
@@ -464,7 +466,7 @@
     if (p.newer && p.newer.length) panel.append(el('p', { className: 'callout info' }, 'Newer images are there for ', ...joinNodes(p.newer.map((i) => el('code', {}, i))), '. ', el('strong', {}, 'Update'), ' downloads them and makes the containers anew; what they keep in folders and volumes stays.'));
     if (p.variables && p.variables.length) panel.append(el('p', { className: 'muted' }, 'Variables: ', ...joinNodes(p.variables.map((v) => el('code', {}, v)))));
     if (p.containers.length) {
-      panel.append(table(th('Name', 'Service', 'Image', 'State', 'Status', 'Ports'), p.containers.map((c) => el('tr', {}, el('td', {}, containerLink(c.name)), el('td', {}, c.service), el('td', { className: 'mono' }, c.image), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, c.status), el('td', {}, ...portLinks(c.ports, null, c.image))))));
+      panel.append(table(th('Name', 'Service', 'Image', 'State', 'Status', 'Processor', 'Memory', 'Ports'), p.containers.map((c) => el('tr', {}, el('td', {}, containerLink(c.name)), el('td', {}, c.service), el('td', { className: 'mono' }, c.image), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, c.status), ...usage(c), el('td', {}, ...portLinks(c.ports, null, c.image))))));
     } else if (p.busy) {
       panel.append(el('p', { className: 'note' }, p.progress ? `${capitalise(p.progress)}. ` : 'Being started. ', 'The first start downloads the images, which takes minutes, and longer on a slow disk.'));
     } else {
@@ -676,7 +678,7 @@
     const key = JSON.stringify([list, [...selected.containers]]);
     if (drawn.containers === key) return;
     drawn.containers = key;
-    $('docker-containers').replaceChildren(...list.map((c) => el('tr', {}, checkCell(selected.containers, c.name), el('td', {}, containerLink(c.name)), el('td', {}, stateBadge(c.state, c.status)), el('td', {}, stackLink(c.stack)), el('td', { className: 'mono' }, c.image), el('td', {}, fmtTime(c.created)), el('td', {}, ...portLinks(c.ports)))));
+    $('docker-containers').replaceChildren(...list.map((c) => el('tr', {}, checkCell(selected.containers, c.name), el('td', {}, containerLink(c.name)), el('td', {}, stateBadge(c.state, c.status)), ...usage(c), el('td', {}, stackLink(c.stack)), el('td', { className: 'mono' }, c.image), el('td', {}, fmtTime(c.created)), el('td', {}, ...portLinks(c.ports)))));
     selectAll('docker-containers', selected.containers, list.map((c) => c.name));
     const none = $('docker-containers-none');
     none.hidden = list.length > 0 || !objects;
@@ -787,6 +789,8 @@
         ['Stopped', d.finished ? fmtTime(d.finished) : null],
         ['Exit code', d.exit_code === undefined ? null : String(d.exit_code)],
         ['Health', d.health ? capitalise(d.health) : null],
+        ['Processor', window.paritasUsage.value('containers', d.id, 'cpu')],
+        ['Memory', window.paritasUsage.value('containers', d.id, 'memory')],
         ['Restart policy', d.restart_policy],
         ['Restarts', String(d.restart_count)],
         ['Command', d.command ? el('code', {}, d.command) : null],
@@ -1231,6 +1235,7 @@
       drawn.containerOf = of;
     }
     draw();
+    window.paritasUsage.refresh();
     if (route === 'docker/container' && $('docker-clogs-follow') && $('docker-clogs-follow').checked) loadContainerLogs();
     // The settings form is drawn on arrival and after a save, and when
     // what it shows changes, unless it is being filled in.

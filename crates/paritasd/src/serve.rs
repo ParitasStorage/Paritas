@@ -163,6 +163,8 @@ pub struct ServeOptions {
     pub sas: Arc<crate::sas::Sas>,
     /// The UPS the server is plugged into.
     pub ups: Arc<crate::ups::Ups>,
+    /// What containers and virtual machines take.
+    pub usage: Arc<crate::usage::Meter>,
     /// Copying files from and to other computers.
     pub transfers: Arc<crate::transfers::Transfers>,
     /// The cache's mover (see [`crate::cache`]).
@@ -211,6 +213,7 @@ impl Default for ServeOptions {
             tailscale: Arc::default(),
             acme: Arc::default(),
             ups: Arc::default(),
+            usage: Arc::default(),
             sas: Arc::default(),
             snapshots: Arc::default(),
             sums: Arc::default(),
@@ -876,6 +879,10 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::ups::answer(&options.ups, &options.packages, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::usage::answer(&options.usage, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2296,6 +2303,7 @@ impl Shared<'_> {
             | Request::TailscaleLogout
             | Request::Ups
             | Request::SetUps { .. }
+            | Request::Usage
             | Request::Checksums
             | Request::ChecksumsAct { .. }
             | Request::Snapshots { .. }
@@ -4847,6 +4855,7 @@ impl Idle<'_> {
             | Request::TailscaleLogout
             | Request::Ups
             | Request::SetUps { .. }
+            | Request::Usage
             | Request::Checksums
             | Request::ChecksumsAct { .. }
             | Request::Snapshots { .. }

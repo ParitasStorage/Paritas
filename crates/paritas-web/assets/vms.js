@@ -37,6 +37,8 @@
   }
 
   const memory = (mib) => human(mib * 1048576);
+  // What a machine takes, filled in as it changes (usage.js).
+  const usage = (m, of) => window.paritasUsage.value('machines', m.name, of);
   const machineLink = (name) => el('a', { href: `#/vms/machines/${encodeURIComponent(name)}` }, name);
 
   function badge(m) {
@@ -109,7 +111,9 @@
           el('td', {}, machineLink(m.name), m.error ? ' ' : null, m.error ? el('span', { className: 'badge crit', title: m.error }, 'Failed') : null),
           el('td', {}, badge(m)),
           el('td', {}, String(m.cpus)),
+          el('td', { className: 'usage-col' }, usage(m, 'cpu')),
           el('td', {}, memory(m.memory_mib)),
+          el('td', { className: 'usage-col' }, usage(m, 'memory')),
           el('td', {}, m.disk_gib ? `${m.disk_gib} GiB` : '—', m.disk_used ? el('span', { className: 'muted' }, `, ${human(m.disk_used)} used`) : null),
           el('td', { className: 'mono' }, m.addresses.map((a) => a.address).join(', ') || '—'),
           el('td', {}, el('div', { className: 'docker-actions' }, ...buttons(m, true).filter((b) => /^(Start|Shut Down|Resume)$/.test(b.textContent)))),
@@ -143,8 +147,8 @@
     $('vm-template-note').hidden = !about;
     $('vm-template-note').replaceChildren(...(about ? [about] : []));
     const facts = [
-      ['Processors', String(m.cpus)],
-      ['Memory', memory(m.memory_mib)],
+      ['Processors', el('span', {}, String(m.cpus), ...(m.state === 'stopped' ? [] : ['; ', usage(m, 'cpu'), ' of all the server’s in use']))],
+      ['Memory', el('span', {}, memory(m.memory_mib), ...(m.state === 'stopped' ? [] : ['; ', usage(m, 'memory'), ' in use']))],
       ['Disk', m.disk_gib ? `${m.disk_gib} GiB${m.disk_used ? `, ${human(m.disk_used)} used` : ''}` : 'None'],
       ['Disk file', m.disk_path ? el('code', {}, m.disk_path) : null],
       ['CD drive', m.tools_disc ? 'The guest tools’ disc' : m.iso ? el('code', {}, m.iso) : 'Empty'],
@@ -942,6 +946,7 @@
     drawState();
     if (route === 'vms') drawList();
     if (route === 'vms/machine') drawMachine();
+    window.paritasUsage.refresh();
     if (route === 'vms/templates') drawTemplates();
     if (route === 'vms/settings') drawSettings(force && !settingsTouched);
   }

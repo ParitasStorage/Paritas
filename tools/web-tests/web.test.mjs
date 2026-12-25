@@ -190,6 +190,29 @@ test('a dark theme and a light one', async () => {
   await d.js('paritasTheme.set("light")');
 });
 
+test('what containers and machines take is shown, and a dash for one that is stopped', async () => {
+  const uses = (row) => d.js(`[...${row}.querySelectorAll('.usage')].map((u) => u.textContent)`);
+  const row = (body, name) => `[...document.querySelectorAll('${body} tr')].find((r) => r.innerText.includes('${name}'))`;
+  await d.go('docker/containers');
+  const runs = row('#docker-containers', 'media-jellyfin-1');
+  await d.until(`/%/.test(${runs}?.querySelector('.usage').textContent)`);
+  const [cpu, memory] = await uses(runs);
+  assert.match(cpu, /^\d+\.\d%$/);
+  assert.match(memory, /^[\d.]+ MiB$/);
+  assert.deepEqual(await uses(row('#docker-containers', 'hello-world')), ['–', '–']);
+  // It goes on, in the same row.
+  await d.js(`(${runs}).kept = true`);
+  await d.until(`(${runs}).innerText.includes('MiB') && (${runs}).querySelectorAll('.usage')[1].textContent !== ${JSON.stringify(memory)}`);
+  assert.equal(await d.js(`(${runs}).kept`), true);
+  await d.go('docker/containers/media-jellyfin-1');
+  await d.until('/Processor\\s+[\\d.]+%\\s+Memory\\s+[\\d.]+ MiB/.test(document.getElementById("docker-container").innerText)');
+  await d.go('vms');
+  await d.until(`/%/.test(${row('#vm-rows', 'homeassistant')}?.querySelector('.usage').textContent)`);
+  assert.deepEqual(await uses(row('#vm-rows', 'windows')), ['–', '–']);
+  await d.go('vms/machines/homeassistant');
+  await d.until('/2; [\\d.]+% of all the server’s in use/.test(document.getElementById("vm-facts").innerText)');
+});
+
 test('the self-tests are scheduled, and that is kept', async () => {
   await d.go('storage/settings');
   await d.until('!document.getElementById("self-tests-panel").hidden && document.getElementById("self-tests-every").value === "90"');

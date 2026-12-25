@@ -271,6 +271,7 @@ impl DemoDocker {
                         .into_iter()
                         .filter(|c| c.stack.as_deref() == Some(name))
                         .map(|c| Container {
+                            id: c.id,
                             service: c.service.unwrap_or_default(),
                             name: c.name,
                             image: c.image,

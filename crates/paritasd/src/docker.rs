@@ -226,6 +226,9 @@ pub struct ProjectInfo {
 /// A container of a project, as `docker ps` lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Container {
+    /// Its ID, shortened to 12 characters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// The service it runs.
     pub service: String,
     /// The container's name.
@@ -293,6 +296,8 @@ pub fn parse_ps(text: &str) -> BTreeMap<String, Vec<Container>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Line {
+        #[serde(default, rename = "ID")]
+        id: String,
         #[serde(default)]
         names: String,
         #[serde(default)]
@@ -322,6 +327,7 @@ pub fn parse_ps(text: &str) -> BTreeMap<String, Vec<Container>> {
         };
         found.entry(project).or_default().push(Container {
             service: label("com.docker.compose.service").unwrap_or_default(),
+            id: l.id.chars().take(12).collect(),
             name: l.names,
             image: l.image,
             state: l.state,

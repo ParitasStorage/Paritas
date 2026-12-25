@@ -2600,6 +2600,34 @@ fn a_ups() {
     assert_eq!(ups()["state"], "off");
 }
 
+/// What containers and machines take: for whoever is logged in only.
+#[test]
+fn usage_of_containers_and_machines() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/api/usage")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |path: &str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, body)
+        })
+        .status
+    };
+    let usage = || json(&get_in(&app, "/api/usage"))["usage"].clone();
+    let count = |of: &str| usage()[of].as_object().unwrap().len();
+    let (containers, machines) = (count("containers"), count("machines"));
+    assert!(containers > 0);
+    assert!(usage()["machines"]["homeassistant"]["memory"].as_u64() > Some(1 << 20));
+    let stop = r#"{"name":"homeassistant","action":"force-off"}"#;
+    assert_eq!(send("/api/vms/action", stop), 200);
+    assert_eq!(count("machines"), machines - 1);
+    // Without the array neither runs.
+    assert_eq!(send("/api/stop", "{}"), 200);
+    assert_eq!((count("containers"), count("machines")), (0, 0));
+}
+
 /// File transfers: for whoever is logged in only, checked, and never with a
 /// password in a connection that is kept.
 #[test]

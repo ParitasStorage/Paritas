@@ -124,6 +124,7 @@
 //! | `POST /api/sas/update` | `{"slot":"0000:01:00.0","firmware":"2118it.bin"}`, with `"bios"` too if wanted. Logged in. |
 //! | `GET /api/ups` | `{"ups":{…}}` ([`UpsInfo`](paritasd::ups::UpsInfo)). Logged in. |
 //! | `POST /api/ups` | A [`UpsSettings`](paritasd::ups::UpsSettings), all of it. Logged in. |
+//! | `GET /api/usage` | `{"usage":{"containers":{"0123456789ab":{"cpu":34,"memory":…}},"machines":{…}}}` ([`UsageInfo`](paritasd::usage::UsageInfo)): what each running container (by ID) and virtual machine (by name) takes, the processor in tenths of a percent. Logged in. |
 //! | `POST /api/tailscale/login`, `/api/tailscale/logout` | `{}`, or `{"key":"tskey-…"}` to log in with a key. Logged in. |
 //! | `GET /api/transfers` | `{"transfers":{…}}` ([`TransfersInfo`](paritasd::transfers::TransfersInfo)): the connections to other computers. Logged in. |
 //! | `POST /api/transfers/save`, `/forget`, `/key` | A [`Connection`](paritasd::transfers::Connection); `{"name":"…"}`; `{}`: makes this server an SSH key. Logged in. |
@@ -175,6 +176,7 @@ mod demo_sums;
 mod demo_tailscale;
 mod demo_transfers;
 mod demo_ups;
+mod demo_usage;
 mod demo_vms;
 pub mod diagnostics;
 mod qr;
@@ -203,6 +205,7 @@ const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
+const USAGE_JS: &str = include_str!("../assets/usage.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const ACTIONS_JS: &str = include_str!("../assets/actions.js");
@@ -632,6 +635,7 @@ impl<'a> App<'a> {
             "/ups.js" => Reply::new(200, "text/javascript; charset=utf-8", UPS_JS),
             "/certificate.js" => Reply::new(200, "text/javascript; charset=utf-8", CERTIFICATE_JS),
             "/sas.js" => Reply::new(200, "text/javascript; charset=utf-8", SAS_JS),
+            "/usage.js" => Reply::new(200, "text/javascript; charset=utf-8", USAGE_JS),
             "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
             "/docker-templates.js" => {
@@ -943,7 +947,7 @@ impl<'a> App<'a> {
                 }
             },
             "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/checksums"
-            | "/api/sas" | "/api/ups" | "/api/vms" | "/api/vms/images" => {
+            | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
@@ -953,6 +957,7 @@ impl<'a> App<'a> {
                     "/api/checksums" => self.backend.checksums().map(|c| json!({ "checksums": c })),
                     "/api/sas" => self.backend.sas().map(|s| json!({ "sas": s })),
                     "/api/ups" => self.backend.ups().map(|u| json!({ "ups": u })),
+                    "/api/usage" => self.backend.usage().map(|u| json!({ "usage": u })),
                     "/api/transfers" => self.backend.transfers().map(|t| json!({ "transfers": t })),
                     "/api/vms" => self.backend.vms().map(|v| json!({ "vms": v })),
                     _ => self.backend.vm_images().map(|i| json!({ "images": i })),

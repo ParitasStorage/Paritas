@@ -1476,7 +1476,8 @@ serve` starts the engine once the disks are mounted, with the projects
 that start with Docker (`docker compose up -d`), and stops it, with its
 containers, before unmounting them; a stop refused for another reason
 starts it again. Its unit is not started at boot. Its logs are kept by
-size (Docker's `local` log driver). Needs `paritas serve`.
+size (Docker's `local` log driver). `show` also says what each running container
+of a project takes of the processor (of all its cores together) and the memory. Needs `paritas serve`.
 
 - **`show`** prints whether it is on, its disk, the engine's state and
   version, and each project's containers.
@@ -1599,8 +1600,10 @@ On the web page, Docker's pages follow Portainer's (logged in):
   which are fetched only when that part is opened) and *Remove…*. One whose
   images have newer ones says so.
 - **Docker › Containers**: every container, of a stack or not, with its
-  state, stack, image, creation time and published ports (linked to the
-  server's address), filtered by words. Ticked ones can be started,
+  state, what it takes of the processor (of all the server's cores together) and
+  of the memory (as `docker stats` counts it), stack, image, creation time and published
+  ports (linked to the server's address), filtered by words. What each takes is read from the
+  kernel (its control group) while the page is open; one that is stopped shows a dash. Ticked ones can be started,
   stopped, killed, restarted, paused, resumed or removed (stopped first;
   their volumes are kept; a stack's container comes back with its
   stack). Each leads to its own page (**Docker › Containers ›
@@ -1640,7 +1643,8 @@ Virtual machines, on the Paritas OS. As with Docker, they run only while
 the array is started. A machine's settings are kept on the stick
 (`config/paritas/vms/<name>.json`), so they are in its backups; its disk
 is a file on one data disk (`vms/<name>/disk.qcow2`), protected by parity
-like the rest, which takes space as it is filled.
+like the rest, which takes space as it is filled. `list` also says what each that is on
+takes of the server's processor (of all its cores together) and memory, as the web page does.
 
 - **`enable [--on auto | disk2]`** lets them run, with their disks on the
   data disk with the most free space (chosen once, then kept) or the one
