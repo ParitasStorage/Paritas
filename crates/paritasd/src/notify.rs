@@ -308,6 +308,22 @@ pub struct Settings {
     /// together; without it, as it comes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// The certificate (PEM) of an authority of one's own, trusted beside
+    /// the public ones: for a mail server or push service at home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+}
+
+/// Most of an authority's certificate that is taken: a few of them.
+const MAX_AUTHORITY: usize = 64 << 10;
+
+fn authority_certificates(pem: &str) -> Vec<ureq::tls::Certificate<'static>> {
+    ureq::tls::parse_pem(pem.as_bytes())
+        .filter_map(|item| match item {
+            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
+            _ => None,
+        })
+        .collect()
 }
 
 fn default_usage_warning() -> u8 {
@@ -327,6 +343,7 @@ impl Default for Settings {
             usage_alert: default_usage_alert(),
             quiet: None,
             digest: None,
+            authority: None,
         }
     }
 }
@@ -421,6 +438,18 @@ impl Settings {
         if self.usage_warning > 0 && self.usage_alert > 0 && self.usage_warning >= self.usage_alert
         {
             return Err("the disk-full warning level must be below the alert level".into());
+        }
+        if let Some(pem) = &self.authority {
+            if pem.contains("PRIVATE KEY") {
+                return Err("there is a private key in it: give the certificate alone".into());
+            }
+            if pem.len() > MAX_AUTHORITY || authority_certificates(pem).is_empty() {
+                return Err(
+                    "that is no certificate of an authority: it begins with BEGIN \
+                            CERTIFICATE (PEM)"
+                        .into(),
+                );
+            }
         }
         crate::quiet::check(self.quiet.as_ref(), self.digest.as_deref())
     }
@@ -610,16 +639,50 @@ fn message_text(host: &str, n: &Notification) -> String {
     text
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+/// A client that trusts the public authorities, or `authority` alone.
+fn agent(authority: Option<&str>) -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    let mut config = ureq::Agent::config_builder()
         .timeout_global(Some(SEND_TIMEOUT))
-        .user_agent("Paritas")
-        .build()
-        .into()
+        .user_agent("Paritas");
+    if let Some(pem) = authority {
+        let certs = RootCerts::from(authority_certificates(pem));
+        config = config.tls_config(TlsConfig::builder().root_certs(certs).build());
+    }
+    config.build().into()
+}
+
+/// Sends with the public authorities trusted, and, if the service's
+/// certificate is of none of them, with `authority`. Nothing was sent then:
+/// the certificate comes first.
+fn trusting(
+    authority: Option<&str>,
+    send: impl Fn(&ureq::Agent) -> Result<(), ureq::Error>,
+) -> Result<(), String> {
+    match send(&agent(None)) {
+        Err(e) if authority.is_some() && not_trusted(&e) => send(&agent(authority)),
+        done => done,
+    }
+    .map_err(http_error)
+}
+
+/// Whether TLS failed, as it does with a certificate that is not trusted.
+fn not_trusted(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => true,
+        // Rustls's own, come up through a read or a write.
+        ureq::Error::Io(e) => e.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    }
 }
 
 fn http_error(e: ureq::Error) -> String {
     match e {
+        e if not_trusted(&e) => {
+            "TLS failed: the service's certificate is not trusted (one of an authority of your own \
+             can be given)"
+                .into()
+        }
         ureq::Error::StatusCode(401 | 403) => "refused: check the token or key".into(),
         ureq::Error::StatusCode(404) => "not found: check the address".into(),
         ureq::Error::StatusCode(code) => format!("the service answered {code}"),
@@ -629,23 +692,33 @@ fn http_error(e: ureq::Error) -> String {
         ureq::Error::HostNotFound => "the service's address was not found (DNS)".into(),
         ureq::Error::ConnectionFailed => "cannot connect to the service".into(),
         ureq::Error::Io(e) => format!("network error: {}", e.kind()),
-        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
-            "TLS failed: the service's certificate is not trusted".into()
-        }
         other => format!("{other}"),
     }
 }
 
-fn post_json(url: &str, headers: &[(&str, &str)], body: serde_json::Value) -> Result<(), String> {
-    let mut req = agent().post(url).header("Content-Type", "application/json");
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    req.send(body.to_string()).map(|_| ()).map_err(http_error)
+fn post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: serde_json::Value,
+    authority: Option<&str>,
+) -> Result<(), String> {
+    let body = body.to_string();
+    trusting(authority, |agent| {
+        let mut req = agent.post(url).header("Content-Type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send(&body).map(|_| ())
+    })
 }
 
-/// Sends `n` to a push destination.
-pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), String> {
+/// Sends `n` to a push destination, whose certificate may be of `authority`.
+pub fn send_push(
+    service: &Service,
+    host: &str,
+    n: &Notification,
+    authority: Option<&str>,
+) -> Result<(), String> {
     let text = message_text(host, n);
     let title = format!("[{host}] {}", n.subject);
     match service {
@@ -670,6 +743,7 @@ pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), 
                     "topic": topic, "title": title, "message": text,
                     "priority": priority, "tags": [tags],
                 }),
+                authority,
             )
         }
         Service::Gotify { url, token } => post_json(
@@ -679,8 +753,9 @@ pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), 
                 "title": title, "message": text,
                 "priority": match n.level { Level::Info => 2, Level::Warning => 5, Level::Alert => 8 },
             }),
+            authority,
         ),
-        Service::Pushover { user, token } => agent()
+        Service::Pushover { user, token } => agent(None)
             .post("https://api.pushover.net/1/messages.json")
             .send_form([
                 ("token", token.as_str()),
@@ -695,6 +770,7 @@ pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), 
             &format!("https://api.telegram.org/bot{token}/sendMessage"),
             &[],
             serde_json::json!({ "chat_id": chat, "text": format!("{title}\n\n{text}") }),
+            None,
         ),
         Service::Discord { url } => {
             let mut content = format!("**{title}**\n{text}");
@@ -710,12 +786,14 @@ pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), 
                 url,
                 &[],
                 serde_json::json!({ "username": "Paritas", "content": content }),
+                None,
             )
         }
         Service::Slack { url } => post_json(
             url,
             &[],
             serde_json::json!({ "text": format!("*{title}*\n{text}") }),
+            authority,
         ),
         Service::Webhook { url } => post_json(
             url,
@@ -724,14 +802,21 @@ pub fn send_push(service: &Service, host: &str, n: &Notification) -> Result<(), 
                 "host": host, "id": n.id, "time": n.time, "level": n.level,
                 "subject": n.subject, "body": n.body,
             }),
+            authority,
         ),
     }
 }
 
 /// Sends `n` by email.
-pub fn send_email(e: &Email, host: &str, n: &Notification) -> Result<(), String> {
+pub fn send_email(
+    e: &Email,
+    host: &str,
+    n: &Notification,
+    authority: Option<&str>,
+) -> Result<(), String> {
     use lettre::message::{Mailbox, header::ContentType};
     use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
     use lettre::{Message, SmtpTransport, Transport};
     let from: Mailbox = e
         .from
@@ -756,6 +841,19 @@ pub fn send_email(e: &Email, host: &str, n: &Notification) -> Result<(), String>
     }
     .port(e.port.unwrap_or(e.security.port()))
     .timeout(Some(SEND_TIMEOUT));
+    if let Some(pem) = authority.filter(|_| e.security != Security::None) {
+        let trusted = Certificate::from_pem(pem.as_bytes())
+            .and_then(|c| {
+                TlsParameters::builder(e.server.clone())
+                    .add_root_certificate(c)
+                    .build()
+            })
+            .map_err(|e| format!("the authority's certificate: {e}"))?;
+        transport = transport.tls(match e.security {
+            Security::Tls => Tls::Wrapper(trusted),
+            _ => Tls::Required(trusted),
+        });
+    }
     if !e.username.is_empty() {
         transport = transport.credentials(Credentials::new(e.username.clone(), e.password.clone()));
     }
@@ -800,6 +898,7 @@ fn deliver_to(
     n: &Notification,
     labels: &[String],
 ) -> Vec<Delivery> {
+    let authority = settings.authority.as_deref();
     // Each destination in its own thread: a slow one does not hold up the
     // others.
     std::thread::scope(|s| {
@@ -807,13 +906,16 @@ fn deliver_to(
         for label in labels {
             if label == "email" {
                 if let Some(e) = &settings.email {
-                    sends.push((label.clone(), s.spawn(move || send_email(e, host, n))));
+                    sends.push((
+                        label.clone(),
+                        s.spawn(move || send_email(e, host, n, authority)),
+                    ));
                 }
             }
             for p in settings.push.iter().filter(|p| &p.service.label() == label) {
                 sends.push((
                     label.clone(),
-                    s.spawn(move || send_push(&p.service, host, n)),
+                    s.spawn(move || send_push(&p.service, host, n, authority)),
                 ));
             }
         }
@@ -2600,6 +2702,50 @@ mod tests {
     }
 
     /// Answers one HTTP request on `listener` with 200; gives its body.
+    #[test]
+    fn an_authority_of_ones_own() {
+        let with = |pem: &str| Settings {
+            authority: Some(pem.into()),
+            ..Settings::default()
+        };
+        let cert = crate::certificate::tests::CERT;
+        assert_eq!(with(cert).check(), Ok(()));
+        assert_eq!(authority_certificates(&format!("{cert}\n{cert}")).len(), 2);
+        assert!(
+            with("-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----")
+                .check()
+                .is_err()
+        );
+        assert!(with("").check().is_err());
+        let key = format!("{cert}\n-----BEGIN {} KEY-----", "PRIVATE");
+        assert!(with(&key).check().unwrap_err().contains("private key"));
+    }
+
+    /// With a server whose certificate `PARITAS_AUTHORITY` (a PEM file)
+    /// signed, at `PARITAS_WEBHOOK`: `cargo test own_authority -- --ignored`.
+    #[test]
+    #[ignore]
+    fn sent_with_an_own_authority() {
+        let url = std::env::var("PARITAS_WEBHOOK").unwrap();
+        let pem = std::fs::read_to_string(std::env::var("PARITAS_AUTHORITY").unwrap()).unwrap();
+        let n = Notification {
+            id: 1,
+            time: 0,
+            level: Level::Info,
+            subject: "x".into(),
+            body: String::new(),
+            read: false,
+            unsent: Vec::new(),
+            later: None,
+        };
+        let to = Service::Webhook { url };
+        let e = send_push(&to, "h", &n, None).unwrap_err();
+        assert!(e.contains("not trusted"), "{e}");
+        assert_eq!(send_push(&to, "h", &n, Some(&pem)), Ok(()));
+        let other = crate::certificate::tests::CERT;
+        assert!(send_push(&to, "h", &n, Some(other)).is_err());
+    }
+
     fn catch_one(listener: std::net::TcpListener) -> std::thread::JoinHandle<String> {
         use std::io::{Read, Write};
         std::thread::spawn(move || {

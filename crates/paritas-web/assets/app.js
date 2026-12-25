@@ -4499,6 +4499,7 @@ function fillNotify() {
   $('quiet-on').checked = Boolean(s.quiet);
   $('quiet-from').value = s.quiet ? s.quiet.from : '22:00';
   $('quiet-to').value = s.quiet ? s.quiet.to : '07:00';
+  $('notify-authority').value = s.authority || '';
   $('digest-on').checked = Boolean(s.digest);
   $('digest-at').value = s.digest || '08:00';
   syncWhenSent();
@@ -4569,7 +4570,7 @@ function readNotify() {
   });
   const quiet = $('quiet-on').checked ? { from: $('quiet-from').value, to: $('quiet-to').value } : null;
   const digest = $('digest-on').checked ? $('digest-at').value : null;
-  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert'), quiet, digest };
+  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert'), quiet, digest, authority: $('notify-authority').value.trim() ? `${$('notify-authority').value.trim()}\n` : null };
 }
 
 async function applyNotify(event) {

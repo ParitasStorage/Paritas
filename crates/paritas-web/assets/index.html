@@ -2231,6 +2231,19 @@
       </section>
 
       <section class="panel">
+        <h2>Your own certificate authority</h2>
+        <div class="field-grid">
+          <label for="notify-authority">Its certificate</label>
+          <div>
+            <textarea id="notify-authority" class="mono" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+            <p class="field-note">For a mail server, ntfy or Gotify of your own whose certificate no
+              public authority signed. It is trusted beside the public ones; leave it empty
+              without one.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
         <h2>Disks filling up</h2>
         <div class="field-grid">
           <label for="usage-warning">Warning at</label>

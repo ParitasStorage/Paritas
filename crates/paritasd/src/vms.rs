@@ -3732,6 +3732,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn monitor() {
         use std::io::{BufRead, BufReader, Write};

@@ -1073,12 +1073,13 @@ server, the commands read and change the files directly.
 | `push remove <NUMBER>` | Remove a push destination, numbered as `show` lists them. |
 | `when [--quiet <FROM-TO>] [--digest <TIME>]` | When they are sent, in the server's local time. `--quiet 22:00-07:00`: between these only alerts are; the rest comes together when they end. `--digest 08:00`: information comes once a day at that time, together; warnings and alerts do not wait for it. `off` turns either off, and sends what waits. |
 | `disk-full [--warning <PCT>] [--alert <PCT>]` | When a data disk counts as full: a warning (default 90) and an alert (default 98); 0 turns either off. Told once each time a disk crosses the level, not again until it has dropped 2 points below it. |
+| `trust <FILE>\|--off` | Trust a certificate authority of your own (its certificate, PEM), beside the public ones: for a mail server, ntfy or Gotify at home. `--off`: the public ones only. |
 | `test` | Send a test to every destination and say how each went. A destination that gets it is sent what waits for it at once. |
 
 The settings are kept in `/etc/paritas/notify.json` (`serve
 --notify-file`), readable by root only, as they hold the mail password and
 push tokens; `show` and the web page never show these. Email goes over TLS
-(`starttls` or `tls`) checked against the public certificate authorities;
+(`starttls` or `tls`) checked against the public certificate authorities, and the one given with `trust`;
 `none` sends in clear, for a mail relay on the local network only.
 
 A destination that fails (the mail server down, no network) is tried

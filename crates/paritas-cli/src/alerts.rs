@@ -93,6 +93,16 @@ pub enum NotifyCommand {
         #[arg(long, value_name = "TIME")]
         digest: Option<String>,
     },
+    /// Trust a certificate authority of your own, beside the public ones:
+    /// for a mail server or push service at home.
+    Trust {
+        /// Its certificate, a PEM file.
+        #[arg(required_unless_present = "off")]
+        file: Option<std::path::PathBuf>,
+        /// Trust the public ones only.
+        #[arg(long, conflicts_with = "file")]
+        off: bool,
+    },
     /// Send a test notification to every destination set up, and say how
     /// each went.
     Test,
@@ -444,6 +454,13 @@ pub fn notify_cmd(action: NotifyCommand) -> CmdResult {
                 Some("off") => s.digest = None,
                 Some(d) => s.digest = Some(d.into()),
             }
+            save(s)
+        }
+        NotifyCommand::Trust { file, .. } => {
+            let mut s = settings()?;
+            s.authority = file
+                .map(|f| std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display())))
+                .transpose()?;
             save(s)
         }
         NotifyCommand::Test => done(ask(Request::TestNotify { settings: None })?),

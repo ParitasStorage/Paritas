@@ -850,10 +850,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
   back as quickly not at all. Events could be sent where they happen instead.
-- **Mail and push TLS trust only the public authorities.** A mail server
-  or self-hosted Gotify/ntfy with a certificate from a private CA cannot be
-  used with TLS (only `--security none`, in clear). A setting to add a CA,
-  or to trust a given certificate, is needed.
 - **Quiet hours and the daily summary are for every destination.** One could want
   the phone quiet at night but not the mail (2026-12-23). A burst outside of them (a disk
   failing with many read errors) still sends many: grouping them would help.
