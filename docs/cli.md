@@ -1,8 +1,9 @@
 # `paritas` command-line reference
 
-`paritas` creates, inspects and runs Paritas parity arrays from a shell. It
-is a development and recovery tool; day-to-day administration will move to
-the daemon and web UI as they are built.
+`paritas` creates, inspects and runs Paritas parity arrays from a shell, and
+does nearly all that the web page does. Day-to-day administration is easier on
+the page; the command is for scripts, for SSH, and for when the page cannot be
+reached.
 
 This page is kept in step with the code: every change to a command, option
 or default updates it in the same commit. `paritas help <command>` prints
@@ -26,12 +27,12 @@ stick, is described in [the OS guide](https://github.com/ParitasStorage/ParitasO
   of 1024), e.g. `64M`.
 - **Member names.** Parity disks are shown as P, Q, then by row number;
   data disks by their slot.
-- **The running server.** While `paritas serve` runs, `status`, `replace`,
-  `start` and `stop` talk to it through its control socket, `--socket <PATH>`
+- **The running server.** While `paritas serve` runs, the commands talk to it
+  through its control socket, `--socket <PATH>`
   (default `/run/paritas/control.sock`, root only). It keeps running while
-  the array is stopped. Commands that start the array themselves (`run`,
-  `check`, `replace` when no server runs, and a second `serve`) refuse while
-  it runs, even with the array stopped: end it first with
+  the array is stopped. Most commands need it; `add`, `replace`, `trust` and `check` work
+  without it too, on the disks themselves. `run` and a second `serve`, which start the
+  array themselves, refuse while it runs, even with the array stopped: end it first with
   `paritas stop --exit`.
 - **System tools.** `serve` and `format` use `blkid`, `mount` and
   `umount` (util-linux), `mkfs.xfs` (xfsprogs), `mkfs.btrfs` (btrfs-progs)
@@ -46,9 +47,9 @@ stick, is described in [the OS guide](https://github.com/ParitasStorage/ParitasO
   `replace`) correct unreadable sectors from parity as they meet them, and
   say so on stderr. Before stopping, they print a warning for each disk that
   had read errors corrected, with the count: such a disk may be starting to
-  fail, so check its SMART data. A disk is failed (marked missing) after
-  20 corrected read errors, or on any write error or sector that stays
-  unreadable after being rewritten.
+  fail, so check its SMART data. A disk is failed (marked missing) after more than
+  20 corrected read errors, on a sector that stays unreadable after being rewritten, on a write that
+  still fails when it is tried again, or after more than 10 failed writes.
 - **Array disks' partitions are read-only.** Writing to a member's
   partition directly (mounting a data disk's filesystem is enough, since
   it replays its journal) would change data under parity without updating
@@ -228,7 +229,7 @@ is reported on stderr.
 A failed write is not taken as a failed disk at once, as a cable that
 glitches or a disk that resets would otherwise cost a rebuild: it is tried
 again, up to twice per request, half a second apart. The disk is failed if
-the write still fails, if the disk has gone from the system, or after 10
+the write still fails, if the disk has gone from the system, or after more than 10
 failed writes since the start. Each retry is counted in `status` and
 notified (a warning). A request that takes 10 seconds or more is counted
 too, and notified once per new slow request, as a slow disk often fails
@@ -624,7 +625,7 @@ folder, a rename, a copy or a move (keeping both picks a name no disk
 has): the share would show only one of them.
 
 An unassigned disk with data on it has *Mount to browse* on **Storage ›
-Unassigned disks**: its filesystems (XFS, ext4, Btrfs, FAT, exFAT, NTFS)
+Unassigned Disks**: its filesystems (XFS, ext4, Btrfs, FAT, exFAT, NTFS)
 are mounted at `/mnt/disks/<label>` and appear in the File Explorer; *Unmount* there
 takes them away again. A disk still mounted to browse when the server
 stops is mounted again at its next start. A disk unplugged while mounted
@@ -687,9 +688,9 @@ Logged in, it can also:
   slot, parity P and Q, each data disk and the cache, with the disk in it,
   its size used and its state.
   - **With no array yet** (*Create array…* on Storage leads there), each
-    slot has a choice of the unassigned disks: parity P and disk 1 at least,
-    then parity Q (up to six parity disks are possible) and more data disks as wanted, as `paritas
-    create` does.
+    slot has a choice of the unassigned disks: disk 1 at least, parity P unless a box is ticked to
+    begin without one, then parity Q (up to six parity disks are possible) and more data disks as wanted, as
+    `paritas create` does.
     It shows the space for files and how many disks may fail, how much of
     each data disk larger than the smallest parity disk is used (and that
     making the largest disks parity uses all of every disk), warns of disks
@@ -700,26 +701,27 @@ Logged in, it can also:
     the background.
   - **With an array**, the empty slots (the next data disk, and the next parity
     disk, up to six) take a disk, as `paritas add` (and `--parity`)
-    does: with the array stopped (a *Stop the array* button is there while
-    it runs), every member active (it says which to wait for or replace
+    does, while the shares stay in use: with every member active (it says which to wait for or replace
     first), and after asking before erasing a disk that is not blank. It
-    says how much of a larger disk is used. The array then starts by itself
-    and brings the disk in in the background. A missing member has
+    says how much of a larger disk is used. The disk is brought in in the background; an
+    array that is stopped starts with it. Each disk in use has *Change…* (as `paritas swap`), a missing member
     *Replace…* (below), and an empty cache slot, with the array running,
-    takes a disk as the cache (formatted XFS, as on Storage › Array › Cache). Disks
-    cannot be taken out of the array yet.
-- **Add a data disk**, with the array stopped, from Storage › Unassigned
-  disks too: each unassigned disk has an *Add to array…* button, which says
+    takes a disk as the cache (formatted XFS; Storage › Array › Cache has the choice of the
+    filesystem and of a mirror). A data disk is taken out on its own page (as `paritas remove`).
+- **Add a data disk** from Storage › Unassigned
+  Disks too: each unassigned disk has an *Add to array…* button, which says
   how much of the disk will be used. It asks before erasing a disk that is
-  not blank; the array then starts by itself and folds the disk into
-  parity in the background.
+  not blank, and folds the disk into parity in the background.
+- **Erase a disk** that is not in the array, on Storage › Unassigned Disks, or a data
+  disk's filesystem, on its own page (*Erase…*, as `paritas erase`).
 - **Replace a missing disk.** A *Replace…* button next to the missing
   member lists the disks not in the array, with what is on each. Only a
   blank disk at least as large as the member, or the member's own disk
   (re-adding it), can be chosen; disks with data, of another array, or in
   use by the system (mounted, or under LVM or device-mapper) are listed but
   cannot. The rebuild then runs in the background, as with `paritas
-  replace` while serving. To use a disk with data on it, wipe it first, or
+  replace` while serving. To use a disk with data on it, erase it first (Storage › Unassigned
+  Disks), replace on **Storage › Actions**, which asks to erase it, or
   use `paritas replace --force`.
 
   With hot-swap bays, tick *My server has hot-swap bays* first: the dialog
@@ -745,7 +747,7 @@ Logged in, it can also:
   other side, and files there already stay, are replaced by newer ones, or
   if they differ. Nothing is ever deleted there. It goes on in the
   background, with its progress, and can be cancelled; stopping the array
-  cancels it.
+  cancels it. *Schedule…* has it done on chosen days (see `paritas transfers`).
   - Passwords are asked for and not kept; a connection can be saved without
     one (`config/paritas/transfers.json`). For SSH the server can have a key
     of its own (`transfer-key`, beside it) to log in with.
@@ -804,7 +806,8 @@ Logged in, it can also:
   `paritas system backup`), *Download settings*, which saves the stick's
   `config` folder as a tar file on the computer (as `paritas system backup
   --to`), and *Restore* on each backup (as `paritas system restore`, after
-  asking), then *Restart now* to use the settings. A new stick without
+  asking), then *Restart now* to use the settings. *A New Boot Drive* makes another drive a copy
+  of the stick (as `paritas system copy-stick`). A new stick without
   settings, on a system whose disks have backups, is offered the newest
   there and on the Dashboard. Off the Paritas OS, it says the system
   started from its own disk.
@@ -1093,7 +1096,8 @@ Each disk is judged:
 | unavailable | No SMART data: a virtual disk, a USB flash drive, or a USB enclosure that hides it (not a fault). |
 
 Disks in USB enclosures that `smartctl` does not recognise are tried as
-SATA behind a SAT bridge, which most are. `paritas status` shows each
+SATA behind a SAT bridge, which most are, and then with the commands of the bridge's maker, if it is
+one of those known (JMicron, ASMedia, Realtek and others). `paritas status` shows each
 disk's last reading; the web page shows it in a Health column, and names
 disks needing attention in its banner.
 
@@ -1152,7 +1156,7 @@ state folder), and the first look after a start is compared with it. A
 disk still missing, or protection still lost, is not notified again; what
 changed meanwhile is. "The array started" is still told at each start.
 
-### `paritas smart show | test | ack <MEMBER> [--long | --abort | --undo]`
+### `paritas smart show <MEMBER> | test <MEMBER> [--long | --abort] | schedule --every <DAYS> | ack <MEMBER> [--undo]`
 
 A member disk's SMART details, self-tests and health history. `MEMBER` is
 as for `replace`: `disk2`, `P`, `parity Q`, ….
@@ -1161,7 +1165,7 @@ as for `replace`: `disk2`, `P`, `parity Q`, ….
 | --- | --- |
 | `show <MEMBER>` | Its health (as `paritas health`), its self-test state and log (the disk's own record of past tests, with the first bad sector if one failed), every SMART attribute the disk reports (as `smartctl -A`: for ATA disks the normalised value, worst and threshold besides the raw value, and which have failed), and its health history. |
 | `test <MEMBER>` | Start a short self-test (a couple of minutes). |
-| `schedule --every <DAYS>` | How often each disk of the array runs an extended self-test by itself: from 7 to 365 days, 90 at first, `0` for never. Disks take turns, one at a time, and never while the array checks or rebuilds; a disk seen for the first time waits a week. A disk under test is not spun down, which would end the test. A notification tells how each went. Also on the web page, on Storage › Settings. Needs `paritas serve`. |
+| `schedule --every <DAYS>` | How often each disk of the array, and of the cache, runs an extended self-test by itself: from 7 to 365 days, 90 at first, `0` for never. Disks take turns, one at a time, and never while the array checks or rebuilds; a disk seen for the first time waits a week. A disk under test is not spun down, which would end the test. A notification tells how each went. Also on the web page, on Storage › Settings. Needs `paritas serve`. |
 | `ack <MEMBER>` | Acknowledge the disk's warning counts as they are now (reallocated and pending sectors, link CRC errors): while they stay the same, they no longer warn, light the bell or the banner, and `show` lists them as acknowledged; one that grows warns and notifies again. Counts that mean failing (uncorrectable sectors, media errors) cannot be acknowledged. Kept by the disk's serial number in the state folder (`health-acks.json`), so they follow the disk. Needs `paritas serve`. |
 | `ack <MEMBER> --undo` | Forget that: the counts warn again. |
 | `test <MEMBER> --long` | Start an extended one, which reads the whole disk: hours on a large one. |
@@ -1576,13 +1580,13 @@ running, and otherwise changes the system directly.
   first: users see only the shares they are given. Also on the web page's
   **Users**.
 
-### `paritas docker show | enable [--on auto|usb|<DISK>] | disable | updates [--on | --off] | images | prune [--all] [--yes]`
+### `paritas docker show | enable [--on auto|cache|usb|<DISK>] | disable | updates [--on | --off] | images | registry list | set <ADDRESS> [OPTIONS] | remove <ADDRESS> | prune [--all] [--yes]`
 
 Docker, on the Paritas OS (elsewhere, use the system's own Docker: these
 commands then say so). Docker runs while the array is started. Its
 images, containers and volumes are kept on one data disk, in
 `.paritas/docker` at its top (Docker's overlay filesystem cannot sit on
-a share, which is mergerfs), protected by parity like the rest; or on the
+a share, which is mergerfs), protected by parity like the rest; or on the cache; or on the
 boot stick, in an image of its own. `paritas
 serve` starts the engine once the disks are mounted, with the projects
 that start with Docker (`docker compose up -d`), and stops it, with its
@@ -1687,13 +1691,6 @@ next start. On the web page the share can be made at once.
   it replaced, which have no name any more, are removed. Each runs in the
   background, one at a time for a project: `list` shows it under way, and
   why it failed, which is also notified.
-- **`copy-stick <DISK>`** has another drive, of 8 GB or more, become a copy of the
-  stick the system started from, in the background, while the server runs: with the
-  system, the version before it, and every setting. Everything on the drive is lost,
-  so its name has to be typed (or given with `--confirm /dev/sdx`); a disk of the array, the
-  cache's, or one in use is refused. Every file is read back and compared, and
-  what changed meanwhile is copied again. `stick` shows how far it is, and a
-  notification says when it is ready. Then shut down, take the old one out, and start.
 - **`logs <NAME> [--lines <N>]`** prints its containers' logs, the last
   `N` lines of each (200), with times.
 - **`remove <NAME>`** takes it down and deletes its Compose file; its
@@ -1880,10 +1877,62 @@ as `paritas-settings-<day of the week>.tar`. They are kept in
 `/etc/paritas/transfer-plans.json`, with the password for the other computer if
 it needs one: readable by root only, never shown again.
 
+### `paritas mirror show | key [--enter] | accept | send <SHARE> [--to <SERVER>] [OPTIONS] | versions <SHARE> [--to <SERVER>] | forget <SERVER>`
+
+Mirror Backup: shares are sent to another Paritas server on a schedule, encrypted
+here first, with their versions. The other server takes them in with `paritas
+mirror receive`, below. The Paritas OS only; needs `paritas serve`. Not tried
+between two real servers yet, and not there yet: getting files back with a command, removing old
+versions, and the web page.
+
+- `accept` reads the other server's invitation from standard input (paste it, then
+  press Enter; a mail may have broken it into lines if it is piped in). It installs the package `restic`, looks for
+  the server on each of the addresses in the invitation, and makes it ready to take
+  copies in. The invitation holds that server's whole certificate: one that
+  answers with another is refused.
+- `key` prints the key the copies are encrypted with, 28 letters and digits in seven groups. It is made
+  once, for all servers and shares. **Without it nobody can read the copies, you neither**: write it down,
+  and keep it somewhere else than on this server. `key --enter` reads it from
+  standard input, as proof that it was written down; nothing is sent before that. Capitals and
+  hyphens do not matter there. On a server that sends to nobody yet, it takes the key of an earlier server
+  instead.
+- `send photos` sends that share, every day at 02:00 unless something else is
+  chosen. Given again, it changes what is given and leaves the rest:
+
+  | Option | Meaning |
+  | --- | --- |
+  | `--to <SERVER>` | The server, by its name or login as shown; needed if there is more than one. |
+  | `--at <HH:MM>` | The time of day. |
+  | `--days <DAYS>` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`, with commas between, or `every`. |
+  | `--limit <KIB>` | The most it may send, in KiB a second, 16 or more; 0 for no limit. |
+  | `--now` | Send it now too. |
+  | `--pause [BOOL]` | Let it wait; `--pause false` goes on. |
+  | `--stop` | Send it no more. The copies there stay. |
+
+- `versions photos` lists the versions the other server has, the newest first: the name, the time, and how
+  many files and bytes are in each.
+- `show` prints whether the key was typed back, the servers, and each share with
+  its days, its time and how it went last.
+- `forget` sends nothing more to a server. The copies there stay.
+
+Each run takes a snapshot of the share, sends what the other server does not have yet, and
+removes the snapshot. Where a disk has ext4, which has no snapshots, the share is sent as
+it is, and files may change meanwhile. A share is not sent while one of its disks is not mounted or is being checked, as
+its files would seem to be deleted. A run that was stopped goes on from what is there already; one that was missed, as the
+server was off, is made up for once. A run that fails is told of the first time and each seventh time after that, with the
+age of the last copy, as is the first that works again.
+
+What is set is kept in `/etc/paritas/mirror-sending.json`, for root only, with the key and the
+logins: they are in the backups of the settings too. Do not keep one of those with whoever has the copies.
+
+The other server has the copies as an ordinary [restic](https://restic.net/) repository. Any restic
+opens it, with the key as the password, exactly as it is shown: in capitals, with the hyphens. The
+[guide](https://github.com/ParitasStorage/ParitasOS/blob/development/docs/wiki/Mirror-Backup.md) has the steps.
+
 ### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> | end <NAME> [--delete [--yes]]`
 
 Mirror Backup: this server takes in the encrypted copies of other Paritas
-servers. (Sending copies is not there yet.) The Paritas OS only; needs
+servers, sent with the commands above. The Paritas OS only; needs
 `paritas serve`. `on` installs the package `restic`, which does the work.
 
 - `on --share backups` keeps the copies in the folder *Mirror Backups* of
@@ -1892,7 +1941,7 @@ servers. (Sending copies is not there yet.) The Paritas OS only; needs
   together may take, in GiB; 0 for no limit. While there are copies, they
   stay in their share.
 - `invite "Ann's"` prints a text to give to the other server: this one's
-  addresses, the fingerprint of its certificate, and a login made for that
+  addresses, its certificate, and a login made for that
   server alone. Who has the text can send copies here until it ends, so give
   it in a way nobody else reads. It is shown this once, and forgotten after a
   day if it was not used.
@@ -2053,8 +2102,8 @@ There are:
 - **`fio`** measures disks and shares.
 - **`nvme-cli`** shows an NVMe drive's health in full, and updates its
   firmware.
-- **`tailscale`**, **`rclone`** and **`nut`** are installed by the pages that
-  use them: Remote Access, File Transfer and UPS.
+- **`tailscale`**, **`rclone`**, **`nut`**, **`lego`** and **`restic`** are installed by what
+  uses them: Remote Access, File Transfer, UPS, a certificate from Let's Encrypt, and Mirror Backup.
 
 Also on the web page's **Packages** page.
 
@@ -2172,6 +2221,13 @@ would drop what the newer version put in it.
   `paritas serve` watches the stick, and notifies when it goes away, turns
   read-only, has I/O errors, or has less than 5% free; at its start, if
   the stick is already gone, read-only or nearly full.
+- **`copy-stick <DISK>`** has another drive, of 8 GB or more, become a copy of the
+  stick the system started from, in the background, while the server runs: with the
+  system, the version before it, and every setting. Everything on the drive is lost,
+  so its name has to be typed (or given with `--confirm /dev/sdx`); a disk of the array, the
+  cache's, or one in use is refused. Every file is read back and compared, and
+  what changed meanwhile is copied again. `stick` shows how far it is, and a
+  notification says when it is ready. Then shut down, take the old one out, and start.
 - **`backup`** backs up the stick's settings (its `config` folder) to the
   array now: a tar archive in `.paritas/stick-backups/` on every data
   disk with a filesystem (readable by root only), so that the disk lost
@@ -2237,8 +2293,8 @@ would drop what the newer version put in it.
   the system from the stick).
 
   - **`update install [VERSION]`** downloads a release (the newest
-    release that is newer than the one running, test releases left out,
-    if no version is given) and puts it on the stick, showing how it
+    release that is newer than the one running, if no version is given; a test release is
+    installed only by its name, and if only such a one is newer, it is named) and puts it on the stick, showing how it
     goes; with `--file <ZIP>`, installs a release zip
     (`paritas-<version>.zip`) downloaded by hand, for a server without
     internet access. The zip is checked before the stick's system
