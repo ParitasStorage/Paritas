@@ -148,8 +148,17 @@ says `disk 2 (/dev/sdb) is back: brought up to date in the background
 many for parity to rebuild (a controller failing under load), they are
 taken as they are and parity recomputed there: anything written there
 while they were missing is lost, and the notification says so (a
-warning). A disk is out of date everywhere, as before, if it dropped out
+warning). Until the last of them is there, one that is back may have to
+wait for it: it is tried again when another one is back. A disk is out of date everywhere, as before, if it dropped out
 while no parity disk was present, or after other software ran the array.
+
+**With nothing to stand in for a disk** (an array without parity, or more disks
+missing than parity covers) its files are away with it. Its filesystem stops at
+once, and what was being written gets an error, rather than be called safe. When
+the disk is found again, its filesystem is unmounted and mounted anew, which
+brings it in order from its own log, and its files are in the shares again. A
+program that still uses the filesystem holds that up: it is tried again until
+that program ends, and a notification names it.
 
 ### `paritas run [--array <UUID>] [DEVICES]...`
 

@@ -161,7 +161,15 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **An array without parity is a first version** (2026-12-24, for 1.1.0). It can begin with data disks alone,
   one or more, and get its parity later. The last parity disk cannot be taken out again (no parity disk can).
   A change of a data disk (`paritas swap`) that a crash interrupts begins anew, as what was being written is
-  recorded on parity disks only.
+  recorded on parity disks only. What cannot be read from a disk is made good by nothing there, and is
+  told only to the program that reads it and in the server's log, not by a notification; and a change of
+  that disk ends at the first such place, though a disk that is getting worse is the reason to change it
+  (`paritas empty` moves its other files to the other disks). It could go on as a rebuild does, with the
+  place recorded as lost.
+- **A program holds up a disk that came back** (2026-12-24). Where nothing stood in for a missing disk, its
+  filesystem has to be unmounted and mounted anew once it is back, which waits for every program that
+  uses it: Docker with its data on that disk, or a virtual machine, has to be stopped by hand (a
+  notification says so). They could be stopped, and started again, as for a stop of the array.
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
   is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can

@@ -289,6 +289,10 @@ parity rows, and little is special about it:
   largest data disk.
 - **A missing disk is not emulated:** its files are away, and the array starts without it only if asked
   (`--force`). Found again, it is active at once and as it is, since nothing was written in its place.
+- **A disk that fails while served is *cut off*** (`Array::cut_off`; the same with parity that does not cover all
+  of the slot). What it was given last may not have reached it, and any slot's flush may be the one that finds out, so
+  from then on no flush of that slot succeeds, also once the disk is back: its filesystem stops. When the disk is back,
+  the filesystem is unmounted, the slot reconnected, and the filesystem mounted anew, replaying its log.
 - **Disks are added and taken out at once,** with nothing to fold.
 - **The first parity disk** (`add_parity_disk`) can be of any size not smaller than the largest data disk, and is
   used in full. The bitmap grows to its size, and it is computed from zero like any parity disk that is

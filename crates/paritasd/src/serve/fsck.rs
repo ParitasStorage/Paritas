@@ -128,7 +128,7 @@ impl Shared<'_> {
     }
 
     /// Mounts the disk again, and gives it back to the shares.
-    fn back_in_use(&self, slot: usize, path: &Path) {
+    pub(super) fn back_in_use(&self, slot: usize, path: &Path) {
         self.leaving.lock().unwrap().remove(&slot);
         if let Err(e) = self.probe_and_mount(slot, path) {
             eprintln!(
@@ -144,7 +144,9 @@ impl Shared<'_> {
         let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
             return;
         };
-        if check.repair && !check.drop_log {
+        // What a disk that went missing left in the log would look like
+        // damage. Mounting it after the check writes it too.
+        if !check.drop_log {
             self.replay_log(slot, path, &check.filesystem);
         }
         let outcome = self.run_tool(slot, path, check);

@@ -3888,17 +3888,18 @@ fn handle(array: &Array, slot: usize, job: &Job) -> i32 {
     match result {
         Ok(()) => job.bytes as i32,
         Err(e) => {
-            eprintln!(
-                "paritasd: disk {}: {} of {} bytes at {} failed: {e}",
-                slot + 1,
-                match job.op {
-                    libublk::sys::UBLK_IO_OP_READ => "read",
-                    libublk::sys::UBLK_IO_OP_WRITE => "write",
-                    _ => "flush",
-                },
-                job.bytes,
-                job.offset
-            );
+            let what = match job.op {
+                libublk::sys::UBLK_IO_OP_READ => "read",
+                libublk::sys::UBLK_IO_OP_WRITE => "write",
+                _ => "flush",
+            };
+            // A flush is of all of it.
+            let of = if job.bytes > 0 {
+                format!(" of {} bytes at {}", job.bytes, job.offset)
+            } else {
+                String::new()
+            };
+            eprintln!("paritasd: disk {}: {what}{of} failed: {e}", slot + 1);
             errno(&e)
         }
     }
@@ -4229,13 +4230,24 @@ pub fn serve(
     crate::cache::ignore_lease_signal();
     array.set_step_bytes(0); // one region per step while serving
     let array = Arc::new(array);
+    // Without parity nothing has to be rebuilt on a disk that is back: it is
+    // in use before anything is mounted, or Docker looks for its data.
+    if !array.superblock().has_parity() && !array.returning_members().is_empty() {
+        match array.bring_back(|_, _| {}) {
+            Ok(done) => tell_brought_back(&done, &array, options, &[], &mut events),
+            Err(e) => events(Event::Error(format!("catching up failed: {e}"))),
+        }
+    }
     // A slot lost with more disks than parity covers gets no device: it
     // cannot be read, and nothing is to be written to it. Nor does one that
-    // is being taken out.
+    // is being taken out. One whose disk is back can be read once that is up
+    // to date, and is mounted then.
+    let returning = array.returning_members();
     let slots: Vec<SlotInfo> = array
         .data_slots()
         .into_iter()
-        .filter(|s| s.readable && !s.leaving)
+        .filter(|s| s.readable || returning.contains(&Member::Data(s.slot)))
+        .filter(|s| !s.leaving)
         .collect();
 
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -6429,25 +6441,54 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     }
 }
 
+/// Tells which disks were brought back, and which could not be. Those in
+/// `unserved` have no device until the next start.
+fn tell_brought_back(
+    done: &crate::runtime::BroughtBack,
+    array: &Array,
+    options: &ServeOptions,
+    unserved: &[Member],
+    events: &mut impl FnMut(Event),
+) {
+    let (notice, left) = crate::catch_up::brought_back(done, array.record_unit());
+    if let Some((level, subject, mut body)) = notice {
+        if !unserved.is_empty() {
+            let names: Vec<String> = unserved.iter().map(|m| member_name(*m)).collect();
+            body += &format!(
+                " The files on {} are there once the array was stopped and started.",
+                crate::names::list(&names)
+            );
+        }
+        events(Event::Note(format!("{subject}. {body}")));
+        options.notifier.notify(level, subject, body);
+    }
+    for why in left {
+        events(Event::Error(why.clone()));
+        options.notifier.notify(
+            crate::notify::Level::Warning,
+            "A disk cannot be brought back yet",
+            why,
+        );
+    }
+}
+
 /// Does a piece of what the array catches up on, and tells when it is done.
 fn catch_up_step(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
     let array = shared.array;
     let notifier = &shared.options.notifier;
     match array.catch_up() {
         Ok(Some(crate::runtime::CatchUpEvent::BroughtBack(done))) => {
-            let (notice, left) = crate::catch_up::brought_back(&done, array.record_unit());
-            if let Some((level, subject, body)) = notice {
-                events(Event::Note(format!("{subject}. {body}")));
-                notifier.notify(level, subject, body);
-            }
-            for why in left {
-                events(Event::Error(why.clone()));
-                notifier.notify(
-                    crate::notify::Level::Warning,
-                    "A disk could not be brought back",
-                    why,
-                );
-            }
+            // One the array was started without has no device yet.
+            let unserved: Vec<Member> = done
+                .members
+                .iter()
+                .filter(|m| {
+                    let served = |s| shared.devices.iter().any(|(d, _)| d == s);
+                    matches!(m, Member::Data(s) if !served(s))
+                })
+                .copied()
+                .collect();
+            tell_brought_back(&done, array, shared.options, &unserved, events);
         }
         Ok(Some(crate::runtime::CatchUpEvent::Resynced(done))) => {
             events(Event::Note(format!(

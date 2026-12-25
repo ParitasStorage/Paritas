@@ -366,6 +366,10 @@ struct State {
     lost: Mutex<Lost>,
     /// Why each member failed since start, in words.
     failures: BTreeMap<Member, String>,
+    /// Data slots cut off since the start: their disk failed with nothing to
+    /// stand in for all of it, so what was written to them last may be gone,
+    /// also once the disk is back (see [`Array::cut_off`]).
+    cut_off: BTreeSet<usize>,
 }
 
 /// The dirty bitmap's bits, readable without the tracker.
@@ -446,6 +450,7 @@ impl State {
     /// Marks a present member failed and closes its disk, in memory only.
     /// Returns false if it was not present.
     fn mark_failed(&mut self, member: Member, why: &Error) -> bool {
+        let held = self.held_slots();
         let Some(disk) = self.disks.remove(&member) else {
             return false;
         };
@@ -470,15 +475,36 @@ impl State {
         if was == MemberState::Active {
             // From here on, writes that leave it behind are recorded. A
             // write may have been under way on it in any dirty region.
+            // (Without parity none does.)
             let record = self.record.get_mut().unwrap();
-            if record.track(uuid) {
+            if record.track(uuid) && self.sb.has_parity() {
                 for r in self.dirty.ranges() {
                     record.mark(uuid, r.start, r.end - r.start);
                 }
             }
         }
         self.view = ArrayView::new(&self.sb);
+        let still = self.held_slots();
+        self.cut_off.extend(held.difference(&still));
         true
+    }
+
+    /// The data slots all of whose contents can be read, from their disks or
+    /// made from parity.
+    fn held_slots(&self) -> BTreeSet<usize> {
+        let held = |slot: usize, bytes: u64| {
+            self.view
+                .plan_read(slot, 0..bytes)
+                .is_ok_and(|plan| plan.iter().all(|s| s.source != ReadSource::Unavailable))
+        };
+        self.sb
+            .members
+            .iter()
+            .filter_map(|e| match e.member {
+                Member::Data(slot) => held(slot, e.data_region_bytes).then_some(slot),
+                Member::Parity(_) => None,
+            })
+            .collect()
     }
 
     /// Whether `member` is in use: its disk is open and it is not missing
@@ -1060,11 +1086,20 @@ fn kept_in_record(sb: &Superblock) -> BTreeSet<Uuid> {
 
 /// The stale members of an assembled array that a start would bring back
 /// (see [`Array::bring_back`]): those the out-of-date record on the parity
-/// disks tracks. Reads the record; opens nothing for writing.
+/// disks tracks, or, without parity, all that were missing, as nothing was
+/// written in their place. Reads the record; opens nothing for writing.
 pub fn returning_members(
     assembly: &paritas_core::engine::assembly::Assembly<PathBuf>,
 ) -> Vec<Member> {
     let sb = &assembly.superblock;
+    let was_missing = |m: &Member| {
+        sb.members
+            .iter()
+            .any(|e| e.member == *m && e.state == MemberState::Missing)
+    };
+    if !sb.has_parity() {
+        return assembly.stale.keys().copied().filter(was_missing).collect();
+    }
     let Ok(fresh) = OutOfDate::new(sb.array_uuid, sb.region_size, covered_bytes(sb)) else {
         return Vec::new();
     };
@@ -1340,6 +1375,7 @@ impl Array {
             slow: slow.clone(),
             lost: Mutex::new(lost),
             failures: BTreeMap::new(),
+            cut_off: BTreeSet::new(),
         };
         state.write_superblock()?;
         state.write_record(&mut state.record.lock().unwrap())?;
@@ -1989,27 +2025,33 @@ impl Array {
     }
 
     /// Makes every completed write to data slot `slot` durable. An error if
-    /// its disk is lost and parity does not stand in for all of it: what was
-    /// written may be gone, though the disks that are left are in order.
+    /// it was [cut off](Self::cut_off).
     pub fn flush(&self, slot: usize) -> Result<()> {
         self.flush_members()?;
-        let state = self.state();
-        let member = Member::Data(slot);
-        let entry = state.sb.members.iter().find(|e| e.member == member);
-        let held = state.in_use(member)
-            || entry.is_some_and(|e| {
-                state
-                    .view
-                    .plan_read(slot, 0..e.data_region_bytes)
-                    .is_ok_and(|plan| plan.iter().all(|s| s.source != ReadSource::Unavailable))
-            });
-        if held {
+        if !self.state().cut_off.contains(&slot) {
             return Ok(());
         }
         Err(Error::State(format!(
-            "{} is missing: what was written to it last may be lost",
-            crate::names::member_name(member)
+            "{} went missing: what was written to it last may be lost",
+            crate::names::member_name(Member::Data(slot))
         )))
+    }
+
+    /// The data slots whose disk went missing while served, with nothing to
+    /// stand in for all of it, and whether each is whole again. What was
+    /// written to them last may be gone, whichever disk's flush noticed it, so
+    /// none of their own succeeds until [`reconnect`](Self::reconnect).
+    pub fn cut_off(&self) -> Vec<(usize, bool)> {
+        let state = self.state();
+        let held = state.held_slots();
+        let whole = |s: &usize| (*s, held.contains(s));
+        state.cut_off.iter().map(whole).collect()
+    }
+
+    /// Data slot `slot` is used anew: nothing that uses it now counts on
+    /// what was written before it was cut off.
+    pub fn reconnect(&self, slot: usize) {
+        self.state.write().unwrap().cut_off.remove(&slot);
     }
 
     /// Makes what every disk was given durable, failing those that do not.
@@ -4598,6 +4640,13 @@ mod tests {
         // Or at a later start.
         let (array, _) = start(&[0, 2], true).unwrap();
         array.stop().unwrap();
+        let paths: Vec<PathBuf> = disks[..3].iter().map(|d| d.path.clone()).collect();
+        let (inspection, _) = crate::array::inspect(probe_all(&paths), None);
+        let assembly = inspection.unwrap().assembly;
+        let returning = returning_members(&assembly);
+        assert_eq!(returning, [Member::Data(1)], "nothing is to be decided");
+        let health = health_with_returning(&assembly, &returning);
+        assert_eq!(health.spare_redundancy, Some(0));
         let (array, report) = start(&[0, 1, 2], false).unwrap();
         assert_eq!(report.returning.len(), 1);
         while array.catch_up().unwrap().is_some() {}
@@ -4723,6 +4772,15 @@ mod tests {
         assert!(array.write(1, 8192, &[1; 4096], true).is_err());
         array.write(0, 4096, &[2; 4096], true).unwrap();
         array.flush(0).unwrap();
+        assert_eq!(array.cut_off(), [(1, false)]);
+        // Nor once the disk is back, until its filesystem is mounted anew.
+        array.take_back(&paths[1]).unwrap();
+        while array.catch_up().unwrap().is_some() {}
+        assert_eq!(array.cut_off(), [(1, true)]);
+        assert!(array.flush(1).is_err());
+        array.reconnect(1);
+        array.write(1, 4096, &[1; 4096], true).unwrap();
+        assert!(array.cut_off().is_empty());
         drop(array);
 
         // With parity, nothing is lost with one disk.
@@ -4733,6 +4791,36 @@ mod tests {
         array.inject_fault(Member::Data(1));
         array.flush(1).unwrap();
         array.write(1, 0, &[3; 4096], true).unwrap();
+        assert!(array.cut_off().is_empty());
+        // With more missing than it covers, all of them are cut off, also the
+        // one that parity stood in for until then; and whole once all are back.
+        array.write(0, 0, &[4; 4096], true).unwrap();
+        array.inject_fault(Member::Parity(0));
+        array.write(0, 0, &[5; 4096], true).unwrap();
+        assert!(array.cut_off().is_empty());
+        array.inject_fault(Member::Data(2));
+        assert!(array.write(2, 0, &[6; 4096], true).is_err());
+        assert_eq!(array.cut_off(), [(1, false), (2, false)]);
+        array.flush(0).unwrap();
+        array.take_back(&rig.disks[4].path).unwrap();
+        array.take_back(&rig.disks[3].path).unwrap();
+        while array.catch_up().unwrap().is_some() {}
+        assert_eq!(array.cut_off(), [(1, true), (2, true)]);
+    }
+
+    /// While the first parity is computed, it stands in for a disk in part.
+    #[test]
+    fn a_disk_that_half_built_parity_covers_is_cut_off() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        array.set_step_bytes(5 * MIB);
+        array.step().unwrap().unwrap();
+        array.inject_fault(Member::Data(0));
+        assert_eq!(read_slot_at(&array, 0, 0, 4096), rig.read(2)[..4096]);
+        assert!(array.read(0, 20 * MIB, &mut [0; 4096]).is_err());
+        assert_eq!(array.cut_off(), [(0, false)], "read in part only");
+        assert!(array.flush(0).is_err());
+        array.flush(1).unwrap();
     }
 
     /// The first parity disk works before the next start as well.
