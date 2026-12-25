@@ -3744,9 +3744,15 @@ impl Shared<'_> {
             .remove(&member_name(member));
         read_health(&[(member, disk.to_path_buf())], self.options);
         let mut message = format!(
-            "{} replaced by {}; rebuilding in the background",
+            "{} replaced by {}; {}",
             member_name(member),
-            disk.display()
+            disk.display(),
+            if self.array.superblock().has_parity() {
+                "rebuilding in the background"
+            } else {
+                "there is no parity disk to make its files from, so it is empty: format it to \
+                 use it"
+            }
         );
         if !doubted.is_empty() {
             let bytes: u64 = doubted.iter().map(|[a, b]| b - a).sum();

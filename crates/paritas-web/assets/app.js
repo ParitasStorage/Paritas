@@ -2645,8 +2645,11 @@ async function openReplace(name) {
   detachedHere = [];
   $('replace-title').textContent = `Replace ${member.name}`;
   $('replace-intro').textContent =
-    `${capitalise(member.name)} (${human(member.bytes)}) is rebuilt onto the new disk from parity, ` +
-    'in the background. The array stays in use meanwhile.';
+    lastStatus.status.members.some((m) => m.name.startsWith('parity'))
+      ? `${capitalise(member.name)} (${human(member.bytes)}) is rebuilt onto the new disk from parity, ` +
+        'in the background. The array stays in use meanwhile.'
+      : `There is no parity disk to make the files of ${member.name} from: the new disk is empty, and is to be ` +
+        'formatted. If the old disk still works, put it back instead: it is used again as it is.';
   $('replace-error').textContent = '';
   $('replace-confirm').checked = false;
   $('replace-submit').disabled = false;

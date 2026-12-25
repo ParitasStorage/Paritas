@@ -347,8 +347,8 @@ While `paritas serve` runs, the array must be stopped (`paritas stop`, or
 starts the array again, and folds the disk in the background, shown by
 `paritas status`. Without a server, it starts the array, adds the disk,
 folds it in with progress, and stops cleanly; Ctrl-C stops after the
-current step, and `run` or `serve` finishes the fold. Disks cannot yet be
-taken out of an array.
+current step, and `run` or `serve` finishes the fold. A data disk is
+taken out again with `paritas remove`.
 
 ### `paritas trust <MEMBER>... --yes [--array <UUID>] [-- DEVICES...]`
 
@@ -410,6 +410,11 @@ disks probed. `DISK` must not be in the `DEVICES` list.
    (4 KiB on an array of 512-byte disks).
 4. Rebuilds the member from the other disks and parity, showing progress,
    and stops the array cleanly.
+
+In an array without parity there is nothing to rebuild from: the new disk is
+in use at once, empty, and the files of the old one are lost. Put that back
+instead if it still works. `paritas remove` takes a disk that is gone out of
+the array.
 
 Until the rebuild passes an offset, the member's data there is still
 emulated from parity, and the array counts it as unavailable. Ctrl-C (or

@@ -2078,6 +2078,7 @@ impl Array {
     /// separate operation). Its logical block size must not exceed the
     /// array's. The rebuild itself runs in [`step`](Self::step); until it
     /// passes an offset, the member is emulated there, as while missing.
+    /// Without parity the new disk is in use at once, empty.
     ///
     /// Safe while the array is in use: the change is committed to every
     /// member's superblock under the state lock, so no request sees it
@@ -2129,6 +2130,10 @@ impl Array {
             let mut state = self.state.write().unwrap();
             start_rebuild(&mut state.sb, member, uuid_v4(), bytes)
                 .map_err(|e| Error::State(e.to_string()))?;
+            if !state.sb.has_parity() {
+                // Nothing to make its contents from: it is used as it is.
+                advance(&mut state.sb, member, bytes).map_err(|e| Error::State(e.to_string()))?;
+            }
             state.faults.clear(member);
             self.read_errors.lock().unwrap().remove(&member);
             state.disks.insert(member, disk);
@@ -4746,6 +4751,87 @@ mod tests {
             array.bring_back(|_, _| {}).unwrap();
             array.stop().unwrap();
         }
+    }
+
+    /// Without parity, the disk put in the place of one that is gone for good
+    /// is empty, and in use at once.
+    #[test]
+    fn a_disk_is_replaced_without_parity() {
+        let disks: Vec<TempDisk> = [60, 50, 50]
+            .iter()
+            .map(|&s| TempDisk::new(s * MIB))
+            .collect();
+        let path = |i: usize| disks[i].path.clone();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: vec![path(0), path(1)],
+            region_size: MIB,
+        })
+        .unwrap();
+        let options = StartOptions::default();
+        let (array, _) = Array::start(probe_all(&[path(0), path(1)]), &options).unwrap();
+        array.write(1, 5 * MIB, &[5; 4096], true).unwrap();
+        array.inject_fault(Member::Data(1));
+        assert!(array.write(1, 0, &[5; 4096], true).is_err());
+        array.replace(Member::Data(1), disks[2].open(true)).unwrap();
+        assert!(!array.has_operations() && array.lost().is_empty());
+        assert_eq!(array.health().spare_redundancy, Some(0));
+        assert_eq!(read_slot_at(&array, 1, 5 * MIB, 4096), [0; 4096]);
+        array.reconnect(1);
+        array.write(1, 5 * MIB, &[6; 4096], true).unwrap();
+        array.stop().unwrap();
+        // The old one, there again, is not taken for it.
+        let (array, _) = Array::start(probe_all(&[path(0), path(1), path(2)]), &options).unwrap();
+        assert_eq!(read_slot_at(&array, 1, 5 * MIB, 4096), [6; 4096]);
+        array.stop().unwrap();
+    }
+
+    /// A place that cannot be read stays an error without parity, and costs the
+    /// disk nothing else. The first parity disk is computed all the same: that
+    /// place is lost, which is known, and everything else is protected.
+    #[test]
+    fn a_bad_sector_without_parity() {
+        let disks: Vec<TempDisk> = [60, 50, 110]
+            .iter()
+            .map(|&s| TempDisk::new(s * MIB))
+            .collect();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: disks[..2].iter().map(|d| d.path.clone()).collect(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let paths: Vec<PathBuf> = disks.iter().map(|d| d.path.clone()).collect();
+        let (array, _) = Array::start(probe_all(&paths[..2]), &StartOptions::default()).unwrap();
+        array.write(1, 5 * MIB, &[5; 16384], true).unwrap();
+        let bad = 5 * MIB + 4096..5 * MIB + 8192;
+        array.inject_bad_blocks(Member::Data(1), vec![bad.clone()], false);
+        let mut buf = vec![0; 4096];
+        for _ in 0..2 * MAX_READ_ERRORS {
+            assert!(array.read(1, bad.start, &mut buf).is_err());
+        }
+        array.read(1, bad.end, &mut buf).unwrap();
+        assert_eq!(buf, [5; 4096]);
+        assert!(array.cut_off().is_empty() && array.lost().is_empty());
+
+        array
+            .add_parity_disk(BlockDevice::open(&disks[2].path, true).unwrap())
+            .unwrap();
+        run_to_completion(&array);
+        assert_eq!(array.health().spare_redundancy, Some(1));
+        assert_eq!(array.lost()[&1], std::slice::from_ref(&bad));
+        assert!(array.read(1, bad.start, &mut buf).is_err(), "not zeros");
+        let check = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(check.mismatched, 0);
+        array.stop().unwrap();
+        // Known after a restart too, until it is written again.
+        let (array, _) = Array::start(probe_all(&paths), &StartOptions::default()).unwrap();
+        assert!(array.read(1, bad.start, &mut buf).is_err());
+        array.write(1, bad.start, &[6; 4096], true).unwrap();
+        array.read(1, bad.start, &mut buf).unwrap();
+        assert_eq!(buf, [6; 4096]);
+        assert!(array.lost().is_empty());
+        array.stop().unwrap();
     }
 
     /// What was written to a disk that is lost with nothing to stand in for
