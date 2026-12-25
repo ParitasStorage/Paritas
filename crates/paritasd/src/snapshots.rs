@@ -19,7 +19,9 @@
 //! a crash leaves is not taken for one.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Where they are, on each disk.
 pub const DIR: &str = ".paritas/snapshots";
@@ -159,6 +161,149 @@ impl Keep {
             }
         }
         kept
+    }
+}
+
+/// A snapshot of a share, as shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    /// When it was taken, in seconds since 1970.
+    pub time: u64,
+    /// What it was called, if it was made by hand: it stays until it is
+    /// removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Where its files are, read-only.
+    pub path: PathBuf,
+}
+
+/// A share's snapshots, as answered to a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareSnapshots {
+    /// Newest first.
+    pub snapshots: Vec<SnapshotInfo>,
+    /// Whether one is being taken that was asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taking: bool,
+    /// How the last one asked for went, if it went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Longest name of one made by hand.
+const MAX_LABEL: usize = 80;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Labels(BTreeMap<String, BTreeMap<u64, String>>);
+
+#[derive(Debug, Default)]
+struct Wanted {
+    asked: Option<(String, Option<String>)>,
+    problems: BTreeMap<String, String>,
+}
+
+/// The names of those made by hand, and what is asked for.
+#[derive(Debug, Default)]
+pub struct Book {
+    file: Option<PathBuf>,
+    labels: Mutex<Labels>,
+    wanted: Mutex<Wanted>,
+}
+
+impl Book {
+    /// The names kept in `file` (`None`: nowhere).
+    pub fn new(file: Option<PathBuf>) -> Book {
+        let labels = file
+            .as_deref()
+            .and_then(crate::record::load)
+            .unwrap_or_default();
+        Book {
+            file,
+            labels: Mutex::new(labels),
+            wanted: Mutex::default(),
+        }
+    }
+
+    /// The names of a share's, by their times.
+    pub fn labels(&self, share: &str) -> BTreeMap<u64, String> {
+        let labels = self.labels.lock().unwrap();
+        labels.0.get(share).cloned().unwrap_or_default()
+    }
+
+    /// Names the one of `time`, or forgets its name.
+    pub fn label(&self, share: &str, time: u64, label: Option<String>) {
+        self.change(|all| {
+            let of_it = all.entry(share.into()).or_default();
+            match label {
+                Some(l) => drop(of_it.insert(time, l)),
+                None => drop(of_it.remove(&time)),
+            }
+        });
+    }
+
+    /// The share `name` is called `to` now, or is gone.
+    pub fn renamed(&self, name: &str, to: Option<&str>) {
+        self.change(|all| {
+            if let (Some(of_it), Some(to)) = (all.remove(name), to) {
+                all.insert(to.into(), of_it);
+            }
+        });
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeMap<String, BTreeMap<u64, String>>)) {
+        let mut labels = self.labels.lock().unwrap();
+        let before = serde_json::to_vec(&*labels).expect("serialises");
+        change(&mut labels.0);
+        labels.0.retain(|_, l| !l.is_empty());
+        let text = serde_json::to_vec(&*labels).expect("serialises");
+        if let Some(file) = self.file.as_ref().filter(|_| text != before) {
+            if let Err(e) = crate::record::save(file, &text) {
+                eprintln!("paritasd: {}: {e}", file.display());
+            }
+        }
+    }
+
+    /// Asks for one of `share`, called `label`, to be taken soon.
+    pub fn ask(&self, share: &str, label: Option<&str>) -> Result<String, String> {
+        let label = label.map(str::trim).unwrap_or_default();
+        let label = if label.is_empty() {
+            "made by hand"
+        } else {
+            label
+        };
+        if label.chars().count() > MAX_LABEL || label.chars().any(char::is_control) {
+            return Err(format!(
+                "a name has at most {MAX_LABEL} characters, in one line"
+            ));
+        }
+        let mut wanted = self.wanted.lock().unwrap();
+        if let Some((share, _)) = &wanted.asked {
+            return Err(format!("one of share {share} is being taken: wait for it"));
+        }
+        wanted.problems.remove(share);
+        wanted.asked = Some((share.into(), Some(label.into())));
+        Ok(format!("a snapshot of share {share} is being taken"))
+    }
+
+    /// The one asked for, if any.
+    pub fn asked(&self) -> Option<(String, Option<String>)> {
+        self.wanted.lock().unwrap().asked.clone()
+    }
+
+    /// Says how the one asked for went.
+    pub fn answered(&self, share: &str, done: Result<String, String>) {
+        let mut wanted = self.wanted.lock().unwrap();
+        wanted.asked = None;
+        if let Err(why) = done {
+            wanted.problems.insert(share.into(), why);
+        }
+    }
+
+    /// Whether one of `share` is being taken, and why the last could not be.
+    pub fn state(&self, share: &str) -> (bool, Option<String>) {
+        let wanted = self.wanted.lock().unwrap();
+        let taking = wanted.asked.as_ref().is_some_and(|(s, _)| s == share);
+        (taking, wanted.problems.get(share).cloned())
     }
 }
 
@@ -574,6 +719,32 @@ mod tests {
         };
         assert!(!monthly.due(Some(1_798_150_871), 1_798_150_871 + 6 * DAY));
         assert!(monthly.due(Some(1_798_150_871), 1_798_150_871 + 9 * DAY));
+    }
+
+    #[test]
+    fn names_of_those_made_by_hand() {
+        let file = std::env::temp_dir().join(format!("paritas-snaps-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let b = Book::new(Some(file.clone()));
+        b.label("media", 7, Some("Before the move".into()));
+        b.label("media", 9, Some("x".into()));
+        b.label("media", 9, None);
+        let b = Book::new(Some(file.clone()));
+        assert_eq!(b.labels("media").len(), 1);
+        b.renamed("media", Some("films"));
+        assert!(b.labels("media").is_empty() && b.labels("films")[&7] == "Before the move");
+        b.renamed("films", None);
+        assert!(b.labels("films").is_empty());
+        // Asked for one at a time, and told how it went.
+        assert!(b.ask("media", Some("a\nb")).is_err());
+        b.ask("media", None).unwrap();
+        assert!(b.ask("docs", None).is_err() && b.state("media") == (true, None));
+        assert_eq!(b.asked().unwrap().1.as_deref(), Some("made by hand"));
+        b.answered("media", Err("no".into()));
+        assert_eq!(b.state("media"), (false, Some("no".into())));
+        b.ask("media", Some(" y ")).unwrap();
+        assert_eq!(b.state("media"), (true, None));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[cfg(target_os = "linux")]

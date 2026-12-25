@@ -343,6 +343,12 @@ pub fn roots_in(mountinfo: &str, mount_root: &Path) -> Vec<FileRoot> {
                 let n = &disk[4..];
                 out.push(root(format!("disk/{n}"), format!("Disk {n}"), None));
             }
+            // Its snapshots, a folder for each time: read-only.
+            ["snapshots", name] if fs.starts_with("fuse") => out.push(root(
+                format!("snapshots/{name}"),
+                format!("{name}: Snapshots"),
+                None,
+            )),
             [UNASSIGNED_DIR, name] => out.push(root(
                 format!("unassigned/{name}"),
                 (*name).to_string(),
@@ -363,8 +369,9 @@ fn sort_key(r: &FileRoot) -> (u8, u64, String) {
     let (kind, rest) = r.place.split_once('/').unwrap_or(("", ""));
     let order = match kind {
         "share" => 0,
-        "disk" => 1,
-        _ => 2,
+        "snapshots" => 1,
+        "disk" => 2,
+        _ => 3,
     };
     (order, rest.parse().unwrap_or(0), rest.to_lowercase())
 }

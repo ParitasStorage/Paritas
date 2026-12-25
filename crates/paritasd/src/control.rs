@@ -724,6 +724,24 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+    /// The snapshots of a share (see [`crate::snapshots`]).
+    Snapshots {
+        /// Its name.
+        share: String,
+    },
+    /// Take one now, or remove one.
+    SnapshotsAct {
+        /// The share.
+        share: String,
+        /// `take` or `remove`.
+        action: String,
+        /// What to call it, for `take`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// The time of the one, for `remove`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<u64>,
+    },
     /// The SAS cards (see [`crate::sas`]).
     Sas,
     /// Take the files of Broadcom's that are in a folder.
@@ -935,6 +953,7 @@ impl Request {
             self,
             Request::SaveShare { .. }
                 | Request::RemoveShare { .. }
+                | Request::SnapshotsAct { .. }
                 | Request::AddUser { .. }
                 | Request::SetPassword { .. }
                 | Request::RemoveUser { .. }
@@ -983,6 +1002,7 @@ impl Request {
             Request::Status
                 | Request::Disks
                 | Request::Shares
+                | Request::Snapshots { .. }
                 | Request::MeasureShares { .. }
                 | Request::Users
                 | Request::UserShares
@@ -1117,6 +1137,8 @@ pub enum Response {
     Acme(crate::acme::AcmeInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::Snapshots`].
+    Snapshots(crate::snapshots::ShareSnapshots),
     /// The answer to [`Request::Checksums`].
     Checksums(Box<crate::sums::SumsInfo>),
     /// The answer to [`Request::Sas`].

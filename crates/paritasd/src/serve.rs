@@ -36,6 +36,7 @@ mod fsck;
 mod mirroring;
 mod mounting;
 mod recycling;
+mod snapping;
 mod takeover;
 
 use crate::array::check_replacement_disk;
@@ -156,6 +157,8 @@ pub struct ServeOptions {
     pub acme: Arc<crate::acme::Acme>,
     /// The checksums of the files on the data disks.
     pub sums: Arc<crate::sums::Sums>,
+    /// The shares' snapshots made by hand, and those asked for.
+    pub snapshots: Arc<crate::snapshots::Book>,
     /// The SAS cards.
     pub sas: Arc<crate::sas::Sas>,
     /// The UPS the server is plugged into.
@@ -209,6 +212,7 @@ impl Default for ServeOptions {
             acme: Arc::default(),
             ups: Arc::default(),
             sas: Arc::default(),
+            snapshots: Arc::default(),
             sums: Arc::default(),
             transfers: Arc::default(),
             mover: Arc::default(),
@@ -1186,6 +1190,8 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
+    /// While snapshots are taken or removed: stopping waits for it.
+    snapping: AtomicBool,
     /// Checks and repairs of filesystems, by data slot: one may be under way.
     fs_checks: Mutex<BTreeMap<usize, crate::fscheck::FsCheck>>,
     /// What the shares hold, as last counted, and how many are going through
@@ -2121,6 +2127,10 @@ impl Shared<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        let req = match self.answer_snapshots(req) {
+            Ok(answer) => return answer,
+            Err(req) => *req,
+        };
         let shares_back = matches!(
             &req,
             Request::RestoreStick { parts, .. } if parts.contains(&crate::stick::Part::Shares)
@@ -2288,6 +2298,8 @@ impl Shared<'_> {
             | Request::SetUps { .. }
             | Request::Checksums
             | Request::ChecksumsAct { .. }
+            | Request::Snapshots { .. }
+            | Request::SnapshotsAct { .. }
             | Request::Sas
             | Request::TakeSasFiles { .. }
             | Request::RemoveSasFile { .. }
@@ -3417,6 +3429,7 @@ impl Shared<'_> {
             }
             let _ = std::fs::remove_dir(crate::shares::host_path(&point));
         }
+        self.forget_snapshots(name)?;
         for dir in &folders {
             let host = crate::shares::host_path(dir);
             // remove_dir_all does not follow symbolic links out of it.
@@ -3568,6 +3581,7 @@ impl Shared<'_> {
         if file.user_shares.as_deref() == Some(name) {
             file.user_shares = Some(to.into());
         }
+        self.rename_snapshots(name, to);
         // The folders have their new names: without this, the share has its
         // files and the default settings.
         let kept = file.save(&self.shares_file);
@@ -3597,7 +3611,10 @@ impl Shared<'_> {
             .lines()
             .filter_map(|l| l.split(' ').nth(4).map(crate::fs::unescape))
             .map(PathBuf::from)
-            .filter(|p| p.parent() == Some(user_root.as_path()))
+            .filter(|p| {
+                let snapshots = user_root.with_file_name(snapping::VIEW);
+                p.parent() == Some(user_root.as_path()) || p.parent() == Some(&snapshots)
+            })
             .collect();
         for point in points {
             if let Err(why) = unmount_busy(&point) {
@@ -3621,7 +3638,9 @@ impl Shared<'_> {
         self.unmount_shares()?;
         // What copies to the other half gives up first: it holds the cache.
         let since = Instant::now();
-        while self.mirror_busy() && since.elapsed() < Duration::from_secs(20) {
+        while (self.mirror_busy() || self.snapping.load(Ordering::SeqCst))
+            && since.elapsed() < Duration::from_secs(20)
+        {
             thread::sleep(Duration::from_millis(200));
         }
         if let Some(point) = self.cache_point() {
@@ -4257,6 +4276,7 @@ pub fn serve(
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
+            snapping: AtomicBool::new(false),
             sizes: crate::sizes::Sizes::default(),
             fs_checks: Mutex::default(),
             walking: AtomicUsize::new(0),
@@ -4305,6 +4325,7 @@ pub fn serve(
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
                 s.spawn(move || recycling::run(shared));
+                s.spawn(move || snapping::run(shared));
                 s.spawn(move || changing::run(shared));
                 s.spawn(move || {
                     // Newer container images: a registry may take its time.
@@ -4613,6 +4634,12 @@ impl Idle<'_> {
             Ok(answer) => return answer,
             Err(req) => *req,
         };
+        if matches!(
+            req,
+            Request::Snapshots { .. } | Request::SnapshotsAct { .. }
+        ) {
+            return Response::Error(ARRAY_STOPPED.into());
+        }
         let req = match answer_common(self.options, &members, req) {
             Ok(answer) => return answer,
             Err(req) => *req,
@@ -4822,6 +4849,8 @@ impl Idle<'_> {
             | Request::SetUps { .. }
             | Request::Checksums
             | Request::ChecksumsAct { .. }
+            | Request::Snapshots { .. }
+            | Request::SnapshotsAct { .. }
             | Request::Sas
             | Request::TakeSasFiles { .. }
             | Request::RemoveSasFile { .. }

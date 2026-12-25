@@ -99,6 +99,9 @@ pub struct ShareConfig {
     /// What it does with the cache, if there is one.
     #[serde(default, skip_serializing_if = "is_no_cache")]
     pub cache: crate::cache::CacheMode,
+    /// How many snapshots of it are kept (see [`crate::snapshots`]).
+    #[serde(default, skip_serializing_if = "takes_no_snapshots")]
+    pub snapshots: crate::snapshots::Keep,
     /// Sharing over SMB.
     #[serde(default)]
     pub smb: crate::exports::SmbExport,
@@ -109,6 +112,10 @@ pub struct ShareConfig {
 
 fn is_no_cache(mode: &crate::cache::CacheMode) -> bool {
     *mode == crate::cache::CacheMode::No
+}
+
+fn takes_no_snapshots(keep: &crate::snapshots::Keep) -> bool {
+    !keep.any()
 }
 
 /// The shares file.
@@ -464,6 +471,37 @@ mod sys {
         }
         let list = branch_list(branches)?;
         let options = mount_options(config, cache_first(config, branches));
+        start_mergerfs(&options, &list, point)
+    }
+
+    /// Shows the folders `there` as one, read-only, on `point`: a share's
+    /// snapshots on each disk. What is mounted there already is brought up to
+    /// date.
+    pub fn show_read_only(name: &str, there: &[PathBuf], point: &Path) -> Result<(), String> {
+        let branches: Vec<Branch> = there
+            .iter()
+            .map(|path| Branch {
+                path: path.clone(),
+                create: false,
+                min_free: None,
+            })
+            .collect();
+        let list = branch_list(&branches)?;
+        if is_mount_point(point) {
+            return set(point, "branches", &list);
+        }
+        if let Some(above) = point.parent() {
+            make_dir(above)?;
+        }
+        make_dir(point)?;
+        let name = name.replace([' ', ','], "_");
+        let options = format!(
+            "ro,cache.files=off,noforget,inodecalc=path-hash,fsname=share:snapshots-of-{name}"
+        );
+        start_mergerfs(&options, &list, point)
+    }
+
+    fn start_mergerfs(options: &str, list: &str, point: &Path) -> Result<(), String> {
         let own: [&std::ffi::OsStr; 4] = [
             "-o".as_ref(),
             options.as_ref(),

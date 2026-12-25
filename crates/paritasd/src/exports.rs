@@ -246,14 +246,29 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
             "  force group = users\n  create mask = 0664\n  force create mode = 0664\n  \
              directory mask = 2775\n  force directory mode = 2775\n  veto files = /.mergerfs/\n",
         );
+        let snapshots = config.snapshots.any() && !smb.takes_time_machine();
+        if snapshots {
+            // Windows' Previous Versions.
+            let of = point.parent().and_then(Path::parent).unwrap_or(point);
+            out.push_str(&format!(
+                "  shadow:snapdir = {}\n  shadow:mountpoint = {}\n  shadow:sort = desc\n  \
+                 shadow:format = @GMT-%Y.%m.%d-%H.%M.%S\n  shadow:localtime = no\n",
+                of.join("snapshots").join(&config.name).display(),
+                point.display()
+            ));
+            if !smb.recycles() {
+                out.push_str("  vfs objects = shadow_copy2\n");
+            }
+        }
         if smb.recycles() {
             // The time of deletion is kept as the time of last access, which
             // nothing else changes here (the disks are mounted noatime).
             out.push_str(&format!(
-                "  vfs objects = recycle\n  recycle:repository = {BIN}\n  \
+                "  vfs objects = {}recycle\n  recycle:repository = {BIN}\n  \
                  recycle:keeptree = yes\n  recycle:versions = yes\n  recycle:touch = yes\n  \
                  recycle:directory_mode = 2775\n  recycle:subdir_mode = 2775\n  \
-                 recycle:exclude = *.tmp|~$*|.~lock.*|.DS_Store|Thumbs.db\n"
+                 recycle:exclude = *.tmp|~$*|.~lock.*|.DS_Store|Thumbs.db\n",
+                if snapshots { "shadow_copy2 " } else { "" }
             ));
         }
         if smb.takes_time_machine() {

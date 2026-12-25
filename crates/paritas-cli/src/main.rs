@@ -1088,6 +1088,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Ups(_)
         | Response::Sas(_)
         | Response::Checksums(_)
+        | Response::Snapshots(_)
         | Response::Transfers(_)
         | Response::Acme(_)
         | Response::HostKeys(_)
@@ -2136,6 +2137,9 @@ fn serve(
         ))),
         files: Arc::new(paritasd::files::FileJobs::new(Some(
             state_dir.join("file-browser.json"),
+        ))),
+        snapshots: Arc::new(paritasd::snapshots::Book::new(Some(
+            state_dir.join("snapshots.json"),
         ))),
         sums: Arc::new(paritasd::sums::Sums::new(Some(
             state_dir.join("checksums.json"),
