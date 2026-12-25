@@ -292,7 +292,7 @@
         if (!v) return el('option', { value: '' }, ok ? 'There are no copies yet' : 'None');
         const at = new Date(v.time);
         const time = Number.isNaN(at.getTime()) ? v.time : at.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-        return el('option', { value: v.id }, `${v.share}, ${time} (${v.files.toLocaleString()} files, ${human(v.bytes)})`);
+        return el('option', { value: v.id }, `${v.share}, ${time} (${v.part ? 'a part: ' : ''}${v.files.toLocaleString()} files, ${human(v.bytes)})`);
       }),
     );
     $('mirror-restore-submit').disabled = !all.length;

@@ -384,10 +384,11 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
                 Response::MirrorVersions(all) => {
                     for v in all {
                         println!(
-                            "{}  {}  {}  {} files, {}",
+                            "{}  {}  {}  {}{} files, {}",
                             v.id,
                             v.share,
                             v.time.get(..16).unwrap_or(&v.time).replace('T', " "),
+                            if v.part { "a part: " } else { "" },
                             v.files,
                             paritasd::notify::human_bytes(v.bytes)
                         );

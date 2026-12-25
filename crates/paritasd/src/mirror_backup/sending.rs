@@ -41,6 +41,8 @@ pub(super) const WRITES: &str = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETI
 /// Said where there are servers, and no key.
 const NO_KEY_HERE: &str = "the key is not here: this server's settings were restored without it. \
      Enter it as you wrote it down (I Have a Key Already…, or paritas mirror key --enter)";
+/// What follows the server's name in a version that is a part of the share.
+const PART: &str = ", part";
 /// The most servers, and the most copies.
 const MOST: usize = 50;
 
@@ -133,6 +135,12 @@ pub(super) struct Past {
     /// in no list yet (see [`list_what_is_there`]).
     #[serde(default)]
     pub(super) unlisted: bool,
+    /// Whether all of the share was there once. Before that it is sent in
+    /// parts, and this is what the last one came to.
+    #[serde(default)]
+    pub(super) whole: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) upto: Option<String>,
     /// The newest first.
     pub(super) runs: Vec<Sent>,
 }
@@ -189,6 +197,10 @@ pub struct Version {
     pub bytes: u64,
     /// The files in it.
     pub files: u64,
+    /// Whether it has a part of the share only, as the first copies of a
+    /// large one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
 }
 
 /// Answers a request about copies that are sent, or gives it back.
@@ -198,6 +210,7 @@ pub fn answer(
     sending: &std::sync::Arc<Sending>,
     packages: &Packages,
     jobs: &std::sync::Arc<crate::files::FileJobs>,
+    notifier: &std::sync::Arc<crate::notify::Notifier>,
     mount_root: Option<&Path>,
     req: crate::control::Request,
 ) -> Result<crate::control::Response, Box<crate::control::Request>> {
@@ -237,7 +250,9 @@ pub fn answer(
             path,
             into,
         } => done(match mount_root {
-            Some(root) => restore_in_background(sending, jobs, root, &to, version, path, &into),
+            Some(root) => {
+                restore_in_background(sending, jobs, notifier, root, &to, version, path, &into)
+            }
             None => Err("this server mounts no disks (started with --no-mount)".into()),
         }),
         Request::MirrorVersions { share, to } => match sending.versions(share.as_deref(), &to) {
@@ -260,9 +275,11 @@ pub fn answer(
 
 /// Gets a version back into a new folder of the share `into`, as a job.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn restore_in_background(
     sending: &std::sync::Arc<Sending>,
     jobs: &std::sync::Arc<crate::files::FileJobs>,
+    notifier: &std::sync::Arc<crate::notify::Notifier>,
     root: &Path,
     to: &str,
     version: String,
@@ -291,6 +308,7 @@ fn restore_in_background(
     let what = format!("Mirror Backup: getting files back to {into}/{name}");
     let (id, stop) = jobs.start(crate::files::OpKind::Transfer, what);
     let (me, jobs, to) = (sending.clone(), jobs.clone(), to.to_string());
+    let (notifier, place) = (notifier.clone(), format!("{into}/{name}"));
     std::thread::Builder::new()
         .name("paritas-restore".into())
         .spawn(move || {
@@ -299,6 +317,17 @@ fn restore_in_background(
                 .unwrap_or_else(|why| (crate::files::JobState::Failed, why, 0));
             // Nothing came: nothing is left of it.
             let _ = std::fs::remove_dir(me.programs.host(&target));
+            // It may take days, and the page be closed meanwhile.
+            use crate::files::JobState;
+            use crate::notify::Level;
+            let tell = match state {
+                JobState::Done => Some((Level::Info, "Files are back")),
+                JobState::Failed => Some((Level::Warning, "Files were not all got back")),
+                _ => None,
+            };
+            if let Some((level, subject)) = tell {
+                notifier.notify(level, subject, format!("{place}: {message}"));
+            }
             jobs.end(id, state, message);
         })
         .map_err(|e| format!("cannot start the job: {e}"))?;
@@ -345,9 +374,9 @@ impl Default for Sending {
 
 /// What a unit is given, in a folder that goes with this.
 pub(super) struct Given {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// The same, as the system names it.
-    name: String,
+    pub(super) name: String,
 }
 
 impl Drop for Given {
@@ -471,7 +500,13 @@ pub(super) fn busy(running: &[String], server: &str) -> bool {
 }
 
 /// What is asked of restic to copy a share.
-pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String> {
+/// `without` is a file of names to leave out, for a part of the first copy.
+pub(super) fn backup(
+    server: &Invitation,
+    copy: &Copy,
+    host: &str,
+    without: Option<&str>,
+) -> Vec<String> {
     let mut args = restic(server);
     args.extend(
         [
@@ -487,7 +522,12 @@ pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String
         ]
         .map(String::from),
     );
-    args.push(format!("--host={host}"));
+    // The last copy is found by the tag: the host tells what is only a part.
+    args.push(match without {
+        Some(_) => format!("--host={host}{PART}"),
+        None => format!("--host={host}"),
+    });
+    args.extend(without.map(|file| format!("--exclude-file={file}")));
     args.push(format!("--tag=share={}", copy.share));
     if let Some(l) = copy.limit {
         args.push(format!("--limit-upload={l}"));
@@ -566,6 +606,7 @@ fn versions_in(text: &str) -> Result<Vec<Version>, String> {
                 time: v["time"].as_str()?.to_string(),
                 bytes: number("total_bytes_processed"),
                 files: number("total_files_processed"),
+                part: v["hostname"].as_str().is_some_and(|h| h.ends_with(PART)),
             })
         })
         .collect();
@@ -1223,7 +1264,10 @@ mod tests {
             limit: Some(500),
             ..Copy::default()
         };
-        let args = backup(&i, &copy, "tower");
+        let part = backup(&i, &copy, "tower", Some("/run/x/without"));
+        assert!(part.contains(&"--host=tower, part".into()));
+        assert!(part.contains(&"--exclude-file=/run/x/without".into()));
+        let args = backup(&i, &copy, "tower", None);
         assert_eq!(args[0], "/usr/bin/restic");
         let rest = [
             "--json",
@@ -1253,6 +1297,8 @@ mod tests {
         std::fs::create_dir_all(rig.root.join("mnt/user/my films")).unwrap();
         let s = std::mem::take(&mut rig.s);
         let s = Arc::new(s);
+        let notifier =
+            crate::notify::Notifier::new(rig.root.join("n.json"), rig.root.join("h.json"));
         let plan = |share: &str| {
             let copy = Copy {
                 share: share.into(),
@@ -1261,14 +1307,8 @@ mod tests {
                 ..Copy::default()
             };
             let (jobs, req) = (Default::default(), Request::SaveMirrorCopy { copy });
-            answer(
-                &s,
-                &Packages::default(),
-                &jobs,
-                Some(Path::new("/mnt")),
-                req,
-            )
-            .unwrap()
+            let there = Some(Path::new("/mnt"));
+            answer(&s, &Packages::default(), &jobs, &notifier, there, req).unwrap()
         };
         assert!(matches!(plan("my films"), Response::Done(_)));
         assert!(matches!(plan("music"), Response::Error(e) if e == "there is no share music"));
@@ -1338,7 +1378,7 @@ mod tests {
     #[test]
     fn what_it_answers() {
         let text = r#"[
-            {"time":"2026-12-25T09:50:03-06:00","short_id":"5e6f2d59","tags":["share=media"],
+            {"time":"2026-12-25T09:50:03-06:00","short_id":"5e6f2d59","tags":["share=media"],"hostname":"tower, part",
              "summary":{"total_bytes_processed":10,"total_files_processed":2}},
             {"time":"2026-12-26T09:50:03-06:00","short_id":"7c5f0e5f","tags":["share=my=films"]},
             {"time":"2026-12-26T09:50:03-06:00","short_id":"00000000"}]"#;
@@ -1346,6 +1386,7 @@ mod tests {
         assert_eq!((v[0].id.as_str(), v[1].files), ("7c5f0e5f", 2));
         // One that someone made with restic by hand is not of a share.
         assert_eq!((v.len(), v[0].share.as_str()), (2, "my=films"));
+        assert_eq!((v[0].part, v[1].part), (false, true));
         assert!(versions_in("nothing").is_err());
         let told = |m: &str| {
             plainer(&format!(
