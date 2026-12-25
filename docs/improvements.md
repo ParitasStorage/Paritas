@@ -403,6 +403,19 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   recovery (`UBLK_F_USER_RECOVERY`, with `_REISSUE`) would keep the
   devices and queue their I/O while a new server attaches to them, so
   filesystems and shares stay mounted and only stall.
+  Looked into on 2026-12-24: libublk 0.4.9 and Debian's kernel (6.12) have both. To do, in this order:
+  - The devices made with `USER_RECOVERY | USER_RECOVERY_REISSUE`. What was asked of the server that died is
+    asked again of the next, which does no harm: a write done twice is the same write.
+  - At a start after a crash, devices found quiesced that are this array's (slot, size, queues and block
+    size the same) are taken over instead of removed, and their mounts left alone. The resync of dirty regions
+    goes on in the background as it does today.
+  - mergerfs outlives the server: in a unit of its own (`systemd-run`), as systemd ends everything in
+    paritas.service with it.
+  - Never hanging for good: if the next server cannot serve a device (a disk is gone, another array, too many
+    crashes in a row), it is removed, so that requests fail as they do now. `ExecStopPost` does the same when
+    systemd gives up, or a shutdown would wait for the filesystems until the watchdog ends it.
+  - The test: `kill -9` under load, many times over, with files written, renamed and synced across it, and
+    each of the ways above in which the next server does not come.
 - **A check slows down by a fixed share.** While the shares are busy (a
   read or write in the last 2 seconds) a check takes at most about a
   fifth of the disks' time, at full speed otherwise. Neither the share
