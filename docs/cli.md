@@ -1891,7 +1891,7 @@ versions, and the web page.
   copies in. The invitation holds that server's whole certificate: one that
   answers with another is refused.
 - `key` prints the key the copies are encrypted with, 28 letters and digits in seven groups. It is made
-  once, for all servers and shares. **Without it nobody can read the copies, you neither**: write it down,
+  once, for all servers and shares. **Without it nobody can read the copies, not even you**: write it down,
   and keep it somewhere else than on this server. `key --enter` reads it from
   standard input, as proof that it was written down; nothing is sent before that. Capitals and
   hyphens do not matter there. On a server that sends to nobody yet, it takes the key of an earlier server

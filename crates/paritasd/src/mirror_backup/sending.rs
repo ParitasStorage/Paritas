@@ -897,7 +897,7 @@ impl Sending {
         if !kept.noted {
             return Err(
                 "write the key down and type it in first: without it nobody can read the \
-                 copies, you neither"
+                 copies, not even you"
                     .into(),
             );
         }

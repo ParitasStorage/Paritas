@@ -15,7 +15,7 @@ pub enum MirrorCommand {
     /// Show the servers this one sends copies to, and how that goes.
     Show,
     /// The key the copies are encrypted with. Without it nobody can read them,
-    /// you neither: write it down, and keep it somewhere else than here.
+    /// not even you: write it down, and keep it somewhere else than here.
     Key {
         /// Type the key in, from the paper: as proof that it is there, or on a
         /// new server, to read the copies of an earlier one. It is read from
@@ -308,7 +308,7 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
                 Response::MirrorKey(key) => {
                     println!("{key}");
                     eprintln!(
-                        "\nWithout this key nobody can read the copies, you neither. Write it down as \
+                        "\nWithout this key nobody can read the copies, not even you. Write it down as \
                          it is, with the lines and in capitals, \
                          keep it somewhere else than this server, and then type it in: paritas mirror \
                          key --enter"

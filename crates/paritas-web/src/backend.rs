@@ -375,6 +375,11 @@ pub trait Backend: Send + Sync {
     fn forget_acme(&self) -> Result<String, String> {
         Err(paritasd::acme::NOT_MANAGED.into())
     }
+    /// Asks something about Mirror Backup: what the answer holds, or
+    /// `{"done":"…"}`.
+    fn mirror(&self, _ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
+        Err(paritasd::mirror_backup::receiving::NOT_MANAGED.into())
+    }
     /// Tailscale, as it is.
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
@@ -1592,6 +1597,20 @@ mod socket {
 
         fn forget_acme(&self) -> Result<String, String> {
             self.done(&Request::ForgetAcme)
+        }
+
+        fn mirror(&self, ask: Request) -> Result<serde_json::Value, String> {
+            use serde_json::json;
+            match self.ask(&ask)? {
+                Some(Response::MirrorSending(i)) => Ok(json!(i)),
+                Some(Response::MirrorReceiving(i)) => Ok(json!(i)),
+                Some(Response::MirrorVersions(v)) => Ok(json!(v)),
+                Some(Response::MirrorKey(t) | Response::MirrorInvitation(t)) => Ok(json!(t)),
+                Some(Response::Done(words)) => Ok(json!({ "done": words })),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
         }
 
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

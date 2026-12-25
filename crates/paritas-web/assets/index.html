@@ -34,6 +34,7 @@
 <script src="/sums.js" defer></script>
 <script src="/snapshots.js" defer></script>
 <script src="/transfer.js" defer></script>
+<script src="/mirror.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
 <body class="gated">
@@ -139,6 +140,7 @@
       <ul class="sub-menu" id="menu-tools">
         <li><a href="#/files" data-route="files" data-keywords="browse browser folders upload download copy move rename delete explorer files file browser"><span class="side-text">File Explorer</span><span class="mark" id="mark-files" hidden></span></a></li>
         <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh schedule scheduled backup second copy offsite settings"><span class="side-text">File Transfer</span></a></li>
+        <li><a href="#/mirror" data-route="mirror" data-keywords="backup offsite off-site second copy buddy friend replicate replication restic encrypted encryption key restore disaster fire remote server versions invitation"><span class="side-text">Mirror Backup</span></a></li>
         <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
         <li><a href="#/packages" data-route="packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><span class="side-text">Packages</span></a></li>
         <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module lsusb usb devices hub external drive enclosure stick ups speed uas sas lsi broadcom avago flash dmesg log messages errors warnings"><span class="side-text">Hardware</span></a></li>
@@ -824,6 +826,78 @@
       <p class="note">A share is a folder of the same name on each disk, seen as one at
         <code>/mnt/user/&lt;share&gt;</code>. Each file lives whole on one disk.</p>
     </section>
+  </div>
+
+  <!-- Tools › Mirror Backup -->
+  <div class="page" data-page="mirror" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Mirror Backup</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to keep copies of shares on another server.</p>
+    </section>
+    <div class="stack" id="mirror-page" hidden>
+      <p class="callout info" id="mirror-unavailable" hidden></p>
+      <div class="stack" id="mirror-parts">
+        <section class="panel">
+          <h2>Copies of This Server</h2>
+          <p class="note">Shares kept a second time on another Paritas server: your own at another place, or a friend’s.
+            They are encrypted here before they leave, so that nobody there can read them. They help where parity
+            does not: after a fire, a theft, or files deleted by mistake.</p>
+          <div class="callout warn with-action" id="mirror-key-note" hidden>
+            <p>Nothing is sent before the key was written down. Without it nobody can read the copies, not even you.</p>
+            <button type="button" class="button small primary" id="mirror-key-now">Write the Key Down…</button>
+          </div>
+          <p id="mirror-none" hidden>No server takes copies of this one yet. On the other server, open this page and choose
+            <strong>Invite a Server</strong>. Then enter the invitation here.</p>
+          <ul class="mirror-servers" id="mirror-servers" aria-label="Servers"></ul>
+          <p class="muted" id="mirror-copies-none" hidden>No share is sent yet.</p>
+          <ul class="tf-plans" id="mirror-copies" aria-label="Shares that are sent"></ul>
+          <div class="form-actions mirror-actions">
+            <button type="button" class="button small primary" id="mirror-send" hidden>Send a Share…</button>
+            <button type="button" class="button small secondary" id="mirror-accept">Enter an Invitation…</button>
+            <button type="button" class="button small secondary" id="mirror-restore" hidden>Get Files Back…</button>
+            <button type="button" class="button small secondary" id="mirror-key" hidden>Show the Key…</button>
+            <button type="button" class="button small secondary" id="mirror-enter-old" hidden>I Have a Key Already…</button>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Copies of Other Servers</h2><span id="mirror-in-badge"></span></div>
+          <p class="note">Other Paritas servers can keep their copies here. You see how large they are and when they came,
+            and cannot read them. A server can add copies only: not change or delete what it sent before.</p>
+          <p class="callout crit" id="mirror-in-error" hidden></p>
+          <form id="mirror-in-form" class="settings-form" novalidate>
+            <div class="field-grid">
+              <label for="mirror-in-share">Kept in the share</label>
+              <div>
+                <select id="mirror-in-share"></select>
+                <p class="field-note">Best one of its own, not shared over the network: who may write to a share can
+                  rename the folders in it.</p>
+              </div>
+              <label for="mirror-in-room">Room for all of them, in GiB</label>
+              <div>
+                <input type="number" id="mirror-in-room" min="1" step="1" placeholder="All there is">
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="button small primary" id="mirror-in-submit">Take Copies In</button>
+              <button type="button" class="button small danger-outline" id="mirror-in-off" hidden>Turn Off…</button>
+            </div>
+          </form>
+          <div id="mirror-in-senders" hidden>
+            <h3>Servers That Send Here</h3>
+            <p class="muted" id="mirror-in-none" hidden>None yet.</p>
+            <ul class="tf-plans" id="mirror-in-list"></ul>
+            <div class="form-actions mirror-actions">
+              <button type="button" class="button small secondary" id="mirror-invite">Invite a Server…</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
 
   <!-- Files: the shares, the array's disks and mounted unassigned disks -->
@@ -2885,6 +2959,132 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="vm-edit-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-key-dialog" class="mirror-dialog wide" aria-labelledby="mirror-key-title">
+  <form id="mirror-key-form" class="settings-form" novalidate>
+    <h2 id="mirror-key-title">The Key to the Copies</h2>
+    <div id="mirror-key-shown">
+      <p>All copies of this server are encrypted with this key. <strong>Without it nobody can read them, not even you</strong>,
+        and nobody can make it again.</p>
+      <p class="mirror-key mono" id="mirror-key-text"></p>
+      <p class="note">Write it down as it is, with the lines and in capitals, or print it. Keep it somewhere else than this
+        server, such as in a password manager or with your papers at another place: after a fire, it is what gets
+        your files back. Never give it to whoever keeps the copies.</p>
+    </div>
+    <div id="mirror-key-enter" hidden>
+      <label for="mirror-key-typed">Type the key from where you wrote it</label>
+      <input type="text" id="mirror-key-typed" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+      <p class="note">This proves that what you have is right, before anything depends on it. On a new server, enter the key of
+        the old one: its copies can be read here then.</p>
+    </div>
+    <p class="form-error" id="mirror-key-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Close</button>
+      <button type="button" class="button secondary" id="mirror-key-print">Print</button>
+      <button type="button" class="button primary" id="mirror-key-next">I Have Written It Down</button>
+      <button type="submit" class="button primary" id="mirror-key-submit" hidden>Check It</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-accept-dialog" class="mirror-dialog wide" aria-labelledby="mirror-accept-title">
+  <form id="mirror-accept-form" class="settings-form" novalidate>
+    <h2 id="mirror-accept-title">Enter an Invitation</h2>
+    <label for="mirror-accept-text">The other server’s invitation</label>
+    <textarea id="mirror-accept-text" class="mono" rows="6" autocomplete="off" spellcheck="false" placeholder="paritas-mirror-1.…"></textarea>
+    <p class="note">Both servers have to reach each other: in the same network, or in the same Tailscale network
+      (<a href="#/settings/remote">Settings › Remote Access</a>).</p>
+    <p class="form-error" id="mirror-accept-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="mirror-accept-submit">Connect</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-copy-dialog" class="mirror-dialog wide" aria-labelledby="mirror-copy-title">
+  <form id="mirror-copy-form" class="settings-form" novalidate>
+    <h2 id="mirror-copy-title">Send a Share</h2>
+    <label for="mirror-copy-share">Share</label>
+    <select id="mirror-copy-share"></select>
+    <label for="mirror-copy-to">To</label>
+    <select id="mirror-copy-to"></select>
+    <fieldset>
+      <legend>On</legend>
+      <div class="day-picks" id="mirror-copy-days"></div>
+    </fieldset>
+    <label for="mirror-copy-at">At</label>
+    <input type="time" id="mirror-copy-at" value="02:00" required>
+    <label for="mirror-copy-limit">At most, in KiB a second</label>
+    <input type="number" id="mirror-copy-limit" min="16" step="1" placeholder="As fast as it goes">
+    <p class="note">The first time everything is sent, which can take days over a home’s internet connection. After that only
+      what is new or changed is. If the server is off at that time, it is done once it is back. You are told when it
+      fails.</p>
+    <p class="form-error" id="mirror-copy-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="mirror-copy-submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-restore-dialog" class="mirror-dialog wide" aria-labelledby="mirror-restore-title">
+  <form id="mirror-restore-form" class="settings-form" novalidate>
+    <h2 id="mirror-restore-title">Get Files Back</h2>
+    <label for="mirror-restore-from">From</label>
+    <select id="mirror-restore-from"></select>
+    <label for="mirror-restore-version">The share as it was</label>
+    <select id="mirror-restore-version"></select>
+    <label for="mirror-restore-path">Only this file or folder</label>
+    <input type="text" id="mirror-restore-path" autocomplete="off" spellcheck="false" placeholder="All of it">
+    <label for="mirror-restore-into">Into the share</label>
+    <select id="mirror-restore-into"></select>
+    <p class="note">They are put in a new folder there, called <em>Restored</em>. Nothing that is there is overwritten.</p>
+    <p class="form-error" id="mirror-restore-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="mirror-restore-submit">Get Them Back</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-invite-dialog" class="mirror-dialog wide" aria-labelledby="mirror-invite-title">
+  <form id="mirror-invite-form" class="settings-form" novalidate>
+    <h2 id="mirror-invite-title">Invite a Server</h2>
+    <div id="mirror-invite-ask">
+      <p id="mirror-invite-again" hidden>For a server that was lost or set up anew: the new one takes its place, and can read
+        its copies with its key. The old one cannot log in any more.</p>
+      <label for="mirror-invite-name">What it is called here</label>
+      <input type="text" id="mirror-invite-name" autocomplete="off" maxlength="64" placeholder="Ann’s server">
+    </div>
+    <div id="mirror-invite-made" hidden>
+      <label for="mirror-invite-text">The invitation</label>
+      <textarea id="mirror-invite-text" class="mono" rows="6" readonly></textarea>
+      <button type="button" class="button small secondary" id="mirror-invite-copy">Copy</button>
+      <p class="note">Send it to whoever has the other server, in a way that nobody else reads: who has it can send copies
+        here. It is entered there under <em>Tools › Mirror Backup</em>. It is good for a day, and shown this once.</p>
+    </div>
+    <p class="form-error" id="mirror-invite-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Close</button>
+      <button type="submit" class="button primary" id="mirror-invite-submit">Make the Invitation</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mirror-end-dialog" class="mirror-dialog" aria-labelledby="mirror-end-title">
+  <form id="mirror-end-form" novalidate>
+    <h2 id="mirror-end-title">End the Copies</h2>
+    <p>That server cannot send any more, nor get anything back. Its copies stay here, and a new invitation in its place
+      opens them again.</p>
+    <label class="confirm"><input type="checkbox" id="mirror-end-delete"> <span>Delete its copies too. They may be the last
+      there is.</span></label>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button danger" id="mirror-end-submit">End</button>
     </div>
   </form>
 </dialog>
