@@ -42,7 +42,7 @@ pub(super) const WRITES: &str = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETI
 const MOST: usize = 50;
 
 /// What every unit is kept to, but for the powers it has of root's.
-const SANDBOX: [&str; 21] = [
+const SANDBOX: [&str; 20] = [
     "NoNewPrivileges=yes",
     "ProtectSystem=strict",
     "ProtectHome=yes",
@@ -54,7 +54,6 @@ const SANDBOX: [&str; 21] = [
     "ProtectControlGroups=yes",
     "ProtectClock=yes",
     "ProtectProc=invisible",
-    "RestrictSUIDSGID=yes",
     "RestrictNamespaces=yes",
     "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
     "LockPersonality=yes",
@@ -481,21 +480,36 @@ pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String
 pub(super) fn restore(server: &Invitation, version: &str, path: &str) -> Vec<String> {
     let mut args = restic(server);
     let path = path.trim_matches('/');
-    let from = match path {
+    // It opens folders only: of a file, the one it is in, and that file of it.
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let from = match folder {
         "" => format!("{version}:{SHARE}"),
-        path => format!("{version}:{SHARE}/{path}"),
+        folder => format!("{version}:{SHARE}/{folder}"),
     };
     args.extend(
         [
             "restore",
             "--no-lock",
             "--no-cache",
+            // The disk of a virtual machine takes what is in it, not its size.
+            "--sparse",
             // Notes of the shares' own, which only the system may write.
             "--exclude-xattr=trusted.*",
             "--exclude-xattr=security.*",
         ]
         .map(String::from),
     );
+    if !name.is_empty() {
+        let mut only = String::from("--include=/");
+        for c in name.chars() {
+            // These stand for others in what restic takes.
+            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                only.push('\\');
+            }
+            only.push(c);
+        }
+        args.push(only);
+    }
     args.push(format!("--target={TARGET}"));
     args.push("--".into());
     args.push(from);
@@ -756,6 +770,10 @@ impl Sending {
             .to_vec();
         args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
         args.push(format!("--property=CapabilityBoundingSet={powers}"));
+        // What is got back is as it was, also a program that runs as its owner.
+        if powers != WRITES {
+            args.push("--property=RestrictSUIDSGID=yes".into());
+        }
         let dir = &given.name;
         args.push(format!("--property=EnvironmentFile={dir}/login"));
         args.push(format!(
@@ -1167,17 +1185,20 @@ mod tests {
     #[test]
     fn what_is_got_back() {
         let i = super::super::tests::invitation();
-        let args = restore(&i, "5e6f2d59", "/my films/one: \"two\"/");
+        let args = restore(&i, "5e6f2d59", "/my films/old/[one] *: \"two\"/");
         let end = [
+            "--include=/\\[one\\] \\*: \"two\"",
             "--target=/target",
             "--",
-            "5e6f2d59:/share/my films/one: \"two\"",
+            "5e6f2d59:/share/my films/old",
         ];
-        assert_eq!(args[args.len() - 3..], end);
-        assert_eq!(
-            restore(&i, "5e6f2d59", "").last().unwrap(),
-            "5e6f2d59:/share"
-        );
+        assert_eq!(args[args.len() - 4..], end);
+        let args = restore(&i, "5e6f2d59", "note.txt");
+        assert_eq!(args.last().unwrap(), "5e6f2d59:/share");
+        assert!(args.contains(&"--include=/note.txt".into()));
+        let args = restore(&i, "5e6f2d59", "");
+        assert_eq!(args.last().unwrap(), "5e6f2d59:/share");
+        assert!(!args.iter().any(|a| a.starts_with("--include")));
         assert!(restorable("5e6f2d59", "a/b c/ü").is_ok());
         for (version, path) in [
             ("latest", ""),

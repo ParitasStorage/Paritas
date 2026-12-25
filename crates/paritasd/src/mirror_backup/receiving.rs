@@ -329,11 +329,17 @@ impl Receiving {
         }
     }
 
-    /// Writes the logins where the program reads them; it looks again by
-    /// itself when they change.
+    /// Writes the logins where the program reads them, and has it do so: by
+    /// itself it looks every half minute, in which one that has ended would
+    /// still be good.
     fn give_logins(&self, kept: &Kept) -> Result<(), String> {
         let list: String = kept.senders.iter().map(|s| s.login.as_str()).collect();
-        self.give("logins", list.as_bytes())
+        self.give("logins", list.as_bytes())?;
+        if self.active() {
+            let hup = ["kill", "--signal=HUP", UNIT];
+            self.programs.run("systemctl", &hup)?;
+        }
+        Ok(())
     }
 
     fn give(&self, name: &str, bytes: &[u8]) -> Result<(), String> {

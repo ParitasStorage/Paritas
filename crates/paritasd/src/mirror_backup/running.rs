@@ -297,6 +297,10 @@ impl Sending {
         let Some((bytes, files)) = ran.done else {
             return Err(ran.why());
         };
+        // Folders count too, so this is not an empty one.
+        if files == 0 && !path.is_empty() {
+            return Err(format!("there is nothing called {path} in that version"));
+        }
         let mut words = format!(
             "{files} files, {}, are back",
             crate::notify::human_bytes(bytes)
