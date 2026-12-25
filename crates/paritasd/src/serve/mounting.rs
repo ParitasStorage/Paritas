@@ -134,6 +134,7 @@ impl Shared<'_> {
             self.array.reconnect(slot);
             return Ok(false);
         }
+        let _waiting = self.snapshots_wait();
         // The shares do without it only if there is a chance.
         for point in &points {
             let users = crate::fs::users_of(point);

@@ -100,9 +100,16 @@ struct Place {
 
 impl Place {
     /// Whether files of `share` are here: every disk that it may use has its
-    /// folder.
-    fn has(&self, share: &str) -> bool {
-        std::fs::read_dir(self.top.join(share)).is_ok_and(|mut d| d.next().is_some())
+    /// folder. An error if that cannot be told: a filesystem that stopped, as
+    /// its disk went missing, has files all the same.
+    fn has(&self, share: &str) -> std::result::Result<bool, String> {
+        let first = match std::fs::read_dir(self.top.join(share)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            opened => opened.and_then(|mut d| d.next().transpose()),
+        };
+        first
+            .map(|f| f.is_some())
+            .map_err(|e| format!("{} cannot be read: {e}", self.name))
     }
 
     /// The times of the snapshots of `share` here.
@@ -379,7 +386,11 @@ impl Shared<'_> {
                 .rfind(|t| *t <= now + 3600);
             let since = last.max(looks.passed.get(name).copied());
             // An empty share has nothing to keep; what it had is kept.
-            let empty = || !self.snapshot_places().iter().any(|p| p.has(name));
+            let empty = || {
+                self.snapshot_places()
+                    .iter()
+                    .all(|p| p.has(name) == Ok(false))
+            };
             if keep.due(since, now, local_offset) && !empty() {
                 if last.is_some_and(|t| self.like_snapshot(name, t, looks)) {
                     looks.passed.insert(name.clone(), now);
@@ -424,7 +435,9 @@ impl Shared<'_> {
             return false;
         }
         for place in self.snapshot_places() {
-            let there = place.has(share);
+            let Ok(there) = place.has(share) else {
+                return false;
+            };
             if there != place.times(share).contains(&time) {
                 return false;
             }
@@ -473,8 +486,12 @@ impl Shared<'_> {
         let Some(_staying) = self.files_stay() else {
             return Err(NotTaken::later("something else needs the disks"));
         };
-        let mut places = self.snapshot_places();
-        places.retain(|p| p.has(share));
+        let mut places = Vec::new();
+        for p in self.snapshot_places() {
+            if p.has(share)? {
+                places.push(p);
+            }
+        }
         if places.is_empty() {
             return Err(format!("no disk has files of share {share}").into());
         }
@@ -754,6 +771,27 @@ impl Shared<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk that cannot be read is not one without files.
+    #[test]
+    fn no_files_and_no_answer() {
+        let top = std::env::temp_dir().join(format!("paritas-place-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("media")).unwrap();
+        let place = |top: PathBuf| Place {
+            name: "disk 1".into(),
+            point: top.clone(),
+            top,
+            device: None,
+        };
+        let p = place(top.clone());
+        assert_eq!((p.has("media"), p.has("films")), (Ok(false), Ok(false)));
+        std::fs::write(top.join("media/x"), "").unwrap();
+        assert_eq!(p.has("media"), Ok(true));
+        // Something else is there: it says neither yes nor no.
+        let said = place(top.join("media/x")).has("media").unwrap_err();
+        assert!(said.starts_with("disk 1 cannot be read"), "{said}");
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     /// What was found by the files' change times holds only while the clock
     /// goes on as time does.
