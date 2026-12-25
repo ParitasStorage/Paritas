@@ -489,7 +489,7 @@ and *Cache*; **Actions**; **Unassigned Disks**; **Settings**: parity checks, fil
 down); **Shares**; **Users**;
 **Docker** (**Overview**, **Templates**, **Stacks**, **Containers**, **Images**,
 **Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **Templates**, **VM Settings**);
-**Notifications**; **Tools** (**File Explorer**, **File Transfer**, **Console**, **Packages**, and **Hardware**, with the tabs
+**Notifications**; **Tools** (**File Explorer**, **File Transfer**, **Mirror Backup**, **Console**, **Packages**, and **Hardware**, with the tabs
 *Overview*, *PCI Devices*, *USB Devices*, *SAS Cards* and *Kernel Log*); and **Settings** (**System**, **Network**, **Remote Access**,
 **UPS**, **Boot Disk**, **Notification
 Delivery**, **Update**, **Logs**, **Diagnostics**).
@@ -759,6 +759,8 @@ Logged in, it can also:
     other. Files brought here belong as those around them do. `rclone`, an
     optional package of the release, does it (`scp` for SCP): it is
     installed the first time.
+- **Keep copies on another Paritas server** (logged in), on Mirror Backup, as `paritas mirror`: invitations
+  are entered and made, the key is shown, printed and typed back, shares are sent and files got back.
 - **Change the system's settings** (logged in), on Settings › System, as
   `paritas system` does: host name and time zone, root's SSH keys and
   root's console password. When the server's clock is more than 2 minutes from
@@ -1877,16 +1879,16 @@ as `paritas-settings-<day of the week>.tar`. They are kept in
 `/etc/paritas/transfer-plans.json`, with the password for the other computer if
 it needs one: readable by root only, never shown again.
 
-### `paritas mirror show | key [--enter] | accept | send <SHARE> [--to <SERVER>] [OPTIONS] | versions <SHARE> [--to <SERVER>] | forget <SERVER>`
+### `paritas mirror show | key [--enter] | accept | send <SHARE> [--to <SERVER>] [OPTIONS] | versions [SHARE] [--to <SERVER>] | restore <VERSION> --into <SHARE> [--path <PATH>] [--from <SERVER>] | forget <SERVER>`
 
 Mirror Backup: shares are sent to another Paritas server on a schedule, encrypted
 here first, with their versions. The other server takes them in with `paritas
 mirror receive`, below. The Paritas OS only; needs `paritas serve`. Not tried
-between two real servers yet, and not there yet: getting files back with a command, removing old
-versions, and the web page.
+between two homes yet, and not there yet: removing old versions. The web page has it on
+**Tools › Mirror Backup**.
 
 - `accept` reads the other server's invitation from standard input (paste it, then
-  press Enter; a mail may have broken it into lines if it is piped in). It installs the package `restic`, looks for
+  press Enter twice; it does not matter if a mail broke it into lines). It installs the package `restic`, looks for
   the server on each of the addresses in the invitation, and makes it ready to take
   copies in. The invitation holds that server's whole certificate: one that
   answers with another is refused.
@@ -1894,8 +1896,8 @@ versions, and the web page.
   once, for all servers and shares. **Without it nobody can read the copies, not even you**: write it down,
   and keep it somewhere else than on this server. `key --enter` reads it from
   standard input, as proof that it was written down; nothing is sent before that. Capitals and
-  hyphens do not matter there. On a server that sends to nobody yet, it takes the key of an earlier server
-  instead.
+  hyphens do not matter there. On a server that sends to nobody, it takes the key of an earlier server
+  instead, whose copies can be read then (see `receive invite --instead-of`).
 - `send photos` sends that share, every day at 02:00 unless something else is
   chosen. Given again, it changes what is given and leaves the rest:
 
@@ -1909,8 +1911,13 @@ versions, and the web page.
   | `--pause [BOOL]` | Let it wait; `--pause false` goes on. |
   | `--stop` | Send it no more. The copies there stay. |
 
-- `versions photos` lists the versions the other server has, the newest first: the name, the time, and how
-  many files and bytes are in each.
+- `versions` lists the versions the other server has, the newest first: the name, the share, the time, and how
+  many files and bytes are in each. `versions photos` lists those of that share only.
+- `restore 68b14297 --into photos` gets a version back, in the background, into a new folder *Restored
+  68b14297* of the share named. Nothing that is there is overwritten. `--path holiday/beach.jpg` gets only that file or
+  folder of it. The files keep their owners, modes and times; an owner is a number, so on a server that was set up anew
+  it may be another user. `--from` says which server, if there is more than one. The File Explorer shows how far it
+  is, under *Transfers*, and cancels it.
 - `show` prints whether the key was typed back, the servers, and each share with
   its days, its time and how it went last.
 - `forget` sends nothing more to a server. The copies there stay.
@@ -1918,18 +1925,20 @@ versions, and the web page.
 Each run takes a snapshot of the share, sends what the other server does not have yet, and
 removes the snapshot. Where a disk has ext4, which has no snapshots, the share is sent as
 it is, and files may change meanwhile. A share is not sent while one of its disks is not mounted or is being checked, as
-its files would seem to be deleted. A run that was stopped goes on from what is there already; one that was missed, as the
-server was off, is made up for once. A run that fails is told of the first time and each seventh time after that, with the
+its files would seem to be deleted. A run that was stopped goes on from what is there already, as soon as it can if it was the array that stopped; one that was missed, as the
+server was off, is made up for once. To one server, one share is sent at a time. A run ends at once if the other server has no room or
+answers with another certificate, and after five minutes without an answer. A run that fails is told of the first time and each seventh time after that, with the
 age of the last copy, as is the first that works again.
 
-What is set is kept in `/etc/paritas/mirror-sending.json`, for root only, with the key and the
-logins: they are in the backups of the settings too. Do not keep one of those with whoever has the copies.
+What is set is kept in `/etc/paritas/mirror-sending.json`, with the logins, and the key beside it in
+`mirror-key.json`, both for root only. The backups of the settings have both: do not give one to whoever has the
+copies. The key is left out only where a scheduled transfer sends the settings to another computer.
 
 The other server has the copies as an ordinary [restic](https://restic.net/) repository. Any restic
 opens it, with the key as the password, exactly as it is shown: in capitals, with the hyphens. The
 [guide](https://github.com/ParitasStorage/ParitasOS/blob/development/docs/wiki/Mirror-Backup.md) has the steps.
 
-### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> | end <NAME> [--delete [--yes]]`
+### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> [--instead-of <SERVER>] | end <NAME> [--delete [--yes]]`
 
 Mirror Backup: this server takes in the encrypted copies of other Paritas
 servers, sent with the commands above. The Paritas OS only; needs
@@ -1945,7 +1954,10 @@ servers, sent with the commands above. The Paritas OS only; needs
   server alone. Who has the text can send copies here until it ends, so give
   it in a way nobody else reads. It is shown this once, and forgotten after a
   day if it was not used.
-- `show` lists who sends, by name and login, and whether they have begun.
+- `invite "Ann's" --instead-of "Ann's"` is for a server that was lost or set up anew. `--instead-of` names the
+  old one, by its name or login; the login of copies whose server was ended will do, too. The new server gets its place: it can read the copies, once its
+  key was entered there (`paritas mirror key --enter`, before `accept`), and adds to them. The old login ends at once.
+- `show` lists who sends, by name and login, whether they have begun, and copies whose server sends no more.
 - `end` takes a server's login away. Its copies stay, unless `--delete`.
 - `off` takes no more copies in, and keeps everything that is there.
 

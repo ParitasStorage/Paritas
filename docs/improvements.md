@@ -282,13 +282,17 @@ to try, and not to build:
   **Begun 2026-12-25** ([ADR 0006](adr/0006-mirror-backup.md)): a server takes copies in
   (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`), and sends its
   own shares, encrypted, on days and at a time chosen, from a snapshot (`paritas mirror accept`, `key`,
-  `send`, `versions`), not yet tried between two servers. Not yet: restoring by a command, removing old versions, the web
-  page, the first copy on a disk that is carried over, a folder instead of a whole share, reading
-  back now and then what is there, a new server that has the key only (its invitation leads to a new, empty
-  folder), a notification where the
-  receiver is full, and following the share the copies are in when that is renamed. Who may write to that share
-  cannot open the copies, but can rename their folder: a share of their own, not shared over the network, is
-  best, and should be what the page suggests.
+  `send`, `versions`), and gets files back (`restore`), a new server in the place of a lost one with the key
+  (`receive invite --instead-of`). The web page has all of it (*Tools › Mirror Backup*). Not yet tried between two
+  homes. Not yet:
+  - Removing old versions: the copies only grow.
+  - The first copy on a disk that is carried over, and a folder instead of a whole share.
+  - Reading back now and then what is there.
+  - A notification where the receiver is full, and following the share the copies are in when that is renamed.
+  - Settings that a scheduled transfer sent have the other server, and not the key. A server restored from them
+    says that the key typed in is not the right one, until the other server is forgotten.
+  - Copies whose server was ended without deleting them cannot be deleted by Paritas, only by hand or by inviting a
+    server in their place and ending that.
 
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby

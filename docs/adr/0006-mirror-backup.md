@@ -1,7 +1,7 @@
 # ADR 0006: Mirror Backup keeps restic repositories on another Paritas server
 
-- **Status:** Accepted: restic (2026-12-25, by the maintainer). Receiving and sending are built; sending has not been
-  tried between two real servers yet
+- **Status:** Accepted: restic (2026-12-25, by the maintainer). Receiving, sending, restoring and the web page are built;
+  removing old versions (point 5) is not, nor has it been tried between two homes
 - **Date:** 2026-12-25
 
 ## Context
