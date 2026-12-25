@@ -45,16 +45,20 @@ pub(super) fn run(shared: &Shared<'_>) {
                 continue;
             }
             if !std::mem::replace(&mut tidied, true) {
+                sending.tidy();
                 shared.forget_what_was_sent();
             }
-            let mut next = sending.asked();
+            let asked = sending.asked().into_iter().map(|c| (c, true));
+            let mut next: Vec<(Copy, bool)> = asked.collect();
             if began.elapsed() > SETTLES {
-                next.extend(sending.due(local_now()));
+                next.extend(sending.due(local_now()).into_iter().map(|c| (c, false)));
             }
-            for copy in next {
+            for (copy, asked) in next {
                 if sending.begin(&copy) {
                     let root = &root;
                     s.spawn(move || shared.send_copy(&copy, root));
+                } else if asked {
+                    sending.ask_again(copy);
                 }
             }
         }

@@ -450,6 +450,21 @@ pub(super) fn list_what_is_there(server: &Invitation) -> Vec<String> {
     args
 }
 
+/// What is asked of restic before that: a run that was killed, as by a power
+/// cut, leaves its lock, and nothing is listed as long as that is there. One
+/// copy at a time is sent to a server, so none of this host is in use.
+pub(super) fn unlock(server: &Invitation) -> Vec<String> {
+    let mut args = restic(server);
+    args.push("unlock".into());
+    args
+}
+
+/// Whether a copy to `server` is among those `running`.
+pub(super) fn busy(running: &[String], server: &str) -> bool {
+    let to = |name: &String| name.rsplit(' ').next() == Some(server);
+    running.iter().any(to)
+}
+
 /// What is asked of restic to copy a share.
 pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String> {
     let mut args = restic(server);
@@ -595,7 +610,19 @@ impl Sending {
         if !asked.contains(copy) {
             asked.push(copy.clone());
         }
-        Ok(format!("share {share} is being sent"))
+        Ok(if busy(&self.running.lock().unwrap(), to) {
+            format!("share {share} is sent after the one that is being sent there now")
+        } else {
+            format!("share {share} is being sent")
+        })
+    }
+
+    /// Asks for `copy` again, whose server takes another one now.
+    pub fn ask_again(&self, copy: Copy) {
+        let mut asked = self.asked.lock().unwrap();
+        if !asked.contains(&copy) {
+            asked.push(copy);
+        }
     }
 
     /// Those asked for, which are not any more.
@@ -1180,6 +1207,14 @@ mod tests {
             "/share",
         ];
         assert_eq!(args[2..], rest);
+    }
+
+    #[test]
+    fn one_at_a_time_to_a_server() {
+        let running = [name_of("my films", "m1"), name_of("m2", "m3")];
+        assert!(busy(&running, "m1") && busy(&running, "m3"));
+        // A share may be called as a server's login is.
+        assert!(!busy(&running, "m2") && !busy(&[], "m1"));
     }
 
     #[test]

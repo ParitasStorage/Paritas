@@ -2,8 +2,8 @@
 //! progress, and how it went kept.
 
 use super::sending::{
-    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, list_what_is_there,
-    name_of, plainer, restore,
+    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, busy,
+    list_what_is_there, name_of, plainer, restore, unlock,
 };
 use super::{Said, said};
 use crate::files::{FileJobs, JobState};
@@ -109,7 +109,7 @@ impl Sending {
             .filter(|c| !c.paused)
             .filter(|c| {
                 let name = name_of(&c.share, &c.to);
-                !running.contains(&name)
+                !busy(&running, &c.to)
                     && past.get(&name).is_some_and(|k| {
                         k.again || crate::plans::due(&c.days, &c.at, k.day, now).is_some()
                     })
@@ -126,15 +126,35 @@ impl Sending {
             .ok_or_else(|| format!("share {share} is not sent there"))
     }
 
-    /// Notes that `copy` is being sent: `false` if it is already.
+    /// Notes that `copy` is being sent: `false` if it is already, or if another
+    /// is to the same server. Two at once are in each other's way there.
     pub fn begin(&self, copy: &Copy) -> bool {
-        let name = name_of(&copy.share, &copy.to);
         let mut running = self.running.lock().unwrap();
-        if running.contains(&name) {
+        if busy(&running, &copy.to) {
             return false;
         }
-        running.push(name);
+        running.push(name_of(&copy.share, &copy.to));
         true
+    }
+
+    /// At the server's start: ends what an earlier one, which died, had begun.
+    pub fn tidy(&self) {
+        for unit in ["paritas-mirror-sending-*", "paritas-mirror-restoring-*"] {
+            let _ = self.programs.run("systemctl", &["stop", unit]);
+        }
+    }
+
+    /// Notes that what is sent of `name` from now on is in no list, until it
+    /// came to its end: whatever ends it, a power cut too. Whether that was so
+    /// before.
+    fn unlisted_from_now(&self, name: &str) -> bool {
+        let mut past = self.past.lock().unwrap();
+        let known = past.entry(name.to_string()).or_default();
+        let before = std::mem::replace(&mut known.unlisted, true);
+        if !before {
+            self.keep_past(&past);
+        }
+        before
     }
 
     /// Notes how it went, and says what to tell of it, if anything. `began` is
@@ -210,20 +230,21 @@ impl Sending {
             "--setenv=RESTIC_CACHE_DIR=/cache".into(),
             // Once in two seconds is often enough to be told how far it is.
             "--setenv=RESTIC_PROGRESS_FPS=0.5".into(),
-            // It keeps what it sent when it is asked to stop, if it has the time.
-            "--property=KillSignal=SIGINT".into(),
-            "--property=TimeoutStopSec=30".into(),
+            // At once, or not for minutes, where the other server is away.
+            "--property=TimeoutStopSec=10".into(),
         ];
-        let known = name_of(&copy.share, &copy.to);
-        let unlisted = {
-            let past = self.past.lock().unwrap();
-            past.get(&known).is_some_and(|k| k.unlisted)
-        };
-        if unlisted {
-            let args = [Sending::unit(&given, "", &more), list_what_is_there(server)];
-            // It cannot remove the lists it replaces (403), which harm nothing;
-            // whatever else is wrong, the copy itself will say.
-            let _ = self.run_to_end(&unit, &args.concat(), jobs, id, stop);
+        if self.unlisted_from_now(&name_of(&copy.share, &copy.to)) {
+            // To see whether the one that left a lock still runs, restic sends
+            // a signal to whatever has its number now: not here.
+            let mut alone = more.to_vec();
+            alone.push("--property=SystemCallFilter=~kill pidfd_send_signal".into());
+            alone.push("--property=SystemCallErrorNumber=EPERM".into());
+            for what in [unlock(server), list_what_is_there(server)] {
+                let args = [Sending::unit(&given, "", &alone), what];
+                // It cannot remove the lists it replaces (403), which harm
+                // nothing; whatever else is wrong, the copy itself will say.
+                let _ = self.run_to_end(&unit, &args.concat(), jobs, id, stop);
+            }
         }
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let args = [
@@ -283,7 +304,7 @@ impl Sending {
                 quoted(&[target, Path::new(TARGET)])
             ),
             "--setenv=RESTIC_PROGRESS_FPS=0.5".into(),
-            "--property=TimeoutStopSec=30".into(),
+            "--property=TimeoutStopSec=10".into(),
         ];
         let args = [
             Sending::unit(&given, WRITES, &more),
