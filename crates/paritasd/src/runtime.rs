@@ -125,8 +125,9 @@ const CHUNK: u64 = 4 << 20;
 const DEFAULT_STEP_BYTES: u64 = 512 << 20;
 
 /// How many times a request is retried after members fail under it, or
-/// after a read error is corrected.
-const MAX_RETRIES: usize = 3;
+/// after a read error is corrected: as many can vanish at once as there can be
+/// parity disks, and some more.
+const MAX_RETRIES: usize = 3 + paritas_core::coefficients::MAX_PARITY;
 
 /// Read errors corrected on one member before it is failed, as in md: a disk
 /// that keeps growing bad sectors is on its way out.
@@ -4817,6 +4818,36 @@ mod tests {
             assert_eq!(read_slot_at(&array, 1, at * MIB, 4096), [what; 4096]);
         }
         array.stop().unwrap();
+    }
+
+    /// Disks that vanish, all at once, have nothing at any place, rather than
+    /// a place that cannot be read: what is asked for is made from the others at
+    /// the first try, for as many as parity covers.
+    #[test]
+    fn as_many_vanish_at_once_as_parity_covers() {
+        for gone in [[2, 3], [2, 0], [4, 1]] {
+            let rig = Rig::new();
+            let (array, _) = rig.start(&[]);
+            run_to_completion(&array);
+            let was: Vec<Vec<u8>> = (0..3)
+                .map(|slot| read_slot_at(&array, slot, MIB, 8192))
+                .collect();
+            for disk in gone {
+                let f = std::fs::File::options()
+                    .write(true)
+                    .open(&rig.disks[disk].path);
+                f.unwrap().set_len(0).unwrap();
+            }
+            for (slot, was) in was.iter().enumerate() {
+                let mut buf = vec![0; 8192];
+                array.read(slot, MIB, &mut buf).unwrap();
+                assert!(buf == *was, "disk {} with {gone:?} gone", slot + 1);
+            }
+            // A parity disk that vanished is noticed as something is written.
+            array.write(0, MIB, &[9; 4096], true).unwrap();
+            assert_eq!(array.health().spare_redundancy, Some(0), "{gone:?}");
+            assert_eq!(read_slot_at(&array, 0, MIB, 4096), [9; 4096]);
+        }
     }
 
     /// A place that cannot be read stays an error without parity, and costs the

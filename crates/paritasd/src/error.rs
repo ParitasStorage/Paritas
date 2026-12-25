@@ -56,9 +56,12 @@ pub(crate) const WRITE: &str = "write";
 impl Error {
     /// Whether this is a device read that failed, as from an unreadable
     /// sector (as opposed to a write, flush, or anything else). Not one
-    /// that hung (see [`is_hung`](Self::is_hung)).
+    /// that hung (see [`is_hung`](Self::is_hung)), nor one from a device that
+    /// is gone, on which nothing can be put right.
     pub fn is_read_error(&self) -> bool {
-        matches!(self, Error::Io { action, .. } if *action == READ) && !self.is_hung()
+        matches!(self, Error::Io { action, .. } if *action == READ)
+            && !self.is_hung()
+            && !self.is_device_gone()
     }
 
     /// Whether this is a device write that failed (not a flush, nor
@@ -74,13 +77,16 @@ impl Error {
     }
 
     /// Whether the device is gone (unplugged, or removed by the kernel):
-    /// trying again cannot help.
+    /// trying again cannot help. The kernel answers a read of one with
+    /// nothing, as past the end of a file: nobody reads past the end of a
+    /// device otherwise.
     pub fn is_device_gone(&self) -> bool {
         const ENXIO: i32 = 6;
         const ENODEV: i32 = 19;
-        matches!(self, Error::Io { source, .. }
+        matches!(self, Error::Io { source, path, .. }
             if matches!(source.raw_os_error(), Some(ENXIO | ENODEV))
-                || source.kind() == io::ErrorKind::NotFound)
+                || matches!(source.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof)
+                || path.starts_with("/dev") && !path.exists())
     }
 
     pub(crate) fn io(path: &Path, action: &'static str) -> impl FnOnce(io::Error) -> Error {
