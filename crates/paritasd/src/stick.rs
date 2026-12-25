@@ -160,6 +160,11 @@ impl StickStatus {
 /// `name/`, in a fixed order with each file's modification time, so that
 /// the same files make the same archive.
 pub fn archive(root: &Path, name: &str) -> io::Result<Vec<u8>> {
+    archive_without(root, name, &[])
+}
+
+/// [`archive`], without the files called one of `without`, wherever they are.
+pub fn archive_without(root: &Path, name: &str, without: &[&str]) -> io::Result<Vec<u8>> {
     let mut entries = Vec::new();
     walk(root, Path::new(name), &mut entries)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -170,6 +175,13 @@ pub fn archive(root: &Path, name: &str) -> io::Result<Vec<u8>> {
     for (name, path, dir) in entries {
         // Half-written: the file it becomes is in the archive.
         if !dir && name.ends_with(".tmp") {
+            continue;
+        }
+        if name
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| without.contains(&n))
+        {
             continue;
         }
         let meta = match fs::metadata(&path) {
@@ -1031,6 +1043,22 @@ mod tests {
             at += size.next_multiple_of(512);
         }
         out
+    }
+
+    #[test]
+    fn a_file_is_left_out_of_an_archive() {
+        let dir = std::env::temp_dir().join(format!("paritas-without-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("paritas")).unwrap();
+        for f in ["mirror-key.json", "mirror-key.json.tmp", "shares.json"] {
+            std::fs::write(dir.join("paritas").join(f), f).unwrap();
+        }
+        let has = |tar: &[u8], what: &str| tar.windows(what.len()).any(|w| w == what.as_bytes());
+        let all = archive(&dir, "config").unwrap();
+        assert!(has(&all, "mirror-key.json"));
+        let tar = archive_without(&dir, "config", &["mirror-key.json"]).unwrap();
+        assert!(has(&tar, "shares.json") && !has(&tar, "mirror-key"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

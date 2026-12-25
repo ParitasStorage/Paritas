@@ -1186,7 +1186,7 @@ mod sys {
             if !self.plans.begin(&name) {
                 return Err(format!("{name} is under way already"));
             }
-            let started = crate::notify::now();
+            let (started, began) = (crate::notify::now(), local_now());
             let settings = plan.what == What::Settings;
             let mut t = plan.transfer;
             if settings {
@@ -1206,7 +1206,7 @@ mod sys {
                     message: message.to_string(),
                     bytes,
                 };
-                let told = me.plans.end(&name, run, local_now());
+                let told = me.plans.end(&name, run, began);
                 if let Some((bad, subject, body)) = told
                     && let Some(notifier) = me.notifier.get()
                 {
@@ -1253,7 +1253,10 @@ mod sys {
         /// `given`, named `name`: the folder.
         fn put_settings(&self, given: &Given, name: &str) -> Result<OwnedFd, String> {
             let stick = crate::stick::in_system(Path::new(crate::system::STICK));
-            let tar = crate::stick::archive(&stick, "config")
+            // The other computer may be the one with the copies that this key
+            // opens.
+            let without = [crate::mirror_backup::sending::KEY_FILE];
+            let tar = crate::stick::archive_without(&stick, "config", &without)
                 .map_err(|e| format!("this server's settings: {e}"))?;
             let here = given.dir.join("here");
             std::fs::create_dir(&here).map_err(|e| format!("{}: {e}", here.display()))?;

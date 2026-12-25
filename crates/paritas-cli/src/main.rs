@@ -231,7 +231,7 @@ enum SystemCommand {
 enum UpdateCommand {
     /// Download a release and put it on the stick, keeping the version
     /// running to start instead; it starts at the next restart. The newest
-    /// release if no version or file is given.
+    /// release if no version or file is given, but never a test release.
     Install {
         /// The version, as `paritas system update` lists it.
         version: Option<String>,
@@ -446,9 +446,8 @@ enum Command {
     /// folding it into parity; it can be used at once. A data disk larger
     /// than the smallest parity disk is used as far as that. With --parity,
     /// add it as a new parity disk instead (Q after P), computed from the
-    /// data disks. While `serve` runs, the array must be stopped (`paritas
-    /// stop`): the server adds the disk and starts the array again, the
-    /// work going on in the background. Otherwise this starts the array,
+    /// data disks. While `serve` runs, the server does it, with the array in
+    /// use or stopped, and the work goes on in the background. Otherwise this starts the array,
     /// adds the disk, runs the work, and stops cleanly; Ctrl-C stops after
     /// the current step, and `run` or `serve` resumes it.
     Add {
@@ -466,7 +465,8 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
-    /// Start the array, check its parity, and stop it cleanly.
+    /// Check parity: `paritas serve`, if it runs, does it in the background.
+    /// Without it, the array is started, checked, and stopped cleanly.
     Check {
         /// What to do about mismatches: report, rewrite (parity) or repair
         /// (fix the member identified as corrupt, data or parity).

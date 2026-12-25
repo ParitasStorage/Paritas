@@ -20,20 +20,22 @@ const SOME_LEFT_OUT: i32 = 3;
 /// How a run ended: how, what there is to say, and the bytes that were new.
 pub type Outcome = (JobState, String, u64);
 
-/// A path, or two with a colon between them, as systemd reads it in a setting.
+/// Paths with a colon between them, as systemd reads them in a setting: quotes
+/// around each.
 fn quoted(paths: &[&Path]) -> String {
     let one = |p: &&Path| {
-        let mut out = String::new();
+        let mut out = String::from("\"");
         for c in p.display().to_string().chars() {
             if matches!(c, '\\' | '"' | ':') {
                 out.push('\\');
             }
             out.push(c);
         }
+        out.push('"');
         out
     };
     let all: Vec<String> = paths.iter().map(one).collect();
-    format!("\"{}\"", all.join(":"))
+    all.join(":")
 }
 
 /// What is told of a run: whether it is bad news, a subject and the text.
@@ -87,9 +89,9 @@ impl Sending {
             .filter(|c| {
                 let name = name_of(&c.share, &c.to);
                 !running.contains(&name)
-                    && past
-                        .get(&name)
-                        .is_some_and(|k| crate::plans::due(&c.days, &c.at, k.day, now).is_some())
+                    && past.get(&name).is_some_and(|k| {
+                        k.again || crate::plans::due(&c.days, &c.at, k.day, now).is_some()
+                    })
             })
             .collect()
     }
@@ -114,8 +116,10 @@ impl Sending {
         true
     }
 
-    /// Notes how it went, and says what to tell of it, if anything.
-    pub fn end(&self, copy: &Copy, run: Sent, now: Local) -> Option<(bool, String, String)> {
+    /// Notes how it went, and says what to tell of it, if anything. `began` is
+    /// when it did: one that goes on past midnight has not had the next day's
+    /// turn.
+    pub fn end(&self, copy: &Copy, run: Sent, began: Local) -> Option<(bool, String, String)> {
         let name = name_of(&copy.share, &copy.to);
         self.running.lock().unwrap().retain(|r| *r != name);
         let kept: Kept = self.kept();
@@ -127,8 +131,9 @@ impl Sending {
         let server = kept.servers.iter().find(|s| s.name == copy.to)?;
         let mut past = self.past.lock().unwrap();
         let known: &mut Past = past.entry(name).or_default();
-        if run.result != Ended::CutShort {
-            known.day = now.day;
+        known.again = run.result == Ended::CutShort;
+        if !known.again {
+            known.day = crate::plans::turn(&copy.days, &copy.at, known.day, began);
         }
         let tell = told(&copy.share, &server.server, &run, &known.runs);
         known.runs.insert(0, run);
@@ -207,17 +212,23 @@ impl Sending {
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !ended.load(Ordering::SeqCst) {
+                    // Again until it has: the unit may not be there yet.
                     if stop.load(Ordering::SeqCst) {
                         let _ = self.programs.run("systemctl", &["stop", &unit]);
-                        break;
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
             });
             // What went wrong is said there: read meanwhile, or it would wait.
             let said_there = s.spawn(move || {
-                let lines = BufReader::new(err).lines().map_while(Result::ok);
-                lines.take(200).collect::<Vec<_>>().join("\n")
+                let mut kept = Vec::new();
+                // To its end, or restic is ended by what it cannot say.
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if kept.len() < 200 {
+                        kept.push(line);
+                    }
+                }
+                kept.join("\n")
             });
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 match said(&line) {
@@ -273,7 +284,7 @@ mod tests {
     #[test]
     fn paths_are_quoted_for_systemd() {
         let (a, b) = (Path::new("/mnt/user/my films"), Path::new("/share"));
-        assert_eq!(quoted(&[a, b]), "\"/mnt/user/my films:/share\"");
+        assert_eq!(quoted(&[a, b]), r#""/mnt/user/my films":"/share""#);
         // A colon in a name is not the one between the two.
         let odd = Path::new("/mnt/a:b\\\"c");
         assert_eq!(quoted(&[odd]), "\"/mnt/a\\:b\\\\\\\"c\"");

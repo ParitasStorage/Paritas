@@ -4,8 +4,10 @@ use crate::machines::ask;
 use crate::{CmdResult, done};
 use clap::Subcommand;
 use paritasd::control::{Request, Response};
-use paritasd::mirror_backup::receiving::{self, ReceivingInfo};
-use paritasd::mirror_backup::sending::{self, Copy, SendingInfo};
+use paritasd::mirror_backup::receiving::ReceivingInfo;
+use paritasd::mirror_backup::sending::{Copy, SendingInfo};
+#[cfg(target_os = "linux")]
+use paritasd::mirror_backup::{receiving, sending};
 use paritasd::plans::Ended;
 
 #[derive(Subcommand)]
@@ -92,6 +94,11 @@ pub enum ReceiveCommand {
     Invite {
         /// What the other server is to be called here, such as "Ann's".
         name: String,
+        /// It takes the place of a server that sent here before and was lost:
+        /// that one's name or login, as shown. With its key, the new server
+        /// can read what the lost one sent.
+        #[arg(long, value_name = "SERVER")]
+        instead_of: Option<String>,
     },
     /// Let a server send no more; its copies stay.
     End {
@@ -171,8 +178,9 @@ fn typed(what: &str) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::{IsTerminal, Read};
     let mut text = String::new();
     if std::io::stdin().is_terminal() {
-        eprintln!("{what}, then press Enter:");
-        std::io::stdin().read_line(&mut text)?;
+        eprintln!("{what}, then press Enter twice:");
+        // To an empty line: a mail may have broken it into several.
+        while std::io::stdin().read_line(&mut text)? > 1 {}
     } else {
         std::io::stdin().take(16 * 1024).read_to_string(&mut text)?;
     }
@@ -285,7 +293,8 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
                 Response::MirrorKey(key) => {
                     println!("{key}");
                     eprintln!(
-                        "\nWithout this key nobody can read the copies, you neither. Write it down, \
+                        "\nWithout this key nobody can read the copies, you neither. Write it down as \
+                         it is, with the lines and in capitals, \
                          keep it somewhere else than this server, and then type it in: paritas mirror \
                          key --enter"
                     );
@@ -376,17 +385,23 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
             settings.enabled = false;
             done(ask(Request::SetMirrorReceiving { settings })?)
         }
-        ReceiveCommand::Invite { name } => match ask(Request::InviteMirror { label: name })? {
-            Response::MirrorInvitation(text) => {
-                println!("{text}");
-                eprintln!(
-                    "\nGive this to the other server, in a way that nobody else reads. It is \
-                     good for a day, and shown this once."
-                );
-                Ok(())
+        ReceiveCommand::Invite { name, instead_of } => {
+            let again = match instead_of {
+                Some(old) => Some(sender_called(&info()?, &old)?),
+                None => None,
+            };
+            match ask(Request::InviteMirror { label: name, again })? {
+                Response::MirrorInvitation(text) => {
+                    println!("{text}");
+                    eprintln!(
+                        "\nGive this to the other server, in a way that nobody else reads. It is \
+                         good for a day, and shown this once."
+                    );
+                    Ok(())
+                }
+                other => done(other),
             }
-            other => done(other),
-        },
+        }
         ReceiveCommand::End { name, delete, yes } => {
             let senders = info()?.senders;
             let mut called = senders.iter().filter(|s| s.name == name || s.label == name);
@@ -410,6 +425,24 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
             let name = sender.name.clone();
             done(ask(Request::EndMirror { name, delete })?)
         }
+    }
+}
+
+/// The login of the sending server called `name`, or of copies that are left.
+fn sender_called(i: &ReceivingInfo, name: &str) -> Result<String, String> {
+    let known = i.senders.iter();
+    let mut called = known.filter(|s| s.name == name || s.label == name);
+    match (called.next(), called.next()) {
+        (Some(s), None) => Ok(s.name.clone()),
+        (Some(_), Some(_)) => Err(format!(
+            "more than one is called {name}: give the login shown beside it"
+        )),
+        (None, _) => i
+            .left
+            .iter()
+            .find(|l| *l == name)
+            .cloned()
+            .ok_or_else(|| format!("no server called {name} sends here")),
     }
 }
 
@@ -440,5 +473,8 @@ fn show(i: &ReceivingInfo) {
             x.name,
             if x.used { "sends here" } else { "invited" }
         );
+    }
+    for l in &i.left {
+        println!("copies     {l}  of a server that sends no more");
     }
 }

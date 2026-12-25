@@ -24,6 +24,10 @@ use std::time::Duration;
 /// Where what is set is kept by default. It has the key and the logins, and is
 /// for root only, as the whole boot stick is.
 pub const DEFAULT_CONFIG: &str = "/etc/paritas/mirror-sending.json";
+/// The key, beside it. In a file of its own, as it is left out where this
+/// server's settings are sent to another computer: that may be the one with
+/// the copies.
+pub const KEY_FILE: &str = "mirror-key.json";
 /// Where a unit finds what it is given.
 const RUN: &str = "/run/paritas";
 /// Where it finds the share: the same each time, as restic goes by it.
@@ -81,12 +85,20 @@ pub struct Copy {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Kept {
-    /// The key, and whether someone typed it back.
+    /// The key, and whether someone typed it back: in [`KEY_FILE`].
+    #[serde(skip)]
     pub(super) key: Option<String>,
+    #[serde(skip)]
     noted: bool,
     /// The servers, as they invited this one.
     pub(super) servers: Vec<Invitation>,
     pub(super) copies: Vec<Copy>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct KeptKey {
+    key: String,
+    noted: bool,
 }
 
 /// One time a copy was sent.
@@ -108,6 +120,9 @@ pub struct Sent {
 pub(super) struct Past {
     /// The last day whose turn was taken, or that needs none.
     pub(super) day: i64,
+    /// Whether the last run was cut short, and goes on as soon as it can.
+    #[serde(default)]
+    pub(super) again: bool,
     /// The newest first.
     pub(super) runs: Vec<Sent>,
 }
@@ -290,11 +305,16 @@ pub(super) fn plainer(text: &str) -> String {
     let full = "the other server has no more room for the copies";
     let known = [
         (
-            "401",
+            "(401)",
             "the other server does not know this one any more: ask for a new invitation",
         ),
-        ("413", full),
-        ("507", full),
+        ("(413)", full),
+        ("(507)", full),
+        // What restic-rest-server says when its limit is reached.
+        (
+            "(500)",
+            "the other server could not store the copies: most likely it has no more room for them",
+        ),
         (
             "certificate",
             "the other server has another certificate than the one of its invitation",
@@ -350,7 +370,9 @@ pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String
             // Each snapshot of a share has its files anew: they are the same
             // if their size and time are.
             "--ignore-inode",
-            "--ignore-ctime",
+            // Compared with the last copy of the same share: every one of them
+            // has the same path.
+            "--group-by=tags",
         ]
         .map(String::from),
     );
@@ -434,16 +456,32 @@ impl Sending {
     }
 
     pub(super) fn kept(&self) -> Kept {
-        self.config
-            .as_deref()
-            .and_then(crate::record::load)
-            .unwrap_or_default()
+        let Some(file) = &self.config else {
+            return Kept::default();
+        };
+        let mut kept: Kept = crate::record::load(file).unwrap_or_default();
+        if let Some(k) = crate::record::load::<KeptKey>(&file.with_file_name(KEY_FILE)) {
+            (kept.key, kept.noted) = (Some(k.key), k.noted);
+        }
+        kept
     }
 
     fn save(&self, kept: &Kept) -> Result<(), String> {
         let file = self.config.as_deref().ok_or(NOT_MANAGED)?;
-        let text = serde_json::to_vec_pretty(kept).expect("serialises");
-        crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
+        let write = |file: &Path, text: Vec<u8>| {
+            crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
+        };
+        if let Some(key) = &kept.key {
+            let at = file.with_file_name(KEY_FILE);
+            let key = KeptKey {
+                key: key.clone(),
+                noted: kept.noted,
+            };
+            if crate::record::load(&at).as_ref() != Some(&key) {
+                write(&at, serde_json::to_vec_pretty(&key).expect("serialises"))?;
+            }
+        }
+        write(file, serde_json::to_vec_pretty(kept).expect("serialises"))
     }
 
     /// How it is.
@@ -943,6 +981,10 @@ mod tests {
         // Half past two is over for today.
         assert_eq!(info.copies.len(), 1);
         assert_eq!(info.copies[0].next_in_days, Some(1));
+        // The key is in the file that is left out of settings sent elsewhere,
+        // and in no other.
+        let read = |name: &str| std::fs::read_to_string(rig.root.join("stick").join(name)).unwrap();
+        assert!(read(KEY_FILE).contains(&key) && !read("sending.json").contains(&key));
         // What is shown has none of the secrets.
         let shown = serde_json::to_string(&info).unwrap();
         assert!(!shown.contains(&key) && !shown.contains(&i.password));
@@ -967,7 +1009,7 @@ mod tests {
             "--json",
             "backup",
             "--ignore-inode",
-            "--ignore-ctime",
+            "--group-by=tags",
             "--host=tower",
             "--tag=share=my films",
             "--limit-upload=500",
@@ -994,6 +1036,8 @@ mod tests {
         assert!(why.contains("new invitation"), "{why}");
         let why = told("x509: certificate signed by unknown authority");
         assert!(why.contains("another certificate"), "{why}");
+        let why = told("unexpected HTTP response (500): 500 Internal Server Error");
+        assert!(why.contains("no more room"), "{why}");
         assert_eq!(told("something else"), "something else");
         assert_eq!(plainer("one\nFailed to start\n"), "Failed to start");
     }

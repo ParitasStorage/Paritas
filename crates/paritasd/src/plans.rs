@@ -189,6 +189,13 @@ pub(crate) fn due(days: &[u8], at: &str, last: i64, now: Local) -> Option<i64> {
         .find(|d| on_day(days, *d))
 }
 
+/// The last day whose turn is taken, once what began at `began` is done: the
+/// one that was due then. One that was started by hand takes none that is still
+/// to come.
+pub(crate) fn turn(days: &[u8], at: &str, last: i64, began: Local) -> i64 {
+    due(days, at, last, began).unwrap_or(last)
+}
+
 /// Days from `now` to its next turn.
 pub(crate) fn next(days: &[u8], at: &str, last: i64, now: Local) -> Option<u32> {
     if due(days, at, last, now).is_some() {
@@ -377,11 +384,12 @@ impl Plans {
     }
 
     /// Notes how `name` went, and says what to tell of it, if anything:
-    /// whether it is bad news, a subject and the text.
-    pub fn end(&self, name: &str, run: Run, now: Local) -> Option<(bool, String, String)> {
+    /// whether it is bad news, a subject and the text. `began` is when it did:
+    /// one that goes on past midnight has not had the next day's turn.
+    pub fn end(&self, name: &str, run: Run, began: Local) -> Option<(bool, String, String)> {
         self.running.lock().unwrap().retain(|r| r != name);
         // Forgotten meanwhile.
-        self.get(name).ok()?;
+        let plan = self.get(name).ok()?;
         let mut past = self.past.lock().unwrap();
         let known = past.entry(name.to_string()).or_default();
         let failed_before = known
@@ -390,7 +398,7 @@ impl Plans {
             .find(|r| matches!(r.result, Ended::Done | Ended::Failed))
             .is_some_and(|r| r.result == Ended::Failed);
         if run.result != Ended::CutShort {
-            known.day = now.day;
+            known.day = turn(&plan.days, &plan.at, known.day, began);
         }
         let told = match run.result {
             Ended::Failed => Some((
@@ -503,6 +511,32 @@ mod tests {
             at: "02:30".into(),
             ..Plan::default()
         }
+    }
+
+    /// One of ten in the evening that ends after midnight is done again the next
+    /// evening, and one that was missed does not take the coming one's turn.
+    #[test]
+    fn each_night_has_its_own_turn() {
+        let at = |day, hour| Local {
+            day,
+            time: (hour, 0),
+        };
+        let every: [u8; 0] = [];
+        let night = "22:00";
+        assert_eq!(due(&every, night, 99, at(100, 22)), Some(100));
+        // It began at ten on day 100, however long it took.
+        let last = turn(&every, night, 99, at(100, 22));
+        assert_eq!(last, 100);
+        assert_eq!(due(&every, night, last, at(101, 1)), None);
+        assert_eq!(due(&every, night, last, at(101, 22)), Some(101));
+        // The server was off that evening: done the next morning, and again in
+        // the evening.
+        assert_eq!(due(&every, night, last, at(102, 8)), Some(101));
+        let last = turn(&every, night, last, at(102, 8));
+        assert_eq!(last, 101);
+        assert_eq!(due(&every, night, last, at(102, 22)), Some(102));
+        // Started by hand at noon: the evening's is still to come.
+        assert_eq!(turn(&every, night, 101, at(102, 12)), 101);
     }
 
     #[test]

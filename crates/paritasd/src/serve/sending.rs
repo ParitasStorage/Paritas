@@ -79,7 +79,7 @@ impl Shared<'_> {
     /// Sends a copy to its end, and keeps and tells how it went.
     fn send_copy(&self, copy: &Copy, root: &Path) {
         let options = self.options;
-        let started = crate::notify::now();
+        let (started, began) = (crate::notify::now(), local_now());
         let what = format!("Mirror Backup: sending share {}", copy.share);
         eprintln!("paritasd: {what}");
         let (id, stop) = options.files.start(OpKind::Transfer, what);
@@ -122,7 +122,7 @@ impl Shared<'_> {
             message: message.clone(),
             bytes,
         };
-        let tell = options.sending.end(copy, run, local_now());
+        let tell = options.sending.end(copy, run, began);
         options.files.end(id, state, message);
         if let Some((bad, subject, body)) = tell {
             let level = if bad { Level::Warning } else { Level::Info };

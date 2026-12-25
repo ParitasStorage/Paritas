@@ -123,6 +123,9 @@ pub struct ReceivingInfo {
     pub error: Option<String>,
     /// Who sends here, in the order they were invited.
     pub senders: Vec<SenderInfo>,
+    /// The folders of copies whose server sends no more, by its login.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
 }
 
 /// Takes the copies in.
@@ -217,12 +220,13 @@ pub fn answer(
         Request::SetMirrorReceiving { settings } => {
             done(receiving.set(packages, settings, &shares))
         }
-        Request::InviteMirror { label } => {
+        Request::InviteMirror { label, again } => {
+            let again = again.as_deref().map(|name| (name, shares.as_path()));
             let args = ["-d", "-j", "address", "show"];
             let found = receiving.programs.run("ip", &args).unwrap_or_default();
             let at = addresses(&found, tailscale.info().addresses);
             let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-            match receiving.invite(&label, name.trim(), at, crate::record::now()) {
+            match receiving.invite(&label, again, name.trim(), at, crate::record::now()) {
                 Ok(text) => Response::MirrorInvitation(text),
                 Err(e) => Response::Error(e),
             }
@@ -286,10 +290,29 @@ impl Receiving {
         self.programs.host(&folder.join("config")).exists()
     }
 
+    /// The folders of copies that no server sends to any more.
+    fn left(&self, kept: &Kept, shares: &Path) -> Vec<String> {
+        if kept.settings.share.is_empty() {
+            return Vec::new();
+        }
+        let folder = self
+            .programs
+            .host(&Receiving::folder(&kept.settings, shares));
+        let there = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut left: Vec<String> = there
+            .filter(|e| e.path().join("config").is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !kept.senders.iter().any(|s| s.name == *n))
+            .collect();
+        left.sort();
+        left
+    }
+
     /// How it is. `shares` is where the shares are mounted.
     pub fn info(&self, shares: &Path) -> ReceivingInfo {
         let kept = self.kept();
         ReceivingInfo {
+            left: self.left(&kept, shares),
             running: kept.settings.enabled && self.active(),
             error: self.error.lock().unwrap().clone(),
             senders: kept
@@ -447,9 +470,14 @@ impl Receiving {
 
     /// Invites a server, called `label` here: the text to carry to it.
     /// `server` is what this one is called, and `addresses` where it is reached.
+    ///
+    /// With `again`, the login of one that sent here before, it is that one's
+    /// place: a new server there, after the old one was lost, can read what it
+    /// sent, with its key. The old login ends with it.
     pub fn invite(
         &self,
         label: &str,
+        again: Option<(&str, &Path)>,
         server: &str,
         addresses: Vec<String>,
         now: u64,
@@ -461,10 +489,18 @@ impl Receiving {
         if !kept.settings.enabled {
             return Err("take copies in first".into());
         }
+        let mut made = Invitation::new(server, addresses, PORT, &der(&kept.certificate)?);
+        if let Some((name, shares)) = again {
+            let known = kept.senders.iter().any(|s| s.name == name);
+            if !known && !self.left(&kept, shares).iter().any(|l| l == name) {
+                return Err("there are no copies of such a server".into());
+            }
+            made.name = name.to_string();
+            kept.senders.retain(|s| s.name != name);
+        }
         if kept.senders.len() >= MOST {
             return Err(format!("at most {MOST} servers can send here"));
         }
-        let made = Invitation::new(server, addresses, PORT, &der(&kept.certificate)?);
         made.check()?;
         kept.senders.push(Sender {
             name: made.name.clone(),
@@ -628,7 +664,7 @@ mod tests {
         }
         fn invite(&self, label: &str, now: u64) -> Invitation {
             let at = vec!["192.0.2.7".to_string()];
-            Invitation::read(&self.r.invite(label, "attic", at, now).unwrap()).unwrap()
+            Invitation::read(&self.r.invite(label, None, "attic", at, now).unwrap()).unwrap()
         }
         /// As restic does with its first copy.
         fn begins(&self, i: &Invitation) -> PathBuf {
@@ -740,6 +776,36 @@ mod tests {
         assert!(!at.exists());
     }
 
+    /// A fire took the server that sent: a new one gets its place, and the old
+    /// login ends.
+    #[test]
+    fn a_new_server_in_the_place_of_a_lost_one() {
+        let rig = rig("again");
+        let shares = Path::new(SHARES);
+        let lost = rig.invite("Ann's", 1000);
+        rig.begins(&lost);
+        let at = || vec!["192.0.2.7".to_string()];
+        let again = |name: &str| {
+            let text = rig
+                .r
+                .invite("Ann's new", Some((name, shares)), "attic", at(), 2000);
+            text.map(|t| Invitation::read(&t).unwrap())
+        };
+        assert!(again("mffff").is_err());
+        assert!(again("../media").is_err());
+        let new = again(&lost.name).unwrap();
+        assert_eq!(new.name, lost.name);
+        assert_ne!(new.password, lost.password);
+        assert_eq!(rig.logins(), new.login());
+        // Also after it was ended, as long as the copies are there.
+        rig.r.end(&lost.name, false, shares).unwrap();
+        assert_eq!(rig.r.info(shares).left, std::slice::from_ref(&lost.name));
+        let back = again(&lost.name).unwrap();
+        assert_eq!(rig.logins(), back.login());
+        assert!(rig.r.info(shares).left.is_empty());
+        assert!(rig.r.info(shares).senders[0].used);
+    }
+
     /// For tools/vm-tests/mirror-test.sh: what the real programs are given.
     #[test]
     #[ignore = "writes files for a test with the real programs"]
@@ -767,9 +833,9 @@ mod tests {
         let rig = rig("refused");
         let (shares, packages) = (Path::new(SHARES), Packages::default());
         let at = || vec!["192.0.2.7".to_string()];
-        assert!(rig.r.invite(" ", "attic", at(), 0).is_err());
-        assert!(rig.r.invite("a\nb", "attic", at(), 0).is_err());
-        assert!(rig.r.invite("Ann", "attic", Vec::new(), 0).is_err());
+        assert!(rig.r.invite(" ", None, "attic", at(), 0).is_err());
+        assert!(rig.r.invite("a\nb", None, "attic", at(), 0).is_err());
+        assert!(rig.r.invite("Ann", None, "attic", Vec::new(), 0).is_err());
         assert!(rig.r.info(shares).senders.is_empty());
         // The copies do not move to another share by themselves.
         let i = rig.invite("Ann", 0);
@@ -787,11 +853,14 @@ mod tests {
             ..ReceivingSettings::default()
         };
         rig.r.set(&packages, off, shares).unwrap();
-        assert!(rig.r.invite("Bob", "attic", at(), 0).is_err());
+        assert!(rig.r.invite("Bob", None, "attic", at(), 0).is_err());
         assert_eq!(rig.r.info(shares).senders.len(), 1);
         // Elsewhere than on the Paritas OS.
         let none = Receiving::default();
-        assert_eq!(none.invite("Ann", "a", at(), 0), Err(NOT_MANAGED.into()));
+        assert_eq!(
+            none.invite("Ann", None, "a", at(), 0),
+            Err(NOT_MANAGED.into())
+        );
         assert_eq!(none.start(shares), None);
     }
 }

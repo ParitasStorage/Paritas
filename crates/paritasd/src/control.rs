@@ -716,6 +716,10 @@ pub enum Request {
     InviteMirror {
         /// What it is to be called here.
         label: String,
+        /// The login of one that sent here before, whose place it takes: it
+        /// can read what that one sent, with its key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        again: Option<String>,
     },
     /// The copies of shares that are sent to other servers (see
     /// [`crate::mirror_backup::sending`]).
