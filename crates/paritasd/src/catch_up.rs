@@ -61,8 +61,8 @@ pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<Strin
         .iter()
         .map(|m| {
             format!(
-                "{} could not be brought back: parts of it cannot be rebuilt or checked \
-                 while other disks are missing",
+                "{} could not be brought back yet: parts of it cannot be rebuilt or checked \
+                 while other disks are missing. It is tried again once another is back",
                 member_name(*m)
             )
         })

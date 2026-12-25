@@ -870,9 +870,9 @@ struct CatchUp {
     back: Option<BackRun>,
     /// Units that could not be brought up to date in this bring-back.
     stuck: BTreeSet<u64>,
-    /// Members given up on, with the superblock generation then: their
-    /// disks are not taken back while it is the same.
-    given_up: Vec<(Member, u64)>,
+    /// Members given up on, with the superblock generation then and their
+    /// disks: not taken back while it is the same, or until another disk is.
+    given_up: Vec<(Member, u64, PathBuf)>,
     /// The resync under way.
     resync: Option<ResyncRun>,
     /// The superblock generation when parity last stayed in doubt though all
@@ -3021,12 +3021,14 @@ impl Array {
         cu.stuck.clear();
         done.members = back.into_iter().filter(|m| state.in_use(*m)).collect();
         done.left = state.returning().into_iter().map(|(m, _)| m).collect();
-        // Those left stay missing: their disks are closed, and not taken
-        // back until a member's state changes or the next start.
+        // Those left stay missing: their disks are closed, and tried again
+        // once another disk is taken back, or at the next start.
         let generation = state.sb.generation;
         for m in &done.left {
-            state.disks.remove(m);
-            cu.given_up.push((*m, generation));
+            if let Some(disk) = state.disks.remove(m) {
+                let path = disk.path().to_path_buf();
+                cu.given_up.push((*m, generation, path));
+            }
         }
         Ok(Some(CatchUpEvent::BroughtBack(done)))
     }
@@ -3036,7 +3038,26 @@ impl Array {
     /// tracks it): it is opened, and [`catch_up`](Self::catch_up) brings it
     /// back. Returns the member, or `None` if the disk is not such a
     /// member's.
+    ///
+    /// Those given up before are tried again with it: they may have waited
+    /// for this one, as when several come back one after another.
     pub fn take_back(&self, path: &std::path::Path) -> Result<Option<Member>> {
+        let taken = self.open_again(path)?;
+        if taken.is_some() {
+            let given_up = std::mem::take(&mut self.catch_up.lock().unwrap().given_up);
+            for (member, _, path) in given_up {
+                if let Err(e) = self.open_again(&path) {
+                    let name = crate::names::member_name(member);
+                    eprintln!("paritasd: {name} is not tried again: {e}");
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Opens the disk at `path` if it is that of a missing member that can be
+    /// brought back, for [`catch_up`](Self::catch_up) to do that.
+    fn open_again(&self, path: &std::path::Path) -> Result<Option<Member>> {
         let (array_uuid, wanted) = {
             let state = self.state();
             let record = state.record.lock().unwrap();
@@ -3052,7 +3073,7 @@ impl Array {
                 .filter(|e| {
                     !given_up
                         .iter()
-                        .any(|&(m, g)| m == e.member && g == generation)
+                        .any(|(m, g, _)| *m == e.member && *g == generation)
                 })
                 .map(|e| (e.member, e.uuid))
                 .collect();
@@ -4900,6 +4921,31 @@ mod tests {
         );
         let back = array.bring_back(|_, _| {}).unwrap();
         assert_eq!(back.members, vec![Member::Parity(0)]);
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
+    /// More data disks drop out than parity covers while the array runs, and
+    /// are plugged in again one after another: all of them come back.
+    #[test]
+    fn more_than_parity_covers_come_back_one_by_one() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        // Being written to in one place when they go.
+        for slot in 0..3 {
+            array.write(slot, 64 << 10, &[0x5a; 4096], false).unwrap();
+        }
+        for m in [Member::Data(1), Member::Data(0), Member::Data(2)] {
+            array.fail_member(m, &Error::State("gone".into())).unwrap();
+        }
+        assert_eq!(array.health().spare_redundancy, None);
+        for disk in [3, 2, 4] {
+            array.take_back(&rig.disks[disk].path).unwrap();
+            while array.catch_up().unwrap().is_some() {}
+        }
+        assert_eq!(array.health().unavailable_data, Vec::<usize>::new());
+        assert_eq!(array.health().spare_redundancy, Some(2));
         array.stop().unwrap();
         rig.assert_parity();
     }
