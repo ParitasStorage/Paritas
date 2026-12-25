@@ -992,7 +992,64 @@ mod sys {
             ));
         }
         write(&stick("state/clock"), &format!("{time}\n"), 0o600)?;
-        Ok(format!("clock set to {}", crate::notify::format_time(time)))
+        let mut said = format!("clock set to {}", crate::notify::format_time(time));
+        // The board's own, which runs on while the server is off. With NTP
+        // the kernel sets it by itself.
+        if let Err(e) = set_hardware_clock(&host("/dev/rtc0"), time) {
+            said += &format!(
+                "; the hardware clock could not be set, so it may be behind at the next start: {e}"
+            );
+        }
+        Ok(said)
+    }
+
+    /// The kernel's `struct rtc_time`: a `struct tm` without its zone.
+    #[repr(C)]
+    struct RtcTime {
+        fields: [libc::c_int; 9],
+    }
+
+    /// `RTC_SET_TIME`: `_IOW('p', 0x0a, struct rtc_time)`.
+    const RTC_SET_TIME: libc::Ioctl =
+        (1 << 30 | (size_of::<RtcTime>() << 16) | ((b'p' as usize) << 8) | 0x0a) as libc::Ioctl;
+
+    /// `time` as the hardware clock takes it, in UTC: second, minute, hour,
+    /// day, month from 0, year from 1900; the rest is not used.
+    fn rtc_time(time: u64) -> RtcTime {
+        let (days, second) = (time / 86400, (time % 86400) as libc::c_int);
+        // The civil date of a day (Howard Hinnant's `civil_from_days`), for
+        // days since 1970 only.
+        let z = days + 719_468;
+        let (era, doe) = (z / 146_097, z % 146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + u64::from(month <= 2);
+        RtcTime {
+            fields: [
+                second % 60,
+                second / 60 % 60,
+                second / 3600,
+                (doy - (153 * mp + 2) / 5 + 1) as libc::c_int,
+                month as libc::c_int - 1,
+                year as libc::c_int - 1900,
+                0,
+                0,
+                0,
+            ],
+        }
+    }
+
+    fn set_hardware_clock(device: &Path, time: u64) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let clock = std::fs::File::open(device)?;
+        let time = rtc_time(time);
+        // SAFETY: the kernel reads a `struct rtc_time`, which `time` is.
+        if unsafe { libc::ioctl(clock.as_raw_fd(), RTC_SET_TIME, &raw const time) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn root_password_set() -> bool {
@@ -1397,6 +1454,23 @@ mod sys {
             .map(String::from)
             .ok_or("root is not in /etc/shadow")?;
         write(&stick("users/root"), &format!("{hash}\n"), 0o600)
+    }
+
+    #[cfg(test)]
+    mod clock_tests {
+        use super::*;
+
+        #[test]
+        fn the_hardware_clocks_time() {
+            assert_eq!(size_of::<RtcTime>(), 36);
+            assert_eq!(RTC_SET_TIME as u32, 0x4024_700a);
+            let at = |t| rtc_time(t).fields[..6].to_vec();
+            assert_eq!(at(0), [0, 0, 0, 1, 0, 70]);
+            // 2026-12-24 22:21:11, 2028-02-29 23:59:59, 2100-03-01 00:00:00.
+            assert_eq!(at(1_798_150_871), [11, 21, 22, 24, 11, 126]);
+            assert_eq!(at(1_835_481_599), [59, 59, 23, 29, 1, 128]);
+            assert_eq!(at(4_107_542_400), [0, 0, 0, 1, 2, 200]);
+        }
     }
 }
 

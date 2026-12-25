@@ -2760,6 +2760,7 @@ mod sys {
             ));
         }
         let device = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
             .open(disk)
@@ -2768,7 +2769,8 @@ mod sys {
         let (id, stop) = jobs.start(OpKind::Write, what.clone());
         jobs.update(id, |j| {
             j.items_total = 1;
-            j.bytes_total = bytes;
+            // Written, then read back.
+            j.bytes_total = bytes * 2;
         });
         let jobs2 = jobs.clone();
         let shown = disk.display().to_string();
@@ -2783,21 +2785,23 @@ mod sys {
                 };
                 let mut from = std::fs::File::from(image);
                 let mut to = device;
-                let mut buf = vec![0u8; 4 << 20];
-                let result = (|| -> io::Result<()> {
-                    loop {
-                        ctl.stopped()?;
-                        let n = from.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        to.write_all(&buf[..n])?;
-                        ctl.bytes(n as u64);
-                    }
-                    to.sync_all()
-                })();
+                let result = write_and_read_back(&mut from, &mut to, &mut |n| {
+                    ctl.bytes(n);
+                    ctl.stopped()
+                });
                 let (state, message) = match result {
-                    Ok(()) => (JobState::Done, format!("{name} written to {shown}")),
+                    Ok(None) => (
+                        JobState::Done,
+                        format!("{name} written to {shown}, and read back the same"),
+                    ),
+                    Ok(Some(at)) => (
+                        JobState::Failed,
+                        format!(
+                            "{shown} does not hold what was written to it, from {} MiB on: it is \
+                             failing, or smaller than it says. Do not use it",
+                            at >> 20
+                        ),
+                    ),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => (
                         JobState::Cancelled,
                         format!("cancelled: {shown} holds part of the image"),
@@ -2812,6 +2816,57 @@ mod sys {
             })
             .map_err(|e| format!("cannot start the job: {e}"))?;
         Ok(format!("{what} (job {id})"))
+    }
+
+    /// Writes all of `from` to the start of `to`, and reads it back from the
+    /// disk itself. Returns where the first piece is that is not the same,
+    /// if any. `step` hears of each piece, and may stop it.
+    fn write_and_read_back(
+        from: &mut std::fs::File,
+        to: &mut std::fs::File,
+        step: &mut dyn FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        use std::io::{Seek, SeekFrom};
+        const PIECE: usize = 4 << 20;
+        step(0)?;
+        let mut buf = vec![0u8; PIECE];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buf[..n])?;
+            step(n as u64)?;
+        }
+        to.sync_all()?;
+        // Not from memory, where it is right whatever the disk does.
+        // SAFETY: plain system call on an open descriptor.
+        unsafe { libc::posix_fadvise(to.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        from.seek(SeekFrom::Start(0))?;
+        to.seek(SeekFrom::Start(0))?;
+        first_difference(from, to, step)
+    }
+
+    /// Where the first piece of `there` is that is not as in `wanted`.
+    fn first_difference(
+        wanted: &mut dyn Read,
+        there: &mut dyn Read,
+        step: &mut dyn FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        let (mut a, mut b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        let mut at = 0;
+        loop {
+            let n = wanted.read(&mut a)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            there.read_exact(&mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Ok(Some(at));
+            }
+            at += n as u64;
+            step(n as u64)?;
+        }
     }
 
     /// Unmounts what is mounted on `point` at once, even in use (its disk
@@ -2975,6 +3030,48 @@ mod sys {
                 Some((dev, mount.to_string(), get("LABEL")))
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    mod image_tests {
+        use super::*;
+
+        #[test]
+        fn an_image_is_read_back() {
+            let dir = std::env::temp_dir().join(format!("paritas-image-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let image: Vec<u8> = (0..5_000_001u32).map(|i| (i % 251) as u8).collect();
+            std::fs::write(dir.join("a.img"), &image).unwrap();
+            std::fs::write(dir.join("disk"), vec![9u8; 6_000_000]).unwrap();
+            let mut from = std::fs::File::open(dir.join("a.img")).unwrap();
+            let mut to = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("disk"))
+                .unwrap();
+            let mut done = 0;
+            let same = write_and_read_back(&mut from, &mut to, &mut |n| {
+                done += n;
+                Ok(())
+            });
+            assert_eq!(same.unwrap(), None);
+            assert_eq!(done, 2 * image.len() as u64);
+            let mut there = std::fs::read(dir.join("disk")).unwrap();
+            assert!(
+                there[..image.len()] == image[..] && there[image.len()..].iter().all(|b| *b == 9)
+            );
+            there[4_500_000] ^= 1;
+            let at = first_difference(&mut &image[..], &mut &there[..], &mut |_| Ok(())).unwrap();
+            assert_eq!(at, Some(4 << 20));
+            // Stopped between two pieces.
+            let mut pieces = 0;
+            let ended = first_difference(&mut &image[..], &mut &image[..], &mut |_| {
+                pieces += 1;
+                Err(io::ErrorKind::Interrupted.into())
+            });
+            assert!(ended.is_err() && pieces == 1);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 

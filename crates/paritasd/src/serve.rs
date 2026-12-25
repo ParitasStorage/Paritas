@@ -34,6 +34,7 @@ mod counting;
 mod emptying;
 mod fsck;
 mod mirroring;
+mod mounting;
 mod recycling;
 
 use crate::array::check_replacement_disk;
@@ -3639,6 +3640,9 @@ impl Shared<'_> {
             check_replacement_disk(disk, self.array.superblock().array_uuid, member)
                 .map_err(|e| e.to_string())?;
         }
+        // Named by its device from now on, as after a start, however it was
+        // named here (/dev/disk/by-id/…).
+        let disk = &std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
         let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
         // Rebuilt from parity in doubt there: kept and told (see
         // crate::suspect), as nothing could tell later.
@@ -3802,7 +3806,7 @@ fn handle(array: &Array, slot: usize, job: &Job) -> i32 {
     let result = match job.op {
         libublk::sys::UBLK_IO_OP_READ => array.read(slot, job.offset, buf),
         libublk::sys::UBLK_IO_OP_WRITE => array.write(slot, job.offset, buf, job.fua),
-        libublk::sys::UBLK_IO_OP_FLUSH => array.flush(),
+        libublk::sys::UBLK_IO_OP_FLUSH => array.flush(slot),
         _ => return -libc::EOPNOTSUPP,
     };
     match result {
@@ -3964,6 +3968,57 @@ fn run_queue(array: &Arc<Array>, slot: usize, qid: u16, dev: &UblkDev, workers: 
 /// while the devices of a server that just exited are being removed).
 const ADD_RETRY: Duration = Duration::from_secs(5);
 
+/// How long a dead device may be held before it is said to be in the way.
+const LETS_GO: Duration = Duration::from_secs(30);
+
+/// Where a device is noted that was removed and that something may still hold:
+/// the system does not show it any more, but its number is taken.
+fn leaving(slot: usize) -> PathBuf {
+    PathBuf::from(format!("/run/paritas/ublk-{slot}.leaving"))
+}
+
+/// Whether the device of a server that ended is still there. A dead one is
+/// removed here, without waiting for what holds it: the library, asked to make
+/// a new one, would remove it too, and wait for that for ever.
+fn left_behind(slot: usize) -> bool {
+    let shown = Path::new(&format!("/sys/class/ublk-char/ublkc{slot}")).exists();
+    let note = leaving(slot);
+    if !shown && !note.exists() {
+        return false;
+    }
+    let Ok(ctrl) = UblkCtrl::new_simple(slot as i32) else {
+        let _ = std::fs::remove_file(note);
+        return false;
+    };
+    if shown && u32::from(ctrl.dev_info().state) == libublk::sys::UBLK_S_DEV_DEAD {
+        let _ = std::fs::write(&note, "");
+        if ctrl.del_dev_async().is_err() {
+            // A kernel that cannot: left to the library.
+            let _ = std::fs::remove_file(note);
+            return false;
+        }
+    }
+    true
+}
+
+/// Ends the virtual machines, Docker and its containers after a server that
+/// died: the disks they use went with it, and as long as one holds some file
+/// open, the kernel keeps the dead device, whose number is needed. They are
+/// started again with the array.
+fn end_guests() {
+    let units = [
+        "stop",
+        "paritas-vm-*.service",
+        "docker.socket",
+        "docker.service",
+        // They can outlive Docker, each in its own.
+        "docker-*.scope",
+    ];
+    if let Err(e) = crate::fs::host_run("systemctl", &units.map(std::ffi::OsStr::new)) {
+        eprintln!("paritasd: {e}");
+    }
+}
+
 /// A ublk error, with the system error behind it (libublk's own message
 /// leaves it out).
 fn ublk_error(e: &libublk::UblkError) -> String {
@@ -3995,6 +4050,19 @@ fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sende
             .build()
     };
     let first = Instant::now();
+    while left_behind(info.slot) {
+        if first.elapsed() > LETS_GO {
+            let _ = ready.send(Err(Error::State(format!(
+                "the device /dev/ublkb{0} of a server that ended is still held by a program that \
+                 had its files open (such as a container, or a shell in /mnt/disk{1}): end that, or \
+                 restart the system",
+                info.slot,
+                info.slot + 1
+            ))));
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     let ctrl = loop {
         match build() {
             Ok(c) => break c,
@@ -4254,6 +4322,7 @@ pub fn serve(
                 s.spawn(move || transfer_when_due(shared));
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || mirroring::run(shared));
+                s.spawn(move || mounting::run(shared));
                 s.spawn(move || checksums::run(shared));
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
@@ -5176,11 +5245,16 @@ pub fn daemon(
     // devices, so new ones cannot be made), and in the system's (where they
     // block mounting again). The socket is bound, so no other server runs.
     crate::fs::detach_copied_mounts();
-    for point in crate::fs::detach_dead_mounts() {
+    let dead = crate::fs::detach_dead_mounts();
+    for point in &dead {
         eprintln!(
             "{} was left mounted by a server that ended without stopping: taken off",
             point.display()
         );
+    }
+    let mut slots = 0..paritas_core::coefficients::MAX_DATA_SLOTS;
+    if crate::system::managed() && (!dead.is_empty() || slots.any(|s| leaving(s).exists())) {
+        end_guests();
     }
     #[cfg(target_os = "linux")]
     {
@@ -6237,7 +6311,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
         tell_doubtful(shared);
         // What the start, or a disk coming back, left to do comes first:
         // until it is done, no operation step or check runs.
-        let catching_up = array.catching_up().is_some();
+        let catching_up = array.catching_up().is_some() || array.plan_doubted();
         if catching_up {
             catch_up_step(shared, events);
         }

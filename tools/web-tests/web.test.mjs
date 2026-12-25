@@ -848,6 +848,14 @@ test('the drives in the chassis stand upright, and that is kept', async () => {
   await d.load('dashboard');
   await d.until('document.querySelector(".chassis.upright")', 'after a reload');
   await save('');
+  // What was read before a save, and comes after it, does not undo it.
+  await d.delay('/api/stick', 1200);
+  await d.js('void refreshDashboard(true)');
+  await save('upright');
+  await sleep(1500);
+  assert.equal(await first(), true);
+  await d.delay('', 0);
+  await save('');
 });
 
 test('a machine is made from a template', async () => {
@@ -875,6 +883,9 @@ test('a template has a choice for graphics, and leaves out what is not chosen', 
   assert.doesNotMatch(await compose(), /devices|\{\{|\n\s*\n/);
   await d.set('docker-template-field-GPU', '1');
   assert.match(await compose(), /\n    devices:\n      - \/dev\/dri:\/dev\/dri\n    restart/);
+  await d.js('document.getElementById("docker-template-dialog").close()');
+  await open('n8n');
+  assert.match(await compose(), /\n      TZ: Europe\/Amsterdam\n/);
   await d.js('document.getElementById("docker-template-dialog").close()');
   await open('Ollama with Open WebUI');
   assert.match(await compose(), /  ollama:\n    image: ollama\/ollama:latest\n    volumes/);

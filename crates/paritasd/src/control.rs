@@ -1595,6 +1595,10 @@ pub struct StoppedStatus {
 /// running with.
 pub const ARRAY_STOPPED: &str = "the array is stopped: start it first (paritas start)";
 
+/// The state of a member whose disk was found again and is being brought up
+/// to date: still a missing one, but not one to replace.
+pub const COMING_BACK: &str = "missingback";
+
 /// One member's state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberStatus {
@@ -1945,6 +1949,11 @@ impl ArrayStatus {
                     } else {
                         ("are", "their")
                     };
+                    for m in &mut status.members {
+                        if m.state == "missing" && members.contains(&m.name) {
+                            m.state = COMING_BACK.into();
+                        }
+                    }
                     CatchUpStatus {
                         what: "bringing back".into(),
                         text: format!(

@@ -120,8 +120,9 @@ const CHUNK: u64 = 4 << 20;
 const DEFAULT_STEP_BYTES: u64 = 512 << 20;
 
 /// How many times a request is retried after members fail under it, or
-/// after a read error is corrected.
-const MAX_RETRIES: usize = 3;
+/// after a read error is corrected: as many can vanish at once as there can be
+/// parity disks, and some more.
+const MAX_RETRIES: usize = 3 + paritas_core::coefficients::MAX_PARITY;
 
 /// Read errors corrected on one member before it is failed, as in md: a disk
 /// that keeps growing bad sectors is on its way out.
@@ -846,11 +847,15 @@ struct CatchUp {
     back: Option<BackRun>,
     /// Units that could not be brought up to date in this bring-back.
     stuck: BTreeSet<u64>,
-    /// Members given up on, with the superblock generation then: their
-    /// disks are not taken back while it is the same.
-    given_up: Vec<(Member, u64)>,
+    /// Members given up on, with the superblock generation then and their
+    /// disks: not taken back while it is the same, or until another disk is.
+    given_up: Vec<(Member, u64, PathBuf)>,
     /// The resync under way.
     resync: Option<ResyncRun>,
+    /// The superblock generation when parity last stayed in doubt though all
+    /// data could be read, for a read error: it is not tried again while it
+    /// is the same.
+    still_doubted: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -1923,7 +1928,7 @@ impl Array {
                     drop(lost);
                     drop(state);
                     if fua {
-                        self.flush()?;
+                        self.flush(slot)?;
                     }
                     return Ok(());
                 }
@@ -1950,8 +1955,32 @@ impl Array {
         ))
     }
 
-    /// Makes every completed write durable.
-    pub fn flush(&self) -> Result<()> {
+    /// Makes every completed write to data slot `slot` durable. An error if
+    /// its disk is lost and parity does not stand in for all of it: what was
+    /// written may be gone, though the disks that are left are in order.
+    pub fn flush(&self, slot: usize) -> Result<()> {
+        self.flush_members()?;
+        let state = self.state();
+        let member = Member::Data(slot);
+        let entry = state.sb.members.iter().find(|e| e.member == member);
+        let held = state.in_use(member)
+            || entry.is_some_and(|e| {
+                state
+                    .view
+                    .plan_read(slot, 0..e.data_region_bytes)
+                    .is_ok_and(|plan| plan.iter().all(|s| s.source != ReadSource::Unavailable))
+            });
+        if held {
+            return Ok(());
+        }
+        Err(Error::State(format!(
+            "{} is missing: what was written to it last may be lost",
+            crate::names::member_name(member)
+        )))
+    }
+
+    /// Makes what every disk was given durable, failing those that do not.
+    fn flush_members(&self) -> Result<()> {
         self.tolerant(|state| state.flush_all())
     }
 
@@ -2393,7 +2422,7 @@ impl Array {
         }
         // Made durable before a bit is cleared. A disk being filled that
         // failed may lack some of it: the bits say so until it is given up.
-        self.flush()?;
+        self.flush_members()?;
         if self.twin_broken() {
             return Ok(0);
         }
@@ -2513,6 +2542,25 @@ impl Array {
         });
     }
 
+    /// Plans a resync of where parity is in doubt, now that every data disk
+    /// can be read again: one came back, or was rebuilt, while the array was
+    /// served. Returns whether there is anything to do.
+    pub fn plan_doubted(&self) -> bool {
+        if self.parity_in_doubt() == 0
+            || self.has_operations()
+            || self.catching_up().is_some()
+            || !self.health().unavailable_data.is_empty()
+        {
+            return false;
+        }
+        let generation = self.state().sb.generation;
+        if self.catch_up.lock().unwrap().still_doubted == Some(generation) {
+            return false;
+        }
+        self.plan_resync(false, false);
+        true
+    }
+
     /// Does the next piece of what is left to catch up on, while the array
     /// is served: first bringing back members whose disks were found again
     /// (one record unit at a time), then the resync planned by
@@ -2614,20 +2662,20 @@ impl Array {
                     let mut t = self.tracker();
                     self.tolerant(|state| self.persist(&mut t, state))?;
                 }
-                let run = self
-                    .catch_up
-                    .lock()
-                    .unwrap()
-                    .resync
-                    .take()
-                    .unwrap_or_default();
+                let doubted_after = self.parity_in_doubt();
+                let readable = self.health().unavailable_data.is_empty();
+                let generation = self.state().sb.generation;
+                let mut cu = self.catch_up.lock().unwrap();
+                cu.still_doubted = (doubted_after > 0 && readable).then_some(generation);
+                let run = cu.resync.take().unwrap_or_default();
+                drop(cu);
                 Ok(Some(CatchUpEvent::Resynced(Resynced {
                     found: run.found,
                     unclean: run.unclean,
                     bitmap_lost: run.bitmap_lost,
                     dirty_regions: run.dirty_regions,
                     doubted_before: run.doubted_before,
-                    doubted_after: self.parity_in_doubt(),
+                    doubted_after,
                 })))
             }
         }
@@ -2878,12 +2926,14 @@ impl Array {
         cu.stuck.clear();
         done.members = back.into_iter().filter(|m| state.in_use(*m)).collect();
         done.left = state.returning().into_iter().map(|(m, _)| m).collect();
-        // Those left stay missing: their disks are closed, and not taken
-        // back until a member's state changes or the next start.
+        // Those left stay missing: their disks are closed, and tried again
+        // once another disk is taken back, or at the next start.
         let generation = state.sb.generation;
         for m in &done.left {
-            state.disks.remove(m);
-            cu.given_up.push((*m, generation));
+            if let Some(disk) = state.disks.remove(m) {
+                let path = disk.path().to_path_buf();
+                cu.given_up.push((*m, generation, path));
+            }
         }
         Ok(Some(CatchUpEvent::BroughtBack(done)))
     }
@@ -2893,7 +2943,26 @@ impl Array {
     /// tracks it): it is opened, and [`catch_up`](Self::catch_up) brings it
     /// back. Returns the member, or `None` if the disk is not such a
     /// member's.
+    ///
+    /// Those given up before are tried again with it: they may have waited
+    /// for this one, as when several come back one after another.
     pub fn take_back(&self, path: &std::path::Path) -> Result<Option<Member>> {
+        let taken = self.open_again(path)?;
+        if taken.is_some() {
+            let given_up = std::mem::take(&mut self.catch_up.lock().unwrap().given_up);
+            for (member, _, path) in given_up {
+                if let Err(e) = self.open_again(&path) {
+                    let name = crate::names::member_name(member);
+                    eprintln!("paritasd: {name} is not tried again: {e}");
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Opens the disk at `path` if it is that of a missing member that can be
+    /// brought back, for [`catch_up`](Self::catch_up) to do that.
+    fn open_again(&self, path: &std::path::Path) -> Result<Option<Member>> {
         let (array_uuid, wanted) = {
             let state = self.state();
             let record = state.record.lock().unwrap();
@@ -2909,7 +2978,7 @@ impl Array {
                 .filter(|e| {
                     !given_up
                         .iter()
-                        .any(|&(m, g)| m == e.member && g == generation)
+                        .any(|(m, g, _)| *m == e.member && *g == generation)
                 })
                 .map(|e| (e.member, e.uuid))
                 .collect();
@@ -4101,7 +4170,7 @@ mod tests {
 
         // A data disk fails on a flush.
         array.inject_fault(Member::Data(2));
-        array.flush().unwrap();
+        array.flush(2).unwrap();
         assert_eq!(state(&array, Member::Data(2)), MemberState::Missing);
         array.write(0, 9 * MIB + 4096, &[0x78; 4096], true).unwrap();
 
@@ -4334,6 +4403,12 @@ mod tests {
         );
         assert_eq!(array.returning_members(), vec![Member::Data(1)]);
         assert!(!array.data_slots()[1].present, "emulated until back");
+        let state = || {
+            crate::control::ArrayStatus::of(&array, &[]).members[1]
+                .state
+                .clone()
+        };
+        assert_eq!(state(), crate::control::COMING_BACK);
         assert_eq!(array.catch_up().unwrap(), Some(CatchUpEvent::Step));
         // Written again where it was just brought up to date, and elsewhere.
         array.write(1, 5 * MIB, &[0x55; 4096], false).unwrap();
@@ -4350,10 +4425,46 @@ mod tests {
         assert!(back.left.is_empty());
         assert!(array.data_slots()[1].present);
         assert_eq!(array.catch_up().unwrap(), None);
+        assert_eq!(state(), "active");
         assert_eq!(array.take_back(&rig.disks[3].path).ok().flatten(), None);
         let model = read_slot(&array, 1, rig.read(3).len());
         array.stop().unwrap();
         assert!(rig.read(3) == model);
+        rig.assert_parity();
+    }
+
+    /// Parity a crash left in doubt while a disk was missing is made anew as
+    /// soon as that disk is back, without a restart.
+    #[test]
+    fn parity_in_doubt_is_made_anew_while_running() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.stop().unwrap();
+        let (array, _) = rig.start(&[3]);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 5 * MIB + 8192);
+        let (array, _) = rig.start(&[3]);
+        array.resync(|_, _| {}).unwrap();
+        assert!(array.parity_in_doubt() > 0);
+        assert!(!array.plan_doubted(), "a data disk is missing");
+        array.take_back(&rig.disks[3].path).unwrap();
+        assert!(!array.plan_doubted(), "it is being brought back");
+        while array.catch_up().unwrap().is_some() {}
+        assert!(array.parity_in_doubt() > 0);
+        assert!(array.plan_doubted());
+        let done = loop {
+            match array.catch_up().unwrap() {
+                Some(CatchUpEvent::Resynced(done)) => break done,
+                Some(CatchUpEvent::Step) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(done.doubted_before > 0 && done.doubted_after == 0 && !done.unclean);
+        assert_eq!(array.parity_in_doubt(), 0);
+        assert!(!array.plan_doubted(), "nothing is left");
+        array.stop().unwrap();
         rig.assert_parity();
     }
 
@@ -4473,6 +4584,94 @@ mod tests {
         assert_eq!(back.members, vec![Member::Parity(0)]);
         array.stop().unwrap();
         rig.assert_parity();
+    }
+
+    /// More data disks drop out than parity covers while the array runs, and
+    /// are plugged in again one after another: all of them come back.
+    #[test]
+    fn more_than_parity_covers_come_back_one_by_one() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        // Being written to in one place when they go.
+        for slot in 0..3 {
+            array.write(slot, 64 << 10, &[0x5a; 4096], false).unwrap();
+        }
+        for m in [Member::Data(1), Member::Data(0), Member::Data(2)] {
+            array.fail_member(m, &Error::State("gone".into())).unwrap();
+        }
+        assert_eq!(array.health().spare_redundancy, None);
+        for disk in [3, 2, 4] {
+            array.take_back(&rig.disks[disk].path).unwrap();
+            while array.catch_up().unwrap().is_some() {}
+        }
+        assert_eq!(array.health().unavailable_data, Vec::<usize>::new());
+        assert_eq!(array.health().spare_redundancy, Some(2));
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
+    /// What was written to a disk that is lost with nothing to stand in for
+    /// it is not said to be safe: the filesystem has to know.
+    #[test]
+    fn a_flush_does_not_hide_a_lost_disk() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.write(1, 0, &[1; 4096], false).unwrap();
+        array.write(0, 0, &[2; 4096], false).unwrap();
+        array.flush(1).unwrap();
+        for m in [Member::Parity(0), Member::Parity(1)] {
+            array.fail_member(m, &Error::State("gone".into())).unwrap();
+        }
+        // It takes nothing any more, which the other disk's flush finds.
+        array.write(1, 4096, &[1; 4096], false).unwrap();
+        array.inject_fault(Member::Data(1));
+        array.flush(0).unwrap();
+        assert!(array.flush(1).is_err());
+        assert!(array.write(1, 8192, &[1; 4096], true).is_err());
+        array.write(0, 4096, &[2; 4096], true).unwrap();
+        array.flush(0).unwrap();
+        drop(array);
+
+        // With parity, nothing is lost with one disk.
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.write(1, 0, &[1; 4096], false).unwrap();
+        array.inject_fault(Member::Data(1));
+        array.flush(1).unwrap();
+        array.write(1, 0, &[3; 4096], true).unwrap();
+    }
+
+    /// Disks that vanish, all at once, have nothing at any place, rather than
+    /// a place that cannot be read: what is asked for is made from the others at
+    /// the first try, for as many as parity covers.
+    #[test]
+    fn as_many_vanish_at_once_as_parity_covers() {
+        for gone in [[2, 3], [2, 0], [4, 1]] {
+            let rig = Rig::new();
+            let (array, _) = rig.start(&[]);
+            run_to_completion(&array);
+            let was: Vec<Vec<u8>> = (0..3)
+                .map(|slot| read_slot_at(&array, slot, MIB, 8192))
+                .collect();
+            for disk in gone {
+                let f = std::fs::File::options()
+                    .write(true)
+                    .open(&rig.disks[disk].path);
+                f.unwrap().set_len(0).unwrap();
+            }
+            for (slot, was) in was.iter().enumerate() {
+                let mut buf = vec![0; 8192];
+                array.read(slot, MIB, &mut buf).unwrap();
+                assert!(buf == *was, "disk {} with {gone:?} gone", slot + 1);
+            }
+            // A parity disk that vanished is noticed as something is written.
+            array.write(0, MIB, &[9; 4096], true).unwrap();
+            assert_eq!(array.health().spare_redundancy, Some(0), "{gone:?}");
+            assert_eq!(read_slot_at(&array, 0, MIB, 4096), [9; 4096]);
+        }
     }
 
     /// More data disks drop out than parity covers, as when a controller
@@ -4999,7 +5198,7 @@ mod tests {
         assert_eq!(array.read_errors()[&Member::Data(1)], 1);
 
         array.inject_fault(Member::Parity(1));
-        array.flush().unwrap();
+        array.flush(0).unwrap();
         let new = TempDisk::new(40 * MIB);
         array.replace(Member::Parity(1), new.open(true)).unwrap();
         array.inject_bad_blocks(Member::Data(0), vec![9 * MIB..9 * MIB + 512], false);

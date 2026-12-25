@@ -133,15 +133,21 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   device-mapper table resumed, a cable that never dropped the link) is
   taken back only at the next start. On kernels without `diskseq` a disk
   re-plugged under the same name between two looks is missed.
+- **Two disks that drop out one after another lose more than they have to** (seen 2026-12-25). With one
+  parity disk, what is written after the first is gone is held by parity alone. If the second was being
+  written to as well when it went, each place both were written in is taken as the disks have it, a whole unit of the
+  out-of-date record (64 MiB, more on large disks) at a time, though only the few writes under way then
+  are in doubt. It is told, with the advice to check the files and filesystems. The server knows those writes
+  while it runs: kept with the record, the rest of each unit could be rebuilt.
 - **Some missing disks are not tracked.** The out-of-date record lives on
   the parity disks and holds 16 members: a disk that drops out while no
   parity disk is present (or with 16 already tracked), and any missing
   disk after software that does not keep the record ran the array, is
   out of date everywhere and must be rebuilt in full or accepted.
-- **Parity in doubt is recomputed only at a start.** After a crash while
+- **Parity in doubt after a crash.** After a crash while
   a data disk is missing, the places parity could not be recomputed are
   kept (the parity disks' entries in the out-of-date record) and
-  recomputed at the first start with every data disk back. A disk
+  recomputed as soon as every data disk is back (without a restart since 2026-12-24). A disk
   replaced meanwhile is rebuilt from that parity: those places are kept
   and told (`paritas lost` lists the files there, until `--checked`). Not
   yet:
@@ -150,8 +156,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
     kept), nor is a replacement rebuilt by `paritas replace` without the
     server. The web page shows how much is in doubt, but cannot list the
     files or mark them checked.
-  - A parity check that corrects parity there, or a disk brought back
-    while served, does not clear them; they wait for the next start.
   - With two parity disks and one data disk missing, P and Q could be
     compared to tell whether parity there is actually torn, rather than
     treating all of it as in doubt.
@@ -168,8 +172,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
   is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can
-  be used in full only by changing it again. The rebuild could take the new size as well: the
-  engine allows it for parity.
+  be used in full only by changing it again. The rebuild could take the new size as well, as it does
+  for parity: past the old size a disk counts as zeros in parity. But if the new disk then fails before
+  it is done, one of the old size would no longer do, so the size should change at the end only, as it
+  does when a disk in use is changed.
 - **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
   disks. Not there:
   - If the new disk is not there when the array starts (a loose cable), what was copied is of no
@@ -183,11 +189,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   again, even when the disk is too large (the generation goes up by two,
   and the members' partition tables are read again). The size and slot
   checks could use the superblock the server already read.
-- **A missing member's row lags its catch-up.** When a missing disk comes
-  back while served, the health line says it "is back and being brought
-  up to date", while its row still says `not present … missing` until the
-  catch-up ends (seconds for a short absence, longer after many writes).
-  The row should say what the health line says.
 - **Disks are added only with the array stopped.** Adding a data disk stops
   the shares while the array restarts (as in Unraid); serving a new slot
   while running would avoid that. Taking one out does not stop it (added
@@ -416,10 +417,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   fifth of the disks' time, at full speed otherwise. Neither the share
   nor the window can be set, and a check cannot be kept to quiet hours.
   How much file I/O it still costs on the board is to be measured.
-- **A member replaced by its by-id path shows that path.** `paritas
-  replace P /dev/disk/by-id/usb-…` makes the member's row show the long
-  by-id path until the next start, where other rows show `/dev/sdX`; the
-  path should be resolved, as at a start.
 - **A check's estimate is not in its notifications.** `paritas status`,
   Storage › Settings and the side menu's tooltip show the time left
   and when a check should end, from its recent speed (smoothed over a few
@@ -585,9 +582,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   meanwhile) can only end the download early: the browser may keep a
   truncated zip as if whole. Leaving the item out, with a note of it in
   the zip, would be kinder.
-- **An image written to a disk is not read back.** *Write to a disk…*
-  writes and flushes it, but does not compare the disk with the image
-  afterwards, as some USB writers do.
 - **The demo does not make zips, fetch URLs or write images.** These
   answer with an error in `paritas web --demo`, so the page's handling of
   them is tried on the dev VM only.
@@ -620,9 +614,9 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   Explorer (10 minutes to undo it), by containers or on the Console does not go there, nor what is
   overwritten. Samba deletes for good what it cannot move there, and tells only its log: none is
   known to be left (folders kept together was one), but a warning would be better.
-- **A failed mount is tried once.** A filesystem that fails to mount at
-  start (or after formatting) stays unmounted, with the error in status,
-  until the server restarts.
+- **A failed mount is told of late.** A filesystem that does not mount at the start is tried again after
+  20 seconds, a minute, 5 and 20 minutes, and then every hour, and told of (Alert) once it failed three
+  times. It cannot be tried at once from the page: checking the filesystem does that too, but takes longer.
 - **Fixed mount points and options.** Disks are mounted at
   `<root>/disk<N>` with `noatime` only. Per-disk options are not
   supported; for encrypted disks, see the next entry.
@@ -861,8 +855,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   check for a stop request between chunks.
 - **Resync cannot be interrupted.** After an unclean stop with a lost bitmap,
   resync covers the whole array and cannot be stopped part-way.
-- **`scan` and `status` need root.** Run as a normal user, every disk is
-  reported as unusable (permission denied). Say "run as root" instead.
 - **States between two looks are not notified.** The server compares the
   array's state every 10 seconds, so a rebuild that starts and ends between
   two looks is told only as finished, and a disk that goes missing and comes
@@ -902,7 +894,6 @@ which someone writing to the share could have made a link meanwhile.
   its container toolkit, as an optional package. Intel and AMD graphics are given by `/dev/dri`.
 - **One template for virtual machines** (2026-12-24), Home Assistant OS. A machine whose download was
   cut short, as by a restart, has to be removed and made anew.
-- **The stacks' time zone is UTC** where they name one, not the server's.
 - **Docker is a first version.** Docker runs with the array, its data on
   one data disk, and Compose projects are kept with the settings and run
   from the web page or `paritas compose`. Not yet:
@@ -1040,13 +1031,9 @@ which someone writing to the share could have made a link meanwhile.
 
 ## System settings and the stick
 
-- **The clock is not written to the hardware clock.** Setting it from the
-  web page sets the system clock, and at boot it is moved forward to the
-  newest settings file on the stick or the release's build time; the
-  board's own clock (RTC) is left wrong, and
-  the time lost while the server was off is not regained. Writing the RTC
-  (`RTC_SET_TIME`), or taking the time from the network (an NTP server on
-  the LAN, or the browser at each visit), would keep it right.
+- **A clock set by hand drifts.** Without internet the time is set on the web page, and kept by the
+  board's own clock while the server is off (since 2026-12-24). An NTP server on the local network
+  can be named in the settings; taking the time from the browser at each visit would do without one.
 - **Finding a setting knows only labelled ones.** *Find a page* also
   lists the settings on the pages (each field's label and each panel's
   heading) and opens one, scrolled to and highlighted; a setting with no

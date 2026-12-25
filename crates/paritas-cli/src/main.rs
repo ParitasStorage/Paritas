@@ -1312,6 +1312,14 @@ fn human(bytes: u64) -> String {
 
 fn devices_or_scan(devices: Vec<PathBuf>) -> Result<Vec<PathBuf>, paritasd::Error> {
     if devices.is_empty() {
+        // Else every disk would be said to be unusable.
+        #[cfg(unix)]
+        // SAFETY: plain system call without arguments.
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(paritasd::Error::State(
+                "only root can read the disks: run it as root (sudo paritas …)".into(),
+            ));
+        }
         candidates()
     } else {
         Ok(devices)
@@ -4238,6 +4246,7 @@ fn state_words(state: &str) -> &str {
         "foldingin" => "folding in",
         "foldingout" => "folding out",
         "missingfoldingin" => "missing (folding in)",
+        paritasd::control::COMING_BACK => "back, being brought up to date",
         "missingfoldingout" => "missing (folding out)",
         other => other,
     }

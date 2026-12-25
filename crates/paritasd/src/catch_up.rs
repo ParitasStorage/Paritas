@@ -40,7 +40,8 @@ pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<Strin
                     "{}In {} too many disks were out of date at once to rebuild them: \
                      the disks were taken as they were and parity recomputed, so \
                      anything written there while they were missing is lost. Check \
-                     the files most recently written.",
+                     the files most recently written, and the disks' filesystems \
+                     (Filesystem on each disk's page, or paritas fsck).",
                     if rebuilt.is_empty() { "" } else { " " },
                     human_bytes(done.accepted * unit)
                 ),
@@ -61,8 +62,8 @@ pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<Strin
         .iter()
         .map(|m| {
             format!(
-                "{} could not be brought back: parts of it cannot be rebuilt or checked \
-                 while other disks are missing",
+                "{} could not be brought back yet: parts of it cannot be rebuilt or checked \
+                 while other disks are missing. It is tried again once another is back",
                 member_name(*m)
             )
         })
@@ -102,6 +103,18 @@ pub fn resynced(done: &Resynced, array: &Array) -> Vec<Notice> {
         ));
     }
     let left = done.doubted_after;
+    if done.doubted_before > 0 && left == 0 {
+        notices.push((
+            Level::Info,
+            "Parity is no longer in doubt".to_string(),
+            format!(
+                "Where a crash had left it in doubt while a disk was missing ({}), it was made \
+                 anew from the data: {} byte(s) corrected.",
+                human_bytes(done.doubted_before),
+                done.found.mismatched
+            ),
+        ));
+    }
     let unavailable = array.health().unavailable_data;
     if left > 0 && !unavailable.is_empty() {
         let missing: Vec<String> = unavailable

@@ -77,6 +77,17 @@ pub(crate) fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The mounts below `folder` in a `mountinfo`, the innermost first.
+pub fn mounted_below(mountinfo: &str, folder: &Path) -> Vec<PathBuf> {
+    let points = mountinfo.lines().filter_map(|l| l.split(' ').nth(4));
+    let mut below: Vec<PathBuf> = points
+        .map(|p| PathBuf::from(unescape(p)))
+        .filter(|p| p.starts_with(folder) && p != folder)
+        .collect();
+    below.reverse();
+    below
+}
+
 /// The mount points of the device `source` (such as `/dev/ublkb0`),
 /// numbered `dev` ("major:minor"), in a `mountinfo` listing. Either can
 /// match: btrfs, for one, shows an anonymous device number instead.
@@ -552,6 +563,17 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_mounted_below() {
+        let info = "40 22 259:0 / /mnt/disk1 rw - xfs /dev/ublkb0 rw\n\
+                    50 40 0:66 / /mnt/disk1/.paritas/docker/overlay2/a/merged rw - overlay overlay rw\n\
+                    51 50 0:67 / /mnt/disk1/.paritas/docker/overlay2/a/merged/x\\040y rw - tmpfs tmpfs rw\n\
+                    52 22 0:68 / /mnt/disk1/.paritas/dockers rw - tmpfs tmpfs rw\n";
+        let below = mounted_below(info, Path::new("/mnt/disk1/.paritas/docker"));
+        let merged = Path::new("/mnt/disk1/.paritas/docker/overlay2/a/merged");
+        assert_eq!(below, [merged.join("x y"), merged.to_path_buf()]);
+    }
 
     #[test]
     fn mountinfo() {
