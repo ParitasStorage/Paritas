@@ -628,6 +628,9 @@ mod tree {
                     let own = libc::AT_SYMLINK_NOFOLLOW;
                     // SAFETY: a valid C string.
                     unsafe { libc::fchownat(fd, n.as_ptr(), st.st_uid, st.st_gid, own) };
+                    let times = times_of(&st);
+                    // SAFETY: a valid C string, and two times.
+                    unsafe { libc::utimensat(fd, n.as_ptr(), times.as_ptr(), own) };
                     self.taken.copied += 1;
                     Ok(())
                 }
@@ -1317,6 +1320,14 @@ mod tests {
             fs::set_permissions(share.join("a/one"), fs::Permissions::from_mode(0o640)).unwrap();
             fs::set_permissions(share.join("a/b"), fs::Permissions::from_mode(0o2750)).unwrap();
             symlink("/etc/passwd", share.join("a/link")).unwrap();
+            let link = std::ffi::CString::new(share.join("a/link").to_str().unwrap()).unwrap();
+            let then = libc::timespec {
+                tv_sec: 1_000_000_000,
+                tv_nsec: 5000,
+            };
+            let own = libc::AT_SYMLINK_NOFOLLOW;
+            // SAFETY: a valid C string, and two times.
+            unsafe { libc::utimensat(libc::AT_FDCWD, link.as_ptr(), [then, then].as_ptr(), own) };
             let fifo = std::ffi::CString::new(share.join("pipe").to_str().unwrap()).unwrap();
             // SAFETY: a valid C string.
             assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
@@ -1338,6 +1349,9 @@ mod tests {
                 fs::read_link(one.join("a/link")).unwrap(),
                 Path::new("/etc/passwd")
             );
+            let link = |p: &Path| p.join("a/link").symlink_metadata().unwrap();
+            assert_eq!(link(&one).mtime(), 1_000_000_000);
+            assert_eq!(link(&one).mtime_nsec(), link(&share).mtime_nsec());
             assert!(!one.join("pipe").exists() && litter(top) == 0);
             assert_eq!(called_by_hand(top, "media", &first), None);
             name_by_hand(top, "media", &first, "Before the move").unwrap();
