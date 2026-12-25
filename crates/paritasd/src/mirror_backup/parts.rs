@@ -134,7 +134,12 @@ fn line(share: &str, path: &Path) -> OsString {
     let mut out = share.as_bytes().to_vec();
     out.push(b'/');
     let bytes = path.as_os_str().as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
+    // A space of any kind at the end of a line is taken off, if it is not told
+    // to be one of the name.
+    let last = path.to_str().and_then(|p| p.chars().next_back());
+    let last = last.filter(|c| c.is_whitespace() && !matches!(c, '\n' | '\r'));
+    let (bytes, end) = bytes.split_at(bytes.len() - last.map_or(0, char::len_utf8));
+    for b in bytes {
         match b {
             b'*' | b'?' | b'[' | b']' | b'\\' => out.extend([b'\\', *b]),
             // It puts variables in, and `$$` is a `$`.
@@ -142,10 +147,13 @@ fn line(share: &str, path: &Path) -> OsString {
             // It cannot be written in a line: any sign stands for it. At
             // worst a neighbour comes with the last part.
             b'\n' | b'\r' => out.push(b'?'),
-            // Taken off the end of a line, if it is not told so.
-            b' ' | b'\t' if i + 1 == bytes.len() => out.extend([b'[', *b, b']']),
             _ => out.push(*b),
         }
+    }
+    if !end.is_empty() {
+        out.push(b'[');
+        out.extend(end);
+        out.push(b']');
     }
     OsString::from_vec(out)
 }
@@ -301,6 +309,10 @@ mod tests {
         assert_eq!(l("we[i]rd*?\\"), "/share/we\\[i\\]rd\\*\\?\\\\");
         assert_eq!(l("$HOME"), "/share/$$HOME");
         assert_eq!(l("ends "), "/share/ends[ ]");
+        assert_eq!(l("two  "), "/share/two [ ]");
+        assert_eq!(l("wide\u{3000}"), "/share/wide[\u{3000}]");
+        assert_eq!(l("no break\u{a0}"), "/share/no break[\u{a0}]");
+        assert_eq!(l("break\n"), "/share/break?");
         assert_eq!(l("two\nlines"), "/share/two?lines");
         let file = exclude_file("/share", &["a".into(), "#b".into()]);
         assert_eq!(file, b"/share/a\n/share/#b\n");
