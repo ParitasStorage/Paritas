@@ -3201,7 +3201,18 @@
         <option value="60">60 days</option>
         <option value="90">90 days</option>
       </select>
+      <label for="schedule-when">When</label>
+      <select id="schedule-when">
+        <option value="any">At any time of day</option>
+        <option value="hours">Only in quiet hours</option>
+      </select>
+      <label for="schedule-from" data-schedule-hours>From</label>
+      <input type="time" id="schedule-from" data-schedule-hours>
+      <label for="schedule-to" data-schedule-hours>To</label>
+      <input type="time" id="schedule-to" data-schedule-hours>
     </div>
+    <p class="note" data-schedule-hours>It pauses outside these hours, by the server’s clock, and goes on the
+      next night, until it is through. A check you start yourself runs at any time.</p>
     <p class="form-error" id="schedule-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>

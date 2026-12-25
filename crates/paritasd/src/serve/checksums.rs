@@ -99,8 +99,11 @@ impl Shared<'_> {
         if self.array.has_operations() || self.array.catching_up().is_some() {
             return Some("a rebuild or fold is running".into());
         }
-        let checks = self.options.checks.book().running;
-        if checks.is_some_and(|r| !r.paused) {
+        let checks = self.options.checks.book();
+        let waits = checks
+            .waits_for_hours(crate::quiet::time_of_day())
+            .is_some();
+        if !waits && checks.running.is_some_and(|r| !r.paused) {
             return Some("a parity check is running".into());
         }
         if self.options.mover.is_running() {

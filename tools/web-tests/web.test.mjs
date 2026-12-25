@@ -1215,6 +1215,41 @@ test('a disk that parity had held back is made larger', async () => {
   await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)', 'left as it is');
 });
 
+test('scheduled parity checks keep to quiet hours', async () => {
+  await d.go('storage/settings');
+  await d.until('document.getElementById("check-every")');
+  await d.click('#check-every');
+  await d.until('document.getElementById("schedule-dialog").open');
+  const asked = () => d.js('document.getElementById("schedule-from").offsetParent !== null');
+  assert.equal(await asked(), false, 'at any time, at first');
+  await d.set('schedule-when', 'hours');
+  assert.equal(await asked(), true);
+  assert.match(await d.text('#schedule-dialog'), /goes on the\s+next night/);
+  await d.set('schedule-days', '0');
+  assert.equal(await asked(), false, 'no hours without checks');
+  await d.set('schedule-days', '60');
+  await d.set('schedule-from', '02:00');
+  await d.set('schedule-to', '02:00');
+  await d.js('document.getElementById("schedule-form").requestSubmit()');
+  await d.until('/cannot begin and end at the same time/.test(document.getElementById("schedule-error").innerText)');
+  await d.set('schedule-to', '05:30');
+  await d.js('document.getElementById("schedule-form").requestSubmit()');
+  await d.until('/every 60 days, from 02:00 to 05:30 only/.test(document.getElementById("check-schedule").innerText)', 'it is kept');
+  await d.click('#check-every');
+  await d.until('document.getElementById("schedule-dialog").open');
+  assert.equal(await d.js('document.getElementById("schedule-from").value'), '02:00');
+  await d.set('schedule-when', 'any');
+  await d.set('schedule-days', '30');
+  await d.js('document.getElementById("schedule-form").requestSubmit()');
+  await d.until('/every 30 days;/.test(document.getElementById("check-schedule").innerText)', 'any time again');
+  // One that waits for them says so, and can go on at once.
+  await d.js(`renderCheck({ every_days: 30, history: [], waiting: true, out_of_hours: true, waiting_for: 'for its hours, 01:00 to 06:00', hours: { from: '01:00', to: '06:00' }, seconds_left: 100000, running: { started: 1797000000, scheduled: true, policy: 'report', position: 5, total: 10, millis: 1000, found: { mismatched: 0 } } })`);
+  assert.match(await d.text('#check-summary'), /^Waiting for its hours, 01:00 to 06:00/);
+  assert.match(await d.text('#check-progress'), /left, done around/);
+  assert.match(await d.text('#check-actions'), /Go On Now/);
+  await d.js('renderCheck(lastStatus.status.parity_check)');
+});
+
 test('a disk is erased, once its name is typed', async () => {
   await d.go('storage/unassigned');
   const row = (path) => `[...document.querySelectorAll("#unassigned tr")].find((r) => r.innerText.includes("${path}"))`;

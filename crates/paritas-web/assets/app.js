@@ -723,7 +723,7 @@ function checkTime(c) {
   const run = c.running;
   if (!run) return '';
   if (run.paused) return 'Paused: no estimate until it goes on';
-  if (c.waiting) return 'Waiting: no estimate until it goes on';
+  if (c.waiting && c.seconds_left == null) return 'Waiting: no estimate until it goes on';
   if (c.seconds_left == null) return 'Estimating the time left…';
   return timeLeft(c.seconds_left);
 }
@@ -1121,6 +1121,7 @@ function renderCheck(c, parity) {
   const actions = [];
   if (session.logged_in) {
     if (run) {
+      if (c.out_of_hours && !run.paused) actions.push(button('Go On Now', 'resume'));
       actions.push(run.paused ? button('Resume', 'resume', 'primary') : button('Pause', 'pause'));
       actions.push(button('Cancel', 'cancel', 'danger-outline'));
     } else if (parity) {
@@ -1137,7 +1138,7 @@ function renderCheck(c, parity) {
     const state = run.paused
       ? 'Paused'
       : c.waiting
-        ? `Waiting: ${c.waiting_for || 'a rebuild is running'}`
+        ? `Waiting${c.out_of_hours ? ' ' : ': '}${c.waiting_for || 'a rebuild is running'}`
         : c.slowed
           ? 'Checking, slowed while the shares are busy'
           : 'Checking';
@@ -1186,7 +1187,7 @@ function renderCheck(c, parity) {
   );
 
   const schedule = c.every_days
-    ? `Parity is checked every ${c.every_days} days${!parity ? ', once there is a parity disk' : c.next_due ? `; the next check starts around ${when(c.next_due)}` : ''}.`
+    ? `Parity is checked every ${c.every_days} days${c.hours ? `, from ${c.hours.from} to ${c.hours.to} only` : ''}${!parity ? ', once there is a parity disk' : c.next_due ? `; the next check starts around ${when(c.next_due)}` : ''}.`
     : 'No checks are scheduled.';
   const change = session.logged_in ? el('button', { type: 'button', className: 'button small', id: 'check-every' }, 'Change…') : null;
   $('check-schedule').replaceChildren(schedule, change || '');
@@ -1225,6 +1226,11 @@ async function checkAction(action) {
       select.append(el('option', { value: days }, `${days} days`));
     }
     select.value = days;
+    const hours = lastStatus?.status?.parity_check?.hours;
+    $('schedule-when').value = hours ? 'hours' : 'any';
+    $('schedule-from').value = hours ? hours.from : '01:00';
+    $('schedule-to').value = hours ? hours.to : '06:00';
+    showScheduleHours();
     $('schedule-error').textContent = '';
     $('schedule-dialog').showModal();
     return;
@@ -1252,10 +1258,18 @@ async function submitCheck(event) {
   refresh();
 }
 
+// The hours are asked for only where they count.
+function showScheduleHours() {
+  const never = $('schedule-days').value === '0';
+  $('schedule-when').disabled = never;
+  for (const node of document.querySelectorAll('[data-schedule-hours]')) node.hidden = never || $('schedule-when').value !== 'hours';
+}
+
 async function submitSchedule(event) {
   event.preventDefault();
   const every_days = Number.parseInt($('schedule-days').value, 10);
-  const [ok, reply] = await post('/api/check', { action: 'schedule', every_days });
+  const hours = $('schedule-when').value === 'hours' ? `${$('schedule-from').value}-${$('schedule-to').value}` : 'any';
+  const [ok, reply] = await post('/api/check', { action: 'schedule', every_days, hours });
   if (!ok) {
     $('schedule-error').textContent = capitalise(reply.error || 'The schedule could not be saved.');
     return;
@@ -5077,6 +5091,7 @@ $('add-form').addEventListener('submit', submitAdd);
 $('trust-form').addEventListener('submit', submitTrust);
 $('check-form').addEventListener('submit', submitCheck);
 $('schedule-form').addEventListener('submit', submitSchedule);
+for (const id of ['schedule-days', 'schedule-when']) $(id).addEventListener('change', showScheduleHours);
 $('trust-consent').addEventListener('change', () => {
   $('trust-submit').disabled = !$('trust-consent').checked;
 });

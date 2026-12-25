@@ -463,17 +463,23 @@ enum Command {
         #[arg(long, value_parser = ["report", "rewrite", "repair"], default_value = "report")]
         policy: String,
         /// Pause the check `paritas serve` is running.
-        #[arg(long, conflicts_with_all = ["resume", "cancel", "every"])]
+        #[arg(long, conflicts_with_all = ["resume", "cancel", "every", "hours"])]
         pause: bool,
-        /// Resume a paused check.
-        #[arg(long, conflicts_with_all = ["cancel", "every"])]
+        /// Resume a paused check. One that waits for its hours (--hours) goes
+        /// on at once, and at any time from then on.
+        #[arg(long, conflicts_with_all = ["cancel", "every", "hours"])]
         resume: bool,
         /// Cancel the check in progress.
-        #[arg(long, conflicts_with = "every")]
+        #[arg(long, conflicts_with_all = ["every", "hours"])]
         cancel: bool,
         /// Run a check every this many days (0: never), from the last one.
         #[arg(long, value_name = "DAYS")]
         every: Option<u32>,
+        /// Have scheduled checks run between two times of day only, such as
+        /// 01:00-06:00: they pause outside them, and go on the next day.
+        /// `any` for any time. A check you start yourself runs at once.
+        #[arg(long, value_name = "FROM-TO")]
+        hours: Option<String>,
         /// Which array, if disks from several are present.
         #[arg(long)]
         array: Option<String>,
@@ -1054,6 +1060,7 @@ fn main() -> ExitCode {
             resume,
             cancel,
             every,
+            hours,
             array,
             devices,
         } => {
@@ -1063,12 +1070,12 @@ fn main() -> ExitCode {
                 Some("resume")
             } else if cancel {
                 Some("cancel")
-            } else if every.is_some() {
+            } else if every.is_some() || hours.is_some() {
                 Some("schedule")
             } else {
                 None
             };
-            check(&policy, action, every, array, devices)
+            check(&policy, action, (every, hours), array, devices)
         }
     };
     match result {
@@ -2598,7 +2605,7 @@ fn report_health(array: &Array) {
 fn check(
     policy: &str,
     action: Option<&str>,
-    every: Option<u32>,
+    (every, hours): (Option<u32>, Option<String>),
     array: Option<String>,
     devices: Vec<PathBuf>,
 ) -> CmdResult {
@@ -2606,6 +2613,7 @@ fn check(
         action: action.unwrap_or("start").into(),
         policy: Some(policy.into()),
         every_days: every,
+        hours,
     };
     if let Some(response) = ask_server(&request)? {
         done(response)?;
@@ -4493,8 +4501,12 @@ fn print_check(c: &paritasd::control::CheckInfo) {
                 " (paused: `paritas check --resume`)".to_string()
             } else if c.waiting {
                 format!(
-                    " (waiting: {})",
-                    c.waiting_for.as_deref().unwrap_or("a rebuild is running")
+                    " (waiting: {}{})",
+                    c.waiting_for.as_deref().unwrap_or("a rebuild is running"),
+                    c.seconds_left.map_or_else(String::new, |left| format!(
+                        "; done in about {}",
+                        paritasd::notify::duration(left)
+                    ))
                 )
             } else if let Some(left) = c.seconds_left {
                 format!(
@@ -4549,10 +4561,14 @@ fn next_check(c: &paritasd::control::CheckInfo) -> String {
         Some(t) if c.every_days > 0 => {
             let now = paritasd::check::now();
             let days = t.saturating_sub(now).div_ceil(86_400);
+            let hours = c
+                .hours
+                .as_ref()
+                .map_or_else(String::new, |h| format!(", from {h} only"));
             if days == 0 {
-                "; next one soon".into()
+                format!("; next one soon{hours}")
             } else {
-                format!("; next in {days} day(s)")
+                format!("; next in {days} day(s){hours}")
             }
         }
         _ => "; none scheduled".into(),

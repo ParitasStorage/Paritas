@@ -612,7 +612,7 @@ dialog::backdrop { background: rgb(15 20 28 / 0.45); }
 dialog h2 { margin: 0 0 0.6rem; font-size: 1.15rem; }
 dialog p { margin: 0 0 0.75rem; }
 dialog label[for] { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.3rem; }
-dialog input[type="password"], dialog input[type="text"], dialog input[type="number"], dialog select {
+dialog input[type="password"], dialog input[type="text"], dialog input[type="number"], dialog input[type="time"], dialog select {
   margin-bottom: 0.75rem;
   width: 100%;
   font: inherit;
@@ -1040,7 +1040,7 @@ progress.usage::-moz-progress-bar { background: linear-gradient(90deg, var(--ok)
 input[type="text"], input[type="password"], input[type="number"], input[type="email"], input[type="search"], select, textarea {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
-dialog input[type="password"], dialog input[type="text"], dialog input[type="number"], dialog select, dialog textarea,
+dialog input[type="password"], dialog input[type="text"], dialog input[type="number"], dialog input[type="time"], dialog select, dialog textarea,
 .settings-form input[type="text"], .settings-form input[type="password"], .settings-form input[type="number"], .settings-form select,
 .gate-card input {
   background: var(--surface);

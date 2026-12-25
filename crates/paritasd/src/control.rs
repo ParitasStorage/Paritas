@@ -116,9 +116,14 @@ pub enum Request {
         /// For `start`: `report` (the default), `rewrite` or `repair`.
         #[serde(default)]
         policy: Option<String>,
-        /// For `schedule`: days between checks, 0 for none.
+        /// For `schedule`: days between checks, 0 for none. As it was, if
+        /// left out.
         #[serde(default)]
         every_days: Option<u32>,
+        /// For `schedule`: the hours that scheduled checks keep to, such as
+        /// `01:00-06:00`, or `any`. As they were, if left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hours: Option<String>,
     },
     /// Make a filesystem on a data disk's array device, which must have
     /// none, and mount it.
@@ -1653,6 +1658,13 @@ pub struct CheckInfo {
     pub every_days: u32,
     /// When the next scheduled check starts (Unix seconds).
     pub next_due: Option<u64>,
+    /// The hours that scheduled checks keep to, if not any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<crate::quiet::Quiet>,
+    /// Whether the check in progress waits for them (`waiting_for` says so
+    /// too): resumed, it goes on now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_hours: bool,
     /// Past checks, newest first (at most 20).
     pub history: Vec<crate::check::Record>,
 }
@@ -1660,14 +1672,17 @@ pub struct CheckInfo {
 impl CheckInfo {
     /// From the books.
     pub fn of(book: crate::check::Book) -> CheckInfo {
+        let time = crate::quiet::time_of_day();
         CheckInfo {
+            next_due: book.next_start(crate::check::now(), time),
+            out_of_hours: book.waits_for_hours(time).is_some(),
+            hours: book.hours,
             running: book.running,
             waiting: false,
             waiting_for: None,
             slowed: false,
             seconds_left: None,
             every_days: book.every_days,
-            next_due: book.next_due,
             history: book.history.into_iter().rev().take(20).collect(),
         }
     }

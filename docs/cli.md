@@ -2243,7 +2243,7 @@ would drop what the newer version put in it.
   too; both are kept on the server. Its *Allow unsigned update files*
   box does what `--allow-unsigned` does, for the upload, after a warning.
 
-### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--array <UUID>] [DEVICES]...`
+### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--hours <FROM-TO>] [--array <UUID>] [DEVICES]...`
 
 Compares every data region against its parity.
 
@@ -2272,17 +2272,19 @@ disagreed with the data. The last 50 checks are kept.
 | Option | Meaning |
 | --- | --- |
 | `--pause` | Pause the check in progress. |
-| `--resume` | Resume it. |
+| `--resume` | Resume it. A scheduled one that waits for its hours goes on at once, and does not keep to them any more. |
 | `--cancel` | Cancel it; what it found so far is kept in the history. |
 | `--every <DAYS>` | Run a check every `DAYS` days, counted from the last one that finished (`0`: never). The default is every 30 days. Scheduled checks only report. |
+| `--hours <FROM-TO>` | Have scheduled checks run between two times of day only, by the server's clock: `01:00-06:00`, or over midnight, `22:00-07:00`. They begin in these hours, pause at their end (`(waiting: for its hours, 01:00 to 06:00)`), and go on the next day, until they are through; the time left that is shown counts the time in between. `any`: at any time of day, as at first. A check that you start yourself does not keep to them. Alone, it leaves the days between checks as they are. |
 
 The web page's **Storage › Settings** page shows the same,
 with *Check parity* (report only, or repair), *Pause*, *Resume*,
-*Cancel*, the history and the schedule.
+*Cancel*, the history and the schedule, with its hours. A check that waits
+for them has *Go On Now* beside it.
 
 Without a server, `check` starts the array itself, checks it in the
-foreground, and stops it cleanly; `--pause`, `--resume`, `--cancel` and
-`--every` need the server.
+foreground, and stops it cleanly; `--pause`, `--resume`, `--cancel`,
+`--every` and `--hours` need the server.
 
 | `--policy` | On a mismatch |
 | --- | --- |

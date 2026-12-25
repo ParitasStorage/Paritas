@@ -39,12 +39,13 @@ pub trait Backend: Send + Sync {
         Err("accepting disks is not possible here".into())
     }
     /// Starts, pauses, resumes or cancels a parity check, or sets how
-    /// often one runs (see [`paritasd::control::Request::ParityCheck`]).
+    /// often one runs, and at what hours (see [`paritasd::control::Request::ParityCheck`]).
     fn parity_check(
         &self,
         _action: &str,
         _policy: Option<String>,
         _every_days: Option<u32>,
+        _hours: Option<String>,
     ) -> Result<String, String> {
         Err("parity checks are not possible here".into())
     }
@@ -900,11 +901,13 @@ mod socket {
             action: &str,
             policy: Option<String>,
             every_days: Option<u32>,
+            hours: Option<String>,
         ) -> Result<String, String> {
             self.done(&Request::ParityCheck {
                 action: action.into(),
                 policy,
                 every_days,
+                hours,
             })
         }
 

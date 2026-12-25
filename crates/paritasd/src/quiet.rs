@@ -1,5 +1,6 @@
-//! When notifications are sent: quiet hours, during which only alerts are,
-//! and a time of day at which the information of a day is sent together.
+//! Hours of the day. For notifications: quiet hours, during which only alerts
+//! are sent, and a time at which the information of a day is sent together.
+//! And those that scheduled parity checks keep to (see [`crate::check`]).
 //!
 //! What waits is kept with the notification (see
 //! [`Notification::later`](crate::notify::Notification::later)), so it is
@@ -50,10 +51,78 @@ pub fn quiet_for(quiet: Option<&Quiet>, level: Level, now: u64) -> Option<u64> {
         return None;
     }
     let q = quiet?;
-    let (from, to) = (seconds(&q.from).ok()?, seconds(&q.to).ok()?);
-    // In them, their end comes before their next beginning.
-    let end = until(now, to);
-    (end > 0 && (until(now, from) == 0 || end < until(now, from))).then_some(end)
+    let (_, to) = q.times()?;
+    (q.begin_in(now) == 0).then(|| until(now, to))
+}
+
+impl Quiet {
+    /// Reads `01:00-06:00`.
+    pub fn parse(text: &str) -> Result<Quiet, String> {
+        let bad =
+            || format!("{text:?} are no hours: give two times of day, such as 01:00-06:00, or any");
+        let (from, to) = text.split_once('-').ok_or_else(bad)?;
+        let time = |t: &str| -> Result<String, String> {
+            let (h, m) = parse_time(t.trim())?;
+            Ok(format!("{h:02}:{m:02}"))
+        };
+        let q = Quiet {
+            from: time(from)?,
+            to: time(to)?,
+        };
+        if q.from == q.to {
+            return Err("the hours cannot begin and end at the same time".into());
+        }
+        Ok(q)
+    }
+
+    /// Both times, in seconds after midnight. None that cannot be read, or
+    /// are the same: in a file that someone changed, they are no hours to
+    /// keep to.
+    fn times(&self) -> Option<(u64, u64)> {
+        let times = (seconds(&self.from).ok()?, seconds(&self.to).ok()?);
+        (times.0 != times.1).then_some(times)
+    }
+
+    /// How long until they begin, at `now` in seconds after midnight: 0
+    /// within them.
+    pub fn begin_in(&self, now: u64) -> u64 {
+        let Some((from, to)) = self.times() else {
+            return 0;
+        };
+        let (begins, ends) = (until(now, from), until(now, to));
+        // In them, their end comes before their next beginning.
+        if ends > 0 && ends < begins { 0 } else { begins }
+    }
+
+    /// When `work` seconds of something that goes on only within them are
+    /// done, in seconds from `now`.
+    pub fn done_in(&self, work: u64, now: u64) -> u64 {
+        let Some((from, to)) = self.times() else {
+            return work;
+        };
+        if work == 0 {
+            return 0;
+        }
+        let wait = self.begin_in(now);
+        // What is left of the hours it begins in.
+        let left = until(now + wait, to);
+        if work <= left {
+            return wait + work;
+        }
+        // Then a day for each time that they are full.
+        let each = until(from, to);
+        let rest = work - left;
+        let full = (rest - 1) / each;
+        let next = wait + left + until(to, from);
+        next.saturating_add(full.saturating_mul(DAY))
+            .saturating_add(rest - full * each)
+    }
+}
+
+impl std::fmt::Display for Quiet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} to {}", self.from, self.to)
+    }
 }
 
 /// How many seconds a new notification of `level` waits at `now`, in seconds
@@ -101,6 +170,85 @@ mod tests {
         assert_eq!(quiet(Level::Info, "06:59"), Some(60));
         assert_eq!(quiet(Level::Info, "07:00"), None);
         assert_eq!(quiet(Level::Alert, "03:00"), None, "never kept back");
+    }
+
+    #[test]
+    fn hours_are_read() {
+        for (text, from, to) in [
+            ("1:00-6:00", "01:00", "06:00"),
+            (" 22:30 - 07:05 ", "22:30", "07:05"),
+        ] {
+            let q = Quiet::parse(text).unwrap();
+            assert_eq!((q.from.as_str(), q.to.as_str()), (from, to));
+        }
+        for bad in [
+            "",
+            "-",
+            "any",
+            "01:00",
+            "01:00-",
+            "01:00-01:00",
+            "1-6",
+            "01:00-24:00",
+            "01:00-02:00-03:00",
+            "\u{661}:00-04:00",
+        ] {
+            assert!(Quiet::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hours_for_work() {
+        let hour = 3600;
+        for (text, now, begin) in [
+            ("01:00-06:00", "00:00", hour),
+            ("01:00-06:00", "01:00", 0),
+            ("01:00-06:00", "05:59", 0),
+            ("01:00-06:00", "06:00", 19 * hour),
+            ("22:00-07:00", "23:00", 0),
+            ("22:00-07:00", "00:00", 0),
+            ("22:00-07:00", "07:00", 15 * hour),
+            ("22:00-07:00", "21:59", 60),
+        ] {
+            let q = Quiet::parse(text).unwrap();
+            assert_eq!(q.begin_in(at(now)), begin, "{text} at {now}");
+        }
+        // Of five hours a night.
+        let q = Quiet::parse("01:00-06:00").unwrap();
+        for (work, now, done) in [
+            (0, "12:00", 0),
+            (5 * hour, "01:00", 5 * hour),
+            (hour, "05:30", 20 * hour),
+            (hour, "00:00", 2 * hour),
+            (5 * hour, "00:00", 6 * hour),
+            (5 * hour + 1, "00:00", 25 * hour + 1),
+            (10 * hour, "00:00", 30 * hour),
+            (11 * hour, "12:00", (13 + 48 + 1) * hour),
+        ] {
+            assert_eq!(q.done_in(work, at(now)), done, "{work} at {now}");
+        }
+        // Minute by minute, it comes to the same.
+        for text in ["01:00-06:00", "22:00-07:00", "23:59-00:01"] {
+            let q = Quiet::parse(text).unwrap();
+            for (work, start) in [(1, 0), (7, 1439), (300, 400), (301, 61), (2000, 1000)] {
+                let (mut left, mut minutes) = (work, 0);
+                while left > 0 {
+                    left -= u64::from(q.begin_in((start + minutes) % 1440 * 60) == 0);
+                    minutes += 1;
+                }
+                let done = q.done_in(work * 60, start * 60);
+                assert_eq!(done, minutes * 60, "{text} {work} {start}");
+            }
+        }
+        let _ = q.done_in(u64::MAX, 0);
+        // As someone may have written them in the file.
+        for (from, to) in [("x", "06:00"), ("06:00", ""), ("05:00", "05:00")] {
+            let odd = Quiet {
+                from: from.into(),
+                to: to.into(),
+            };
+            assert_eq!((odd.begin_in(5), odd.done_in(9, 5)), (0, 9));
+        }
     }
 
     #[test]

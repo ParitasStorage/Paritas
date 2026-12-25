@@ -102,6 +102,8 @@ struct State {
     check: Option<DemoCheck>,
     /// The demo's check schedule, once changed (days).
     check_every: Option<u32>,
+    /// The hours its scheduled checks keep to.
+    check_hours: Option<paritasd::quiet::Quiet>,
     /// Data disks taken out of the array, and since when: it takes as long
     /// as [`TAKING_OUT`].
     taken: BTreeMap<String, Instant>,
@@ -543,6 +545,7 @@ impl DemoCheck {
             position: (ran.as_millis() as u64 * DEMO_CHECK_RATE / 1000).min(DEMO_CHECK_TOTAL),
             total: DEMO_CHECK_TOTAL,
             paused: self.paused_at.is_some(),
+            at_any_time: false,
             millis: ran.as_millis() as u64,
             found: Default::default(),
         }
@@ -793,7 +796,17 @@ impl Demo {
             slowed: false,
             seconds_left,
             every_days: every,
-            next_due: (every > 0).then(|| now - 12 * 86400 + u64::from(every) * 86400),
+            next_due: (every > 0).then(|| {
+                let book = paritasd::check::Book {
+                    next_due: Some(now - 12 * 86400 + u64::from(every) * 86400),
+                    hours: state.check_hours.clone(),
+                    ..Default::default()
+                };
+                let time = paritasd::quiet::time_of_day();
+                book.next_start(now, time).unwrap_or(now)
+            }),
+            hours: state.check_hours.clone(),
+            out_of_hours: false,
             history,
         }
     }
@@ -920,6 +933,7 @@ impl Backend for Demo {
         action: &str,
         policy: Option<String>,
         every_days: Option<u32>,
+        hours: Option<String>,
     ) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -974,12 +988,21 @@ impl Backend for Demo {
                 Ok("parity check cancelled".into())
             }
             "schedule" => {
-                let days = every_days.ok_or("give the days between checks")?;
-                state.check_every = Some(days);
-                Ok(if days == 0 {
-                    "no scheduled checks".into()
-                } else {
-                    format!("a check every {days} day(s)")
+                match hours.as_deref() {
+                    None => {}
+                    Some("any") => state.check_hours = None,
+                    Some(text) => {
+                        state.check_hours = Some(paritasd::quiet::Quiet::parse(text)?);
+                    }
+                }
+                state.check_every = every_days.or(state.check_every);
+                let days = state
+                    .check_every
+                    .unwrap_or(paritasd::check::DEFAULT_EVERY_DAYS);
+                Ok(match &state.check_hours {
+                    _ if days == 0 => "parity checks are no longer scheduled".into(),
+                    None => format!("parity is checked every {days} days, at any time of day"),
+                    Some(h) => format!("parity is checked every {days} days, from {h} only"),
                 })
             }
             other => Err(format!("{other:?} is not a parity check action")),

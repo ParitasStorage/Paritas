@@ -2184,7 +2184,11 @@ impl Shared<'_> {
                 action,
                 policy,
                 every_days,
-            } => self.parity_check(&action, policy.as_deref(), every_days),
+                hours,
+            } => match action.as_str() {
+                "schedule" => schedule_checks(&self.options.checks, every_days, hours),
+                _ => self.parity_check(&action, policy.as_deref()),
+            },
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
             Request::RemoveShare { name, delete_files } => self.remove_share(&name, delete_files),
@@ -2445,13 +2449,11 @@ impl Shared<'_> {
         }
     }
 
-    /// Starts, pauses, resumes or cancels a parity check, or sets their
-    /// schedule.
+    /// Starts, pauses, resumes or cancels a parity check.
     fn parity_check(
         &self,
         action: &str,
         policy: Option<&str>,
-        every_days: Option<u32>,
     ) -> std::result::Result<String, String> {
         use crate::check::{Outcome, Policy};
         let checks = &self.options.checks;
@@ -2478,12 +2480,22 @@ impl Shared<'_> {
                 ))
             }
             "pause" => checks.pause(true).map(|()| "parity check paused".into()),
-            "resume" => checks.pause(false).map(|()| "parity check resumed".into()),
+            "resume" if checks.go_on_now(crate::quiet::time_of_day()) => {
+                Ok("the parity check goes on now, and does not keep to its hours any more".into())
+            }
+            "resume" => checks.pause(false).map(|()| {
+                let book = checks.book();
+                match book.waits_for_hours(crate::quiet::time_of_day()) {
+                    Some(hours) => {
+                        format!("parity check resumed: it goes on in its hours, {hours}")
+                    }
+                    None => "parity check resumed".into(),
+                }
+            }),
             "cancel" => checks
                 .end(Outcome::Cancelled, None)
                 .map(|_| "parity check cancelled".into())
                 .ok_or_else(|| "no parity check is in progress".into()),
-            "schedule" => schedule_checks(checks, every_days),
             other => Err(format!(
                 "{other:?} is not a parity check action: start, pause, resume, cancel or schedule"
             )),
@@ -2507,10 +2519,19 @@ impl Shared<'_> {
             status.parity_check.next_due = None;
         }
         if status.parity_check.running.is_some() {
-            status.parity_check.waiting_for = self.array.check_blocked();
-            status.parity_check.waiting = status.parity_check.waiting_for.is_some();
+            let check = &mut status.parity_check;
+            check.waiting_for = self.array.check_blocked();
+            let blocked = check.waiting_for.is_some();
+            if let Some(hours) = check
+                .hours
+                .as_ref()
+                .filter(|_| !blocked && check.out_of_hours)
+            {
+                check.waiting_for = Some(format!("for its hours, {hours}"));
+            }
+            check.waiting = check.waiting_for.is_some();
             status.parity_check.slowed = self.check_after.lock().unwrap().is_some();
-            if !status.parity_check.waiting {
+            if !blocked {
                 status.parity_check.seconds_left = self.options.checks.seconds_left();
             }
         }
@@ -2652,7 +2673,7 @@ impl Shared<'_> {
             .map(|s| member_name(Member::Data(*s)))
             .collect();
         let names = crate::names::list(&names);
-        let started = match self.parity_check("start", Some("rewrite"), None) {
+        let started = match self.parity_check("start", Some("rewrite")) {
             Ok(_) => "A parity check rewriting parity from the data has started; until it \
                       ends, a disk that fails may be rebuilt wrong where that was written."
                 .to_string(),
@@ -5021,8 +5042,11 @@ impl Idle<'_> {
             | Request::OpenZip { .. }
             | Request::FetchUrl { .. } => unreachable!("answered by answer_common"),
             Request::ParityCheck {
-                action, every_days, ..
-            } if action == "schedule" => schedule_checks(&self.options.checks, every_days),
+                action,
+                every_days,
+                hours,
+                ..
+            } if action == "schedule" => schedule_checks(&self.options.checks, every_days, hours),
             Request::ParityCheck { .. } => Err("the array is stopped: start it (paritas start) \
                  to check parity while it is served, or end the server (paritas stop --exit) \
                  to check it here"
@@ -6090,17 +6114,38 @@ fn watch(shared: &Shared<'_>) {
     shared.options.history.count_disks([]);
 }
 
-/// Sets how often parity checks are run.
+/// Sets how often parity checks are run, and at what hours: what is not given
+/// stays as it is.
 fn schedule_checks(
     checks: &crate::check::Checks,
     every_days: Option<u32>,
+    hours: Option<String>,
 ) -> std::result::Result<String, String> {
-    let days = every_days.ok_or("say how many days apart (0 for never)")?;
-    checks.set_every(days);
-    Ok(if days == 0 {
-        "parity checks are no longer scheduled".into()
-    } else {
-        format!("parity is checked every {days} days")
+    if every_days.is_none() && hours.is_none() {
+        return Err("say how many days apart (0 for never), or at what hours".into());
+    }
+    // Read before anything is changed.
+    let hours = match hours.as_deref() {
+        None => None,
+        Some("any") => Some(None),
+        Some(text) => Some(Some(crate::quiet::Quiet::parse(text)?)),
+    };
+    if let Some(hours) = hours {
+        checks.set_hours(hours);
+    }
+    if let Some(days) = every_days {
+        checks.set_every(days);
+    }
+    let book = checks.book();
+    Ok(match (book.every_days, book.hours) {
+        (0, _) if every_days.is_none() => {
+            "no parity checks are scheduled, so there are none to keep to hours: say how many days \
+             apart, too"
+                .into()
+        }
+        (0, _) => "parity checks are no longer scheduled".into(),
+        (days, None) => format!("parity is checked every {days} days, at any time of day"),
+        (days, Some(hours)) => format!("parity is checked every {days} days, from {hours} only"),
     })
 }
 
@@ -6138,17 +6183,28 @@ fn check_step(shared: &Shared<'_>) -> bool {
         notifier.notify(
             Level::Info,
             "A scheduled parity check started",
-            "It runs in the background while the array is in use; the shares stay available.",
+            match checks.book().hours {
+                Some(hours) => format!(
+                    "It runs from {hours}, and goes on the next day if it is not done by then; the \
+                     shares stay available."
+                ),
+                None => "It runs in the background while the array is in use; the shares stay \
+                         available."
+                    .into(),
+            },
         );
     }
-    let Some(run) = checks.book().running else {
+    let book = checks.book();
+    let time = crate::quiet::time_of_day();
+    let out_of_hours = book.waits_for_hours(time).is_some();
+    let Some(run) = book.running else {
         return false;
     };
     if run.array_uuid != uuid {
         checks.end(Outcome::Failed, Some("the array changed".into()));
         return false;
     }
-    if run.paused || array.check_blocked().is_some() {
+    if run.paused || out_of_hours || array.check_blocked().is_some() {
         return false;
     }
     // Slowed while the shares are busy; at full speed again once they

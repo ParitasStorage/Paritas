@@ -6,6 +6,7 @@
 //! [`crate::serve`]); this module only keeps the books.
 
 use crate::pace::Pace;
+use crate::quiet::{Quiet, time_of_day};
 use paritas_core::engine::ops::{CheckPolicy, CheckReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -72,6 +73,10 @@ pub struct Running {
     pub total: u64,
     /// Whether it is paused.
     pub paused: bool,
+    /// Whether someone had it go on outside the hours that scheduled checks
+    /// keep to: it does not keep to them any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_any_time: bool,
     /// Milliseconds spent checking so far (not counting pauses).
     pub millis: u64,
     /// What it found so far.
@@ -204,6 +209,10 @@ pub struct Book {
     /// ran with none.
     #[serde(default)]
     pub next_due: Option<u64>,
+    /// The hours that scheduled checks keep to, by the server's clock: they
+    /// begin in them, pause outside them, and go on the next day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<Quiet>,
     /// Past checks, oldest first.
     #[serde(default)]
     pub history: Vec<Record>,
@@ -219,8 +228,36 @@ impl Default for Book {
             running: None,
             every_days: DEFAULT_EVERY_DAYS,
             next_due: None,
+            hours: None,
             history: Vec::new(),
         }
+    }
+}
+
+impl Book {
+    /// The hours that the check in progress keeps to, if it does.
+    fn kept_hours(&self) -> Option<&Quiet> {
+        let run = self.running.as_ref()?;
+        let hours = self.hours.as_ref()?;
+        (run.scheduled && !run.at_any_time).then_some(hours)
+    }
+
+    /// The hours that the check in progress waits for at `time`, in seconds
+    /// after midnight, if it does.
+    pub fn waits_for_hours(&self, time: u64) -> Option<&Quiet> {
+        self.kept_hours().filter(|h| h.begin_in(time) > 0)
+    }
+
+    /// When the next scheduled check begins: as [`next_due`](Self::next_due),
+    /// but in the hours they keep to. `now`, in Unix seconds, is `time` after
+    /// midnight.
+    pub fn next_start(&self, now: u64, time: u64) -> Option<u64> {
+        let due = self.next_due?;
+        let Some(hours) = &self.hours else {
+            return Some(due);
+        };
+        let from = due.max(now);
+        Some(from.saturating_add(hours.begin_in((time + (from - now)) % 86_400)))
     }
 }
 
@@ -393,8 +430,9 @@ impl Checks {
         }
     }
 
-    /// Seconds the check in progress has left, at its recent speed: `None`
-    /// while it is paused, or has not gone long enough to tell.
+    /// Seconds the check in progress has left, at its recent speed, with the
+    /// time in between if it keeps to hours: `None` while it is paused, or
+    /// has not gone long enough to tell.
     pub fn seconds_left(&self) -> Option<u64> {
         let book = self.book();
         let run = book.running.as_ref()?;
@@ -406,7 +444,11 @@ impl Checks {
         if *of != (run.array_uuid.clone(), run.started) {
             return None;
         }
-        p.seconds_for(run.total.saturating_sub(run.position))
+        let work = p.seconds_for(run.total.saturating_sub(run.position))?;
+        Some(match book.kept_hours() {
+            Some(hours) => hours.done_in(work, time_of_day()),
+            None => work,
+        })
     }
 
     /// Ends the check `from` as failed, unless it was cancelled or replaced
@@ -416,6 +458,23 @@ impl Checks {
             return None;
         }
         self.end(Outcome::Failed, Some(error))
+    }
+
+    /// Has a scheduled check that waits for its hours at `time`, in seconds
+    /// after midnight, go on now, and at any time from then on. False if there
+    /// is none that does.
+    pub fn go_on_now(&self, time: u64) -> bool {
+        let book = self.book();
+        let paused = book.running.as_ref().is_some_and(|r| r.paused);
+        if paused || book.waits_for_hours(time).is_none() {
+            return false;
+        }
+        self.change(|b| {
+            if let Some(r) = &mut b.running {
+                r.at_any_time = true;
+            }
+        });
+        true
     }
 
     /// Pauses (`true`) or resumes the check in progress.
@@ -485,17 +544,37 @@ impl Checks {
         });
     }
 
+    /// Sets the hours that scheduled checks keep to; `None` for any time.
+    /// One in progress keeps to new ones from now on, also if someone had it
+    /// go on outside the old ones.
+    pub fn set_hours(&self, hours: Option<Quiet>) {
+        self.change(|b| {
+            if b.hours == hours {
+                return;
+            }
+            b.hours = hours;
+            if let Some(r) = &mut b.running {
+                r.at_any_time = false;
+            }
+        });
+    }
+
     /// Whether the schedule wants a check started now. Without a due date
     /// yet (the first time), sets one. Asked between every two steps of
     /// the server's work, so the books are saved only when it sets one:
     /// they live on the USB stick.
     pub fn due(&self) -> bool {
+        self.due_at(time_of_day())
+    }
+
+    /// [`due`](Self::due), at `time` in seconds after midnight.
+    fn due_at(&self, time: u64) -> bool {
         let mut book = self.book.lock().unwrap();
         if book.running.is_some() || book.every_days == 0 {
             return false;
         }
         match book.next_due {
-            Some(t) => t <= now(),
+            Some(t) => t <= now() && book.hours.as_ref().is_none_or(|h| h.begin_in(time) == 0),
             None => {
                 book.next_due = Some(now() + u64::from(book.every_days) * 86_400);
                 self.save(&book);
@@ -522,6 +601,69 @@ mod tests {
         assert_eq!(checks.seconds_left(), Some(900));
         checks.pause(true).unwrap();
         assert_eq!(checks.seconds_left(), None, "paused");
+    }
+
+    /// A scheduled check begins and goes on in its hours only; one that
+    /// someone starts, or has go on, does not keep to them.
+    #[test]
+    fn scheduled_checks_keep_to_their_hours() {
+        let file = std::env::temp_dir().join(format!("paritas-hours-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let checks = Checks::new(Some(file.clone()));
+        let (night, day) = (3 * 3600, 12 * 3600);
+        checks.change(|b| b.next_due = Some(5));
+        assert!(checks.due_at(day), "any time, at first");
+        let hours = Quiet::parse("01:00-06:00").unwrap();
+        checks.set_hours(Some(hours.clone()));
+        assert!(!checks.due_at(day) && checks.due_at(night));
+        // When it begins, as shown.
+        let start = |now, time| checks.book().next_start(now, time);
+        assert_eq!(start(1_000_000, night), Some(1_000_000));
+        assert_eq!(start(1_000_000, day), Some(1_000_000 + 13 * 3600));
+        checks.change(|b| b.next_due = Some(1_000_000 + 86_400 + 3600));
+        assert_eq!(start(1_000_000, day), Some(1_000_000 + 86_400 + 13 * 3600));
+
+        // Someone's own check goes on at any time.
+        checks.start("a", 1_000_000, Policy::Report, false).unwrap();
+        assert_eq!(checks.book().waits_for_hours(day), None);
+        assert!(!checks.go_on_now(day));
+        checks.end(Outcome::Cancelled, None);
+        checks.start("a", 1_000_000, Policy::Report, true).unwrap();
+        assert_eq!(checks.book().waits_for_hours(day), Some(&hours));
+        assert_eq!(checks.book().waits_for_hours(night), None);
+        // Kept over a restart, with the place reached.
+        let run = checks.book().running.unwrap();
+        checks.advance(&run, 100_000, 10, |_| {});
+        checks.save_now();
+        let checks = Checks::new(Some(file.clone()));
+        assert_eq!(checks.book().running.unwrap().position, 100_000);
+        assert_eq!(checks.book().waits_for_hours(day), Some(&hours));
+        // The estimate counts the days in between.
+        let run = checks.book().running.unwrap();
+        checks.advance(&run, 100_001, 10, |_| {});
+        checks.pace.lock().unwrap().as_mut().unwrap().1 = Pace::at(1.0);
+        assert!(checks.seconds_left().unwrap() > 899_999 * 4);
+        // Paused, it is resumed first; then it goes on at once if asked.
+        checks.pause(true).unwrap();
+        assert!(!checks.go_on_now(day));
+        checks.pause(false).unwrap();
+        assert!(!checks.go_on_now(night), "it does already");
+        assert!(checks.go_on_now(day));
+        assert_eq!(checks.book().waits_for_hours(day), None);
+        assert_eq!(checks.seconds_left(), Some(899_999));
+        // The same again change nothing about that; new ones are kept to.
+        checks.set_hours(Some(hours.clone()));
+        assert_eq!(checks.book().waits_for_hours(day), None);
+        let hours = Quiet::parse("02:00-06:00").unwrap();
+        checks.set_hours(Some(hours.clone()));
+        assert_eq!(checks.book().waits_for_hours(day), Some(&hours));
+        checks.set_hours(None);
+        assert_eq!(checks.book().waits_for_hours(day), None);
+        // Books of before have none.
+        std::fs::write(&file, r#"{"every_days":30,"history":[]}"#).unwrap();
+        assert_eq!(Checks::new(Some(file.clone())).book().hours, None);
+        let _ = std::fs::remove_file(crate::record::tmp_of(&file));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

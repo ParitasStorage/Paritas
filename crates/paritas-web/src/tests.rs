@@ -2309,6 +2309,39 @@ fn emptying_a_disk() {
     assert!(now().is_null());
 }
 
+/// Scheduled checks keep to the hours chosen; what is not given stays.
+#[test]
+fn hours_for_scheduled_checks() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/check", body)
+        });
+        r.status
+    };
+    let now = || json(&get_in(&app, "/api/status"))["status"]["parity_check"].clone();
+    assert!(now()["hours"].is_null());
+    assert_eq!(send(r#"{"action":"schedule"}"#), 400);
+    let both = r#"{"action":"schedule","every_days":60,"hours":"1:00-06:30"}"#;
+    assert_eq!(send(both), 200);
+    assert_eq!(now()["every_days"], 60);
+    assert_eq!(now()["hours"]["from"], "01:00");
+    // Bad ones change nothing.
+    for hours in ["01:00-01:00", "night", "25:00-06:00", ""] {
+        let body = format!(r#"{{"action":"schedule","hours":"{hours}"}}"#);
+        assert_eq!(send(&body), 409, "{hours}");
+    }
+    assert_eq!(send(r#"{"action":"schedule","every_days":30}"#), 200);
+    assert_eq!(now()["hours"]["to"], "06:30");
+    assert_eq!(send(r#"{"action":"schedule","hours":"any"}"#), 200);
+    assert!(now()["hours"].is_null());
+    assert_eq!(now()["every_days"], 30);
+}
+
 /// A disk is erased only if its name is given twice, and never one that is
 /// in use.
 #[test]

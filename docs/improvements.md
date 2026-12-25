@@ -414,7 +414,8 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **A check slows down by a fixed share.** While the shares are busy (a
   read or write in the last 2 seconds) a check takes at most about a
   fifth of the disks' time, at full speed otherwise. Neither the share
-  nor the window can be set, and a check cannot be kept to quiet hours.
+  nor the window can be set (a scheduled check can be kept to quiet hours, 2026-12-25; comparing
+  the files' checksums and the disks' self-tests, on schedules of their own, cannot).
   How much file I/O it still costs on the board is to be measured.
 - **A check's estimate is not in its notifications.** `paritas status`,
   Storage › Settings and the side menu's tooltip show the time left
