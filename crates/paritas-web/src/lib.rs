@@ -114,6 +114,8 @@
 //! | `POST /api/share/rename` | `{"name":"media","to":"films"}`: gives a share another name. Logged in. |
 //! | `POST /api/disk/fscheck` | `{"member":"disk 2","repair":false,"drop_log":false}`: checks its filesystem in the background, or repairs it. Logged in. |
 //! | `POST /api/share/bin/restore` | `{"share":"media","items":[".recycle/films/a.mkv"]}`: puts them back where they were deleted. Logged in. |
+//! | `GET /api/share/snapshots?share=media` | `{"snapshots":{…}}` ([`ShareSnapshots`](paritasd::snapshots::ShareSnapshots)): how it was at earlier times. Logged in. |
+//! | `POST /api/share/snapshots` | `{"share":"media","action":"take","label":"Before the move"}`, or `"action":"remove","time":1765500000`. Logged in. |
 //! | `POST /api/share/bin/empty` | `{"share":"media"}`: deletes all in its recycle bin for good. Logged in. |
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
@@ -900,6 +902,16 @@ impl<'a> App<'a> {
                 Some(_) => match self.backend.docker() {
                     Ok(info) => Reply::json(200, json!({ "docker": info })),
                     Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/share/snapshots" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match param(&query(req.url), "share") {
+                    None => Reply::error(400, "give share"),
+                    Some(share) => match self.backend.snapshots(share) {
+                        Ok(s) => Reply::json(200, json!({ "snapshots": s })),
+                        Err(why) => Reply::error(409, &why),
+                    },
                 },
             },
             "/api/docker/compose" | "/api/docker/env" | "/api/docker/logs" => {
@@ -1812,6 +1824,7 @@ impl<'a> App<'a> {
                 | "/api/share/rename"
                 | "/api/disk/fscheck"
                 | "/api/share/bin/restore"
+                | "/api/share/snapshots"
                 | "/api/share/bin/empty"
                 | "/api/system/clock"
                 | "/api/notifications/read"
@@ -2614,6 +2627,18 @@ impl<'a> App<'a> {
                 let erase = body["erase"].as_bool().unwrap_or(false);
                 log(req, &format!("change {member} for {disk}"));
                 Reply::done(self.backend.change_disk(member, Path::new(disk), erase))
+            }
+            "/api/share/snapshots" => {
+                let Some(share) = body["share"].as_str() else {
+                    return Reply::error(400, "give share");
+                };
+                let action = body["action"].as_str().unwrap_or_default();
+                let label = body["label"].as_str().map(str::to_string);
+                log(req, &format!("snapshots of share {share}: {action}"));
+                Reply::done(
+                    self.backend
+                        .snapshots_act(share, action, label, body["time"].as_u64()),
+                )
             }
             "/api/checksums" => {
                 let action = body["action"].as_str().unwrap_or_default();

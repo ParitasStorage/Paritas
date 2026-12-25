@@ -594,6 +594,15 @@ mod tree {
         }
         std::fs::create_dir(&unfinished)?;
         let from = File::open(share)?;
+        // Whoever may look into the share may look into them, and nobody else;
+        // Samba goes by this folder's rights too.
+        {
+            let (st, all) = (stat_of(&from)?, File::open(snapshots)?);
+            // SAFETY: an open descriptor.
+            check(unsafe { libc::fchown(all.as_raw_fd(), st.st_uid, st.st_gid) })?;
+            // SAFETY: as above.
+            check(unsafe { libc::fchmod(all.as_raw_fd(), st.st_mode & 0o555 | 0o200) })?;
+        }
         let to = File::open(&unfinished)?;
         let was = before.and_then(|(n, _)| File::open(snapshots.join(n)).ok());
         let mut copy = Copy {
@@ -816,12 +825,16 @@ mod tests {
             );
             assert!(!one.join("pipe").exists() && !snaps.join("unfinished").exists());
 
+            // Those who may look into the share, and only to look.
+            fs::set_permissions(&share, fs::Permissions::from_mode(0o2770)).unwrap();
+
             // The same file where it did not change since; one that did is its own.
             let before = Some((first.as_str(), t1));
             let ino = |p: PathBuf| fs::metadata(p).unwrap().ino();
             let second = name_of(t1 + 3600);
             let done = take(&share, &snaps, &second, before, COPY, &mut || true).unwrap();
             assert_eq!((done.copied, done.same), (1, 2), "the link is made anew");
+            assert_eq!(fs::metadata(&snaps).unwrap().mode() & 0o7777, 0o750);
             assert_eq!(
                 ino(one.join("a/one")),
                 ino(snaps.join(&second).join("a/one"))

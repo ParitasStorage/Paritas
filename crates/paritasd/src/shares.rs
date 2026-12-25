@@ -145,6 +145,19 @@ pub struct Branch {
     pub min_free: Option<u64>,
 }
 
+/// The mergerfs branch list of folders that are only read.
+pub fn read_only_list(folders: &[PathBuf]) -> Result<String, String> {
+    let branches: Vec<Branch> = folders
+        .iter()
+        .map(|path| Branch {
+            path: path.clone(),
+            create: false,
+            min_free: None,
+        })
+        .collect();
+    Ok(branch_list(&branches)?.replace("=NC", "=RO"))
+}
+
 /// The mergerfs branch list for `branches`.
 pub fn branch_list(branches: &[Branch]) -> Result<String, String> {
     let list: Vec<String> = branches
@@ -478,15 +491,9 @@ mod sys {
     /// snapshots on each disk. What is mounted there already is brought up to
     /// date.
     pub fn show_read_only(name: &str, there: &[PathBuf], point: &Path) -> Result<(), String> {
-        let branches: Vec<Branch> = there
-            .iter()
-            .map(|path| Branch {
-                path: path.clone(),
-                create: false,
-                min_free: None,
-            })
-            .collect();
-        let list = branch_list(&branches)?;
+        // Each read-only, not the whole: that would refuse a change of the
+        // branches as well.
+        let list = read_only_list(there)?;
         if is_mount_point(point) {
             return set(point, "branches", &list);
         }
@@ -496,7 +503,7 @@ mod sys {
         make_dir(point)?;
         let name = name.replace([' ', ','], "_");
         let options = format!(
-            "ro,cache.files=off,noforget,inodecalc=path-hash,fsname=share:snapshots-of-{name}"
+            "cache.files=off,noforget,inodecalc=path-hash,fsname=share:snapshots-of-{name}"
         );
         start_mergerfs(&options, &list, point)
     }

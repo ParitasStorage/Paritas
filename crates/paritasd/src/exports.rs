@@ -158,6 +158,7 @@ pub fn check_user_name(name: &str) -> Result<(), String> {
 /// Checks a share's network settings: user names, and NFS hosts that
 /// cannot break the exports file.
 pub fn check(config: &ShareConfig) -> Result<(), String> {
+    config.snapshots.check()?;
     for user in config.smb.read.iter().chain(&config.smb.write) {
         check_user_name(user)?;
     }

@@ -410,6 +410,20 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, String> {
         Err("the array's server has no checksums".into())
     }
+    /// The snapshots of a share.
+    fn snapshots(&self, _share: &str) -> Result<paritasd::snapshots::ShareSnapshots, String> {
+        Err("the array's server has no snapshots".into())
+    }
+    /// Takes one, called `label`, or removes the one of `time`.
+    fn snapshots_act(
+        &self,
+        _share: &str,
+        _action: &str,
+        _label: Option<String>,
+        _time: Option<u64>,
+    ) -> Result<String, String> {
+        Err("the array's server has no snapshots".into())
+    }
     /// The SAS cards, and what is there to update them.
     fn sas(&self) -> Result<paritasd::sas::SasInfo, String> {
         Err(paritasd::sas::NOT_MANAGED.into())
@@ -1419,6 +1433,32 @@ mod socket {
                 action: action.into(),
                 every_days,
                 path,
+            })
+        }
+
+        fn snapshots(&self, share: &str) -> Result<paritasd::snapshots::ShareSnapshots, String> {
+            match self.ask(&Request::Snapshots {
+                share: share.into(),
+            })? {
+                Some(Response::Snapshots(s)) => Ok(s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn snapshots_act(
+            &self,
+            share: &str,
+            action: &str,
+            label: Option<String>,
+            time: Option<u64>,
+        ) -> Result<String, String> {
+            self.done(&Request::SnapshotsAct {
+                share: share.into(),
+                action: action.into(),
+                label,
+                time,
             })
         }
 

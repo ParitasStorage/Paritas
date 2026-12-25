@@ -291,6 +291,10 @@ enum ShareCommand {
         /// Users who may write to it over SMB ("" for none).
         #[arg(long, value_name = "USERS")]
         smb_write: Option<String>,
+        /// How many snapshots are kept by themselves: hourly=24,daily=7,
+        /// weekly=4,monthly=6 (any of them), or off. Needs XFS or Btrfs.
+        #[arg(long, value_name = "KIND=NUMBER,…")]
+        snapshots: Option<String>,
         /// Keep what is deleted over SMB in the share's recycle bin for this
         /// many days (at most 365), or "off": deleted at once.
         #[arg(long, value_name = "DAYS")]
@@ -314,6 +318,18 @@ enum ShareCommand {
         name: String,
         /// The new one.
         to: String,
+    },
+    /// A share's snapshots: how it was at earlier times (see set
+    /// --snapshots). They are in /mnt/snapshots, read-only.
+    Snapshots {
+        /// Its name.
+        name: String,
+        /// Take one now, called this: it stays until it is removed.
+        #[arg(long, value_name = "LABEL", num_args = 0..=1, default_missing_value = "")]
+        take: Option<String>,
+        /// Remove one, named by its number in the list.
+        #[arg(long, value_name = "NUMBER", conflicts_with = "take")]
+        remove: Option<usize>,
     },
     /// A share's recycle bin: what was deleted over SMB, if it is kept (see
     /// set --recycle). It is the folder .recycle at the top of the share.
@@ -1452,6 +1468,86 @@ fn create_cmd(
         );
     } else {
         println!("nothing protects it until a parity disk is added: paritas add --parity <DISK>");
+    }
+    Ok(())
+}
+
+/// `hourly=24,daily=7`, or `off`.
+fn parse_snapshots(text: &str) -> Result<paritasd::snapshots::Keep, String> {
+    let mut keep = paritasd::snapshots::Keep::default();
+    if text.trim() == "off" {
+        return Ok(keep);
+    }
+    for part in text.split(',') {
+        let wrong =
+            || format!("{part:?}: give kinds and numbers, such as hourly=24,daily=7, or off");
+        let (kind, n) = part.split_once('=').ok_or_else(wrong)?;
+        let n: u32 = n.trim().parse().map_err(|_| wrong())?;
+        match kind.trim() {
+            "hourly" => keep.hourly = n,
+            "daily" => keep.daily = n,
+            "weekly" => keep.weekly = n,
+            "monthly" => keep.monthly = n,
+            _ => return Err(wrong()),
+        }
+    }
+    keep.check()?;
+    Ok(keep)
+}
+
+fn share_snapshots(share: String, take: Option<String>, remove: Option<usize>) -> CmdResult {
+    use crate::machines::ask;
+    let list = || match ask(Request::Snapshots {
+        share: share.clone(),
+    })? {
+        Response::Snapshots(s) => Ok(s),
+        Response::Error(e) => Err(e.into()),
+        _ => Err("unexpected answer from paritas serve".into()),
+    };
+    let act = |action: &str, label, time| {
+        ask(Request::SnapshotsAct {
+            share: share.clone(),
+            action: action.into(),
+            label,
+            time,
+        })
+    };
+    if let Some(label) = take {
+        match act("take", Some(label), None)? {
+            Response::Error(e) => return Err(e.into()),
+            _ => loop {
+                std::thread::sleep(Duration::from_millis(300));
+                let s: paritasd::snapshots::ShareSnapshots =
+                    list().map_err(|e: Box<dyn std::error::Error>| e)?;
+                if !s.taking {
+                    if let Some(why) = s.problem {
+                        return Err(why.into());
+                    }
+                    break;
+                }
+            },
+        }
+    } else if let Some(n) = remove {
+        let there = list()?;
+        let one = n.checked_sub(1).and_then(|i| there.snapshots.get(i));
+        let time = one.ok_or("there is no snapshot of that number")?.time;
+        done(act("remove", None, Some(time))?)?;
+    }
+    let s = list()?;
+    if s.snapshots.is_empty() {
+        println!("share {share} has no snapshots");
+    }
+    for (i, one) in s.snapshots.iter().enumerate() {
+        println!(
+            "{:>3}  {}  {}{}",
+            i + 1,
+            paritasd::notify::format_time(one.time),
+            one.path.display(),
+            one.label
+                .as_ref()
+                .map(|l| format!("  {l}"))
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }
@@ -2710,6 +2806,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             let answer = ask_server(&Request::RenameShare { name, to })?;
             done(answer.ok_or("shares need the array served")?)
         }
+        ShareCommand::Snapshots { name, take, remove } => share_snapshots(name, take, remove),
         ShareCommand::Bin {
             name,
             restore,
@@ -2866,6 +2963,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             smb_read,
             smb_write,
             recycle,
+            snapshots,
             time_machine,
             nfs,
             nfs_read_only,
@@ -2928,6 +3026,9 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             }
             if let Some(w) = smb_write {
                 config.smb.write = users(&w);
+            }
+            if let Some(s) = snapshots {
+                config.snapshots = parse_snapshots(&s)?;
             }
             if let Some(r) = recycle {
                 config.smb.recycle_days = match r.trim() {
