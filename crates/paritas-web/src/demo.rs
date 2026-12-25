@@ -574,6 +574,7 @@ pub struct Demo {
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
+    mirror: crate::demo_mirror::DemoMirror,
     ups: crate::demo_ups::DemoUps,
     sas: crate::demo_sas::DemoSas,
     sums: crate::demo_sums::DemoSums,
@@ -1595,6 +1596,7 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
+            mirror: Default::default(),
             ups: Default::default(),
             sas: Default::default(),
             sums: Default::default(),
@@ -2399,6 +2401,11 @@ impl Backend for Demo {
             &containers.unwrap_or_default(),
             &machines,
         ))
+    }
+
+    fn mirror(&self, ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
+        let shares: Vec<String> = self.share_names().into_iter().collect();
+        self.mirror.answer(ask, &shares)
     }
 
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

@@ -147,7 +147,7 @@ nodeTest('every page of the menu, its tabs and the guides open, fit, and have th
 });
 
 test('the tools are together, and open at their old addresses', async () => {
-  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Console,Packages,Hardware');
+  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Mirror Backup,Console,Packages,Hardware');
   await d.load('files');
   await d.until('/File Explorer/.test(document.title)');
   assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
@@ -594,6 +594,57 @@ test('remote access: on, logged in, and a network shared', async () => {
   await d.until('!document.getElementById("ts-login").hidden');
   await d.click('#ts-off');
   await d.until('!document.getElementById("ts-on").hidden');
+});
+
+test('mirror backup: a share is sent, a server invited, files got back', async () => {
+  await d.go('mirror');
+  await d.until('document.querySelectorAll("#mirror-copies > li").length === 2');
+  assert.match(await d.text('#mirror-copies'), /backup[^]*Sent[^]*To cabin[^]*media[^]*Failed[^]*There is no copy of it there yet/);
+  // The key: shown, and typed back. A wrong one is told.
+  await d.click('#mirror-key');
+  await d.until('/^[0-9A-Z]{4}(-[0-9A-Z]{4}){6}$/.test(document.getElementById("mirror-key-text").textContent)');
+  const key = await d.js('document.getElementById("mirror-key-text").textContent');
+  await d.click('#mirror-key-next');
+  await d.until('!document.getElementById("mirror-key-enter").hidden');
+  await d.set('mirror-key-typed', key.slice(0, -1));
+  await d.js('document.getElementById("mirror-key-form").requestSubmit()');
+  await d.until('/28 letters/.test(document.getElementById("mirror-key-error").textContent)');
+  await d.set('mirror-key-typed', key.toLowerCase());
+  await d.js('document.getElementById("mirror-key-form").requestSubmit()');
+  await d.until('!document.getElementById("mirror-key-dialog").open');
+  assert.equal(await d.js('document.getElementById("mirror-key-text").textContent'), '', 'it does not stay on the page');
+  // One is sent no more, and then again, on weekdays: those sent already are not offered.
+  await d.js('window.confirm = () => true');
+  await d.js('[...document.querySelectorAll("#mirror-copies > li")].find((l) => /media/.test(l.innerText)).querySelector(".danger-outline").click()');
+  await d.until('document.querySelectorAll("#mirror-copies > li").length === 1');
+  await d.click('#mirror-send');
+  const offered = await d.js('[...document.getElementById("mirror-copy-share").options].map((o) => o.value)');
+  assert.ok(offered.includes('media') && !offered.includes('backup'), String(offered));
+  await d.js('{ document.getElementById("mirror-copy-share").value = "media"; for (const b of document.querySelectorAll("#mirror-copy-days input[value=\'5\'], #mirror-copy-days input[value=\'6\']")) b.click(); }');
+  await d.js('document.getElementById("mirror-copy-form").requestSubmit()');
+  await d.until('/media[^]*Mon, Tue, Wed, Thu, Fri at 02:00/.test(document.getElementById("mirror-copies").innerText)');
+  // Half an invitation.
+  await d.click('#mirror-accept');
+  await d.set('mirror-accept-text', 'paritas-mirror-1.abc');
+  await d.js('document.getElementById("mirror-accept-form").requestSubmit()');
+  await d.until('/not a whole invitation/.test(document.getElementById("mirror-accept-error").textContent)');
+  await d.js('document.getElementById("mirror-accept-dialog").close()');
+  // Files got back.
+  await d.click('#mirror-restore');
+  await d.until('/backup, .*files/.test(document.getElementById("mirror-restore-version").textContent)');
+  await d.js('document.getElementById("mirror-restore-form").requestSubmit()');
+  await d.until('!document.getElementById("mirror-restore-dialog").open && /Restored/.test(document.getElementById("notice").innerText)');
+  // Another server is invited, and one takes the place of one that was lost.
+  assert.match(await d.text('#mirror-in-list'), /Ann’s server[^]*Sends here/);
+  await d.click('#mirror-invite');
+  await d.set('mirror-invite-name', 'Bob');
+  await d.js('document.getElementById("mirror-invite-form").requestSubmit()');
+  await d.until('/^paritas-mirror-1\\./.test(document.getElementById("mirror-invite-text").value)');
+  await d.js('document.getElementById("mirror-invite-dialog").close()');
+  await d.until('/Bob[^]*Invited/.test(document.getElementById("mirror-in-list").innerText)');
+  await d.press('#mirror-in-list', 'New Invitation…');
+  assert.match(await d.text('#mirror-invite-dialog'), /takes its place/);
+  await d.js('document.getElementById("mirror-invite-dialog").close()');
 });
 
 test('a disk is changed for another, protected meanwhile', async () => {

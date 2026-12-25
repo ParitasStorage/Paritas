@@ -108,6 +108,8 @@
 //! | `POST /api/console/resize` | `{"id":"3f…","cols":80,"rows":24}`. Logged in. |
 //! | `POST /api/console/close` | `{"id":"3f…"}`: hangs up on its shell. Logged in. |
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
+//! | `GET /api/mirror` | `{"sending":{…},"receiving":{…}}` ([`SendingInfo`](paritasd::mirror_backup::sending::SendingInfo), [`ReceivingInfo`](paritasd::mirror_backup::receiving::ReceivingInfo)), or `{"unavailable":"…"}`. Logged in. |
+//! | `POST /api/mirror/…` | `key`, `enter`, `accept`, `forget`, `copy`, `copy/forget`, `copy/run`, `versions`, `restore`, `receiving`, `invite`, `end`: the requests of Mirror Backup (see [`Request`](paritasd::control::Request)). Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
@@ -179,6 +181,7 @@ mod demo_files;
 mod demo_grow;
 mod demo_hardware;
 mod demo_history;
+mod demo_mirror;
 mod demo_sas;
 mod demo_snapshots;
 mod demo_sums;
@@ -212,6 +215,7 @@ const SAS_JS: &str = include_str!("../assets/sas.js");
 const SUMS_JS: &str = include_str!("../assets/sums.js");
 const SNAPSHOTS_JS: &str = include_str!("../assets/snapshots.js");
 const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
+const MIRROR_JS: &str = include_str!("../assets/mirror.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
 const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
@@ -656,6 +660,7 @@ impl<'a> App<'a> {
             "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
             "/snapshots.js" => Reply::new(200, "text/javascript; charset=utf-8", SNAPSHOTS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
+            "/mirror.js" => Reply::new(200, "text/javascript; charset=utf-8", MIRROR_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)
             }
@@ -978,7 +983,8 @@ impl<'a> App<'a> {
                 }
             },
             "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/checksums"
-            | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images" => {
+            | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images"
+            | "/api/mirror" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
@@ -987,6 +993,7 @@ impl<'a> App<'a> {
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
                     "/api/checksums" => self.backend.checksums().map(|c| json!({ "checksums": c })),
                     "/api/sas" => self.backend.sas().map(|s| json!({ "sas": s })),
+                    "/api/mirror" => Ok(self.mirror()),
                     "/api/ups" => self.backend.ups().map(|u| json!({ "ups": u })),
                     "/api/usage" => self.backend.usage().map(|u| json!({ "usage": u })),
                     "/api/transfers" => self.backend.transfers().map(|t| json!({ "transfers": t })),
@@ -1169,6 +1176,18 @@ impl<'a> App<'a> {
             | "/api/console/close"
             | "/api/packages/install"
             | "/api/packages/remove"
+            | "/api/mirror/key"
+            | "/api/mirror/enter"
+            | "/api/mirror/accept"
+            | "/api/mirror/forget"
+            | "/api/mirror/copy"
+            | "/api/mirror/copy/forget"
+            | "/api/mirror/copy/run"
+            | "/api/mirror/versions"
+            | "/api/mirror/restore"
+            | "/api/mirror/receiving"
+            | "/api/mirror/invite"
+            | "/api/mirror/end"
             | "/api/tailscale/login"
             | "/api/tailscale/logout"
             | "/api/transfers/save"
@@ -1265,6 +1284,123 @@ impl<'a> App<'a> {
 
     /// Connects to other computers, and copies files from and to them.
     /// What is logged names them, never a password.
+    /// Mirror Backup, both ways; or why it is not there.
+    fn mirror(&self) -> Value {
+        use paritasd::control::Request;
+        let sending = self.backend.mirror(Request::MirrorSending);
+        let receiving = self.backend.mirror(Request::MirrorReceiving);
+        match (sending, receiving) {
+            (Ok(sending), Ok(receiving)) => {
+                json!({ "sending": sending, "receiving": receiving })
+            }
+            (Err(why), _) | (_, Err(why)) => json!({ "unavailable": why }),
+        }
+    }
+
+    /// Requests about Mirror Backup. The key and an invitation are answered,
+    /// and never written to the log.
+    fn mirror_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
+        use paritasd::control::Request;
+        let text = |k: &str| body[k].as_str().map(str::to_string);
+        let given = |k: &str| text(k).ok_or_else(|| format!("give {k}"));
+        let asked = || -> Result<(Request, String), String> {
+            Ok(match path {
+                "/api/mirror/key" => (Request::MirrorKey, "show the key of Mirror Backup".into()),
+                "/api/mirror/enter" => (
+                    Request::EnterMirrorKey { key: given("key")? },
+                    "enter the key of Mirror Backup".into(),
+                ),
+                "/api/mirror/accept" => (
+                    Request::AcceptMirror {
+                        invitation: given("invitation")?,
+                    },
+                    "accept an invitation of Mirror Backup".into(),
+                ),
+                "/api/mirror/forget" => {
+                    let name = given("name")?;
+                    let what = format!("send no more copies to {name}");
+                    (Request::ForgetMirror { name }, what)
+                }
+                "/api/mirror/copy" => {
+                    let copy: paritasd::mirror_backup::sending::Copy =
+                        serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                    let what = format!("send share {:?} to {}", copy.share, copy.to);
+                    (Request::SaveMirrorCopy { copy }, what)
+                }
+                "/api/mirror/copy/forget" => {
+                    let (share, to) = (given("share")?, given("to")?);
+                    let what = format!("send share {share:?} no more");
+                    (Request::ForgetMirrorCopy { share, to }, what)
+                }
+                "/api/mirror/copy/run" => {
+                    let (share, to) = (given("share")?, given("to")?);
+                    let what = format!("send share {share:?} now");
+                    (Request::SendMirrorCopy { share, to }, what)
+                }
+                "/api/mirror/versions" => (
+                    Request::MirrorVersions {
+                        share: text("share"),
+                        to: given("to")?,
+                    },
+                    String::new(),
+                ),
+                "/api/mirror/restore" => {
+                    let (version, into) = (given("version")?, given("into")?);
+                    let what = format!("get version {version} back into share {into:?}");
+                    let restore = Request::RestoreMirror {
+                        to: given("to")?,
+                        version,
+                        path: text("path").unwrap_or_default(),
+                        into,
+                    };
+                    (restore, what)
+                }
+                "/api/mirror/receiving" => {
+                    let settings: paritasd::mirror_backup::receiving::ReceivingSettings =
+                        serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                    let on = if settings.enabled { "on" } else { "off" };
+                    let what = format!("take copies of other servers in: {on}");
+                    (Request::SetMirrorReceiving { settings }, what)
+                }
+                "/api/mirror/invite" => {
+                    let label = given("label")?;
+                    let what = format!("invite the server {label:?}");
+                    let again = text("again");
+                    (Request::InviteMirror { label, again }, what)
+                }
+                _ => {
+                    let (name, delete) = (given("name")?, body["delete"] == true);
+                    let more = if delete {
+                        ", and delete its copies"
+                    } else {
+                        ""
+                    };
+                    let what = format!("take no more copies of {name}{more}");
+                    (Request::EndMirror { name, delete }, what)
+                }
+            })
+        };
+        let (ask, what) = match asked() {
+            Ok(a) => a,
+            Err(e) => return Reply::error(400, &e),
+        };
+        if !what.is_empty() {
+            log(req, &what);
+        }
+        match self.backend.mirror(ask) {
+            Ok(v) if v.get("done").is_some() => Reply::json(200, v),
+            Ok(v) => {
+                let name = match path {
+                    "/api/mirror/key" => "key",
+                    "/api/mirror/invite" => "invitation",
+                    _ => "versions",
+                };
+                Reply::json(200, json!({ name: v }))
+            }
+            Err(why) => Reply::error(409, &why),
+        }
+    }
+
     fn transfers_post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
         use paritasd::transfers::{Connection, Direction, Remote, Transfer};
         let bad = |e: serde_json::Error| Reply::error(400, &e.to_string());
@@ -1808,6 +1944,18 @@ impl<'a> App<'a> {
                 | "/api/sas/take"
                 | "/api/sas/remove"
                 | "/api/sas/update"
+                | "/api/mirror/key"
+                | "/api/mirror/enter"
+                | "/api/mirror/accept"
+                | "/api/mirror/forget"
+                | "/api/mirror/copy"
+                | "/api/mirror/copy/forget"
+                | "/api/mirror/copy/run"
+                | "/api/mirror/versions"
+                | "/api/mirror/restore"
+                | "/api/mirror/receiving"
+                | "/api/mirror/invite"
+                | "/api/mirror/end"
                 | "/api/tailscale/login"
                 | "/api/tailscale/logout"
                 | "/api/transfers/save"
@@ -2740,6 +2888,18 @@ impl<'a> App<'a> {
             | "/api/transfers/plan"
             | "/api/transfers/plan/forget"
             | "/api/transfers/plan/run" => self.transfers_post(path, req, body),
+            "/api/mirror/key"
+            | "/api/mirror/enter"
+            | "/api/mirror/accept"
+            | "/api/mirror/forget"
+            | "/api/mirror/copy"
+            | "/api/mirror/copy/forget"
+            | "/api/mirror/copy/run"
+            | "/api/mirror/versions"
+            | "/api/mirror/restore"
+            | "/api/mirror/receiving"
+            | "/api/mirror/invite"
+            | "/api/mirror/end" => self.mirror_post(path, req, body),
             "/api/tailscale/login" | "/api/tailscale/logout" => {
                 let login = path.ends_with("login");
                 let key = body["key"].as_str().map(str::to_string);

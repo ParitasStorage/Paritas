@@ -38,6 +38,9 @@ pub(super) const TARGET: &str = "/target";
 /// as they were, with owner, mode and time.
 pub(super) const READS: &str = "CAP_DAC_READ_SEARCH";
 pub(super) const WRITES: &str = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID";
+/// Said where there are servers, and no key.
+const NO_KEY_HERE: &str = "the key is not here: this server's settings were restored without it. \
+     Enter it as you wrote it down (I Have a Key Already…, or paritas mirror key --enter)";
 /// The most servers, and the most copies.
 const MOST: usize = 50;
 
@@ -698,6 +701,9 @@ impl Sending {
         if let Some(key) = kept.key {
             return Ok(key);
         }
+        if !kept.servers.is_empty() {
+            return Err(NO_KEY_HERE.into());
+        }
         let key = Key::new().text().to_string();
         kept.key = Some(key.clone());
         self.save(&kept)?;
@@ -713,7 +719,9 @@ impl Sending {
         let _one = self.change.lock().unwrap();
         let mut kept = self.kept();
         let same = kept.key.as_deref() == Some(typed.text());
-        if !same && !kept.servers.is_empty() {
+        // Without one here (settings that came back from another computer), the
+        // servers will say whether it is the right one.
+        if !same && kept.key.is_some() && !kept.servers.is_empty() {
             return Err(
                 "this is not the key of this server's copies: compare it with what you wrote \
                  down"
@@ -840,9 +848,29 @@ impl Sending {
     pub fn accept(&self, packages: &Packages, text: &str) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
         let server = Invitation::read(text)?;
+        let had_one = self.kept().key.is_some();
         let key = self.key()?;
         self.need_restic(packages)?;
-        self.make_ready(server, &key)
+        let done = self.make_ready(server, &key);
+        if done.is_err() && !had_one {
+            self.forget_new_key();
+        }
+        done
+    }
+
+    /// The key that was made for a server that did not take it: nobody has
+    /// seen it, and that of an earlier server may be entered instead.
+    fn forget_new_key(&self) {
+        let _one = self.change.lock().unwrap();
+        let kept = self.kept();
+        if let Some(file) = &self.config
+            && kept.servers.is_empty()
+            && !kept.noted
+        {
+            let key = file.with_file_name(KEY_FILE);
+            let _ = std::fs::remove_file(crate::record::tmp_of(&key));
+            let _ = std::fs::remove_file(key);
+        }
     }
 
     fn make_ready(&self, server: Invitation, key: &str) -> Result<String, String> {
@@ -899,7 +927,7 @@ impl Sending {
         if !kept.noted {
             return Err(
                 "write the key down and type it in first: without it nobody can read the \
-                 copies, you neither"
+                 copies, not even you"
                     .into(),
             );
         }
@@ -1244,6 +1272,29 @@ mod tests {
         };
         assert!(matches!(plan("my films"), Response::Done(_)));
         assert!(matches!(plan("music"), Response::Error(e) if e == "there is no share music"));
+    }
+
+    /// Settings that were sent to another computer come back without the key.
+    #[test]
+    fn a_key_that_is_missing_is_entered_and_not_made_anew() {
+        let rig = rig("missing");
+        let i = rig.invitation();
+        let key = rig.s.key().unwrap();
+        rig.s.make_ready(i, &key).unwrap();
+        rig.s.enter_key(&key).unwrap();
+        std::fs::remove_file(rig.root.join("stick").join(KEY_FILE)).unwrap();
+        assert!(rig.s.key().unwrap_err().contains("not here"));
+        assert!(!rig.s.info(NOW).key);
+        rig.s.enter_key(&key).unwrap();
+        assert_eq!(rig.s.key().unwrap(), key);
+        assert!(rig.s.info(NOW).key_noted);
+        // One nobody has seen goes, with no server that knows it.
+        let new = super::tests::rig("unseen");
+        new.s.key().unwrap();
+        new.s.forget_new_key();
+        assert!(!new.s.info(NOW).key);
+        rig.s.forget_new_key();
+        assert!(rig.s.info(NOW).key);
     }
 
     #[test]

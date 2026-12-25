@@ -523,6 +523,7 @@ const PAGES = {
   'vms/templates': { title: 'VMs › Templates' },
   'vms/settings': { title: 'VMs › VM Settings' },
   packages: { title: 'Tools › Packages' },
+  mirror: { title: 'Tools › Mirror Backup' },
   console: { title: 'Tools › Console' },
   settings: { title: 'Settings' },
   'settings/system': { title: 'Settings › System' },
@@ -957,6 +958,7 @@ function showRoute() {
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasRemote) window.paritasRemote.show();
+  if (window.paritasMirror) window.paritasMirror.show();
   if (window.paritasUps) window.paritasUps.show();
   if (window.paritasCertificate) window.paritasCertificate.show();
   if (window.paritasSas) window.paritasSas.show();
@@ -1003,6 +1005,7 @@ function renderLocks() {
     window.paritasPackages?.clear();
     window.paritasNetwork?.clear();
     window.paritasRemote?.clear();
+    window.paritasMirror?.clear();
     window.paritasUps?.clear();
     window.paritasCertificate?.clear();
     window.paritasSas?.clear();
@@ -1416,6 +1419,7 @@ async function loadSession() {
   window.paritasPackages?.show();
   window.paritasNetwork?.show();
   window.paritasRemote?.show();
+  window.paritasMirror?.show();
   window.paritasUps?.show();
   window.paritasCertificate?.show();
   window.paritasSas?.show();

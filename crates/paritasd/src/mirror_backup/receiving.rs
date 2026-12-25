@@ -109,6 +109,9 @@ pub struct SenderInfo {
     pub invited: u64,
     /// Whether it has begun to send; an invitation still, if not.
     pub used: bool,
+    /// When its last copy came, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u64>,
 }
 
 /// How it is.
@@ -290,6 +293,18 @@ impl Receiving {
         self.programs.host(&folder.join("config")).exists()
     }
 
+    /// When the last copy came: each is a file there.
+    fn last(&self, kept: &Kept, sender: &Sender, shares: &Path) -> Option<u64> {
+        let folder = Receiving::folder(&kept.settings, shares).join(&sender.name);
+        let there = std::fs::read_dir(self.programs.host(&folder.join("snapshots"))).ok()?;
+        let times = there.flatten().filter_map(|e| {
+            let at = e.metadata().ok()?.modified().ok()?;
+            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(since.as_secs())
+        });
+        times.max()
+    }
+
     /// The folders of copies that no server sends to any more.
     fn left(&self, kept: &Kept, shares: &Path) -> Vec<String> {
         if kept.settings.share.is_empty() {
@@ -323,6 +338,7 @@ impl Receiving {
                     label: s.label.clone(),
                     invited: s.invited,
                     used: self.used(&kept, s, shares),
+                    last: self.last(&kept, s, shares),
                 })
                 .collect(),
             settings: kept.settings,
@@ -438,7 +454,8 @@ impl Receiving {
         let mut error = self.error.lock().unwrap();
         let mut kept = self.kept();
         let moved = kept.settings.share != settings.share;
-        if moved && kept.senders.iter().any(|s| self.used(&kept, s, shares)) {
+        let used = kept.senders.iter().any(|s| self.used(&kept, s, shares));
+        if moved && (used || !self.left(&kept, shares).is_empty()) {
             return Err(format!(
                 "there are copies in the share {} already: they are not moved. End those first, or \
                  keep the share",
@@ -524,16 +541,19 @@ impl Receiving {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
         let _held = self.error.lock().unwrap();
         let mut kept = self.kept();
-        let at = kept
-            .senders
-            .iter()
-            .position(|s| s.name == name)
-            .ok_or("there is no such server")?;
-        let sender = kept.senders.remove(at);
-        self.save(&kept)?;
-        self.give_logins(&kept)?;
+        let label = match kept.senders.iter().position(|s| s.name == name) {
+            Some(at) => {
+                let sender = kept.senders.remove(at);
+                self.save(&kept)?;
+                self.give_logins(&kept)?;
+                sender.label
+            }
+            // The copies of one that ended before.
+            None if delete && self.left(&kept, shares).iter().any(|l| l == name) => name.into(),
+            None => return Err("there is no such server".into()),
+        };
         if delete {
-            let folder = Receiving::folder(&kept.settings, shares).join(&sender.name);
+            let folder = Receiving::folder(&kept.settings, shares).join(name);
             match std::fs::remove_dir_all(self.programs.host(&folder)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(format!("{}: {e}", folder.display()));
@@ -542,8 +562,7 @@ impl Receiving {
             }
         }
         Ok(format!(
-            "{} sends no more{}",
-            sender.label,
+            "{label} sends no more{}",
             if delete {
                 ", and its copies are deleted"
             } else {
@@ -806,10 +825,30 @@ mod tests {
         // Also after it was ended, as long as the copies are there.
         rig.r.end(&lost.name, false, shares).unwrap();
         assert_eq!(rig.r.info(shares).left, std::slice::from_ref(&lost.name));
+        // They hold the share, as those of one that sends do.
+        let packages = Packages::default();
+        let other = ReceivingSettings {
+            enabled: true,
+            share: "other".into(),
+            room: None,
+        };
+        let why = rig.r.set(&packages, other, shares).unwrap_err();
+        assert!(why.contains("not moved"), "{why}");
+        assert!(rig.r.end("media", true, shares).is_err());
+        assert!(rig.r.end(&lost.name, false, shares).is_err());
         let back = again(&lost.name).unwrap();
         assert_eq!(rig.logins(), back.login());
         assert!(rig.r.info(shares).left.is_empty());
         assert!(rig.r.info(shares).senders[0].used);
+        assert_eq!(rig.r.info(shares).senders[0].last, None);
+        let there = rig.root.join("mnt/user/safe").join(FOLDER).join(&lost.name);
+        std::fs::create_dir(there.join("snapshots")).unwrap();
+        std::fs::write(there.join("snapshots/1"), "x").unwrap();
+        assert!(rig.r.info(shares).senders[0].last.is_some());
+        // And what is left is deleted when that is asked for.
+        rig.r.end(&lost.name, false, shares).unwrap();
+        rig.r.end(&lost.name, true, shares).unwrap();
+        assert!(!there.exists() && rig.r.info(shares).left.is_empty());
     }
 
     /// For tools/vm-tests/mirror-test.sh: what the real programs are given.
