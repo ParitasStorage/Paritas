@@ -128,6 +128,18 @@ pub fn next(top: &Path, from: Option<&Path>, bytes: u64) -> io::Result<Option<Pa
     Ok(Some(Part { upto, without }))
 }
 
+/// The length of the space `name` ends in, if it does. The rest of the name
+/// need not be text.
+fn space_at_end(name: &[u8]) -> usize {
+    // The longest of them has three bytes.
+    let is_space = |n: &usize| {
+        let end = name.len().checked_sub(*n).map(|at| &name[at..]);
+        let c = end.and_then(|e| std::str::from_utf8(e).ok()?.chars().next());
+        c.is_some_and(|c| c.len_utf8() == *n && c.is_whitespace() && !matches!(c, '\n' | '\r'))
+    };
+    (1..=3).find(is_space).unwrap_or(0)
+}
+
 /// A line of the file that tells restic what to leave out, for `path` in the
 /// folder `share`: its signs for others are taken as they are.
 fn line(share: &str, path: &Path) -> OsString {
@@ -136,9 +148,7 @@ fn line(share: &str, path: &Path) -> OsString {
     let bytes = path.as_os_str().as_bytes();
     // A space of any kind at the end of a line is taken off, if it is not told
     // to be one of the name.
-    let last = path.to_str().and_then(|p| p.chars().next_back());
-    let last = last.filter(|c| c.is_whitespace() && !matches!(c, '\n' | '\r'));
-    let (bytes, end) = bytes.split_at(bytes.len() - last.map_or(0, char::len_utf8));
+    let (bytes, end) = bytes.split_at(bytes.len() - space_at_end(bytes));
     for b in bytes {
         match b {
             b'*' | b'?' | b'[' | b']' | b'\\' => out.extend([b'\\', *b]),
@@ -302,6 +312,22 @@ mod tests {
         assert!(has(&d.0, &part).len() >= 49);
     }
 
+    /// For a check with the real restic: the lines for the paths in the file
+    /// `PARITAS_NAMES`, each ended by a zero byte, are put in `PARITAS_LINES`.
+    #[test]
+    #[ignore = "writes a file for a check with the real restic"]
+    fn lines_for_the_real_restic() {
+        let var = |name| std::env::var(name).unwrap();
+        let names = std::fs::read(var("PARITAS_NAMES")).unwrap();
+        let mut out = Vec::new();
+        for n in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            let path = PathBuf::from(OsString::from_vec(n.to_vec()));
+            out.extend(exclude_file(&var("PARITAS_SHARE"), &[path]));
+            out.push(0);
+        }
+        std::fs::write(var("PARITAS_LINES"), out).unwrap();
+    }
+
     #[test]
     fn names_as_restic_reads_them() {
         let l = |p: &str| line("/share", Path::new(p)).into_string().unwrap();
@@ -314,6 +340,9 @@ mod tests {
         assert_eq!(l("no break\u{a0}"), "/share/no break[\u{a0}]");
         assert_eq!(l("break\n"), "/share/break?");
         assert_eq!(l("two\nlines"), "/share/two?lines");
+        // Also where a name on the way is no text.
+        let odd = PathBuf::from(OsString::from_vec(b"caf\xe9/ends ".to_vec()));
+        assert_eq!(line("/share", &odd).as_bytes(), b"/share/caf\xe9/ends[ ]");
         let file = exclude_file("/share", &["a".into(), "#b".into()]);
         assert_eq!(file, b"/share/a\n/share/#b\n");
         // And as they are kept, also what is no text.
