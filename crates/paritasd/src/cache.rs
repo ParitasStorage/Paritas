@@ -494,11 +494,25 @@ impl Mover {
     }
 }
 
+/// A file that was moved to another disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Went {
+    /// How much was copied: nothing for a link, or another name of a file that
+    /// went before.
+    pub bytes: u64,
+    /// When it had last been changed where it was, by its change time.
+    pub changed: u64,
+    /// Its inode where it is now, and its change time there.
+    pub inode: u64,
+    /// As above.
+    pub now: (i64, i64),
+}
+
 /// What came of moving one file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Moved {
-    /// Moved: its size.
-    Done(u64),
+    /// Moved.
+    Done(Went),
     /// Left where it was, and why.
     Skipped(String),
 }
@@ -799,6 +813,15 @@ mod sys {
         }
     }
 
+    fn went(bytes: u64, before: &libc::stat, now: &libc::stat) -> Went {
+        Went {
+            bytes,
+            changed: before.st_ctime as u64,
+            inode: now.st_ino,
+            now: (now.st_ctime, now.st_ctime_nsec),
+        }
+    }
+
     /// Moves `rel` (a file or symbolic link, relative to the share's
     /// folder) from the share's folder `from` to `to` (on another
     /// filesystem), as described in the module's documentation. `stop`
@@ -852,7 +875,7 @@ mod sys {
             if moved.is_err() {
                 let _ = std::fs::remove_file(&temp);
             }
-            return moved.map(|()| Moved::Done(0));
+            return moved.map(|()| Moved::Done(Went::default()));
         }
         if kind != libc::S_IFREG {
             return Ok(Moved::Skipped(format!(
@@ -903,8 +926,9 @@ mod sys {
                     std::fs::remove_file(&dst)?;
                     return Ok(Moved::Skipped(format!("{}: in use", rel.display())));
                 }
+                let now = lstat(&dst)?;
                 std::fs::remove_file(&src)?;
-                Ok(Moved::Done(0))
+                Ok(Moved::Done(went(0, &before, &now)))
             })();
             if !matches!(moved, Ok(Moved::Done(_))) {
                 let _ = std::fs::remove_file(&temp);
@@ -963,6 +987,7 @@ mod sys {
                 )));
             }
             rename_new(&temp, &dst)?;
+            let now = fstat(&target)?;
             dst_dir.sync();
             if !lease_held(&source) {
                 // Opened at the last moment: it stays where it was.
@@ -970,7 +995,7 @@ mod sys {
                 return Ok(Moved::Skipped(format!("{}: in use", rel.display())));
             }
             std::fs::remove_file(&src)?;
-            Ok(Moved::Done(before.st_size as u64))
+            Ok(Moved::Done(went(before.st_size as u64, &before, &now)))
         })();
         if !matches!(moved, Ok(Moved::Done(_))) {
             let _ = std::fs::remove_file(&temp);
@@ -1317,6 +1342,22 @@ mod sys {
         }
     }
 
+    /// How many seconds local time is ahead of UTC at the time `t`.
+    pub fn local_offset(t: u64) -> i64 {
+        unsafe extern "C" {
+            fn tzset();
+        }
+        let t = libc::time_t::try_from(t).unwrap_or_default();
+        // SAFETY: tzset reads the time zone, which can change while this runs;
+        // localtime_r fills the struct.
+        unsafe {
+            tzset();
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            tm.tm_gmtoff
+        }
+    }
+
     /// Takes the lease-break signal off: a lease broken while the mover
     /// holds it is noticed by asking (`F_GETLEASE`), and the signal's
     /// default would end the server.
@@ -1565,6 +1606,14 @@ mod linux_tests {
         Ok(Moved::Skipped("in use for long".into()))
     }
 
+    #[cfg(target_os = "linux")]
+    fn copied(moved: &Moved) -> Option<u64> {
+        match moved {
+            Moved::Done(w) => Some(w.bytes),
+            Moved::Skipped(_) => None,
+        }
+    }
+
     #[test]
     fn moving_files() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1581,15 +1630,23 @@ mod linux_tests {
         std::os::unix::fs::symlink("f.txt", from.join("a/b/link")).unwrap();
         let never = || false;
         let moved = move_one(&from, &to, Path::new("a/b/f.txt"), None, true, &never).unwrap();
-        assert_eq!(moved, Moved::Done(5));
+        assert_eq!(copied(&moved), Some(5));
+        let Moved::Done(went) = moved else {
+            unreachable!()
+        };
+        let st = std::fs::metadata(to.join("a/b/f.txt")).unwrap();
+        assert_eq!(
+            (went.inode, went.now),
+            (st.ino(), (st.ctime(), st.ctime_nsec()))
+        );
         assert_eq!(std::fs::read(to.join("a/b/f.txt")).unwrap(), b"hello");
         assert!(!from.join("a/b/f.txt").exists());
         let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
         assert_eq!(mode(&to.join("a/b/f.txt")), 0o640);
         assert_eq!(mode(&to.join("a")), 0o750, "folders made as they were");
         assert_eq!(
-            move_one(&from, &to, Path::new("a/b/link"), None, true, &never).unwrap(),
-            Moved::Done(0)
+            copied(&move_one(&from, &to, Path::new("a/b/link"), None, true, &never).unwrap()),
+            Some(0)
         );
         assert_eq!(
             std::fs::read_link(to.join("a/b/link")).unwrap(),
@@ -1655,7 +1712,7 @@ mod linux_tests {
         let size = tree(&from).0[0].1;
         assert!(size < 1 << 20, "counted as {size}");
         let moved = move_soon(&from, &to, Path::new("disk.img"), None, true).unwrap();
-        assert_eq!(moved, Moved::Done(64 << 20));
+        assert_eq!(copied(&moved), Some(64 << 20));
         assert!(std::fs::read(to.join("disk.img")).unwrap() == before);
         let blocks = std::fs::metadata(to.join("disk.img")).unwrap().blocks();
         assert!(blocks * 512 < 1 << 20, "{blocks} blocks");
@@ -1717,10 +1774,10 @@ mod linux_tests {
         std::fs::hard_link(from.join("a/1"), from.join("2")).unwrap();
         std::fs::hard_link(from.join("a/1"), from.join("3")).unwrap();
         let moved = move_soon(&from, &to, Path::new("a/1"), None, true).unwrap();
-        assert_eq!(moved, Moved::Done(4));
+        assert_eq!(copied(&moved), Some(4));
         let first = to.join("a/1");
         let moved = move_soon(&from, &to, Path::new("2"), Some(&first), true).unwrap();
-        assert_eq!(moved, Moved::Done(0));
+        assert_eq!(copied(&moved), Some(0));
         let ino = |p: &str| std::fs::metadata(to.join(p)).unwrap().ino();
         assert_eq!(ino("a/1"), ino("2"));
         std::fs::write(&first, b"other data").unwrap();
@@ -1777,8 +1834,8 @@ mod linux_tests {
         assert!(from.join("open").exists() && !to.join("open").exists());
         drop(held);
         assert_eq!(
-            move_one(&from, &to, Path::new("open"), None, true, &|| false).unwrap(),
-            Moved::Done(4)
+            copied(&move_one(&from, &to, Path::new("open"), None, true, &|| false).unwrap()),
+            Some(4)
         );
         std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
         std::fs::remove_dir_all(to.parent().unwrap()).unwrap();

@@ -1388,4 +1388,17 @@ test('snapshots of a share: chosen, taken, opened and removed', async () => {
   const at = decodeURIComponent(await d.js('location.hash')).split('/').pop();
   await d.go(`files/snapshots%2Fmedia/${encodeURIComponent(at)}/photos/2024`);
   await d.until('/before-the-storm\\.jpg/.test(document.querySelector(".page:not([hidden])").innerText)');
+  // Nothing can be changed there, and what is chosen goes back where it was.
+  const shown = (sel) => d.js(`(() => { const e = document.querySelector('${sel}'); return !!e && e.offsetParent !== null; })()`);
+  await d.js('[...document.querySelectorAll("#fb-list [data-index]")].find((r) => /before-the-storm/.test(r.innerText)).click()');
+  await d.until('!document.getElementById("fb-selbar").hidden');
+  for (const [act, there] of [['putback', true], ['copy', true], ['delete', false], ['move', false], ['rename', false]]) {
+    assert.equal(await shown(`[data-fb-act="${act}"]`), there, act);
+  }
+  assert.equal(await shown('#fb-upload'), false);
+  assert.match(await d.js('document.getElementById("fb-path").innerText'), /media: Snapshots[^@]*photos/);
+  await d.js('document.querySelector("[data-fb-act=putback]").click()');
+  await d.until('/photos\\/2024/.test(document.getElementById("fb-queue").innerText)');
+  await d.go('files/share%2Fmedia/photos/2024');
+  await d.until('/before-the-storm\\.jpg/.test(document.getElementById("fb-list").innerText)');
 });

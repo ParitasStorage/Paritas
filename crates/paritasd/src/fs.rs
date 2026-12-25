@@ -563,9 +563,77 @@ mod sys {
     }
 }
 
+/// A count that moves whenever something is changed on the mounted filesystem
+/// of the block device that the kernel calls `device` (`ublkb0`): not when it
+/// is only read, nor while nothing happens. The disk is not asked for it. `None`
+/// for a filesystem that has none.
+pub fn changes(device: &str) -> Option<String> {
+    let of_xfs = Path::new("/sys/fs/xfs").join(device).join("stats/stats");
+    if let Ok(text) = std::fs::read_to_string(of_xfs) {
+        return xfs_changes(&text);
+    }
+    std::fs::read_dir("/sys/fs/btrfs")
+        .ok()?
+        .flatten()
+        .map(|fs| fs.path())
+        .find(|fs| fs.join("devices").join(device).exists())
+        .and_then(|fs| std::fs::read_to_string(fs.join("generation")).ok())
+        .map(|generation| generation.trim().to_string())
+}
+
+/// What XFS counts of its changes, out of all that it counts.
+fn xfs_changes(stats: &str) -> Option<String> {
+    // The lines, and which of their numbers.
+    const CHANGES: [(&str, &[usize]); 4] = [
+        // Room given to files, and taken back.
+        ("extent_alloc", &[0, 1, 2, 3]),
+        // Names made and removed; not those looked for, nor folders read.
+        ("dir", &[1, 2]),
+        // Transactions; not those that wait for the disk, which are its own
+        // when nothing happens.
+        ("trans", &[1]),
+        // Writes; not reads.
+        ("rw", &[0]),
+    ];
+    let mut out = String::new();
+    for (name, which) in CHANGES {
+        let line = stats
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))?;
+        let numbers: Vec<&str> = line.split_whitespace().collect();
+        for n in which {
+            out.push_str(numbers.get(*n)?);
+            out.push(' ');
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_xfs_counts_of_its_changes() {
+        let idle = "extent_alloc 2 256 1 370\nabt 0 0 0 0\ndir 24 3 2 3620\ntrans 4 19 0\n\
+                    rw 1 2\nxpc 0 5 0\n";
+        assert_eq!(xfs_changes(idle).unwrap(), "2 256 1 370 3 2 19 1 ");
+        // Folders and files read, and its own transactions.
+        let read = idle
+            .replace("dir 24 3 2 3620", "dir 30 3 2 3990")
+            .replace("trans 4", "trans 9")
+            .replace("rw 1 2", "rw 1 77");
+        assert_eq!(xfs_changes(&read), xfs_changes(idle));
+        for (from, to) in [
+            ("19", "20"),
+            ("rw 1", "rw 2"),
+            ("3 2", "3 3"),
+            ("370", "371"),
+        ] {
+            assert_ne!(xfs_changes(&idle.replace(from, to)), xfs_changes(idle));
+        }
+        assert!(xfs_changes("dir 1").is_none() && changes("none-such").is_none());
+    }
 
     #[test]
     fn mountinfo() {

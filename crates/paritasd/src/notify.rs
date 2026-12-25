@@ -1788,6 +1788,9 @@ pub struct Snapshot {
     pub parity: usize,
     /// How full each mounted array device is, in percent.
     pub usage: Vec<(String, u8)>,
+    /// Whether snapshots of shares keep what is deleted.
+    #[serde(default)]
+    pub keeps_deleted: bool,
 }
 
 impl Snapshot {
@@ -1825,6 +1828,7 @@ impl Snapshot {
                     ))
                 })
                 .collect(),
+            keeps_deleted: false,
         }
     }
 
@@ -1879,6 +1883,7 @@ impl Snapshot {
             redundancy: Some(self.parity),
             parity: self.parity,
             usage: Vec::new(),
+            keeps_deleted: false,
         }
     }
 }
@@ -2207,9 +2212,16 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
             out.push((
                 if alert { Level::Alert } else { Level::Warning },
                 format!("{} is {pct}% full", capitalised(device)),
-                "Free some space, or add a disk. New files go to the other disks once a \
-                 share's minimum free space is reached."
-                    .into(),
+                format!(
+                    "Free some space, or add a disk. New files go to the other disks once a \
+                     share's minimum free space is reached.{}",
+                    if new.keeps_deleted {
+                        " What is deleted frees none while a snapshot has it: the oldest can \
+                         be removed (Shares, Snapshots)."
+                    } else {
+                        ""
+                    }
+                ),
             ));
         }
     }
@@ -2324,6 +2336,7 @@ mod tests {
             redundancy: Some(1),
             parity: 1,
             usage: vec![("disk 1".into(), 50), ("disk 2".into(), 10)],
+            keeps_deleted: false,
         }
     }
 
@@ -2497,6 +2510,17 @@ mod tests {
         assert_eq!(
             subjects(&changes(Some(&new), &worse, &settings)),
             ["alert: Disk 1 is 99% full"]
+        );
+        assert!(
+            !changes(Some(&new), &worse, &settings)[0]
+                .2
+                .contains("snapshot")
+        );
+        worse.keeps_deleted = true;
+        assert!(
+            changes(Some(&new), &worse, &settings)[0]
+                .2
+                .contains("snapshot")
         );
     }
 

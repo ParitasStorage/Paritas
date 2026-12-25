@@ -91,6 +91,7 @@ impl Shared<'_> {
                 return Err(why.clone());
             }
         }
+        let _waiting = self.snapshots_wait();
         if !self.leaving.lock().unwrap().insert(slot) {
             return Err(format!("{name} is being taken out"));
         }

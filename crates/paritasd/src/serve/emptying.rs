@@ -478,6 +478,7 @@ impl Shared<'_> {
                 continue;
             }
             let (files, folders) = crate::cache::tree(&dir);
+            let mut followed = self.followed(&from, &share);
             for (rel, size, id) in files {
                 if !self.emptying_turn() {
                     return Pass::Stopped;
@@ -507,6 +508,7 @@ impl Shared<'_> {
                 }
                 let moved = {
                     let _turn = self.moving.lock().unwrap();
+                    let _one = self.one_file_moves(&stop);
                     let link_to = first.as_ref().map(|(_, p)| p.as_path());
                     crate::cache::move_one(&dir, &host_path(&to), &rel, link_to, true, &stop)
                 };
@@ -515,12 +517,13 @@ impl Shared<'_> {
                     kept = Instant::now();
                 }
                 match moved {
-                    Ok(crate::cache::Moved::Done(bytes)) => {
+                    Ok(crate::cache::Moved::Done(went)) => {
                         emptying.update(keep, |s| {
                             s.files += 1;
                             // Holes are not counted, as in the plan.
-                            s.bytes += bytes.min(size);
+                            s.bytes += went.bytes.min(size);
                         });
+                        followed.add(&host_path(&to), &rel, id, &went);
                         if id != (0, 0) && first.is_none() {
                             let at = targets.iter().find(|(_, p)| p.join(&share.name) == to);
                             if let Some((slot, _)) = at {
@@ -543,6 +546,7 @@ impl Shared<'_> {
                     }
                 }
             }
+            followed.go_along();
             // Folders left empty go too, once another disk has them, and
             // the share's own last.
             let own = PathBuf::new();
@@ -679,6 +683,7 @@ impl Shared<'_> {
                 ));
             }
         }
+        let _waiting = self.snapshots_wait();
         // Out of the shares, then unmounted: from here on it is put back
         // if anything fails.
         if !self.leaving.lock().unwrap().insert(slot) {
@@ -737,6 +742,9 @@ fn outside_shares(top: &Path) -> Vec<String> {
             match name.as_str() {
                 "lost+found" | ".paritas" | crate::cache::TEMP_DIR => None,
                 crate::files::TRASH_DIR => Some("deleted files kept for Undo".into()),
+                crate::snapshots::DIR => {
+                    Some("earlier versions of files, which snapshots keep".into())
+                }
                 _ if folder && crate::shares::is_share_folder(&name) => None,
                 _ => Some(name),
             }

@@ -1204,8 +1204,16 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
-    /// While snapshots are taken or removed: stopping waits for it.
+    /// While the thread that takes snapshots is at work, how many wait for it
+    /// to let go of the disks, and whether files of removed ones are left.
     snapping: AtomicBool,
+    snap_waits: AtomicUsize,
+    snap_turn: Mutex<()>,
+    snap_litter: AtomicBool,
+    /// Set while files are to stay on their disks, for a snapshot; and held
+    /// while one is moved to another disk.
+    staying: AtomicBool,
+    one_file: Mutex<()>,
     /// Checks and repairs of filesystems, by data slot: one may be under way.
     fs_checks: Mutex<BTreeMap<usize, crate::fscheck::FsCheck>>,
     /// What the shares hold, as last counted, and how many are going through
@@ -1658,6 +1666,7 @@ impl Shared<'_> {
                 return Err(crate::cache::holding_files(&holding, &kept));
             }
         }
+        let _waiting = self.snapshots_wait();
         file.cache = None;
         file.save(&self.shares_file)?;
         // The shares let go of it first, so that it can be unmounted.
@@ -1892,26 +1901,27 @@ impl Shared<'_> {
         link_to: Option<&Path>,
         stop: &dyn Fn() -> bool,
         errors: &mut Vec<String>,
-    ) -> bool {
+    ) -> Option<crate::cache::Went> {
         let mover = &self.options.mover;
+        let _one = self.one_file_moves(stop);
         match crate::cache::move_one(from, to, rel, link_to, false, stop) {
-            Ok(crate::cache::Moved::Done(bytes)) => {
+            Ok(crate::cache::Moved::Done(went)) => {
                 mover.update(|r| {
                     r.files += 1;
-                    r.bytes += bytes;
+                    r.bytes += went.bytes;
                 });
-                true
+                Some(went)
             }
             Ok(crate::cache::Moved::Skipped(why)) => {
                 mover.update(|r| r.skip(format!("{share}/{why}")));
-                false
+                None
             }
             Err(e) => {
                 let what = format!("{share}/{}: {e}", rel.display());
                 eprintln!("paritasd: the mover: {what}");
                 mover.update(|r| r.skip(what.clone()));
                 errors.push(what);
-                false
+                None
             }
         }
     }
@@ -1969,6 +1979,8 @@ impl Shared<'_> {
         let (files, folders) = crate::cache::tree(&from);
         // Names of one file go to the disk its first name went to.
         let mut linked: BTreeMap<(u64, u64), (PathBuf, PathBuf)> = BTreeMap::new();
+        // Its snapshots would keep the cache's room from being free.
+        let mut followed = self.followed(cache, share);
         for (rel, size, id) in files {
             if stop() {
                 return;
@@ -1997,13 +2009,15 @@ impl Shared<'_> {
             }
             let to = host_path(&to);
             let link_to = first.as_ref().map(|(_, path)| path.as_path());
-            if self.move_noting(&share.name, &from, &to, &rel, link_to, stop, errors)
-                && id != (0, 0)
-                && first.is_none()
-            {
-                linked.insert(id, (self.unhost(&to), to.join(&rel)));
+            let went = self.move_noting(&share.name, &from, &to, &rel, link_to, stop, errors);
+            if let Some(went) = went {
+                followed.add(&to, &rel, id, &went);
+                if id != (0, 0) && first.is_none() {
+                    linked.insert(id, (self.unhost(&to), to.join(&rel)));
+                }
             }
         }
+        followed.go_along();
         // Folders left empty go too; one with nothing in it at all is made
         // on the array first.
         for folder in folders {
@@ -2071,15 +2085,11 @@ impl Shared<'_> {
                     });
                     continue;
                 }
-                if self.move_noting(
-                    &share.name,
-                    &from,
-                    &to,
-                    &rel,
-                    first.as_deref(),
-                    stop,
-                    errors,
-                ) && id != (0, 0)
+                let first_name = first.as_deref();
+                if self
+                    .move_noting(&share.name, &from, &to, &rel, first_name, stop, errors)
+                    .is_some()
+                    && id != (0, 0)
                     && first.is_none()
                 {
                     linked.insert(id, to.join(&rel));
@@ -3051,6 +3061,7 @@ impl Shared<'_> {
     /// and shares them over the network as set.
     fn sync_shares(&self, events: &mut impl FnMut(Event)) {
         self.mount_shares(events);
+        self.mount_snapshots();
         if let Err(e) = self.apply_exports(true) {
             events(Event::Error(format!("network sharing: {e}")));
         }
@@ -3093,7 +3104,7 @@ impl Shared<'_> {
         if !smb.is_empty() || !last.is_empty() || self.smb_conf.exists() {
             match crate::exports::write_if_changed(
                 &self.smb_conf,
-                &crate::exports::smb_conf(&shares, &own),
+                &crate::exports::smb_conf(&shares, &own, &self.shown_snapshots()),
             ) {
                 Ok(true) => {
                     let closed: Vec<String> =
@@ -3422,6 +3433,7 @@ impl Shared<'_> {
                 ));
             }
         }
+        let _waiting = self.snapshots_wait();
         // Stop sharing it over the network first, so that no client holds
         // it; put its settings back if it cannot be unmounted.
         let old = file.get(name).cloned();
@@ -3468,6 +3480,28 @@ impl Shared<'_> {
         Ok(message)
     }
 
+    /// The data disks that are not mounted, and may have files of the shares:
+    /// what is on them could not be read, or is a filesystem. Not one that is
+    /// taken out of the array.
+    fn disks_away(&self) -> Vec<String> {
+        let mounted = self.mounted_disks();
+        let checked = self.fs_check_running().map(|(slot, _)| slot);
+        let leaving = self.leaving.lock().unwrap();
+        let states = self.filesystems.lock().unwrap();
+        self.devices
+            .iter()
+            .map(|(slot, _)| *slot)
+            .filter(|slot| !mounted.iter().any(|(s, _)| s == slot))
+            .filter(|slot| !leaving.contains(slot) || checked == Some(*slot))
+            .filter(|slot| {
+                states
+                    .get(slot)
+                    .is_none_or(|s| s.contents.is_some() || s.unknown || s.error.is_some())
+            })
+            .map(|slot| member_name(Member::Data(slot)))
+            .collect()
+    }
+
     /// Gives share `name` the name `to`: unmounted, its folder renamed on
     /// each disk, and shared again. All folders have the old name again if one
     /// cannot be renamed.
@@ -3505,20 +3539,7 @@ impl Shared<'_> {
         }
         // A disk that is not there now would keep the old name, and its files
         // would come back as another share.
-        let mounted = self.mounted_disks();
-        let away: Vec<String> = {
-            let states = self.filesystems.lock().unwrap();
-            self.devices
-                .iter()
-                .filter(|(slot, _)| {
-                    !mounted.iter().any(|(s, _)| s == slot)
-                        && states
-                            .get(slot)
-                            .is_none_or(|s| s.contents.is_some() || s.unknown || s.error.is_some())
-                })
-                .map(|(slot, _)| member_name(Member::Data(*slot)))
-                .collect()
-        };
+        let away = self.disks_away();
         if !away.is_empty() {
             return Err(format!(
                 "{} is not mounted, and may have files of the share: that has to be put right first",
@@ -3535,7 +3556,7 @@ impl Shared<'_> {
         let places: Vec<PathBuf> = self
             .cache_point()
             .into_iter()
-            .chain(mounted.into_iter().map(|(_, d)| d))
+            .chain(self.mounted_disks().into_iter().map(|(_, d)| d))
             .map(|d| crate::shares::host_path(&d))
             .collect();
         if let Some(taken) = places
@@ -3546,6 +3567,7 @@ impl Shared<'_> {
             // on a filesystem that tells no difference: none here does.
             return Err(format!("{} is there already", taken.join(to).display()));
         }
+        let _waiting = self.snapshots_wait();
         // No longer shared, then unmounted: as it was if someone uses it.
         let old = SharesFile::load(&self.shares_file)?;
         let mut file = old.clone();
@@ -3651,12 +3673,11 @@ impl Shared<'_> {
         let Some(root) = &self.mount_root else {
             return Ok(());
         };
+        let _waiting = self.snapshots_wait();
         self.unmount_shares()?;
         // What copies to the other half gives up first: it holds the cache.
         let since = Instant::now();
-        while (self.mirror_busy() || self.snapping.load(Ordering::SeqCst))
-            && since.elapsed() < Duration::from_secs(20)
-        {
+        while self.mirror_busy() && since.elapsed() < Duration::from_secs(20) {
             thread::sleep(Duration::from_millis(200));
         }
         if let Some(point) = self.cache_point() {
@@ -4293,6 +4314,12 @@ pub fn serve(
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
             snapping: AtomicBool::new(false),
+            snap_waits: AtomicUsize::new(0),
+            snap_turn: Mutex::new(()),
+            // What a crash left.
+            snap_litter: AtomicBool::new(true),
+            staying: AtomicBool::new(false),
+            one_file: Mutex::new(()),
             sizes: crate::sizes::Sizes::default(),
             fs_checks: Mutex::default(),
             walking: AtomicUsize::new(0),
@@ -5910,6 +5937,7 @@ fn watch(shared: &Shared<'_>) {
         let settings = notifier.settings().unwrap_or_default();
         let status = shared.status();
         let mut snap = Snapshot::of(&status);
+        snap.keeps_deleted = shared.has_snapshots();
         settle_usage(last.as_ref(), &mut snap, &settings);
         for (level, subject, body) in changes(last.as_ref(), &snap, &settings) {
             notifier.notify(level, subject, body);

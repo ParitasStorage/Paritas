@@ -201,10 +201,27 @@ pub fn check(config: &ShareConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Where Samba finds how the share mounted at `point` was at earlier times:
+/// *Previous Versions* in Windows. `/mnt/user/<share>` is the share,
+/// `/mnt/snapshots/<share>` its snapshots.
+fn previous_versions(share: &str, point: &Path) -> String {
+    let of = point.parent().and_then(Path::parent).unwrap_or(point);
+    format!(
+        "  shadow:snapdir = {}\n  shadow:mountpoint = {}\n  shadow:sort = desc\n  \
+         shadow:format = @GMT-%Y.%m.%d-%H.%M.%S\n  shadow:localtime = no\n",
+        of.join("snapshots").join(share).display(),
+        point.display()
+    )
+}
+
 /// The Samba share definitions for `shares` (each with its mount point),
 /// and for each user in `own` their own share: their name, and their
-/// folder.
-pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) -> String {
+/// folder. The shares in `old` have snapshots.
+pub fn smb_conf(
+    shares: &[(ShareConfig, PathBuf)],
+    own: &[(String, PathBuf)],
+    old: &std::collections::BTreeSet<String>,
+) -> String {
     let mut out = String::from(
         "# Written by paritas serve while the shares are mounted; do not edit.\n\
          # Share settings: paritas share set <name> --smb …\n",
@@ -247,16 +264,9 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
             "  force group = users\n  create mask = 0664\n  force create mode = 0664\n  \
              directory mask = 2775\n  force directory mode = 2775\n  veto files = /.mergerfs/\n",
         );
-        let snapshots = config.snapshots.any() && !smb.takes_time_machine();
+        let snapshots = old.contains(&config.name) && !smb.takes_time_machine();
         if snapshots {
-            // Windows' Previous Versions.
-            let of = point.parent().and_then(Path::parent).unwrap_or(point);
-            out.push_str(&format!(
-                "  shadow:snapdir = {}\n  shadow:mountpoint = {}\n  shadow:sort = desc\n  \
-                 shadow:format = @GMT-%Y.%m.%d-%H.%M.%S\n  shadow:localtime = no\n",
-                of.join("snapshots").join(&config.name).display(),
-                point.display()
-            ));
+            out.push_str(&previous_versions(&config.name, point));
             if !smb.recycles() {
                 out.push_str("  vfs objects = shadow_copy2\n");
             }
@@ -296,6 +306,12 @@ pub fn smb_conf(shares: &[(ShareConfig, PathBuf)], own: &[(String, PathBuf)]) ->
              veto files = /.mergerfs/\n",
             folder.display()
         ));
+        let share = folder.parent();
+        let name = share.and_then(Path::file_name).map(|n| n.to_string_lossy());
+        if let (Some(share), Some(name)) = (share, name.filter(|n| old.contains(&**n))) {
+            out.push_str(&previous_versions(&name, share));
+            out.push_str("  vfs objects = shadow_copy2\n");
+        }
     }
     out
 }
@@ -546,7 +562,7 @@ mod tests {
                 NfsExport::default(),
             ),
         ];
-        let conf = smb_conf(&shares, &[]);
+        let conf = smb_conf(&shares, &[], &Default::default());
         assert!(!conf.contains("fruit") && time_machine_service(&shares).is_none());
         // Only the share that asks for it has a recycle bin.
         assert_eq!(conf.matches("vfs objects = recycle").count(), 1);
@@ -561,7 +577,11 @@ mod tests {
         assert!(conf.contains("[photos]\n  path = /mnt/user/photos\n  browseable = yes\n  guest ok = yes\n  read only = yes\n  write list = alice\n"));
         assert!(conf.contains("[My Docs]\n  path = /mnt/user/My Docs\n  browseable = no\n  guest ok = no\n  read only = yes\n  valid users = alice bob\n  write list = alice\n"));
         assert_eq!(conf.matches("force group = users").count(), 3);
-        let conf = smb_conf(&shares, &[("alice".into(), "/mnt/user/home/alice".into())]);
+        let conf = smb_conf(
+            &shares,
+            &[("alice".into(), "/mnt/user/home/alice".into())],
+            &Default::default(),
+        );
         assert!(
             conf.contains("[alice]\n  path = /mnt/user/home/alice\n"),
             "{conf}"
@@ -571,6 +591,42 @@ mod tests {
             "{conf}"
         );
         assert!(conf.contains("access based share enum = yes"), "{conf}");
+        // Previous Versions for the shares that have snapshots, and for the
+        // users' own folders if the share they are in has.
+        assert!(!conf.contains("shadow"), "{conf}");
+        let old = ["media", "home"].map(String::from).into();
+        let own = [("alice".to_string(), "/mnt/user/home/alice".into())];
+        let conf = smb_conf(&shares, &own, &old);
+        let of = |name: &str| {
+            let of_it = conf.split("\n[").find(|s| s.starts_with(name)).unwrap();
+            let line = |key: &str| of_it.lines().find_map(|l| l.trim().strip_prefix(key));
+            (
+                line("shadow:snapdir = "),
+                line("shadow:mountpoint = "),
+                line("vfs objects = "),
+            )
+        };
+        assert_eq!(of("photos").0, None);
+        assert_eq!(
+            of("media"),
+            (
+                Some("/mnt/snapshots/media"),
+                Some("/mnt/user/media"),
+                Some("shadow_copy2")
+            )
+        );
+        assert_eq!(
+            of("alice"),
+            (
+                Some("/mnt/snapshots/home"),
+                Some("/mnt/user/home"),
+                Some("shadow_copy2")
+            )
+        );
+        let mut bin = shares.clone();
+        bin[1].0.smb.recycle_days = 7;
+        assert_eq!(bin[1].0.name, "media");
+        assert!(smb_conf(&bin, &[], &old).contains("vfs objects = shadow_copy2 recycle\n"));
     }
 
     #[test]
@@ -642,7 +698,7 @@ mod tests {
             share("Macs & co", mac.clone(), NfsExport::default()),
         ];
         assert!(shares.iter().all(|(c, _)| check(c).is_ok()));
-        let conf = smb_conf(&shares, &[]);
+        let conf = smb_conf(&shares, &[], &Default::default());
         assert_eq!(conf.matches("fruit:time machine = yes").count(), 1);
         assert!(
             conf.contains("fruit:time machine max size = 750G\n"),

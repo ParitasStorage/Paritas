@@ -1863,8 +1863,8 @@ pre.diag-text { max-height: 70vh; }
 
 /* Storage › Parity Check: file checksums */
 /* A field with its button beside it. */
-.input-row { display: flex; gap: 0.6rem; align-items: stretch; }
-.input-row input { flex: 1; min-width: 0; }
+.input-row { display: flex; gap: 0.6rem; align-items: stretch; margin-bottom: 0.75rem; }
+.input-row input[type="text"] { flex: 1; min-width: 0; margin: 0; }
 .input-row .button { flex: none; }
 #sums-files { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 #sums-files li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }

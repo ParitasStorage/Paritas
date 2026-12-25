@@ -1211,7 +1211,7 @@ A notification tells how it ended. The web page has it on each disk's page,
 under *Filesystem*, with *Repair* when something is wrong. Stopping the array cuts a
 check short, and waits for a repair.
 
-### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | remove <NAME> [--delete-files]`
+### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | snapshots <NAME> [--take [<LABEL>] | --remove <NUMBER>] | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -1235,6 +1235,12 @@ disk (and is lost at stop).
   at its top: `--restore .recycle/films/a.mkv` puts a file or folder back where it was
   deleted, unless something has its name there again; `--empty` deletes all of it for
   good.
+- **`snapshots`** lists how the share was at earlier times (see `--snapshots`),
+  newest first, with the folder where each is: `/mnt/snapshots/<name>/@GMT-…`, in UTC,
+  read-only. `--take "Before the move"` takes one now and waits for it; it stays
+  until it is removed. `--remove 3` removes the third of the list, at once; its
+  files are deleted afterwards, in the background. To get something back, copy it:
+  `cp -a "/mnt/snapshots/docs/@GMT-2026.12.24-22.21.11/letters" /mnt/user/docs/`.
 - **`size`** counts what the shares named hold, or every share: their files
   and the room these take, in all and on each disk, and waits for it. Every
   folder is looked at, one disk after another, giving way to other use of the
@@ -1248,7 +1254,7 @@ disk (and is lost at stop).
   have letters, digits, spaces, `.`, `-` and `_` (up to 64 characters, not
   starting with `.`; `user` and `lost+found` are taken).
 - **`remove <NAME>`** removes a share whose folders hold nothing: its folder
-  on each disk, its mount and its settings. One with files is refused,
+  on each disk, its mount, its settings and its snapshots. One with files is refused,
   unless `--delete-files`: then its folder on every disk is deleted with
   everything in it, which cannot be undone (parity protects against a
   failed disk, not against deleting).
@@ -1267,11 +1273,33 @@ disk (and is lost at stop).
 | `--smb-read <USERS>` | The users who may read it, such as `alice,bob` (private shares); `""` for none. Users come from `paritas user`. |
 | `--smb-write <USERS>` | The users who may write to it (secure and private shares); `""` for none. |
 | `--recycle <DAYS>\|off` | Keep what is deleted over SMB in the share's recycle bin for this many days, at most 365. Samba moves it there, in the folders it was in. It goes on taking room. Not kept: what is overwritten, what is deleted over NFS or by programs on the server, and temporary files (`*.tmp`, `~$*`, `.DS_Store`, …). Cleared once a day; a disk that is spun down is woken for it once a week at most. While it is on, a file renamed into another folder stays on its disk, even if folders are kept together. |
+| `--snapshots <KINDS>\|off` | Keep the share as it was at earlier times: so many of the last hours, days, weeks and months, such as `hourly=24,daily=7,weekly=4,monthly=12`, or some of these; at most 200 of each. The newest of each hour, day, week or month is kept, by the server's own time zone; one can count for several. None is taken while nothing in the share changed, and the disks are not asked for that. `off` takes no more, and keeps those there are. See below. |
 | `--time-machine <GIB>\|on\|off` | Offer it to Macs for their Time Machine backups, with this much room at most (`on`: all there is). For a secure or private share with a user who may write, and no recycle bin: Time Machine deletes its old backups to make room. Samba's `fruit` module is used for this share, and avahi announces it. |
 | `--nfs <HOSTS>` | Share it over NFS with these clients, such as `192.168.1.0/24`, `pc.lan` or `*`, comma or space separated; `off` to stop. Every client's files are made as `nobody` in the `users` group. |
 | `--nfs-read-only yes\|no` | NFS clients only read. |
 
 The settings are kept in `/etc/paritas/shares.json` (`serve --shares-file`).
+
+**Snapshots.** A snapshot is made of the share's folder on each disk and on the
+cache, as copies that share their data with the files (reflinks), in `.snapshots`
+at the top of the same disk: it takes room only for what is changed or deleted
+afterwards. A file that did not change since the one before is the same file in
+both. This needs XFS (the default) or Btrfs; on ext4 it is refused, with the reason.
+`/mnt/snapshots/<name>` shows those of all disks as one, read-only. Over SMB they are
+*Previous Versions* in Windows (Samba's `shadow_copy2`); NFS clients do not see them.
+
+- Each file is whole, and of one moment; two files are of slightly different
+  moments. One that is being written to is as after a power cut.
+- They do not make room by themselves: what is deleted frees none until the last
+  snapshot that has it goes, and a disk filling up is told of as ever. Ransomware
+  fills disks as well, and would have them deleted otherwise.
+- When a file is moved to another disk, by the cache's mover or as a disk is
+  emptied, the snapshots that have it as it is get it there, and give up its
+  room on the first. Its earlier versions stay: on the cache until their time is
+  past, on an emptied disk until that is taken out, and then they are gone.
+- None is taken while a disk that may have files of the shares is not mounted, or is
+  being checked: they would be missing. That is told of once.
+- A folder in more than 256 others is left out.
 
 **Network sharing.** While the shares are mounted, `serve` writes their SMB
 definitions to `/etc/samba/paritas-shares.conf` and their NFS exports to

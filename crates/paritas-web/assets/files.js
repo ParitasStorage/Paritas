@@ -136,6 +136,7 @@
   }
 
   function displayName(e) {
+    if (inSnapshots() && !path) return snapshotTime(e.name) || e.name;
     if (view.ext || e.kind === 'dir') return e.name;
     const i = e.name.lastIndexOf('.');
     return i > 0 ? e.name.slice(0, i) : e.name;
@@ -274,8 +275,8 @@
     $('fb-new-folder').disabled = !r || diskTop;
     $('fb-upload').disabled = !r || diskTop;
     $('fb-empty-bin').hidden = !inBin();
-    $('fb-new-folder').hidden = inBin();
-    $('fb-upload').hidden = inBin();
+    $('fb-new-folder').hidden = inBin() || inSnapshots();
+    $('fb-upload').hidden = inBin() || inSnapshots();
     renderNote(r);
     if (view.mode === 'list') renderRows(list);
     else renderTiles(list);
@@ -290,7 +291,42 @@
   const BIN = '.recycle';
   const inBin = () => (place || '').startsWith('share/') && (path === BIN || path.startsWith(`${BIN}/`));
 
+  // How a share was at earlier times: a folder for each, named by its time in
+  // UTC. Nothing can be changed there.
+  const inSnapshots = () => (place || '').startsWith('snapshots/');
+
+  function snapshotTime(name) {
+    const m = /^@GMT-(\d{4})\.(\d\d)\.(\d\d)-(\d\d)\.(\d\d)\.(\d\d)$/.exec(name);
+    return m && when(Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) / 1000);
+  }
+
+  // Copies what is chosen in a snapshot to where it was in the share, whose
+  // folders are made again if they are gone.
+  async function putBackOld(sel) {
+    const share = `share/${place.slice('snapshots/'.length)}`;
+    const items = sel.map((e) => join(path, e.name));
+    const from = place;
+    let folder = '';
+    for (const name of path.split('/').slice(1)) {
+      const next = join(folder, name);
+      const [there] = await getJson(`/api/files/list?${new URLSearchParams({ place: share, path: next })}`);
+      if (!there) {
+        const [ok, body] = await post('/api/files/folder', { place: share, path: folder, name });
+        if (!ok) {
+          showNotice('crit', capitalise(body.error || 'That did not work.'));
+          return;
+        }
+      }
+      folder = next;
+    }
+    await runOp({ kind: 'copy', place: from, items, to_place: share, to_path: folder });
+  }
+
   async function putBack(sel) {
+    if (inSnapshots()) {
+      putBackOld(sel);
+      return;
+    }
     const [ok, body] = await post('/api/share/bin/restore', { share: place.slice('share/'.length), items: sel.map((e) => join(path, e.name)) });
     showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'That did not work.'));
     refresh();
@@ -310,6 +346,11 @@
     let text = '';
     if (inBin()) {
       text = 'What was deleted over the network, in the folders it was in. Put Back returns it there. It goes for good after the days set for the share.';
+    }
+    if (inSnapshots()) {
+      text = path
+        ? 'The share as it was then. Nothing is changed here. Put Back copies what you choose to where it was in the share.'
+        : 'The share as it was at these times. Open one, choose what you want back, and Put Back copies it to where it was.';
     }
     if (r && place.startsWith('disk/')) {
       text = path
@@ -361,6 +402,7 @@
   function renderPlaces() {
     const groups = [
       ['share/', 'Shares', 'share'],
+      ['snapshots/', 'Snapshots', 'share'],
       ['disk/', 'Array disks', 'disk'],
       ['unassigned/', 'Unassigned Disks', 'usb'],
     ];
@@ -370,13 +412,13 @@
       if (!these.length) continue;
       items.push(el('li', { className: 'fb-places-title' }, title));
       for (const r of these) {
-        const a = el('a', { href: hashFor(r.place, ''), className: 'fb-place' }, icon(kind, 18), el('span', { className: 'fb-place-name' }, r.label));
+        const a = el('a', { href: hashFor(r.place, ''), className: 'fb-place' }, icon(kind, 18), el('span', { className: 'fb-place-name' }, prefix === 'snapshots/' ? r.place.slice(prefix.length) : r.label));
         if (r.place === place) a.setAttribute('aria-current', 'page');
         a.title = `${r.path} · ${human(r.free)} free of ${human(r.bytes)}`;
         const free = el('meter', { min: 0, max: r.bytes || 1, value: r.bytes - r.free, high: r.bytes * 0.9 });
         free.setAttribute('aria-label', `${r.label}: ${human(r.free)} free`);
         a.append(free);
-        dropTarget(a, r.place, '');
+        if (prefix !== 'snapshots/') dropTarget(a, r.place, '');
         items.push(el('li', {}, a));
       }
     }
@@ -394,14 +436,15 @@
     }
     const parts = p ? p.split('/') : [];
     const pills = [[r.label, '']];
-    parts.forEach((name, i) => pills.push([name, parts.slice(0, i + 1).join('/')]));
+    const old = pl.startsWith('snapshots/');
+    parts.forEach((name, i) => pills.push([(old && !i && snapshotTime(name)) || name, parts.slice(0, i + 1).join('/')]));
     list.replaceChildren(
       ...pills.map(([label, at], i) => {
         const last = i === pills.length - 1;
         const b = el('button', { type: 'button', className: 'fb-pill' }, label);
         if (last) b.setAttribute('aria-current', 'location');
         b.addEventListener('click', () => onPick(pl, at));
-        if (drops) dropTarget(b, pl, at);
+        if (drops && !old) dropTarget(b, pl, at);
         return el('li', {}, b);
       }),
     );
@@ -685,8 +728,10 @@
     $('fb-selbar').hidden = !sel.length;
     $('fb-selcount').textContent = sel.length === 1 ? sel[0].name : `${sel.length} selected`;
     const bar = $('fb-selbar');
-    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin();
-    bar.querySelector('[data-fb-act="putback"]').hidden = !inBin();
+    const old = inSnapshots();
+    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin() || old;
+    bar.querySelector('[data-fb-act="putback"]').hidden = !(inBin() || (old && path));
+    for (const act of ['move', 'delete']) bar.querySelector(`[data-fb-act="${act}"]`).hidden = old;
     bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file' || e.kind === 'dir');
     renderDetails();
   }
@@ -890,7 +935,7 @@
 
   function askDelete() {
     const sel = chosen();
-    if (!sel.length) return;
+    if (!sel.length || inSnapshots()) return;
     $('fb-delete-title').textContent = sel.length === 1 ? `Delete ${sel[0].name}?` : `Delete ${sel.length} items?`;
     const folders = sel.filter((e) => e.kind === 'dir').length;
     $('fb-delete-intro').textContent = folders
@@ -1047,7 +1092,7 @@
     if (!pl) {
       $('fb-choose-path').replaceChildren(el('li', {}, el('span', { className: 'fb-pill' }, 'Places')));
       list.replaceChildren(
-        ...roots.map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), r.place.startsWith('share/') ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
+        ...roots.filter((r) => !r.place.startsWith('snapshots/')).map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), r.place.startsWith('share/') ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
       );
       return;
     }
@@ -1141,7 +1186,9 @@
     const r = rootOf(pl);
     const where = p ? p.split('/').pop() : r ? r.label : pl;
     showMenu(x, y, [
-      [`Move here (${where})`, () => runOp({ kind: 'move', place: d.place, items: d.items, to_place: pl, to_path: p })],
+      ...(d.place.startsWith('snapshots/')
+        ? []
+        : [[`Move here (${where})`, () => runOp({ kind: 'move', place: d.place, items: d.items, to_place: pl, to_path: p })]]),
       [`Copy here (${where})`, () => runOp({ kind: 'copy', place: d.place, items: d.items, to_place: pl, to_path: p })],
       null,
       ['Cancel', () => {}, true],
@@ -1612,15 +1659,20 @@
     if (sel.some((e) => e.kind === 'file' || e.kind === 'dir') && !(one && one.kind === 'file')) {
       items.push([one ? 'Download as a zip' : 'Download as one zip', () => download(sel), !one]);
     }
-    if (one) items.push(['Rename…', () => openName('rename', one)]);
-    items.push(['Copy to…', () => openChoose('copy')], ['Move to…', () => openChoose('move')], null);
+    const old = inSnapshots();
+    if (inBin() || (old && path)) items.push(['Put Back', () => putBack(sel)]);
+    if (one && !old) items.push(['Rename…', () => openName('rename', one)]);
+    items.push(['Copy to…', () => openChoose('copy')]);
+    if (!old) items.push(['Move to…', () => openChoose('move')]);
+    items.push(null);
     if (one && isDiskImage(one)) items.push(['Write to a disk…', () => openWrite(one)], null);
-    items.push(['Delete…', askDelete], null, ['Details', () => setDetails(true)]);
+    if (!old) items.push(['Delete…', askDelete], null);
+    items.push(['Details', () => setDetails(true)]);
     showMenu(x, y, items);
   }
 
   function folderMenu(x, y) {
-    const writable = rootOf(place) && !isDiskTop(place, path);
+    const writable = rootOf(place) && !isDiskTop(place, path) && !inSnapshots();
     showMenu(x, y, [
       ...(writable
         ? [
@@ -1732,7 +1784,7 @@
         return;
       case 'F2':
         ev.preventDefault();
-        if (chosen().length === 1) openName('rename', chosen()[0]);
+        if (chosen().length === 1 && !inSnapshots()) openName('rename', chosen()[0]);
         return;
       case 'Escape':
         selected = new Set();

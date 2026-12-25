@@ -242,7 +242,7 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   - The first copy, which can take weeks over a home's upload, made with the
     two side by side or on a disk carried there.
   - Incremental: only what changed is sent, taken from a share's snapshot
-    so that files in use are whole (*No Share Snapshots*), with
+    so that files in use are whole (*What snapshots of shares cannot do yet*), with
     deletions either copied or kept on the other side for a chosen time,
     so a file deleted by mistake, or encrypted by ransomware, is not lost
     on both at once. Versions kept on the receiving side for a chosen
@@ -491,26 +491,26 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   page. Later: remembering a medium and backing it up again when plugged
   in, copying only what changed, and restoring an archive to a medium.
   The medium is never written to, and the boot stick is never offered.
-- **No Share Snapshots** (roadmap, added 2026-12-23). A file deleted,
-  overwritten or encrypted by ransomware is gone at once, on the array and in
-  parity alike. Wanted: a share as it was at earlier times, kept by itself:
-  - For each share, **how often** (every 15 minutes, hourly, daily, weekly,
-    monthly, or several of these together) and **how many of each** are kept,
-    such as 24 hourly, 7 daily and 4 weekly. The oldest goes when a new one
-    is made. One made by hand, with a name, stays until it is deleted.
-  - Getting back: in the File Explorer, and in Windows as *Previous Versions*
-    (Samba's `shadow_copy2`), each person for the files they may read; or a
-    whole folder put back as it was.
-  - They cannot be changed through a share, so ransomware on a computer does
-    not reach them.
-  - They take only the room of what changed since; the page says how much,
-    and the oldest go first when a disk runs low, never silently.
-  - How: a share lies on several disks, each with its own filesystem, so a
-    snapshot is one on each of them, made together. Btrfs has them; XFS, the
-    default here, can keep files that share their data (reflinks), made file
-    by file, which takes longer with very many files; ext4 has neither, and
-    would say so. Writing must pause a moment for all the disks to agree.
-  - A snapshot is on the same disks: it undoes a mistake, and is no backup.
+- **What snapshots of shares cannot do yet** (2026-12-25). They are there: by the
+  hour, day, week and month, or by hand; in the File Explorer and in Windows'
+  *Previous Versions*. Left:
+  - **Not of one moment.** Files are copied one after another, so two files of a
+    program (a database and its log) can be of different moments, and a file
+    moved to another folder meanwhile can be missed in that one. Holding all writes
+    until the copying is done would take too long on shares with many files.
+  - **Very many files take long.** Every snapshot makes a name for every file, some
+    thousands a second. A share with a million files takes minutes each time, and
+    100 MB or more of names. Btrfs has snapshots of a folder at once, whatever is in
+    it; a share's folder would have to be a subvolume from the beginning.
+  - **How much room they take is not said**, only that they do when a disk
+    fills up. Deleting one frees what only it has, which nothing counts yet.
+  - **Nothing is put back with one click:** a file or folder is opened and copied. A
+    whole share as it was has to be copied over it, by hand.
+  - **Not on ext4**, which cannot have files share their data; and not for NFS
+    clients, nor in the macOS Finder, which looks for them in Time Machine only.
+  - **Earlier versions of files do not leave a disk with the files.** On a disk that is
+    taken out they are lost; on the cache they take room until their time is past.
+  - **Their settings are for the shares one by one**, and at most hourly.
 - **No recovery of deleted or formatted-over files** (roadmap, added
   2026-12-20). Parity does not help here: deleting a file updates parity
   with it, so the file is gone from the array as from a single disk.
@@ -544,7 +544,7 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   add-on), run in the background with progress, cancellable, and
   explained on the page in plain words, as most users reach it after a
   mistake. Prevention is cheaper: the recycle bin is there (0.5.0), and
-  snapshots (*No Share Snapshots*) would make most of these recoveries unnecessary.
+  a share's snapshots make most of these recoveries unnecessary, where they are on.
 - **A share's size is counted, not known.** *Count sizes* and `paritas share
   size` walk its folders (2026-12-23), and the count is forgotten when the array
   stops. XFS project quotas could give it at once, at the cost of setting them up

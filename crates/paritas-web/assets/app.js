@@ -3029,7 +3029,8 @@ async function submitShare(event) {
 }
 
 async function removeShare(name) {
-  if (!window.confirm(`Remove share ${name}?`)) return;
+  const keeps = lastShares.find((s) => c0(s).name === name);
+  if (!window.confirm(`Remove share ${name}?${keeps && c0(keeps).snapshots ? ' Its snapshots go with it.' : ''}`)) return;
   const [ok, body] = await post('/api/share/remove', { name });
   if (!ok && /not empty/.test(body.error || '')) {
     // It has files: say so, and ask for its name before deleting them.
