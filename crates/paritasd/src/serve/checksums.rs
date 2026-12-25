@@ -206,7 +206,7 @@ impl Shared<'_> {
         let sums = &self.options.sums;
         let name = member_name(Member::Data(slot));
         let device = self
-            .devices
+            .devices()
             .iter()
             .find(|(s, _)| *s == slot)
             .map(|(_, path)| device_name(path))

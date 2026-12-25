@@ -125,7 +125,8 @@ impl Shared<'_> {
 
     /// Mounts the filesystem of `slot` anew. Returns whether there is one.
     fn mount_one_anew(&self, slot: usize) -> std::result::Result<bool, String> {
-        let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
+        let devices = self.devices();
+        let Some((_, path)) = devices.iter().find(|(s, _)| *s == slot) else {
             return Ok(false);
         };
         let points = crate::fs::mount_points(&device_name(path));
@@ -174,7 +175,8 @@ impl Shared<'_> {
             if now < w.next {
                 continue;
             }
-            let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
+            let devices = self.devices();
+            let Some((_, path)) = devices.iter().find(|(s, _)| *s == slot) else {
                 continue;
             };
             let name = crate::names::capitalise(&member_name(Member::Data(slot)));

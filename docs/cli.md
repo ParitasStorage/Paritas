@@ -340,15 +340,15 @@ largest parity disk already in the array.
   Parity is moved to a larger disk with `swap`, which raises this limit;
   `grow` then has the disk use the rest.
 - What cannot be added (too small, blocks that are too large, a member that is not active) is
-  refused by what the array's disks say, before the array is started for it.
+  refused, before a stopped array is started for it.
 - Every member must be active: missing disks are replaced, and a rebuild
   or another fold finishes, first.
 
-While `paritas serve` runs, the array must be stopped (`paritas stop`, or
-*Stop array* on the web page), as in Unraid: the server adds the disk,
-starts the array again, and folds the disk in the background, shown by
-`paritas status`. Without a server, it starts the array, adds the disk,
-folds it in with progress, and stops cleanly; Ctrl-C stops after the
+While `paritas serve` runs, the disk is added at once, whether the array is
+used or stopped: used, a data disk gets a device beside the others, whose files
+stay in use, and can be formatted; stopped, the array starts with it. It is folded in
+the background, shown by `paritas status`. Without a server, it starts the array, adds
+the disk, folds it in with progress, and stops cleanly; Ctrl-C stops after the
 current step, and `run` or `serve` finishes the fold. A data disk is
 taken out again with `paritas remove`.
 
@@ -1687,6 +1687,13 @@ next start. On the web page the share can be made at once.
   it replaced, which have no name any more, are removed. Each runs in the
   background, one at a time for a project: `list` shows it under way, and
   why it failed, which is also notified.
+- **`copy-stick <DISK>`** has another drive, of 8 GB or more, become a copy of the
+  stick the system started from, in the background, while the server runs: with the
+  system, the version before it, and every setting. Everything on the drive is lost,
+  so its name has to be typed (or given with `--confirm /dev/sdx`); a disk of the array, the
+  cache's, or one in use is refused. Every file is read back and compared, and
+  what changed meanwhile is copied again. `stick` shows how far it is, and a
+  notification says when it is ready. Then shut down, take the old one out, and start.
 - **`logs <NAME> [--lines <N>]`** prints its containers' logs, the last
   `N` lines of each (200), with times.
 - **`remove <NAME>`** takes it down and deletes its Compose file; its
@@ -2025,7 +2032,7 @@ There are:
 
 Also on the web page's **Packages** page.
 
-### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | logs [NAME | last] | diagnostics [--to <FILE>] [--hide <WORD>]… | backup [--to <FILE>] | restore [FILE] [--only <PARTS>] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
+### `paritas system show | set [OPTIONS] | confirm-network | revert-network | root-password [--stdin] | stick | copy-stick <DISK> [--confirm <NAME>] | logs [NAME | last] | diagnostics [--to <FILE>] [--hide <WORD>]… | backup [--to <FILE>] | restore [FILE] [--only <PARTS>] [--yes] | update [install [VERSION] [--file <ZIP> [--allow-unsigned]] [--restart] | rollback]`
 
 The system's own settings on the Paritas OS (see [the OS guide](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/os.md)):
 host name, time zone, network, the SSH keys that may log in as root, and

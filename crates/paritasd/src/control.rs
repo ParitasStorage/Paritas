@@ -729,6 +729,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         serial: Option<String>,
     },
+    /// Have a disk that is in no use become a copy of the boot stick, in the
+    /// background: with the system and every setting, to start from in its
+    /// place. Everything on it is lost.
+    CopyStick {
+        /// `/dev/sdx`.
+        disk: PathBuf,
+        /// That name again, as the person typed it, to confirm.
+        confirm: String,
+        /// The serial number of the disk as it was shown to them, as for
+        /// [`Request::Erase`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial: Option<String>,
+    },
     /// Have a data disk that is larger than what the array uses of it use
     /// the rest, as far as the smallest parity disk goes: made ready in the
     /// background, and used from the next start of the array on.

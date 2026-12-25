@@ -41,7 +41,7 @@ impl Shared<'_> {
     ) -> std::result::Result<(PathBuf, String), String> {
         let name = member_name(Member::Data(slot));
         let path = self
-            .devices
+            .devices()
             .iter()
             .find(|(s, _)| *s == slot)
             .filter(|_| self.has_slot(slot))
@@ -167,7 +167,8 @@ impl Shared<'_> {
 
     fn check_fs_now(&self, slot: usize, check: &FsCheck) {
         let name = member_name(Member::Data(slot));
-        let Some((_, path)) = self.devices.iter().find(|(s, _)| *s == slot) else {
+        let devices = self.devices();
+        let Some((_, path)) = devices.iter().find(|(s, _)| *s == slot) else {
             return;
         };
         // What a disk that went missing left in the log would look like

@@ -3310,16 +3310,17 @@ function contentsText(c) {
   }
 }
 
-// Whether a disk can be added now: an array exists, and it is stopped.
+// Whether a disk can be added now: there is an array, and every disk of it is
+// in use, or it is stopped.
 function canAddDisks() {
-  return !!(session.logged_in && lastStatus && !lastStatus.running && lastStatus.stopped?.array_uuid);
+  if (!session.logged_in || !lastStatus) return false;
+  const s = lastStatus.status;
+  return lastStatus.running ? !s.changing && s.members.every((m) => m.state === 'active') : Boolean(lastStatus.stopped?.array_uuid);
 }
 
 function renderUnassigned(disks) {
   setMark('unassigned', disks.length ? String(disks.length) : '', '');
   const canAdd = canAddDisks();
-  const usableCount = disks.filter((d) => d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable').length;
-  $('unassigned-add-note').hidden = !(lastStatus?.running && usableCount);
   const key = JSON.stringify([disks, canAdd, unassignedMounts]);
   if (key === lastUnassignedKey) return;
   lastUnassignedKey = key;
@@ -3411,7 +3412,8 @@ let adding = null;
 // How much of a disk added as a data disk is used: no more than the
 // smallest parity disk.
 function addSizeNote(d) {
-  const parity = (lastStatus?.stopped?.members || []).filter((m) => m.name.startsWith('parity'));
+  const s = lastStatus?.running ? lastStatus.status : lastStatus?.stopped;
+  const parity = (s?.members || []).filter((m) => m.name.startsWith('parity'));
   if (!parity.length) return 'It becomes a data disk.';
   const limit = Math.min(...parity.map((m) => m.bytes));
   const whole = d.data_bytes || d.bytes;
@@ -3878,6 +3880,7 @@ function renderStick(s) {
   $('stick-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('span', { className: 'field-label' }, k), el('span', {}, v)]));
   const list = s.backups || [];
   const offer = s.unconfigured && list.length ? list[0] : null;
+  if (s && s.present) window.paritasStick.draw(s);
   $('stick-offer').hidden = !offer;
   if (offer) {
     $('stick-offer-text').textContent =

@@ -21,6 +21,7 @@
 <script src="/fscheck.js" defer></script>
 <script src="/grow.js" defer></script>
 <script src="/erase.js" defer></script>
+<script src="/stick.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
 <script src="/actions.js" defer></script>
@@ -534,8 +535,8 @@
             one disk failing; with two, any two), and each <strong>data</strong> disk holds files in its
             own filesystem. A data disk larger than the smallest parity disk uses only as much as that.</p>
           <p class="note" id="assign-intro-array" hidden>Each slot of the array and its disk. Put a
-            disk in an empty slot to add it (a data disk, or another parity disk), with the array
-            stopped: it starts again by itself, and the new disk is brought in in the background.
+            disk in an empty slot to add it (a data disk, or another parity disk): the shares stay in
+            use, and the new disk is brought in in the background.
             A missing disk is replaced while the array runs.
         <strong>Change…</strong> moves a disk that is in use to a larger or newer one, with everything protected
         meanwhile. To take a disk out, empty it on its own page.</p>
@@ -543,7 +544,6 @@
         </div>
         <div class="panel-head-end">
           <button type="button" class="button small secondary" id="assign-rescan">Look again</button>
-          <button type="button" class="button small" id="assign-stop" hidden>Stop the array</button>
         </div>
       </div>
       <p class="form-error" id="assign-error-load" hidden></p>
@@ -768,8 +768,6 @@
       <div class="panel-head">
         <div>
           <p class="note">Disks attached to the server that are not in the array.</p>
-          <p class="note" id="unassigned-add-note" hidden>To add one to the array, as a data or a
-            parity disk, follow <a href="#/storage/actions/add">Storage › Actions</a>.</p>
         </div>
         <button type="button" class="button secondary" id="unassigned-rescan">Look for new disks</button>
       </div>
@@ -2575,8 +2573,7 @@
       </div>
       <p class="muted">The system starts from this USB stick, and every setting is kept on it. They are backed
         up to every data disk (in <code>.paritas/stick-backups</code>) once a day when they changed,
-        keeping the last 10. To move to a new stick, write it without settings and start from it: this
-        page then offers to restore the newest backup.</p>
+        keeping the last 10.</p>
       <div class="callout crit" id="stick-alert" hidden><p id="stick-alert-text"></p></div>
       <div class="callout info with-action" id="stick-offer" hidden>
         <p id="stick-offer-text"></p>
@@ -2587,6 +2584,10 @@
         <button type="button" class="button small" id="stick-restart">Restart now</button>
       </div>
       <div class="field-grid" id="stick-facts"></div>
+      <h3 class="subhead">A New Boot Drive</h3>
+      <p class="muted">Make another USB drive a copy of this one, with the system and every setting: before
+        this one wears out, for a larger one, or to keep in a drawer. The server goes on meanwhile.</p>
+      <div id="stick-copy"></div>
       <h3 class="subhead">Backups on the array</h3>
       <ul class="plain-list" id="stick-backups"></ul>
     </section>

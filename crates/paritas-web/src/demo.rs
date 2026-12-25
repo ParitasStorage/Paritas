@@ -96,6 +96,8 @@ struct State {
     acked: std::collections::BTreeSet<String>,
     /// Backups of the stick made in the demo (times).
     stick_backups: Vec<u64>,
+    /// The drive that is made a copy of the boot drive, and since when.
+    stick_copy: Option<(String, Instant)>,
     /// A parity check started in the demo: its policy, when it started
     /// (made-up Unix time and real instant), the time spent paused, and
     /// when it was paused if it is.
@@ -1376,13 +1378,6 @@ impl Backend for Demo {
     fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
         let spares = self.disks()?;
         let mut state = self.state.lock().unwrap();
-        if !state.stopped {
-            return Err(
-                "disks are added while the array is stopped: stop it first, then add \
-                        the disk (the array starts again by itself)"
-                    .into(),
-            );
-        }
         if parity {
             return Err(
                 "this demo keeps to two parity disks, P and Q: a server takes up to six".into(),
@@ -1426,7 +1421,7 @@ impl Backend for Demo {
         state
             .added
             .push((disk.to_path_buf(), bytes, Instant::now()));
-        state.stopped = false;
+        let was_stopped = std::mem::replace(&mut state.stopped, false);
         self.docker.set_array(true);
         self.vms.set_array(true);
         let added = paritasd::runtime::Added {
@@ -1435,7 +1430,11 @@ impl Backend for Demo {
             unused: whole - bytes,
             alone: false,
         };
-        Ok(added.words(disk, None))
+        Ok(if was_stopped {
+            added.words(disk, None)
+        } else {
+            added.words_while_served(disk)
+        })
     }
 
     fn replace(&self, member: &str, disk: &Path, erase: bool) -> Result<String, String> {
@@ -2721,7 +2720,58 @@ impl Backend for Demo {
                 })
                 .collect(),
             unconfigured: false,
+            copy: state.stick_copy.as_ref().map(|(disk, since)| {
+                const TOTAL: u64 = 3_200_000_000;
+                let done = since.elapsed().as_millis() as u64 * (TOTAL / 12_000);
+                paritasd::stick_copy::CopyStatus {
+                    disk: disk.clone(),
+                    doing: if done < TOTAL / 2 {
+                        "Copying"
+                    } else {
+                        "Reading it back"
+                    }
+                    .into(),
+                    done: done.min(TOTAL),
+                    total: TOTAL,
+                    finished: (done >= TOTAL).then(paritasd::notify::now),
+                    problem: None,
+                }
+            }),
         })
+    }
+
+    fn copy_stick(
+        &self,
+        disk: &Path,
+        confirm: &str,
+        serial: Option<&str>,
+    ) -> Result<String, String> {
+        if Path::new(confirm) != disk {
+            return Err(format!(
+                "type the disk's name ({}) to confirm",
+                disk.display()
+            ));
+        }
+        let disks = self.disks()?;
+        let info = disks
+            .iter()
+            .find(|d| d.path == disk)
+            .ok_or_else(|| format!("{} is not an unassigned disk", disk.display()))?;
+        if let Some(why) = paritasd::erase::another_disk(info, serial) {
+            return Err(why);
+        }
+        if let DiskContents::InUse { why } | DiskContents::Unreadable { why } = &info.contents {
+            return Err(format!("{}: {why}", disk.display()));
+        }
+        if let Some(why) = paritasd::stick_copy::too_small(disk, info.bytes, 1_600_000_000) {
+            return Err(why);
+        }
+        let what = [info.model.as_deref(), info.serial.as_deref()];
+        let what: Vec<&str> = what.into_iter().flatten().collect();
+        let what = format!("{} ({})", disk.display(), what.join(", "));
+        let said = format!("the boot drive is being copied to {what}, in the background");
+        self.state.lock().unwrap().stick_copy = Some((what, Instant::now()));
+        Ok(said)
     }
 
     fn backup_stick(&self) -> Result<String, String> {

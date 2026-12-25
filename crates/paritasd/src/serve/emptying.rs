@@ -703,7 +703,8 @@ impl Shared<'_> {
             return Err(format!("{name} is being taken out already"));
         }
         self.sync_shares_quietly();
-        let path = self.devices.iter().find(|(s, _)| *s == slot);
+        let devices = self.devices();
+        let path = devices.iter().find(|(s, _)| *s == slot);
         let path = path.map(|(_, p)| p.clone()).unwrap_or_default();
         let gone = (|| {
             for point in crate::fs::mount_points(&device_name(&path)) {

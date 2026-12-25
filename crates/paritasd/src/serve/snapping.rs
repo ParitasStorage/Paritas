@@ -330,7 +330,8 @@ impl Shared<'_> {
             places.push(place("the cache".into(), point, device.as_deref()));
         }
         for (slot, point) in self.mounted_disks() {
-            let device = self.devices.iter().find(|(s, _)| *s == slot);
+            let devices = self.devices();
+            let device = devices.iter().find(|(s, _)| *s == slot);
             let name = member_name(Member::Data(slot));
             places.push(place(name, point, device.map(|(_, d)| d.as_path())));
         }

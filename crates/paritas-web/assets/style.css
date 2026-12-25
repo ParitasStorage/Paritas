@@ -735,7 +735,7 @@ a.button { text-decoration: none; display: inline-block; }
 }
 .field-grid label { font-weight: 600; font-size: 0.9rem; color: var(--muted); }
 .field-wide { grid-column: 1 / -1; }
-.settings-form input[type="text"], .settings-form input[type="password"], .settings-form input[type="number"], .settings-form select, .guide-body select {
+.settings-form input[type="text"], .settings-form input[type="password"], .settings-form input[type="number"], .settings-form select, .guide-body select, #stick-copy select {
   width: 100%;
   font: inherit;
   padding: 0.45rem 0.6rem;
@@ -884,7 +884,7 @@ dialog.wide { width: min(860px, calc(100vw - 2rem)); }
 /* Storage › Assign Disks: one row a slot, a disk chosen in each empty one */
 .assign-table th[scope="row"] { white-space: nowrap; font-weight: 600; }
 .assign-table td { vertical-align: middle; }
-.assign-table select { margin: 0; width: 100%; max-width: 26rem; min-width: 12rem; padding: 0.3rem 0.45rem; }
+#stick-copy select, .assign-table select { margin: 0; width: 100%; max-width: 26rem; min-width: 12rem; padding: 0.3rem 0.45rem; }
 .assign-table td.assign-disk { min-width: 14rem; }
 .assign-note { display: block; margin-top: 0.25rem; max-width: 34rem; font-size: 0.85rem; color: var(--muted); }
 #assign-plan { margin-top: 0.9rem; }
@@ -1967,3 +1967,8 @@ pre.diag-text { max-height: 70vh; }
   .chassis-and-external > .chassis-stage { justify-content: safe center; }
   .disk-view-panel .panel-head { flex-wrap: wrap; }
 }
+
+/* Settings › Boot Disk: the choice of a new drive. */
+#stick-copy { margin-top: 0.75rem; }
+#stick-copy select { max-width: 100%; }
+#stick-copy progress { width: 100%; }

@@ -69,6 +69,7 @@ pub mod sizes;
 pub mod snapshots;
 pub mod spindown;
 pub mod stick;
+pub mod stick_copy;
 pub mod sums;
 pub mod suspect;
 pub mod system;

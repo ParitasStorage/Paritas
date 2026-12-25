@@ -278,21 +278,12 @@
     ];
   }
 
-  // Adding a disk stops the array for a minute: done in one go.
+  // The array is used meanwhile. One that is stopped starts with the disk.
   const add = (id, parity) =>
-    doing('Stopping the array…', async (say) => {
+    doing('Adding the disk…', async () => {
       const g = chosen(id);
-      await stopArray();
-      say('Adding the disk…');
-      try {
-        await ask('/api/add', { disk: g.disk, erase: Boolean(g.erase), parity });
-      } catch (e) {
-        // The shares are wanted again, whatever was wrong.
-        await post('/api/start', {});
-        throw e;
-      }
+      await ask('/api/add', { disk: g.disk, erase: Boolean(g.erase), parity });
       keep(id, { started: true });
-      say('Starting the array…');
       await until(() => running(), 'The array did not start: see Storage › Array.');
     });
 
@@ -315,7 +306,7 @@
             const used = noParity() ? Infinity : parity ? Math.max(...members().filter(isParity).map((q) => q.bytes)) : smallestParity();
             return holds(x) > used ? `Of its ${human(holds(x))}, ${human(used)} are used.${parity ? '' : ' To use all of it, move parity to a larger disk first (Move to a Larger Disk).'}` : '';
           }),
-          p(el('strong', {}, 'The shares are away for about a minute'), ' while the array stops, takes the disk, and starts again. Save what is open on them first.'),
+          p('The shares stay in use: nobody has to stop what they are doing.'),
           buttons(Object.assign(button(parity ? 'Add as Parity' : 'Add It', () => add(id, parity)), { disabled: Boolean(busy) || !ready(id) || !whole })),
         ],
       },

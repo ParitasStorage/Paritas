@@ -1,8 +1,7 @@
 // Storage › Array › Assignment: every slot of the array (parity P and Q, the
 // data disks, the cache) with the disk in it, and a choice of disk for each
 // empty one. With no array yet, the roles chosen make it (/api/create);
-// with one, an empty slot takes a new disk (/api/add, with the array
-// stopped), a missing member a replacement (the Replace dialog), and the
+// with one, an empty slot takes a new disk (/api/add), a missing member a replacement (the Replace dialog), and the
 // cache a disk (/api/cache, with the array running). Loaded after app.js,
 // whose helpers ($, el, human, capitalise, plural, post, session,
 // lastStatus, connection, contentsText, showNotice, openReplace, refresh)
@@ -190,7 +189,7 @@
     const largestParity = parity.length ? Math.max(...parity.map((m) => m.bytes)) : Infinity;
     // Why a disk cannot be added now, if it cannot.
     let blocked = null;
-    if (running) blocked = 'Stop the array to add a disk: it starts again by itself.';
+    if (s.changing) blocked = `Wait until ${s.changing.member} is on its new disk, or end that.`;
     if (working.length) blocked = `Wait for ${working.map((m) => m.name).join(', ')} to finish (${working.map((m) => (m.state === 'foldingin' ? 'folding in' : m.state)).join(', ')}).`;
     if (missing.length) blocked = `Replace ${missing.map((m) => m.name).join(', ')} first.`;
     if (!running && s.problem) blocked = capitalise(s.problem);
@@ -235,10 +234,9 @@
 
     $('assign-summary').className = 'create-summary muted';
     $('assign-summary').textContent = [
-      blocked && !blocked.startsWith('Stop') ? blocked : '',
+      blocked || '',
       s.changing ? `The old disk of ${s.changing.member} is used, and the array protected, until the copy is done. After a restart the copy goes on where it was.` : '',
     ].filter(Boolean).join(' ');
-    $('assign-stop').hidden = !running || !!working.length || !!missing.length;
     $('assign-slow').hidden = true;
     drawPending(smallestParity, largestParity);
   }
@@ -313,13 +311,13 @@
     let text;
     if (pending.role === 'data') {
       const used = Math.min(dataBytes(d), smallestParity);
-      text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, ` +
+      text = `${d.path} becomes ${pending.label.toLowerCase()}${lastStatus.running ? ', ' : ': the array starts, '}` +
         (smallestParity === Infinity
           ? 'and the disk can be formatted and used. Nothing protects it until a parity disk is added.'
           : 'and the disk is folded into parity in the background; it can be formatted and used at once.') +
         (used < dataBytes(d) ? ` It uses ${human(used)} of its ${human(dataBytes(d))}; the rest is unused until parity is on larger disks.` : '');
     } else if (pending.role === 'parity') {
-      text = `${d.path} becomes ${pending.label.toLowerCase()}: the array starts, and it is computed from the data disks in the ` +
+      text = `${d.path} becomes ${pending.label.toLowerCase()}${lastStatus.running ? ' and' : ': the array starts, and it'} is computed from the data disks in the ` +
         'background. Until that is done, the array survives no more failures than now.' +
         (dataBytes(d) > largestParity ? ` It uses ${human(largestParity)} of its ${human(dataBytes(d))}.` : '');
     } else if (pending.role === 'change') {
@@ -377,15 +375,6 @@
     refresh();
   }
 
-  async function stopArray() {
-    $('assign-stop').disabled = true;
-    const [ok, body] = await post('/api/stop', {});
-    $('assign-stop').disabled = false;
-    if (!ok) $('assign-error').textContent = capitalise(body.error || 'The array could not be stopped.');
-    else showNotice('ok', `${capitalise(body.done)}.`);
-    refresh();
-  }
-
   // ----- Both -----
 
   function setErase(list) {
@@ -415,14 +404,12 @@
     $('assign-table').hidden = m === 'none';
     if (m === 'create') {
       pending = null;
-      $('assign-stop').hidden = true;
       $('assign-plan').hidden = true;
       drawCreate();
     } else if (m === 'array') {
       drawArray(lastStatus.running ? lastStatus.status : lastStatus.stopped);
     } else {
       $('assign-apply').hidden = true;
-      $('assign-stop').hidden = true;
     }
   }
 
@@ -496,7 +483,6 @@
     if (cancel && window.confirm(`Stop changing ${cancel.dataset.assignCancel}? It keeps its old disk, and what was copied is discarded.`)) cancelChange(cancel);
   });
   $('assign-apply').addEventListener('click', () => (mode() === 'create' ? create() : applyPending()));
-  $('assign-stop').addEventListener('click', stopArray);
   $('assign-rescan').addEventListener('click', () => load(true));
 
   window.paritasAssign = { show };

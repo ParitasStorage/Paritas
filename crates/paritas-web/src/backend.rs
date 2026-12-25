@@ -403,6 +403,15 @@ pub trait Backend: Send + Sync {
     fn erase(&self, _disk: &str, _confirm: &str, _serial: Option<&str>) -> Result<String, String> {
         Err("this server cannot erase disks".into())
     }
+    /// Has a disk become a copy of the boot stick.
+    fn copy_stick(
+        &self,
+        _disk: &Path,
+        _confirm: &str,
+        _serial: Option<&str>,
+    ) -> Result<String, String> {
+        Err("this server did not start from a Paritas boot drive".into())
+    }
     /// Has a data disk use the rest of its disk, or ends that.
     fn grow(&self, _member: &str, _cancel: bool) -> Result<String, String> {
         Err("this server cannot make disks larger".into())
@@ -1428,6 +1437,19 @@ mod socket {
 
         fn erase(&self, disk: &str, confirm: &str, serial: Option<&str>) -> Result<String, String> {
             self.done(&Request::Erase {
+                disk: disk.into(),
+                confirm: confirm.into(),
+                serial: serial.map(str::to_string),
+            })
+        }
+
+        fn copy_stick(
+            &self,
+            disk: &Path,
+            confirm: &str,
+            serial: Option<&str>,
+        ) -> Result<String, String> {
+            self.done(&Request::CopyStick {
                 disk: disk.into(),
                 confirm: confirm.into(),
                 serial: serial.map(str::to_string),

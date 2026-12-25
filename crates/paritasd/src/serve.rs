@@ -28,6 +28,7 @@
 //! the array is stopped, reporting the array as found on the disks, and
 //! starts it again when asked.
 
+mod adding;
 mod changing;
 mod checksums;
 mod counting;
@@ -39,6 +40,7 @@ mod mirroring;
 mod mounting;
 mod recycling;
 mod snapping;
+mod sticking;
 mod takeover;
 
 use crate::array::check_replacement_disk;
@@ -132,6 +134,8 @@ pub struct ServeOptions {
     pub self_test_schedule: Arc<crate::self_tests::Schedule>,
     /// What is known of new releases (see [`crate::announce`]).
     pub announcer: Arc<crate::announce::Announcer>,
+    /// The copy of the boot stick that is made, or was made last.
+    pub stick_copy: Arc<crate::stick_copy::Copier>,
     /// Spins idle disks down (see [`crate::spindown`]).
     pub spin_down: Arc<crate::spindown::SpinDown>,
     /// Where the release list is fetched from.
@@ -204,6 +208,7 @@ impl Default for ServeOptions {
             certificate: Arc::default(),
             self_test_schedule: Arc::default(),
             announcer: Arc::default(),
+            stick_copy: Arc::default(),
             spin_down: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
             files: Arc::default(),
@@ -902,9 +907,10 @@ fn answer_common(
     let req = match req {
         Request::WebPrefs => return Ok(Response::WebPrefs(options.prefs.get())),
         Request::Stick => {
-            return Ok(Response::Stick(crate::stick::status(
-                options.mount_root.as_deref(),
-            )));
+            return Ok(Response::Stick(crate::stick::StickStatus {
+                copy: options.stick_copy.status(),
+                ..crate::stick::status(options.mount_root.as_deref())
+            }));
         }
         Request::BackupStick => {
             return Ok(match back_up_stick(options) {
@@ -1168,8 +1174,12 @@ struct Shared<'a> {
     refused: Mutex<Option<String>>,
     /// Set once the maintenance loop has ended: the devices are stopping.
     finished: AtomicBool,
-    /// Each served slot's device.
-    devices: Vec<(usize, PathBuf)>,
+    /// Each served slot's device: see [`Self::devices`].
+    devices: std::sync::RwLock<Vec<(usize, PathBuf)>>,
+    /// What serves them.
+    serving: &'a adding::Serving,
+    /// Held while a disk is added.
+    adding: Mutex<()>,
     /// Where filesystems are mounted, if they are.
     mount_root: Option<PathBuf>,
     /// What was found on each slot's device, and why mounting it failed.
@@ -2261,6 +2271,11 @@ impl Shared<'_> {
                 confirm,
                 serial,
             } => self.erase(&disk, &confirm, serial.as_deref()),
+            Request::CopyStick {
+                disk,
+                confirm,
+                serial,
+            } => self.copy_stick((&disk, &confirm, serial.as_deref())),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::Create { .. } => Err(
@@ -2270,11 +2285,11 @@ impl Shared<'_> {
             Request::Trust { .. } => Err(
                 "disks are accepted as they are while the array is stopped: stop it first".into(),
             ),
-            Request::AddDisk { .. } => Err(
-                "disks are added while the array is stopped: stop it first, then add the disk \
-                 (the array starts again by itself)"
-                    .into(),
-            ),
+            Request::AddDisk {
+                disk,
+                erase,
+                parity,
+            } => self.add_disk(&disk, erase, parity),
             Request::CheckHealth => {
                 read_health(&self.array.devices(), self.options);
                 return Response::Status(self.status());
@@ -2503,7 +2518,8 @@ impl Shared<'_> {
     }
 
     fn status(&self) -> ArrayStatus {
-        let mut status = ArrayStatus::of(self.array, &self.devices);
+        let devices = self.devices();
+        let mut status = ArrayStatus::of(self.array, &devices);
         status.cache = self.cache_status().map(Box::new);
         status.changing = self.change_status();
         status.growing = self.growing_status();
@@ -2558,7 +2574,7 @@ impl Shared<'_> {
         status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
         let checks = self.fs_checks.lock().unwrap().clone();
-        for (device, (slot, _)) in status.devices.iter_mut().zip(&self.devices) {
+        for (device, (slot, _)) in status.devices.iter_mut().zip(&devices) {
             device.pending = !filesystems.contains_key(slot);
             let state = filesystems.get(slot).cloned().unwrap_or_default();
             device.filesystem = state.contents;
@@ -2654,7 +2670,7 @@ impl Shared<'_> {
         let alone = !self.array.superblock().has_parity();
         let changed = self.options.signatures.changed(
             &self.array.superblock().array_uuid.to_string(),
-            &self.devices,
+            &self.devices(),
         );
         if changed.is_empty() || (alone && self.array.swapping().is_none()) {
             return;
@@ -2840,13 +2856,13 @@ impl Shared<'_> {
 
     /// Mounts every device holding a filesystem, then the cache.
     fn mount_all(&self, events: &mut impl FnMut(Event)) {
-        for (slot, path) in &self.devices {
-            match self.probe_and_mount(*slot, path) {
-                Ok(Some(point)) => events(Event::Mounted { slot: *slot, point }),
+        for (slot, path) in self.devices() {
+            match self.probe_and_mount(slot, &path) {
+                Ok(Some(point)) => events(Event::Mounted { slot, point }),
                 Ok(None) => {}
                 Err(e) => events(Event::Error(format!(
                     "{}: not mounted: {e}",
-                    member_name(Member::Data(*slot))
+                    member_name(Member::Data(slot))
                 ))),
             }
         }
@@ -2870,7 +2886,8 @@ impl Shared<'_> {
             return Err("only data disks hold filesystems".into());
         };
         let name = member_name(Member::Data(slot));
-        let served = self.devices.iter().find(|(s, _)| *s == slot);
+        let devices = self.devices();
+        let served = devices.iter().find(|(s, _)| *s == slot);
         let Some((_, path)) = served.filter(|_| self.has_slot(slot)) else {
             return Err(format!("{name} is not served"));
         };
@@ -2944,10 +2961,15 @@ impl Shared<'_> {
         result
     }
 
+    /// Each served slot's device. There are more once a disk was added.
+    fn devices(&self) -> Vec<(usize, PathBuf)> {
+        self.devices.read().unwrap().clone()
+    }
+
     /// Whether the array serves the data disk in `slot`, and it is not
     /// being taken out.
     fn has_slot(&self, slot: usize) -> bool {
-        self.devices.iter().any(|(s, _)| *s == slot)
+        self.devices().iter().any(|(s, _)| *s == slot)
             && !self.leaving.lock().unwrap().contains(&slot)
     }
 
@@ -2994,7 +3016,7 @@ impl Shared<'_> {
         let Some(root) = &self.mount_root else {
             return Vec::new();
         };
-        self.devices
+        self.devices()
             .iter()
             .filter(|(slot, _)| self.has_slot(*slot))
             .filter_map(|(slot, path)| {
@@ -3535,7 +3557,7 @@ impl Shared<'_> {
         let checked = self.fs_check_running().map(|(slot, _)| slot);
         let leaving = self.leaving.lock().unwrap();
         let states = self.filesystems.lock().unwrap();
-        self.devices
+        self.devices()
             .iter()
             .map(|(slot, _)| *slot)
             .filter(|slot| !mounted.iter().any(|(s, _)| s == slot))
@@ -3734,7 +3756,8 @@ impl Shared<'_> {
             }
         }
         let mut done: Vec<(usize, &PathBuf)> = Vec::new();
-        for (slot, path) in &self.devices {
+        let devices = self.devices();
+        for (slot, path) in &devices {
             let point = crate::fs::mount_point(root, *slot);
             if !crate::fs::mount_points(&device_name(path)).contains(&point) {
                 continue;
@@ -4304,21 +4327,17 @@ pub fn serve(
         .collect();
 
     let (ready_tx, ready_rx) = mpsc::channel();
-    let mut threads = Vec::new();
     let queues = options.queues.max(1);
+    let serving = adding::Serving {
+        array: array.clone(),
+        queues,
+        threads: Mutex::default(),
+    };
     // Those of a server that died: its mounts and shares go on with them.
     let taken = takeover::take(&array, &slots, queues);
     takeover::note(&array, &slots);
     for info in &slots {
-        let array = array.clone();
-        let ready = ready_tx.clone();
-        let info = *info;
-        threads.push(
-            thread::Builder::new()
-                .name(format!("ublk-slot{}", info.slot))
-                .spawn(move || serve_slot(array, info, queues, taken, ready))
-                .map_err(|e| Error::State(format!("cannot start a thread: {e}")))?,
-        );
+        serving.serve(*info, taken, ready_tx.clone())?;
     }
     drop(ready_tx);
     let mut started: Vec<u32> = Vec::new();
@@ -4361,7 +4380,10 @@ pub fn serve(
             devices: started
                 .iter()
                 .map(|&id| (id as usize, format!("/dev/ublkb{id}").into()))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
+            serving: &serving,
+            adding: Mutex::new(()),
             mount_root: options.mount_root.clone(),
             filesystems: Mutex::new(BTreeMap::new()),
             formatting: Mutex::new(None),
@@ -4486,14 +4508,8 @@ pub fn serve(
         });
     }
 
-    for &id in &started {
-        if let Ok(ctrl) = UblkCtrl::new_simple(id as i32) {
-            let _ = ctrl.kill_dev();
-        }
-    }
-    for t in threads {
-        let _ = t.join();
-    }
+    serving.end_all();
+    drop(serving);
     takeover::forget();
     // A check's progress is saved only now and then while it runs.
     options.checks.save_now();
@@ -4871,6 +4887,11 @@ impl Idle<'_> {
                 confirm,
                 serial,
             } => self.erase(&disk, &confirm, serial.as_deref()),
+            Request::CopyStick {
+                disk,
+                confirm,
+                serial,
+            } => self.copy_stick((&disk, &confirm, serial.as_deref())),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),
@@ -6270,7 +6291,7 @@ fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
     // A disk that has no filesystem has no files there either.
     let mounted = shared.mounted_disks();
     let mounts: Vec<(String, Option<PathBuf>)> = shared
-        .devices
+        .devices()
         .iter()
         .filter_map(|(slot, _)| {
             let at = mounted.iter().find(|(s, _)| s == slot);
@@ -6423,7 +6444,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             }
             if busy.is_empty() {
                 busy = shared
-                    .devices
+                    .devices()
                     .iter()
                     .filter_map(|(slot, path)| {
                         let ours = shared
@@ -6440,7 +6461,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                         // Last check: nothing may hold a device, whatever
                         // the mount table said.
                         let held: Vec<String> = shared
-                            .devices
+                            .devices()
                             .iter()
                             .filter(|(_, path)| held_exclusively(path))
                             .map(|(slot, path)| {
@@ -6456,7 +6477,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                             // now, to notice one written elsewhere.
                             shared.options.signatures.keep(
                                 &shared.array.superblock().array_uuid.to_string(),
-                                &shared.devices,
+                                &shared.devices(),
                             );
                             return;
                         }
@@ -6601,7 +6622,7 @@ fn catch_up_step(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                 .members
                 .iter()
                 .filter(|m| {
-                    let served = |s| shared.devices.iter().any(|(d, _)| d == s);
+                    let served = |s| shared.devices().iter().any(|(d, _)| d == s);
                     matches!(m, Member::Data(s) if !served(s))
                 })
                 .copied()

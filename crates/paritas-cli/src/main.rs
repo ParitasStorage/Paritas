@@ -166,6 +166,15 @@ enum SystemCommand {
     /// Show the USB stick the system starts from: read-only or not, I/O
     /// errors, space, and the backups of its settings on the array.
     Stick,
+    /// Make another USB drive a copy of the one the system starts from, with
+    /// every setting, while the system runs: for a new or a larger one.
+    CopyStick {
+        /// The new drive: /dev/sdx. Everything on it is lost.
+        disk: String,
+        /// Its name again, instead of being asked for it.
+        #[arg(long, value_name = "NAME")]
+        confirm: Option<String>,
+    },
     /// List the logs kept on the stick from earlier boots (and this one's
     /// warnings so far), or print one: by its name, or `last`, the newest.
     Logs {
@@ -3446,6 +3455,21 @@ fn print_stick(s: &paritasd::stick::StickStatus) {
     if let Some(w) = s.written {
         println!("written    {} since boot", human(w));
     }
+    if let Some(c) = &s.copy {
+        println!(
+            "copy       {}: {}",
+            c.disk,
+            match (&c.finished, &c.problem) {
+                (None, _) => format!(
+                    "{} ({}%)",
+                    c.doing,
+                    (c.done * 100).checked_div(c.total).unwrap_or(0)
+                ),
+                (Some(at), None) => format!("ready to start from, made {}", ago(*at)),
+                (Some(at), Some(why)) => format!("not made, {}: {why}", ago(*at)),
+            }
+        );
+    }
     if s.backups.is_empty() {
         println!("backups    none on the array yet");
     }
@@ -3778,6 +3802,7 @@ fn system_cmd(action: SystemCommand) -> CmdResult {
             }
             return Ok(());
         }
+        SystemCommand::CopyStick { disk, confirm } => return erase::copy_stick_cmd(disk, confirm),
         SystemCommand::Stick => {
             let s = match ask_server(&Request::Stick)? {
                 Some(Response::Stick(s)) => s,

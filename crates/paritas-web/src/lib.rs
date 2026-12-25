@@ -120,6 +120,7 @@
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `POST /api/disk/erase` | `{"disk":"/dev/sdx","confirm":"/dev/sdx","serial":"…"}`, or `disk2` for both: erases a disk that is not in the array and not in use, or a data disk's filesystem, with everything on it. `confirm` is its name as it was typed; `serial`, which may be left out, the serial number of the disk that was shown: another of that name is refused. Logged in. |
+//! | `POST /api/stick/copy` | `{"disk":"/dev/sdx","confirm":"/dev/sdx","serial":"…"}`: has a disk that is in no use become a copy of the boot drive, in the background; everything on it is lost. How far it is, is in `GET /api/stick`'s `copy`. Logged in. |
 //! | `POST /api/grow` | `{"member":"disk 2","cancel":false}`: has a data disk use the rest of its disk, as far as the smallest parity disk goes, from the next start of the array on; or ends that. Which could, and how far they are, is in `GET /api/status`'s `room` and `growing`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
 //! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` or `mend` with `"path"`. Logged in. |
@@ -218,6 +219,7 @@ const CHARTS_JS: &str = include_str!("../assets/charts.js");
 const HISTORY_JS: &str = include_str!("../assets/history.js");
 const USAGE_JS: &str = include_str!("../assets/usage.js");
 const ERASE_JS: &str = include_str!("../assets/erase.js");
+const STICK_JS: &str = include_str!("../assets/stick.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
@@ -661,6 +663,7 @@ impl<'a> App<'a> {
             "/empty.js" => Reply::new(200, "text/javascript; charset=utf-8", EMPTY_JS),
             "/fscheck.js" => Reply::new(200, "text/javascript; charset=utf-8", FSCHECK_JS),
             "/erase.js" => Reply::new(200, "text/javascript; charset=utf-8", ERASE_JS),
+            "/stick.js" => Reply::new(200, "text/javascript; charset=utf-8", STICK_JS),
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
@@ -1801,6 +1804,7 @@ impl<'a> App<'a> {
                 | "/api/change/cancel"
                 | "/api/grow"
                 | "/api/disk/erase"
+                | "/api/stick/copy"
                 | "/api/sas/take"
                 | "/api/sas/remove"
                 | "/api/sas/update"
@@ -2665,6 +2669,15 @@ impl<'a> App<'a> {
                 let serial = body["serial"].as_str();
                 log(req, &format!("erase {disk}"));
                 Reply::done(self.backend.erase(disk, confirm, serial))
+            }
+            "/api/stick/copy" => {
+                let (Some(disk), Some(confirm)) = (body["disk"].as_str(), body["confirm"].as_str())
+                else {
+                    return Reply::error(400, "give disk and confirm");
+                };
+                let serial = body["serial"].as_str();
+                log(req, &format!("copy the boot drive to {disk}"));
+                Reply::done(self.backend.copy_stick(Path::new(disk), confirm, serial))
             }
             "/api/grow" => {
                 let Some(member) = body["member"].as_str() else {

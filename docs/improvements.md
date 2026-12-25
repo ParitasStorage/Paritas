@@ -200,11 +200,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   - If the old disk fails before the end, what was copied is thrown away, and a rebuild
     starts from nothing. It could go on from the place reached.
   - Several at once; a whole array moved to larger disks in one go.
-- **Disks are added only with the array stopped.** Adding a data disk stops
-  the shares while the array restarts (as in Unraid); serving a new slot
-  while running would avoid that. Taking one out does not stop it (added
-  2026-12-22), but a parity disk cannot be taken out, and the device of a
-  disk that was stays until the array stops.
+- **Disks are taken out and put in one at a time.** One is added while the array is used
+  (2026-12-25), but only once every other is in use: several new ones wait for each other. A
+  parity disk cannot be taken out, and the device of a disk that was stays until another
+  gets its place, or the array stops.
 - **Only one array** (roadmap, not the default). Paritas serves one array
   per machine; `create` is refused while one exists, and the server, the
   control socket, the web page, the ublk ids (slot numbers) and mount

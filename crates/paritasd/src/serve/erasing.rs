@@ -9,7 +9,7 @@ use paritas_core::format::superblock::Superblock;
 /// Erases `disk`, one of `disks` (those that are not in the array or the
 /// cache), and not in use: the one with the serial number `seen`, if that is
 /// given. `ours` is the array's superblock, if it is known.
-fn erase_disk(
+pub(super) fn erase_disk(
     (disk, seen): (&Path, Option<&str>),
     disks: &[DiskInfo],
     ours: Option<&Superblock>,

@@ -209,9 +209,15 @@ pub struct Added {
 }
 
 impl Added {
-    /// How it is told: what it became, what happens next, and any part of
-    /// it left unused; `start_error` if the array did not start (`None`
-    /// from a server: it is starting; from the shell, say nothing of it).
+    /// The same, for a disk added while the array is used.
+    pub fn words_while_served(&self, disk: &std::path::Path) -> String {
+        let words = self.words(disk, None);
+        words.replace("the array is starting, and ", "")
+    }
+
+    /// How it is told, for one added while the array was stopped: what it
+    /// became, what happens next, and any part of it left unused;
+    /// `start_error` if the array did not start.
     pub fn words(&self, disk: &std::path::Path, start_error: Option<String>) -> String {
         let added = self;
         let name = crate::names::member_name(added.member);
@@ -873,7 +879,7 @@ pub struct Array {
     step_bytes: AtomicU64,
     write_mode: WriteMode,
     region_size: u64,
-    covered: u64,
+    covered: AtomicU64,
     block_size: u32,
     /// Read errors corrected on each member since start.
     read_errors: Mutex<BTreeMap<Member, u64>>,
@@ -1419,7 +1425,7 @@ impl Array {
                 m => m,
             },
             region_size,
-            covered,
+            covered: AtomicU64::new(covered),
             block_size,
             read_errors: Mutex::new(BTreeMap::new()),
             write_errors: Mutex::new(BTreeMap::new()),
@@ -1847,13 +1853,18 @@ impl Array {
 
     fn region_range(&self, region: u64) -> Range<u64> {
         let rs = self.region_size;
-        region * rs..((region + 1) * rs).min(self.covered)
+        region * rs..((region + 1) * rs).min(self.covered())
     }
 
     /// `range` widened to whole regions (clipped to what the bitmap covers).
     fn whole_regions(&self, range: &Range<u64>) -> Range<u64> {
         let rs = self.region_size;
-        range.start / rs * rs..range.end.div_ceil(rs).saturating_mul(rs).min(self.covered)
+        range.start / rs * rs
+            ..range
+                .end
+                .div_ceil(rs)
+                .saturating_mul(rs)
+                .min(self.covered())
     }
 
     /// Marks a range dirty and records the write, persisting the bitmap if
@@ -2216,6 +2227,15 @@ impl Array {
             if !state.sb.has_parity() {
                 // Nothing to fold it into.
                 advance(&mut state.sb, member, bytes).map_err(|e| Error::State(e.to_string()))?;
+                // It can be the largest, and be written to at once.
+                let covered = covered_bytes(&state.sb);
+                let record = OutOfDate::new(state.sb.array_uuid, self.region_size, covered);
+                *state.record.lock().unwrap() =
+                    record.map_err(|e| Error::Invalid(e.to_string()))?;
+                t.bitmap
+                    .grow(covered)
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                self.covered.store(covered, Ordering::SeqCst);
             }
             state.faults.clear(member);
             state.disks.insert(member, disk);
@@ -2269,6 +2289,7 @@ impl Array {
                 t.bitmap
                     .grow(covered)
                     .map_err(|e| Error::Invalid(e.to_string()))?;
+                self.covered.store(covered, Ordering::SeqCst);
             }
             state.faults.clear(member);
             state.disks.insert(member, disk);
@@ -2324,6 +2345,12 @@ impl Array {
                 crate::names::member_name(member)
             ))),
         }
+    }
+
+    /// Bytes that parity covers, or the largest data disk without it. More
+    /// once a disk was added.
+    fn covered(&self) -> u64 {
+        self.covered.load(Ordering::SeqCst)
     }
 
     /// Starts taking data disk `member` out of the array: its part of
@@ -2667,7 +2694,7 @@ impl Array {
         match next {
             Some(Next::Doubted(u)) => {
                 let unit = self.record_unit();
-                let range = u * unit..((u + 1) * unit).min(self.covered);
+                let range = u * unit..((u + 1) * unit).min(self.covered());
                 let found = {
                     let _lock = self.locks.lock(range.clone());
                     let found = self.check_region(range.clone(), CheckPolicy::RewriteParity)?;
@@ -2827,7 +2854,7 @@ impl Array {
             .flat_map(|u| record.out_of_date(u))
             .collect::<BTreeSet<u64>>()
             .into_iter()
-            .map(|u| ((u + 1) * unit).min(self.covered) - u * unit)
+            .map(|u| ((u + 1) * unit).min(self.covered()) - u * unit)
             .sum()
     }
 
@@ -2842,13 +2869,13 @@ impl Array {
             .flat_map(|u| record.out_of_date(u))
             .collect::<BTreeSet<u64>>()
             .into_iter()
-            .map(|u| [u * unit, ((u + 1) * unit).min(self.covered)])
+            .map(|u| [u * unit, ((u + 1) * unit).min(self.covered())])
             .collect()
     }
 
     /// Bytes of parity a check covers: the largest data region.
     pub fn check_bytes(&self) -> u64 {
-        self.covered
+        self.covered()
     }
 
     /// Why a parity check cannot go on now, if it cannot: an operation is
@@ -2909,7 +2936,7 @@ impl Array {
         policy: CheckPolicy,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<CheckReport> {
-        let regions = self.covered.div_ceil(self.region_size);
+        let regions = self.covered().div_ceil(self.region_size);
         let mut report = CheckReport::default();
         for region in 0..regions {
             let range = self.region_range(region);
@@ -2921,7 +2948,7 @@ impl Array {
             if policy != CheckPolicy::Report {
                 self.clear_covered(&range);
             }
-            progress(range.end, self.covered);
+            progress(range.end, self.covered());
         }
         if policy != CheckPolicy::Report {
             let mut t = self.tracker();
@@ -2979,7 +3006,7 @@ impl Array {
             run.total = run.done + left;
         }
         if let Some(u) = next {
-            let range = u * unit..((u + 1) * unit).min(self.covered);
+            let range = u * unit..((u + 1) * unit).min(self.covered());
             let outcome = {
                 let _lock = self.locks.lock(range.clone());
                 self.mark(&range)?;
@@ -4755,6 +4782,40 @@ mod tests {
         // The old one, there again, is not taken for it.
         let (array, _) = Array::start(probe_all(&[path(0), path(1), path(2)]), &options).unwrap();
         assert_eq!(read_slot_at(&array, 1, 5 * MIB, 4096), [6; 4096]);
+        array.stop().unwrap();
+    }
+
+    /// A larger disk, and then parity, while the array is used: what is behind
+    /// the end of the first disk is locked, marked and computed too.
+    #[test]
+    fn disks_are_added_without_parity_while_it_is_used() {
+        let disks: Vec<TempDisk> = [40, 90, 120]
+            .iter()
+            .map(|&s| TempDisk::new(s * MIB))
+            .collect();
+        let path = |i: usize| disks[i].path.clone();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: vec![path(0)],
+            region_size: MIB,
+        })
+        .unwrap();
+        let (array, _) = Array::start(probe_all(&[path(0)]), &StartOptions::default()).unwrap();
+        array.write(0, 0, &[1; 4096], false).unwrap();
+        array.add_data_disk(disks[1].open(true)).unwrap();
+        array.write(1, 60 * MIB, &[2; 4096], false).unwrap();
+        array.add_parity_disk(disks[2].open(true)).unwrap();
+        array.write(1, 61 * MIB, &[3; 4096], false).unwrap();
+        run_to_completion(&array);
+        array.write(1, 62 * MIB, &[4; 4096], false).unwrap();
+        assert_eq!(array.health().spare_redundancy, Some(1));
+        let check = array.check(CheckPolicy::Report, |_, _| {}).unwrap();
+        assert_eq!(check.mismatched, 0);
+        // All of it is made from parity once the disk is gone.
+        array.inject_fault(Member::Data(1));
+        for (at, what) in [(60, 2), (61, 3), (62, 4)] {
+            assert_eq!(read_slot_at(&array, 1, at * MIB, 4096), [what; 4096]);
+        }
         array.stop().unwrap();
     }
 

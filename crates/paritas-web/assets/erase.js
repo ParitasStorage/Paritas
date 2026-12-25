@@ -14,7 +14,17 @@
 
   const p = (...what) => el('p', {}, ...what);
 
+  // Where it is asked for, and what the button says.
+  let path = '';
+  let verb = '';
+
   function open(name, number, title, ...lost) {
+    ask('/api/disk/erase', 'Erase', name, number, title, ...lost);
+  }
+
+  function ask(where, what, name, number, title, ...lost) {
+    path = where;
+    verb = what;
     target = name;
     serial = number;
     $('erase-title').textContent = title;
@@ -23,7 +33,7 @@
     $('erase-word').value = '';
     $('erase-error').textContent = '';
     $('erase-submit').disabled = false;
-    $('erase-submit').textContent = 'Erase';
+    $('erase-submit').textContent = verb;
     $('erase-dialog').showModal();
     $('erase-word').focus();
   }
@@ -58,6 +68,20 @@
     );
   }
 
+  // A drive that is to be a copy of the boot drive.
+  function bootDrive(d) {
+    const what = [d.model, d.serial].filter(Boolean).join(', ');
+    ask(
+      '/api/stick/copy',
+      'Make a Copy',
+      d.path,
+      d.serial || '',
+      `Make ${d.path} a boot drive?`,
+      p(el('strong', {}, `Everything on ${what || d.path} is lost`), `: ${human(d.bytes)}. ${contentsText(d.contents)[0]}. This cannot be undone.`),
+      p('It gets the system, the version before it, and every setting, passwords too: keep it as safe as the one in use. Every file is read back and compared.'),
+    );
+  }
+
   $('erase-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const word = $('erase-word').value.trim();
@@ -66,20 +90,23 @@
       return;
     }
     $('erase-submit').disabled = true;
-    $('erase-submit').textContent = 'Erasing…';
-    const [ok, body] = await post('/api/disk/erase', { disk: target, confirm: word, ...(serial ? { serial } : {}) });
+    $('erase-submit').textContent = verb === 'Erase' ? 'Erasing…' : 'Starting…';
+    const [ok, body] = await post(path, { disk: target, confirm: word, ...(serial ? { serial } : {}) });
     $('erase-submit').disabled = false;
-    $('erase-submit').textContent = 'Erase';
+    $('erase-submit').textContent = verb;
     if (!ok) {
-      $('erase-error').textContent = capitalise(body.error || 'It was not erased.');
+      $('erase-error').textContent = capitalise(body.error || 'That did not work.');
       return;
     }
     $('erase-dialog').close();
-    if (target.startsWith('/')) setStepResult('unassigned-result', 'ok', `${capitalise(body.done)}.`);
+    if (path === '/api/stick/copy') {
+      showNotice('ok', `${capitalise(body.done)}.`);
+      window.paritasStick.look();
+    } else if (target.startsWith('/')) setStepResult('unassigned-result', 'ok', `${capitalise(body.done)}.`);
     else showNotice('ok', `${capitalise(body.done)}.`);
     refreshUnassigned(true);
     await refresh();
   });
 
-  window.paritasErase = { disk, filesystem };
+  window.paritasErase = { disk, filesystem, bootDrive };
 })();

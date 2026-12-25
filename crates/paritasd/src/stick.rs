@@ -137,6 +137,9 @@ pub struct StickStatus {
     /// [`configured`]).
     #[serde(default)]
     pub unconfigured: bool,
+    /// The copy to a new stick that is made, or was made last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<crate::stick_copy::CopyStatus>,
 }
 
 impl StickStatus {

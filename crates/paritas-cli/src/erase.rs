@@ -8,6 +8,49 @@ use paritasd::erase::Target;
 /// Erases `disk`, asking for its name to be typed, or with that in
 /// `confirm`.
 pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
+    let (disk, confirm, serial) = asked(disk, confirm, "erase it")?;
+    let request = Request::Erase {
+        disk,
+        confirm,
+        serial,
+    };
+    match ask_server(&request)? {
+        Some(r) => done(r),
+        None => Err(NOT_SERVED.into()),
+    }
+}
+
+/// Has `disk` become a copy of the boot stick, asking likewise.
+pub fn copy_stick_cmd(disk: String, confirm: Option<String>) -> CmdResult {
+    if !disk.starts_with('/') {
+        return Err("name the new drive as a device, such as /dev/sdx".into());
+    }
+    let (disk, confirm, serial) = asked(disk, confirm, "make it a boot drive")?;
+    let request = Request::CopyStick {
+        disk: disk.into(),
+        confirm,
+        serial,
+    };
+    match ask_server(&request)? {
+        Some(r) => {
+            done(r)?;
+            println!("`paritas system stick` shows how far it is");
+            Ok(())
+        }
+        None => Err(NOT_SERVED.into()),
+    }
+}
+
+/// The disk as the server names it, that name typed, and the serial number of
+/// what was shown.
+type Asked = (String, String, Option<String>);
+
+/// Asks for the disk's name to be typed, to do `what` with it.
+fn asked(
+    disk: String,
+    confirm: Option<String>,
+    what: &str,
+) -> Result<Asked, Box<dyn std::error::Error>> {
     // As the server names it: a disk may be given by any of its names.
     let disk = match disk.starts_with('/') || disk.contains(std::path::MAIN_SEPARATOR) {
         true => std::fs::canonicalize(&disk)
@@ -27,8 +70,8 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
             use std::io::{BufRead, IsTerminal, Write};
             if !std::io::stdin().is_terminal() {
                 return Err(format!(
-                    "not asking without a terminal: pass --confirm {disk} to erase it, with all \
-                     that is on it"
+                    "not asking without a terminal: pass --confirm {disk} to {what}, which loses \
+                     all that is on it"
                 )
                 .into());
             }
@@ -37,28 +80,20 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
             for line in lines {
                 println!("{line}");
             }
-            print!("Type {disk} to erase it: ");
+            print!("Type {disk} to {what}: ");
             std::io::stdout().flush()?;
             let mut answer = String::new();
             std::io::stdin().lock().read_line(&mut answer)?;
             if answer.trim() != disk {
-                return Err("not erased".into());
+                return Err("nothing was changed".into());
             }
             answer
         }
     };
-    let request = Request::Erase {
-        disk,
-        confirm,
-        serial,
-    };
-    match ask_server(&request)? {
-        Some(r) => done(r),
-        None => Err(NOT_SERVED.into()),
-    }
+    Ok((disk, confirm, serial))
 }
 
-const NOT_SERVED: &str = "erasing a disk needs the server: start `paritas serve` first";
+const NOT_SERVED: &str = "this needs the server: start `paritas serve` first";
 
 /// What is told before it is asked, and the disk's serial number.
 type Told = (Vec<String>, Option<String>);

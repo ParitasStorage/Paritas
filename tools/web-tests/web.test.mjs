@@ -1580,3 +1580,50 @@ test('snapshots of a share: chosen, taken, opened and removed', async () => {
   await d.go('files/share%2Fmedia/photos/2024');
   await d.until('/before-the-storm\\.jpg/.test(document.getElementById("fb-list").innerText)');
 });
+
+test('a disk is added while the array is used', async () => {
+  // Not while one is missing, which the demo begins with.
+  const other = await Demo.open();
+  try {
+    await other.login();
+    await other.go('storage/assign');
+    await other.until('/Replace disk 3 first/.test(document.getElementById("assign-summary").textContent)');
+    assert.equal(await other.js('[...document.querySelectorAll("#assign-slots select[data-assign-new=data]")].every((s) => s.disabled)'), true);
+    await other.js('post("/api/replace", { member: "disk3", disk: "/dev/sdg" }).then(() => 1)');
+    await other.until('lastStatus.status.members.every((m) => m.state === "active")', 'the demo is whole', 150000);
+    await other.go('storage/unassigned');
+    await other.until('document.querySelector("#unassigned [data-add-disk]")');
+    await other.go('storage/assign');
+    const slot = 'document.querySelector("#assign-slots select[data-assign-new=data]:not([disabled])")';
+    await other.until(slot);
+    await other.js(`(() => { const s = ${slot}; s.value = [...s.options].find((o) => /10TB/.test(o.textContent)).value; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await other.until('!document.getElementById("assign-apply").hidden');
+    assert.doesNotMatch(await other.text('#assign-plan-text'), /the array starts/);
+    await other.click('#assign-apply');
+    await other.until('/Folding in/.test(document.getElementById("assign-slots").innerText)');
+    assert.equal(await other.js('lastStatus.running'), true);
+    assert.deepEqual(other.errors, []);
+  } finally {
+    await other.close();
+  }
+});
+
+test('another drive becomes a copy of the boot drive', async () => {
+  await d.go('settings/boot');
+  await d.until('document.querySelectorAll("#stick-copy-disk option").length > 1');
+  assert.equal(await d.js('document.getElementById("stick-copy-start").disabled'), true);
+  await d.js(`(() => { const s = document.getElementById('stick-copy-disk'); s.value = s.options[1].value; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  const disk = await d.js('document.getElementById("stick-copy-disk").value');
+  await d.click('#stick-copy-start');
+  await d.until('document.getElementById("erase-dialog").open');
+  assert.match(await d.text('#erase-lost'), /is lost.*passwords too/s);
+  // Its name has to be typed.
+  await d.set('erase-word', 'yes');
+  await d.js('document.getElementById("erase-form").requestSubmit()');
+  await d.until('/to confirm/.test(document.getElementById("erase-error").textContent)');
+  await d.set('erase-word', disk);
+  await d.js('document.getElementById("erase-form").requestSubmit()');
+  await d.until('!document.getElementById("erase-dialog").open && document.querySelector("#stick-copy progress")');
+  await d.until('/is ready/.test(document.getElementById("stick-copy").innerText)', 'the copy is ready', 40000);
+  assert.match(await d.text('#stick-copy'), /take the old one out/);
+});

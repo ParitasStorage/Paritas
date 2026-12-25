@@ -1748,8 +1748,7 @@ fn diagnostics() {
 }
 
 /// Storage › Array › Assignment and Settings › Boot Disk: their pages, adding a
-/// disk (as a data or a parity disk) only with the array stopped and every
-/// member active, and the boot stick's own details.
+/// disk (as a data or a parity disk) only with every member active, and the boot stick's own details.
 #[test]
 fn assigning_disks() {
     let demo = Demo::new();
@@ -1781,12 +1780,12 @@ fn assigning_disks() {
         let r = send("/api/add", body);
         (r.status, json(&r))
     };
-    // Running: refused.
+    // Disk 3 is missing: that is replaced first, the array stopped or not.
     let (status, body) = add(r#"{"disk":"/dev/sdn"}"#);
     assert_eq!(status, 409, "{body:?}");
-    assert!(body["error"].as_str().unwrap().contains("stopped"));
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("every member is active"), "{why}");
     assert_eq!(send("/api/stop", "").status, 200);
-    // Stopped, with disk 3 missing: replaced first.
     let (status, body) = add(r#"{"disk":"/dev/sdn"}"#);
     assert_eq!(status, 409, "{body:?}");
     assert!(
