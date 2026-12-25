@@ -533,10 +533,12 @@ fn qemu_args(
     let mut add = |flag: &str, v: String| args.extend([flag.to_string(), v]);
     add("-name", format!("guest={}", s.name));
     add("-uuid", c.uuid.clone());
+    // Without the clock that systems have not needed since they know KVM's (or
+    // Windows Hyper-V's): it woke QEMU a thousand times a second.
     add(
         "-machine",
         format!(
-            "{},accel={}{}",
+            "{},accel={},hpet=off{}",
             c.machine,
             if kvm { "kvm" } else { "tcg" },
             // For firmware whose settings only it may write.
@@ -2323,7 +2325,12 @@ impl Vms {
                 self.cut_off(name)?;
                 Ok(format!("{name} is off"))
             }
-            "reset" => monitor("system_reset").map(|_| format!("{name} is starting again")),
+            "reset" => {
+                monitor("system_reset")?;
+                // That it would not shut down no longer matters.
+                self.state.lock().unwrap().failed.remove(name);
+                Ok(format!("{name} is starting again"))
+            }
             "pause" => monitor("stop").map(|_| format!("{name} is paused")),
             "resume" => monitor("cont").map(|_| format!("{name} goes on")),
             INSERT_TOOLS => self.insert_tools(&config),
@@ -3073,7 +3080,7 @@ mod tests {
         };
         let l = line(&c, true);
         for part in [
-            "-machine pc-q35-10.0,accel=kvm",
+            "-machine pc-q35-10.0,accel=kvm,hpet=off",
             "-cpu host ",
             "virtio-blk-pci,drive=disk0,bootindex=1",
             "file=/mnt/disk1/vms/web/uefi-vars.fd",
@@ -3089,7 +3096,7 @@ mod tests {
         c.spec.secure = true;
         let l = line(&c, true);
         for part in [
-            "accel=kvm,smm=on",
+            "accel=kvm,hpet=off,smm=on",
             "readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
             "file=/mnt/disk1/vms/web/uefi-vars-secure.fd",
             "path=/run/paritas/vms/web.tpm",
