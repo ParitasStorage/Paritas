@@ -30,8 +30,8 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
 - **Crash safety**: what is on the disks is never half-written, writes are tracked so that only
   the affected parts get their parity checked after a crash, and rebuilds and disk changes go on
   where they were.
-- **Looking after files**: scheduled parity checks, checksums against silent damage, disk health
-  (SMART) with self-tests, filesystem checks and repair.
+- **Looking after files**: snapshots of shares, scheduled parity checks, checksums against silent damage and
+  its repair from parity, disk health (SMART) with self-tests, filesystem checks and repair.
 - **Shares** that span disks, over SMB and NFS, with users, a recycle bin and Time Machine; a cache
   on one SSD, or two that mirror each other.
 - **Docker** with Compose stacks and registries of your own, and **virtual machines** with USB and PCI devices passed through.
@@ -42,7 +42,7 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
 - **The `paritas` command**, for the same things in a terminal: its
   [manual](docs/cli.md).
 
-Wanted, and not there yet: snapshots of shares, encryption, more than one cache, tiers of
+Wanted, and not there yet: Mirror Backup (a server takes in copies of others, but does not send its own), encryption, more than one cache, tiers of
 storage by speed, testing a new disk before it is used, starting disks in stages, and plugins. What comes
 when is in the [roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md).
 
