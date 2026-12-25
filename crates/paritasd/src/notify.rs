@@ -861,6 +861,12 @@ pub fn send_email(
         let text = err.to_string();
         if err.is_permanent() && text.contains("535") {
             "the mail server refused the user name or password".into()
+        } else if let Some((_, why)) = text.split_once("invalid peer certificate: ") {
+            // Rustls's own words, which lettre calls a network error.
+            format!(
+                "TLS failed: the mail server's certificate is not trusted: {why} (one of an \
+                 authority of your own can be given)"
+            )
         } else {
             format!("the mail server: {text}")
         }
@@ -2801,6 +2807,46 @@ mod tests {
         assert_eq!(send_push(&to, "h", &n, Some(&pem)), Ok(()));
         let other = crate::certificate::tests::CERT;
         assert!(send_push(&to, "h", &n, Some(other)).is_err());
+    }
+
+    /// The same for mail, with a server at `PARITAS_MAIL` (`localhost:PORT`):
+    /// ParitasOS has one, `os/test/mail.py`. `PARITAS_STARTTLS` for its other
+    /// port.
+    #[test]
+    #[ignore]
+    fn mailed_with_an_own_authority() {
+        let at = std::env::var("PARITAS_MAIL").unwrap();
+        let (server, port) = at.split_once(':').unwrap();
+        let pem = std::fs::read_to_string(std::env::var("PARITAS_AUTHORITY").unwrap()).unwrap();
+        let e = Email {
+            server: server.into(),
+            port: Some(port.parse().unwrap()),
+            security: match std::env::var_os("PARITAS_STARTTLS") {
+                Some(_) => Security::Starttls,
+                None => Security::Tls,
+            },
+            username: String::new(),
+            password: String::new(),
+            from: "nas@example.com".into(),
+            to: vec!["me@example.com".into()],
+            level: Level::Info,
+        };
+        let n = Notification {
+            id: 1,
+            time: 0,
+            level: Level::Info,
+            subject: "x".into(),
+            body: String::new(),
+            read: false,
+            unsent: Vec::new(),
+            later: None,
+        };
+        let refused = send_email(&e, "h", &n, None).unwrap_err();
+        assert!(refused.contains("not trusted"), "{refused}");
+        assert_eq!(send_email(&e, "h", &n, Some(&pem)), Ok(()));
+        let other = crate::certificate::tests::CERT;
+        let refused = send_email(&e, "h", &n, Some(other)).unwrap_err();
+        assert!(refused.contains("not trusted"), "{refused}");
     }
 
     fn catch_one(listener: std::net::TcpListener) -> std::thread::JoinHandle<String> {
