@@ -41,8 +41,8 @@ backup can be read without Paritas, with any restic and the key.
 4. **Each run** takes a snapshot of the share, or uses one that is minutes old, and copies from that, so files are not
    changing under it. It runs in the hours chosen, at the speed chosen, and goes on the next night.
 5. **Versions** follow the share's rule for snapshots: so many days, weeks and months. Because the sender can only
-   add, a break-in there cannot delete the copies. Old ones are removed by the receiver's owner, or with a second
-   password that is not kept on the sender.
+   add, a break-in there cannot delete the copies. How old ones are removed is *proposed, not decided*: see
+   [Removing Old Versions](#removing-old-versions-proposed-not-decided).
 6. **Restoring:** a file, a folder or the share, to this server or a new one with the key. It is mounted read-only
    beside the snapshots, so the File Explorer's *Put Back* works on it.
 7. **Being sure:** a small part is read back after each run, all of it over some months. A run that failed twice, or a
@@ -56,13 +56,39 @@ On the development VM, 2026-12-25, with restic 0.18.0 and restic-rest-server 0.1
 - **Not rclone as the server.** `rclone serve restic` (1.60.1) keeps the half of a file whose upload was cut, under its
   final name, and refuses the whole one afterwards when it may only add: the run failed. restic's own server took the
   same cut of 15 seconds, and the run ended well.
-- **A sender that is killed** begins again without help, but sends once more what it had not listed yet: 600 MB of 1 GB
-  in a short run. What it does with a run that is stopped politely each morning has to be tried.
-- **The sender cannot remove anything:** neither versions nor data (403). A lock that a killed run left is in the way of
-  removing versions later (`unlock` first), not of the next copy.
+- **A run that is stopped or killed** sends once more whatever is in no list yet. restic writes a list about ten minutes
+  after its first whole pack, and not when it is stopped, however politely: after 13 minutes at 500 KiB/s, 334 of 334 MiB
+  were sent again, after 23 minutes 286 of 646. Smaller packs help little. `repair index` before the next run does: it reads
+  a few KB, and 1 MiB was sent twice in three nights that were cut short. Where there is a list already, it ends with an
+  error (403), as it cannot remove that; the new one is written all the same.
+- **A run that was killed leaves its lock,** and `repair index` is refused while it is there (exit code 11). `unlock` takes
+  it away, also for a sender that may only add. To see whether the other run still lives, it sends SIGHUP to
+  whatever process has its number now: its unit forbids that.
+- **Two runs to one server at a time** are in each other's way for the same reason: Paritas sends one after the other.
+- **A run that is stopped while the other server is away** does not end for minutes, as it tries to renew its lock. Its unit
+  is given ten seconds.
+- **Which copy it compares with:** the last one of the same host and path, not of the same tag. All shares have the same path,
+  so two of them read each other's files again each time. `--group-by=tags` puts that right, and a new host name does no harm.
+- **A first copy of many nights** reads everything again each night, as a run that was stopped leaves no version to compare
+  with: slow above 2 to 3 TB. A run that was frozen for 35 minutes ended well with nothing sent twice, but does not
+  outlive a restart. Parts, each a version of its own, do. They are cut by `--exclude-file`, with what comes after the cut in
+  each folder: nothing of the patterns is kept, and the next part finds the last one, also when that was made under another
+  `--host`. Each pattern is tried on each file: for 200,000 files, 1,099 took 2 seconds and 10,000 took 46. With a list
+  of files (`--files-from-raw`), every path is kept in the version: 15.6 MB of JSON for two parts of 100,000 and 150,000 files.
+  In a line of such a file `\`, `[`, `]`, `*` and `?` take a backslash before them, `$` is written twice, and a space or a tab at the end
+  in brackets (`[ ]`); a line break in a name can only be a `?`.
+- **Files made anew by each snapshot** are not read again with `--ignore-inode`, which includes the time of the last change of
+  the inode: 0.2 MB read of 355. The lists of folders are sent each time, about 50 bytes for a file.
+- **The sender cannot remove anything:** neither versions nor data (403). **`forget` ends with 0 all the same**: only what is
+  there afterwards counts. `forget --prune` ends with 1, and leaves more there than before (366 MiB of 299).
 - **The receiver sees** folders named by hashes, sizes and times. Another pair's login does not open them.
 - **A certificate that is not the right one, or no room left, is not an error to restic:** it tries again for many
-  minutes and says little. Paritas checks the certificate and the login before each run, and the room during it.
+  minutes (14 or 15, with any option) and says little. No room is a mix of 507 and 500. Paritas reads what it
+  says meanwhile, and ends such a run.
+- **A new login** is known to the server after up to half a minute, and one that ended is good for as long; at once if it
+  is sent SIGHUP.
+- **Rights:** a unit with `CAP_DAC_READ_SEARCH` alone reads files of any owner and mode. To put them back as they were, owner,
+  mode, time and access lists too, takes `CAP_CHOWN`, `CAP_FOWNER`, `CAP_DAC_OVERRIDE` and `CAP_FSETID`. Device files are left out.
 - **Memory:** 166 MiB at most for the first copy of 200,000 small files, 104 for the next; the receiver 18.
 - A version was mounted, and a file read from it was the same.
 
@@ -71,11 +97,38 @@ On the development VM, 2026-12-25, with restic 0.18.0 and restic-rest-server 0.1
 - A package of about 12 MB more in the release; each package takes room three times on the boot drive.
 - restic keeps an index in memory: about 1 GB for 10 TB in small files. An 8 GB server manages that, with little to
   spare. This has to be measured first, on the ZimaBoard.
-- Removing old versions rewrites files on the receiver, and needs the key: point 5 is the part to try first.
+- Removing old versions needs the key, and a server that lets the sender delete: see below. 100,000 small files in 30
+  versions: 4 seconds, 150 MB of memory, and at most 47 of 320 MiB sent again.
+
+## Removing Old Versions (Proposed, Not Decided)
+
+Tried on 2026-12-25. A second key for the repository protects nothing, as each key can do everything; what
+counts is what the server lets a login do. A second `restic-rest-server` without `--append-only` on the same folder works beside the
+first. While it is there, the sender can delete everything: the versions, the data and the key's file, after which nobody
+opens the copies. It cannot do that with `cp -al` of its folder, made before: that took 9 ms and no room, and all of it was read
+back after everything else was deleted. (The server never changes a file in place.)
+
+| Way | For it | Against it |
+| --- | --- | --- |
+| **A.** The receiver opens such a server for a short time, and keeps the state of before for 30 days | No key there; what a break-in deletes can be put back | What is removed takes room for 30 days more |
+| **B.** The receiver removes them, with the key | Simple | It can read the copies then |
+| **C.** A new repository each year; the old one is deleted whole | No server that deletes, no key | All is sent again, and takes the room twice meanwhile |
+
+A is the one advised:
+
+1. The sender asks, at most every four weeks. The receiver's owner agreed to it for this server once, or does each time.
+2. The receiver makes the links in a folder its servers do not see, on each disk of the share, and opens the second server for
+   this one login and at most an hour.
+3. The sender runs `unlock`, then `forget --group-by=tags --prune` with `--keep-within-daily`, `-weekly` and `-monthly`. Not
+   with `--keep-daily` or `--keep-last`: ten versions with false dates to come pushed all the true ones out of those.
+4. The receiver closes it and starts the first server again, which would not see the new room otherwise. It compares without
+   the key: if more than half is gone, or the key's file has changed, both owners are told, and the links stay.
+
+Killed at seven moments, a removal did no damage. It has not been tried with terabytes, over a slow line, or on a share of
+several disks.
 
 ## To Be Decided by the Maintainer
 
-1. Who removes old versions: the sender with a second password (typed in now and then), or nobody until the
-   receiver's room runs out?
+1. Who removes old versions: way A above, or nobody until the receiver's room runs out?
 2. Is a server that is no Paritas server (any restic server, or a cloud's storage) allowed as the other side? It
    costs little then.
