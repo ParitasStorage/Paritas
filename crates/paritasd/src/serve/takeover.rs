@@ -134,6 +134,9 @@ pub(super) fn take(array: &Array, slots: &[SlotInfo], queues: u16) -> bool {
              now is not the same"
         );
         remove(&waiting);
+        if crate::system::managed() {
+            end_guests();
+        }
     }
     taken
 }
@@ -166,11 +169,36 @@ fn end_guests() {
     }
 }
 
-/// Whether the kernel has a device with this number, also one that is gone and
-/// that something still holds. The library must not be asked to make one then:
-/// it removes the one that is there, and waits for that for ever.
+/// Where a device is noted that was removed and that something may still hold:
+/// the system does not show it any more, but its number is taken.
+fn leaving(slot: usize) -> PathBuf {
+    PathBuf::from(format!("/run/paritas/ublk-{slot}.leaving"))
+}
+
+/// Whether the device of a server that ended is still there, also one that is
+/// gone and that something still holds. A dead one is removed here, without
+/// waiting for what holds it: the library must not be asked to make a new one
+/// meanwhile, as it removes the one that is there, and waits for that for ever.
 pub(super) fn occupied(slot: usize) -> bool {
-    UblkCtrl::new_simple(slot as i32).is_ok()
+    let shown = Path::new(&format!("/sys/class/ublk-char/ublkc{slot}")).exists();
+    let note = leaving(slot);
+    // The library says so in the log if it is asked about one that is not there.
+    if !shown && !note.exists() {
+        return false;
+    }
+    let Ok(ctrl) = UblkCtrl::new_simple(slot as i32) else {
+        let _ = std::fs::remove_file(note);
+        return false;
+    };
+    if shown && u32::from(ctrl.dev_info().state) == libublk::sys::UBLK_S_DEV_DEAD {
+        let _ = std::fs::write(&note, "");
+        if ctrl.del_dev_async().is_err() {
+            // A kernel that cannot: left to the library.
+            let _ = std::fs::remove_file(note);
+            return false;
+        }
+    }
+    true
 }
 
 fn remove(slots: &BTreeSet<usize>) {
@@ -190,6 +218,7 @@ fn remove(slots: &BTreeSet<usize>) {
     for &slot in slots {
         if let Ok(ctrl) = UblkCtrl::new_simple(slot as i32) {
             // Its number is free once nothing holds it any more.
+            let _ = std::fs::write(leaving(slot), "");
             let _ = ctrl.del_dev_async();
         }
     }
