@@ -865,6 +865,90 @@ mod tests {
         rig.assert_parity();
     }
 
+    /// Without parity the old disk is the only one that has its files. It is
+    /// the member until the new one has everything, whatever cuts it short.
+    #[test]
+    fn without_parity() {
+        let old = [48, 40].map(|s| TempDisk::new(s * MIB));
+        let new = TempDisk::new(80 * MIB);
+        crate::array::create(&crate::array::CreateSpec {
+            parity: Vec::new(),
+            data: old.iter().map(|d| d.path.clone()).collect(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let both = [old[0].path.clone(), old[1].path.clone()];
+        let all = [both[0].clone(), both[1].clone(), new.path.clone()];
+        let everything = |a: &Array| -> Vec<Vec<u8>> {
+            let read = |i: SlotInfo| {
+                let mut buf = vec![0; (20 * MIB) as usize];
+                a.read(i.slot, 0, &mut buf).unwrap();
+                buf
+            };
+            a.data_slots().into_iter().map(read).collect()
+        };
+        let d1 = Member::Data(0);
+
+        let (a, _) = start(&both);
+        scribble(&a, 1);
+        let s = a.start_swap(d1, open(&new)).unwrap();
+        assert!(s.total > 50 * MIB, "as large as the new disk is: {s:?}");
+        a.swap_step().unwrap();
+        scribble(&a, 2);
+        // A stop: it goes on.
+        a.stop().unwrap();
+        let (a, report) = start(&all);
+        assert!(report.changing.is_some_and(|c| c.done > 0));
+        scribble(&a, 3);
+        a.swap_step().unwrap();
+        scribble(&a, 4);
+        let was = everything(&a);
+        // A crash: what was being written then is not known, so it does not.
+        drop(a);
+        let (a, report) = start(&all);
+        assert!(!report.was_clean && report.changing.is_none());
+        assert!(everything(&a) == was);
+
+        // A place that cannot be read: nothing makes up for it, so it ends
+        // there, and the old disk is in use as before.
+        a.inject_bad_blocks(d1, vec![5 * MIB..5 * MIB + 4096], false);
+        a.start_swap(d1, open(&new)).unwrap();
+        let SwapStep::Ended { why, .. } = finish(&a) else {
+            panic!("it cannot be done")
+        };
+        assert!(why.contains("unreadable"), "{why}");
+        assert!(a.swapping().is_none() && a.health().spare_redundancy == Some(0));
+        assert!(a.cut_off().is_empty());
+        // Written again, the place is in order.
+        a.write(0, 5 * MIB, &was[0][5 << 20..(5 << 20) + 4096], true)
+            .unwrap();
+        assert!(everything(&a) == was);
+
+        // The power goes as the new disk takes its place: it has everything,
+        // and the old one, still there, is not taken for it.
+        a.start_swap(d1, open(&new)).unwrap();
+        while a.swapping().is_some_and(|s| s.done < s.total) {
+            a.swap_step().unwrap();
+            scribble(&a, 5);
+        }
+        let was = everything(&a);
+        CUT.with(|c| c.set(true));
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.swap_step()));
+        CUT.with(|c| c.set(false));
+        assert!(cut.is_err());
+        drop(a);
+        let (a, report) = start(&all);
+        assert!(report.newly_missing.is_empty());
+        assert!(everything(&a) == was);
+        let slot = a.data_slots().into_iter().find(|i| i.slot == 0).unwrap();
+        assert_eq!(slot.bytes, s.total);
+        a.write(0, 50 * MIB, &[7; 4096], true).unwrap();
+        a.stop().unwrap();
+        let (a, _) = start(&all[1..]);
+        assert!(everything(&a) == was);
+        a.stop().unwrap();
+    }
+
     #[test]
     fn the_old_disk_may_be_failing() {
         let rig = Rig::new();
