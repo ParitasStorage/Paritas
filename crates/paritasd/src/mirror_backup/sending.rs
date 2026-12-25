@@ -127,6 +127,10 @@ pub(super) struct Past {
     /// Whether the last run was cut short, and goes on as soon as it can.
     #[serde(default)]
     pub(super) again: bool,
+    /// Whether the last run ended without a version: what it sent is there, but
+    /// in no list yet (see [`list_what_is_there`]).
+    #[serde(default)]
+    pub(super) unlisted: bool,
     /// The newest first.
     pub(super) runs: Vec<Sent>,
 }
@@ -371,6 +375,7 @@ pub(super) fn plainer(text: &str) -> String {
         Some(Said::Error(e)) => Some(e),
         _ => None,
     });
+    let all = text;
     let text = last.unwrap_or_else(|| {
         let line = text.lines().rev().find(|l| !l.trim().is_empty());
         line.unwrap_or("it ended with an error").trim().to_string()
@@ -398,7 +403,8 @@ pub(super) fn plainer(text: &str) -> String {
             "the copies there were made with another key",
         ),
     ];
-    if let Some((_, words)) = known.iter().find(|(sign, _)| text.contains(sign)) {
+    // Anywhere in it: the last it says may only be that it was ended.
+    if let Some((_, words)) = known.iter().find(|(sign, _)| all.contains(sign)) {
         return (*words).into();
     }
     text.chars().filter(|c| !c.is_control()).take(300).collect()
@@ -435,6 +441,16 @@ fn restic(server: &Invitation) -> Vec<String> {
     ]
 }
 
+/// What is asked of restic before a copy goes on that ended before its end. It
+/// lists what it sent about every ten minutes, and not when it is stopped: what
+/// is not listed would all be sent again (measured 2026-12-25: 334 MB of 334
+/// after 13 minutes, 1 MB with this).
+pub(super) fn list_what_is_there(server: &Invitation) -> Vec<String> {
+    let mut args = restic(server);
+    args.extend(["repair", "index"].map(String::from));
+    args
+}
+
 /// What is asked of restic to copy a share.
 pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String> {
     let mut args = restic(server);
@@ -447,6 +463,8 @@ pub(super) fn backup(server: &Invitation, copy: &Copy, host: &str) -> Vec<String
             // Compared with the last copy of the same share: every one of them
             // has the same path.
             "--group-by=tags",
+            // Little is under way then when it is stopped.
+            "--option=rest.connections=2",
         ]
         .map(String::from),
     );
@@ -1137,6 +1155,7 @@ mod tests {
             "backup",
             "--ignore-inode",
             "--group-by=tags",
+            "--option=rest.connections=2",
             "--host=tower",
             "--tag=share=my films",
             "--limit-upload=500",
@@ -1196,6 +1215,9 @@ mod tests {
         let why = told("unexpected HTTP response (500): 500 Internal Server Error");
         assert!(why.contains("no more room"), "{why}");
         assert_eq!(told("something else"), "something else");
+        let ended = "Save(<data/1>) returned error, retrying after 1s: (507): 507 Insufficient \
+                     Storage\n{\"message_type\":\"exit_error\",\"code\":130,\"message\":\"context canceled\"}";
+        assert!(plainer(ended).contains("no more room"));
         assert_eq!(plainer("one\nFailed to start\n"), "Failed to start");
     }
 }

@@ -2,8 +2,8 @@
 //! progress, and how it went kept.
 
 use super::sending::{
-    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, name_of, plainer,
-    restore,
+    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, list_what_is_there,
+    name_of, plainer, restore,
 };
 use super::{Said, said};
 use crate::files::{FileJobs, JobState};
@@ -11,14 +11,32 @@ use crate::plans::{Ended, Local};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many past runs are kept of each copy.
 const RUNS: usize = 20;
 /// restic's exit code for a copy that is there, but for some files that could
 /// not be read.
 const SOME_LEFT_OUT: i32 = 3;
+
+/// How long it may try in vain before it is ended: restic would for a quarter
+/// of an hour, and say little.
+const IN_VAIN: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a line of restic's says what trying again does not help against.
+fn hopeless(line: &str) -> bool {
+    [
+        "(507)",
+        "(413)",
+        "(401)",
+        "certificate signed by unknown",
+        "certificate is not valid",
+    ]
+    .iter()
+    .any(|sign| line.contains(sign))
+}
 
 /// How a run ended: how, what there is to say, and the bytes that were new.
 pub type Outcome = (JobState, String, u64);
@@ -135,6 +153,7 @@ impl Sending {
         let mut past = self.past.lock().unwrap();
         let known: &mut Past = past.entry(name).or_default();
         known.again = run.result == Ended::CutShort;
+        known.unlisted = run.result != Ended::Done;
         if !known.again {
             known.day = crate::plans::turn(&copy.days, &copy.at, known.day, began);
         }
@@ -195,6 +214,17 @@ impl Sending {
             "--property=KillSignal=SIGINT".into(),
             "--property=TimeoutStopSec=30".into(),
         ];
+        let known = name_of(&copy.share, &copy.to);
+        let unlisted = {
+            let past = self.past.lock().unwrap();
+            past.get(&known).is_some_and(|k| k.unlisted)
+        };
+        if unlisted {
+            let args = [Sending::unit(&given, "", &more), list_what_is_there(server)];
+            // It cannot remove the lists it replaces (403), which harm nothing;
+            // whatever else is wrong, the copy itself will say.
+            let _ = self.run_to_end(&unit, &args.concat(), jobs, id, stop);
+        }
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let args = [
             Sending::unit(&given, READS, &more),
@@ -210,7 +240,7 @@ impl Sending {
             ));
         }
         let Some((added, files)) = ran.done else {
-            return Err(plainer(&ran.said()));
+            return Err(ran.why());
         };
         let mut words = format!(
             "{files} files are there as they are now; {} of them were new or changed",
@@ -265,7 +295,7 @@ impl Sending {
             return Ok((JobState::Cancelled, words.into(), 0));
         }
         let Some((bytes, files)) = ran.done else {
-            return Err(plainer(&ran.said()));
+            return Err(ran.why());
         };
         let mut words = format!(
             "{files} files, {}, are back",
@@ -297,32 +327,50 @@ impl Sending {
             .map_err(|e| format!("cannot run systemd-run: {e}"))?;
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let (out, err) = (out.expect("piped"), err.expect("piped"));
-        let ended = AtomicBool::new(false);
+        let (ended, in_vain) = (AtomicBool::new(false), AtomicBool::new(false));
+        // Since when it has got no further and says that it tries again.
+        let stuck: Mutex<Option<Instant>> = Mutex::new(None);
         let mut ran = Ran::default();
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !ended.load(Ordering::SeqCst) {
+                    let long = |t: Instant| t.elapsed() > IN_VAIN;
+                    if stuck.lock().unwrap().is_some_and(long) {
+                        in_vain.store(true, Ordering::SeqCst);
+                    }
                     // Again until it has: the unit may not be there yet.
-                    if stop.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) || in_vain.load(Ordering::SeqCst) {
                         let _ = self.programs.run("systemctl", &["stop", unit]);
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
             });
+            let (stuck, in_vain) = (&stuck, &in_vain);
             // What went wrong is said there: read meanwhile, or it would wait.
             let said_there = s.spawn(move || {
                 let mut kept = Vec::new();
                 // To its end, or restic is ended by what it cannot say.
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if hopeless(&line) {
+                        in_vain.store(true, Ordering::SeqCst);
+                    }
+                    if line.contains("retrying after") {
+                        stuck.lock().unwrap().get_or_insert_with(Instant::now);
+                    }
                     if kept.len() < 200 {
                         kept.push(line);
                     }
                 }
                 kept
             });
+            let mut last = 0;
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 match said(&line) {
                     Some(Said::Progress { done, total }) => {
+                        if done > last {
+                            last = done;
+                            *stuck.lock().unwrap() = None;
+                        }
                         jobs.update(id, |j| (j.bytes_done, j.bytes_total) = (done, total));
                     }
                     Some(Said::Done { added, files, .. }) => ran.done = Some((added, files)),
@@ -333,6 +381,7 @@ impl Sending {
             ran.errors.extend(said_there.join().unwrap_or_default());
             ended.store(true, Ordering::SeqCst);
         });
+        ran.in_vain = in_vain.load(Ordering::SeqCst);
         ran.code = child.wait().ok().and_then(|s| s.code());
         Ok(ran)
     }
@@ -346,11 +395,25 @@ struct Ran {
     code: Option<i32>,
     /// What it complained of, as it said it.
     errors: Vec<String>,
+    /// Whether it was ended, as it tried in vain.
+    in_vain: bool,
 }
 
 impl Ran {
     fn said(&self) -> String {
         self.errors.join("\n")
+    }
+
+    /// Why it came to no end.
+    fn why(&self) -> String {
+        let said = self.said();
+        if self.in_vain && !self.errors.iter().any(|l| hopeless(l)) {
+            return format!(
+                "the other server did not answer any more for {} minutes",
+                IN_VAIN.as_secs() / 60
+            );
+        }
+        plainer(&said)
     }
 
     fn first_error(&self) -> String {
@@ -365,6 +428,17 @@ impl Ran {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_trying_again_does_not_help_against() {
+        // As restic 0.18 said it.
+        let full = "Save(<data/22da04ebec>) returned error, retrying after 16.37s: unexpected HTTP \
+                    response (507): 507 Insufficient Storage";
+        assert!(hopeless(full));
+        let away = "Save(<data/22da04ebec>) returned error, retrying after 1.2s: Post \
+                    \"https://x/\": dial tcp 192.0.2.7:8480: connect: connection refused";
+        assert!(!hopeless(away) && away.contains("retrying after"));
+    }
 
     #[test]
     fn paths_are_quoted_for_systemd() {
