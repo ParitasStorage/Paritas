@@ -40,7 +40,8 @@ pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<Strin
                     "{}In {} too many disks were out of date at once to rebuild them: \
                      the disks were taken as they were and parity recomputed, so \
                      anything written there while they were missing is lost. Check \
-                     the files most recently written.",
+                     the files most recently written, and the disks' filesystems \
+                     (Filesystem on each disk's page, or paritas fsck).",
                     if rebuilt.is_empty() { "" } else { " " },
                     human_bytes(done.accepted * unit)
                 ),

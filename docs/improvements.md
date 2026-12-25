@@ -133,6 +133,12 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   device-mapper table resumed, a cable that never dropped the link) is
   taken back only at the next start. On kernels without `diskseq` a disk
   re-plugged under the same name between two looks is missed.
+- **Two disks that drop out one after another lose more than they have to** (seen 2026-12-25). With one
+  parity disk, what is written after the first is gone is held by parity alone. If the second was being
+  written to as well when it went, each place both were written in is taken as the disks have it, a whole unit of the
+  out-of-date record (64 MiB, more on large disks) at a time, though only the few writes under way then
+  are in doubt. It is told, with the advice to check the files and filesystems. The server knows those writes
+  while it runs: kept with the record, the rest of each unit could be rebuilt.
 - **Some missing disks are not tracked.** The out-of-date record lives on
   the parity disks and holds 16 members: a disk that drops out while no
   parity disk is present (or with 16 already tracked), and any missing

@@ -148,7 +148,8 @@ says `disk 2 (/dev/sdb) is back: brought up to date in the background
 many for parity to rebuild (a controller failing under load), they are
 taken as they are and parity recomputed there: anything written there
 while they were missing is lost, and the notification says so (a
-warning). Until the last of them is there, one that is back may have to
+warning): the files written last, and the filesystems (`paritas fsck`),
+should be checked then. Until the last of them is there, one that is back may have to
 wait for it: it is tried again when another one is back. A disk is out of date everywhere, as before, if it dropped out
 while no parity disk was present, or after other software ran the array.
 
