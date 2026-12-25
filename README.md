@@ -36,13 +36,14 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
   on one SSD, or two that mirror each other.
 - **Docker** with Compose stacks and registries of your own, and **virtual machines** with USB and PCI devices passed through.
 - **The web page**, for a computer and a phone: all of the above, a file explorer, file transfers
-  to and from other computers, also on a schedule, a console, guides through changing disks, a drawing of the server with its
+  to and from other computers, also on a schedule, encrypted copies of shares on another Paritas server (*Mirror
+  Backup*), a console, guides through changing disks, a drawing of the server with its
   drive bays, notifications, updates and settings backups. It is plain HTML, CSS and JavaScript,
   without libraries.
 - **The `paritas` command**, for the same things in a terminal: its
   [manual](docs/cli.md).
 
-Wanted, and not there yet: the rest of Mirror Backup (encrypted copies on another server are made by the command line only), encryption, more than one cache, tiers of
+Wanted, and not there yet: encryption, more than one cache, tiers of
 storage by speed, testing a new disk before it is used, starting disks in stages, and plugins. What comes
 when is in the [roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md).
 
