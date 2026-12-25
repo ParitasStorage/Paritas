@@ -34,6 +34,7 @@ pub mod docker_updates;
 pub mod download;
 pub mod elsewhere;
 pub mod empty;
+pub mod erase;
 pub mod error;
 pub mod exports;
 pub mod files;

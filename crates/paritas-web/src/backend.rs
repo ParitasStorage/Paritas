@@ -397,6 +397,10 @@ pub trait Backend: Send + Sync {
     fn cancel_change(&self) -> Result<String, String> {
         Err("this server cannot change disks".into())
     }
+    /// Erases an unassigned disk, or a data disk's filesystem.
+    fn erase(&self, _disk: &str, _confirm: &str) -> Result<String, String> {
+        Err("this server cannot erase disks".into())
+    }
     /// Has a data disk use the rest of its disk, or ends that.
     fn grow(&self, _member: &str, _cancel: bool) -> Result<String, String> {
         Err("this server cannot make disks larger".into())
@@ -1416,6 +1420,13 @@ mod socket {
 
         fn cancel_change(&self) -> Result<String, String> {
             self.done(&Request::CancelChange)
+        }
+
+        fn erase(&self, disk: &str, confirm: &str) -> Result<String, String> {
+            self.done(&Request::Erase {
+                disk: disk.into(),
+                confirm: confirm.into(),
+            })
         }
 
         fn grow(&self, member: &str, cancel: bool) -> Result<String, String> {

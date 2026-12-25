@@ -610,9 +610,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   that is asked for (added 2026-12-24). Only its first and last MiB are looked at: a disk
   that was used before has old data in between, which means nothing. A filesystem with its
   first and last MiB wiped still counts as empty.
-- **No erasing from Paritas.** A device holding a filesystem must be erased with `wipefs`
-  before it is formatted anew. (Checking and repairing one was added 2026-12-23: the disk's
-  page, `paritas fsck`.)
+- **Erasing is quick, not thorough** (added 2026-12-24). `paritas erase` zeroes what a disk is known by, not
+  the files' contents. Before a disk is sold or sent back, all of it should be overwritten, or, on an SSD,
+  erased by the drive itself (ATA Secure Erase, NVMe Sanitize): a job for hours, with progress, that could
+  look for bad places on the way.
 - **A filesystem is checked with its disk away.** Its files are not in the shares meanwhile, hours
   on a large disk. XFS can look at itself while mounted (`xfs_scrub`), which would do for a look
   every so often; Btrfs has its scrub, which also compares checksums. Neither is used yet.

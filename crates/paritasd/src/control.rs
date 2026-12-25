@@ -711,6 +711,15 @@ pub enum Request {
     },
     /// End that before it is done: the old disk stays.
     CancelChange,
+    /// Erase a disk that is not in the array, which is blank after that, or
+    /// the filesystem of a data disk, which can be formatted anew then.
+    /// Everything on it is lost. Never a disk that is in use.
+    Erase {
+        /// `/dev/sdx`, or `disk2`.
+        disk: String,
+        /// That name again, as the person typed it, to confirm.
+        confirm: String,
+    },
     /// Have a data disk that is larger than what the array uses of it use
     /// the rest, as far as the smallest parity disk goes: made ready in the
     /// background, and used from the next start of the array on.

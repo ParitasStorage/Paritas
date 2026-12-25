@@ -32,6 +32,7 @@ mod changing;
 mod checksums;
 mod counting;
 mod emptying;
+mod erasing;
 mod fsck;
 mod growing;
 mod mirroring;
@@ -2251,6 +2252,7 @@ impl Shared<'_> {
             } => self.change_disk(&member, &disk, erase),
             Request::CancelChange => self.cancel_change(),
             Request::Grow { member, cancel } => self.grow(&member, cancel),
+            Request::Erase { disk, confirm } => self.erase(&disk, &confirm),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::Create { .. } => Err(
@@ -2877,17 +2879,17 @@ impl Shared<'_> {
                 Contents::Filesystem(t) => {
                     return Err(format!(
                         "{name} ({}) already holds a {t} filesystem; to format it anyway, \
-                         erase it first (wipefs -a {})",
+                         erase it first (paritas erase disk{})",
                         path.display(),
-                        path.display()
+                        slot + 1
                     ));
                 }
                 Contents::Partitioned(t) => {
                     return Err(format!(
                         "{name} ({}) holds a {t} partition table; to format it anyway, \
-                         erase it first (wipefs -a {})",
+                         erase it first (paritas erase disk{})",
                         path.display(),
-                        path.display()
+                        slot + 1
                     ));
                 }
             }
@@ -4839,6 +4841,7 @@ impl Idle<'_> {
                 self.disks.forget();
                 r
             }
+            Request::Erase { disk, confirm } => self.erase(&disk, &confirm),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),

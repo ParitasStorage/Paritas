@@ -1219,13 +1219,41 @@ chosen. XFS needs at least 300 MiB.
 
 Only a device on which nothing is found (no filesystem or partition table,
 as `blkid` sees it) can be formatted: one holding something must be erased
-by hand first (`wipefs -a /dev/ublkb1`), and a mounted one is refused.
+first (`paritas erase disk2`).
 A device that is not empty, though nothing is recognised on it (there is
 data in its first or last MiB), needs `--erase`: it may hold a filesystem
 whose first blocks are damaged, which could still be repaired. `status`
 says *data that is not known* then. It asks to type the disk's name to
 confirm; `--yes` skips that, and is needed without a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
+
+### `paritas erase <DISK> [--confirm <NAME>]`
+
+Erases a disk. **Everything on it is lost.** `DISK` is one of two things:
+
+- **A disk that is not in the array** (`/dev/sdx`, or any other name of it): it is blank after that,
+  and can be added to the array, become the cache, or be used for anything else.
+- **A data disk's filesystem** (`disk2`), to format it anew, with another filesystem for example. The
+  disk leaves the shares and is unmounted, its filesystem is erased through the array, so that
+  parity goes with it, and it is as a disk just added: `paritas format` makes a new one. All files on
+  it are lost, in every share, and parity does not bring them back: `paritas empty` moves them to the other
+  disks first.
+
+It says what is lost and asks to type the disk's name; `--confirm` gives that name instead, for
+scripts. Refused are: a disk of the array, also one that dropped out of it (`paritas replace` and
+`paritas remove` are the ways for those), the cache's disks (`paritas cache remove` first), the boot stick,
+a disk that is mounted, held by something else or cannot be read, a missing data disk, and
+one that Docker or the virtual machines are kept on. So is every disk that says it belongs to an array while
+the array of this server cannot be told.
+
+It takes a moment, as only the places are zeroed by which partition tables, filesystems, RAID and LVM
+are known: the start and end of the disk and of each partition, and Btrfs's copies in between. **The
+contents of old files are still on the disk** for who looks with tools for that: overwrite all of a
+disk before giving it away (`shred -n 1 /dev/sdx`). Needs `paritas serve`; a disk that is not in the
+array can be erased while the array is stopped, too. Linux only.
+
+The web page has it on *Storage › Unassigned Disks* and, for a filesystem, on the disk's own page, both as
+*Erase…*.
 
 ### `paritas fsck <DISK> [--repair [--drop-log]]`
 

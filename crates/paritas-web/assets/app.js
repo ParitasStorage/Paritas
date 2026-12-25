@@ -3335,7 +3335,7 @@ function renderUnassigned(disks) {
         linkCell,
         healthCell({ health: d.health }),
         el('td', {}, tone ? el('span', { className: `badge ${tone}` }, what) : what, browseLine(d)),
-        el('td', { className: 'actions' }, canAdd && usable(d) ? addButton(d) : null),
+        el('td', { className: 'actions' }, canAdd && usable(d) ? addButton(d) : null, erasable(d) ? eraseButton(d) : null),
       );
     }),
   );
@@ -3380,6 +3380,15 @@ function usable(d) {
 function addButton(d) {
   const button = el('button', { type: 'button', className: 'button secondary small' }, 'Add to array…');
   button.dataset.addDisk = d.path;
+  return button;
+}
+
+// What the server erases: never a disk of this array, nor one in use.
+const erasable = (d) => ['data', 'replaced', 'other_array', 'filling'].includes(d.contents.kind) && !unassignedMounts.some((r) => r.disk === d.path);
+
+function eraseButton(d) {
+  const button = el('button', { type: 'button', className: 'button danger-outline small' }, 'Erase…');
+  button.addEventListener('click', () => window.paritasErase.disk(d));
   return button;
 }
 

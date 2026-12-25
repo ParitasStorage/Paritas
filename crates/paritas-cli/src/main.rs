@@ -8,6 +8,7 @@ mod alerts;
 mod cache;
 mod containers;
 mod empty;
+mod erase;
 mod machines;
 mod remote;
 mod sas;
@@ -733,6 +734,17 @@ enum Command {
         #[arg(long)]
         cancel: bool,
     },
+    /// Erase a disk that is not in the array, or the filesystem of a data
+    /// disk, to format it anew: everything on it is lost. Never a disk that
+    /// is in use. Its name has to be typed. Needs paritas serve.
+    Erase {
+        /// The disk: /dev/sdx, or disk1, disk2, … for a data disk's
+        /// filesystem.
+        disk: String,
+        /// The disk's name again, for scripts, instead of typing it.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Have a data disk use all of its disk. One that is larger than the
     /// smallest parity disk is used only as far as that; once parity is on
     /// larger disks, this makes the rest ready in the background, and the disk
@@ -934,6 +946,7 @@ fn main() -> ExitCode {
             erase,
             cancel,
         } => swap_cmd(member.zip(disk).filter(|_| !cancel), erase),
+        Command::Erase { disk, confirm } => erase::erase_cmd(disk, confirm),
         Command::Grow { disk, cancel } => grow_cmd(disk, cancel),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
@@ -2736,9 +2749,9 @@ fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult
     };
     if let Some(fs) = &device.filesystem {
         return Err(format!(
-            "{member} ({}) already holds {fs}; to format it anyway, erase it first (wipefs -a {})",
+            "{member} ({}) already holds {fs}; to format it anyway, erase it first (paritas erase {})",
             device.path.display(),
-            device.path.display()
+            member.replace(' ', "")
         )
         .into());
     }

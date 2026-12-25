@@ -116,6 +116,11 @@ struct State {
     changing: Option<(String, PathBuf, u64, Instant)>,
     /// Disks detached.
     detached: Vec<PathBuf>,
+    /// Disks outside the array that were erased.
+    erased: Vec<PathBuf>,
+    /// The filesystems of the first four data disks, by their names, where
+    /// they are not as at first: `None` for one erased.
+    changed_fs: BTreeMap<String, Option<String>>,
     /// Whether a rescan after a detach found the new disk.
     inserted: bool,
     /// Data disks added in the demo: each disk, the bytes it uses, and
@@ -674,6 +679,11 @@ impl Demo {
         ssd.data_bytes = Some(TB / 2);
         disks.push(ssd);
         disks.retain(|d| Some(d.path.as_path()) != cache);
+        for d in &mut disks {
+            if state.erased.contains(&d.path) {
+                d.contents = DiskContents::Blank;
+            }
+        }
         // A disk larger than parity: used only in part as a data disk.
         disks.push(disk("/dev/sdn", 10, "Demo HDD 10TB", DiskContents::Blank));
         let used = state.replaced.as_ref().map(|(p, _)| p);
@@ -1126,7 +1136,9 @@ impl Backend for Demo {
             .into_iter()
             .enumerate()
             .map(|(slot, tb)| {
+                let changed = state.changed_fs.get(&format!("disk {}", slot + 1));
                 let filesystem = match slot {
+                    _ if changed.is_some() => changed.cloned().flatten(),
                     3 => state.formatted.clone(),
                     1 => Some("btrfs".into()),
                     _ => Some("xfs".into()),
@@ -1137,7 +1149,12 @@ impl Backend for Demo {
                     tb * TB
                 };
                 // Used: 71%, 38%, 92% of disks 1 to 3; a new filesystem's own.
-                let used = [71, 38, 92, 0][slot] * bytes / 100 + 7_000_000_000;
+                let full = if changed.is_some() {
+                    0
+                } else {
+                    [71, 38, 92, 0][slot]
+                };
+                let used = full * bytes / 100 + 7_000_000_000;
                 DeviceStatus {
                     name: format!("disk {}", slot + 1),
                     path: format!("/dev/ublkb{slot}").into(),
@@ -1452,6 +1469,56 @@ impl Backend for Demo {
              that is done",
             disk.display()
         ))
+    }
+
+    fn erase(&self, disk: &str, confirm: &str) -> Result<String, String> {
+        use paritasd::erase::{Target, refusal};
+        match Target::parse(disk, confirm)? {
+            Target::Disk(path) => {
+                let disks = self.disks()?;
+                let info = disks
+                    .iter()
+                    .find(|d| d.path == path)
+                    .ok_or_else(|| format!("{} is not an unassigned disk", path.display()))?;
+                let why = match &info.contents {
+                    // The demo's array is known.
+                    DiskContents::OtherArray { .. } => None,
+                    _ => refusal(info, None, false),
+                };
+                if let Some(why) = why {
+                    return Err(why);
+                }
+                self.state.lock().unwrap().erased.push(path.clone());
+                Ok(format!("{} is erased: it is blank now", path.display()))
+            }
+            Target::Slot(slot) => {
+                let name = format!("disk {}", slot + 1);
+                let status = self.status()?.ok_or("the array is not running")?;
+                let device = status
+                    .devices
+                    .iter()
+                    .find(|d| d.name == name)
+                    .ok_or_else(|| format!("{name} is not served"))?;
+                if device.emulated {
+                    return Err(format!(
+                        "{name} is missing: its files are made from the other disks. Replace it \
+                         first"
+                    ));
+                }
+                if device.filesystem.is_none() {
+                    return Err(format!("{name} has no filesystem: it can be formatted"));
+                }
+                let mut state = self.state.lock().unwrap();
+                if slot < 4 {
+                    state.changed_fs.insert(name.clone(), None);
+                } else {
+                    state.formatted_added.remove(&name);
+                }
+                Ok(format!(
+                    "the filesystem on {name} is erased, with all its files: format it anew"
+                ))
+            }
+        }
     }
 
     fn grow(&self, member: &str, cancel: bool) -> Result<String, String> {
@@ -3125,7 +3192,9 @@ impl Backend for Demo {
             ));
         }
         let name = paritasd::names::member_name(paritasd::names::parse_member(member)?);
+        let changed = state.changed_fs.get(&name).cloned();
         let held = match name.as_str() {
+            _ if changed.is_some() => changed.clone().flatten(),
             "disk 4" => state.formatted.clone(),
             "disk 2" => Some("btrfs".into()),
             "disk 1" | "disk 3" => Some("xfs".into()),
@@ -3143,7 +3212,11 @@ impl Backend for Demo {
                 "{name} already holds a {fs} filesystem; to format it anyway, erase it first"
             ));
         }
-        if name == "disk 4" {
+        if changed.is_some() {
+            state
+                .changed_fs
+                .insert(name.clone(), Some(filesystem.into()));
+        } else if name == "disk 4" {
             state.formatted = Some(filesystem.into());
         } else {
             state

@@ -1215,6 +1215,42 @@ test('a disk that parity had held back is made larger', async () => {
   await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)', 'left as it is');
 });
 
+test('a disk is erased, once its name is typed', async () => {
+  await d.go('storage/unassigned');
+  const row = (path) => `[...document.querySelectorAll("#unassigned tr")].find((r) => r.innerText.includes("${path}"))`;
+  const button = (path) => `[...${row(path)}.querySelectorAll("button")].find((b) => b.innerText === "Erase…")`;
+  await d.until(`document.querySelectorAll("#unassigned tr").length > 3 && Boolean(${button('/dev/sdj')})`);
+  // One that is blank, in use or cannot be read has no button.
+  for (const path of ['/dev/sdh', '/dev/nvme0n1', '/dev/sde']) assert.equal(await d.js(`Boolean(${button(path)})`), false, path);
+  await d.js(`${button('/dev/sdj')}.click()`);
+  await d.until('document.getElementById("erase-dialog").open');
+  assert.match(await d.text('#erase-dialog'), /Everything on Demo HDD 4TB, DEMOSDJ4 is lost.*of another array.*cannot be undone/s);
+  await d.set('erase-word', '/dev/sdi');
+  await d.click('#erase-submit');
+  await d.until('/Type \\/dev\\/sdj to confirm/.test(document.getElementById("erase-error").innerText)');
+  await d.set('erase-word', '/dev/sdj');
+  await d.click('#erase-submit');
+  await d.until(`!document.getElementById("erase-dialog").open && /Blank/.test(${row('/dev/sdj')}.innerText)`, 'it is blank');
+  assert.equal(await d.js(`Boolean(${button('/dev/sdj')})`), false);
+});
+
+test('a data disk is erased, and formatted anew', async () => {
+  await d.go('disk/disk2');
+  const erase = '[...document.querySelectorAll("#fscheck-body button")].find((b) => b.innerText === "Erase…")';
+  await d.until(`Boolean(${erase})`);
+  await d.js(`${erase}.click()`);
+  await d.until('document.getElementById("erase-dialog").open');
+  assert.match(await d.text('#erase-dialog'), /All files on disk 2 are lost, 2\.\d TiB.*Empty This Disk/s);
+  await d.set('erase-word', 'disk2');
+  await d.click('#erase-submit');
+  await d.until(`!document.getElementById("erase-dialog").open && !${erase}`, 'erased');
+  await d.js('openFormat("disk 2")');
+  await d.set('format-fs', 'btrfs');
+  await d.set('format-word', 'disk2');
+  await d.click('#format-submit');
+  await d.until(`!document.getElementById("format-dialog").open && Boolean(${erase})`, 'formatted anew');
+});
+
 test('only some of a backup is restored', async () => {
   await d.go('settings/boot');
   await d.until('[...document.querySelectorAll("li button")].some((b) => b.innerText === "Restore")');

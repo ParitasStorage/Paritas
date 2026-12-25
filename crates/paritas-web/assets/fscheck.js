@@ -1,7 +1,7 @@
 // A data disk's page › Filesystem: whether it is in order, checking and
-// repairing it, and what the tool said. Drawn from the status (each device's
+// repairing it, what the tool said, and erasing it (erase.js). Drawn from the status (each device's
 // `fs_check`), so it follows as the status is polled. Loaded after app.js,
-// whose helpers ($, el, capitalise, post, session, route, routeArg,
+// whose helpers ($, el, human, capitalise, post, session, route, routeArg,
 // lastStatus, showNotice, cliName, refresh) it uses. Everything from the
 // server is inserted as text.
 'use strict';
@@ -40,6 +40,11 @@
     if (type === 'xfs' && c && c.outcome === 'log_left') {
       button('Repair Without the Log…', 'danger', { repair: true, drop_log: true }, `Repair ${name} without the last changes in its log? The last files written before it failed may be lost or incomplete. This cannot be undone. ${AWAY}`);
     }
+    if (d.filesystem && !d.emulated) {
+      const b = el('button', { type: 'button', className: 'button small danger-outline' }, 'Erase…');
+      b.addEventListener('click', () => window.paritasErase.filesystem(d));
+      out.push(b);
+    }
     return out;
   }
 
@@ -52,9 +57,10 @@
     $('fscheck-panel').hidden = !show;
     if (!show) {
       lastKey = '';
+      $('fscheck-body').replaceChildren();
       return;
     }
-    const key = JSON.stringify([d.name, d.filesystem, d.mount_point, d.mount_error, c]);
+    const key = JSON.stringify([d.name, d.filesystem, d.mount_point, d.mount_error, d.emulated, d.space && human(d.space.used), c]);
     if (key === lastKey) return;
     // What was opened stays open.
     const open = Boolean($('fscheck-body').querySelector('details[open]'));

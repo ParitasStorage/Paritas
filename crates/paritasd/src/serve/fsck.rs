@@ -32,17 +32,13 @@ impl Shared<'_> {
             .map(|(slot, c)| (*slot, c.repair))
     }
 
-    /// Starts checking (or, with `repair`, repairing) the filesystem of
-    /// `member`: takes the disk out of the shares and unmounts it.
-    pub(super) fn check_filesystem(
+    /// The device and the name of the data disk in `slot`, if nothing else
+    /// is being done with it, or to the disks, so that it can be taken away
+    /// from the shares.
+    pub(super) fn free_data_disk(
         &self,
-        member: &str,
-        repair: bool,
-        drop_log: bool,
-    ) -> std::result::Result<String, String> {
-        let Member::Data(slot) = parse_member(member)? else {
-            return Err("only data disks hold filesystems".into());
-        };
+        slot: usize,
+    ) -> std::result::Result<(PathBuf, String), String> {
         let name = member_name(Member::Data(slot));
         let path = self
             .devices
@@ -75,6 +71,55 @@ impl Shared<'_> {
         {
             return Err("a disk is being emptied: that has to end first".into());
         }
+        Ok((path, name))
+    }
+
+    /// Takes the disk out of the shares and unmounts it, so that its
+    /// filesystem can be worked on: [`back_in_use`](Self::back_in_use) undoes
+    /// it. Where that cannot be, it is as it was.
+    pub(super) fn take_away(
+        &self,
+        slot: usize,
+        path: &Path,
+        name: &str,
+    ) -> std::result::Result<(), String> {
+        if let Some((_, point)) = self.mounted_disks().into_iter().find(|(s, _)| *s == slot) {
+            let point = crate::shares::host_path(&point);
+            if let Some(why) = self.guests_on(name, &point).first() {
+                return Err(why.clone());
+            }
+        }
+        if !self.leaving.lock().unwrap().insert(slot) {
+            return Err(format!("{name} is being taken out"));
+        }
+        self.sync_shares_quietly();
+        let free = (|| {
+            for point in crate::fs::mount_points(&device_name(path)) {
+                unmount_busy(&point)?;
+            }
+            if held_exclusively(path) {
+                return Err(format!("{name} ({}) is held open", path.display()));
+            }
+            Ok(())
+        })();
+        if free.is_err() {
+            self.back_in_use(slot, path);
+        }
+        free
+    }
+
+    /// Starts checking (or, with `repair`, repairing) the filesystem of
+    /// `member`: takes the disk out of the shares and unmounts it.
+    pub(super) fn check_filesystem(
+        &self,
+        member: &str,
+        repair: bool,
+        drop_log: bool,
+    ) -> std::result::Result<String, String> {
+        let Member::Data(slot) = parse_member(member)? else {
+            return Err("only data disks hold filesystems".into());
+        };
+        let (path, name) = self.free_data_disk(slot)?;
         let filesystem = match self.probe(slot, &path)? {
             crate::fs::Contents::Filesystem(t) => t,
             _ => {
@@ -88,30 +133,8 @@ impl Shared<'_> {
         };
         // Refused before the disk leaves the shares.
         command(&filesystem, "", repair, drop_log, 0)?;
-        if let Some((_, point)) = self.mounted_disks().into_iter().find(|(s, _)| *s == slot) {
-            let point = crate::shares::host_path(&point);
-            if let Some(why) = self.guests_on(&name, &point).first() {
-                return Err(why.clone());
-            }
-        }
         let _waiting = self.snapshots_wait();
-        if !self.leaving.lock().unwrap().insert(slot) {
-            return Err(format!("{name} is being taken out"));
-        }
-        self.sync_shares_quietly();
-        let free = (|| {
-            for point in crate::fs::mount_points(&device_name(&path)) {
-                unmount_busy(&point)?;
-            }
-            if held_exclusively(&path) {
-                return Err(format!("{name} ({}) is held open", path.display()));
-            }
-            Ok(())
-        })();
-        if let Err(why) = free {
-            self.back_in_use(slot, &path);
-            return Err(why);
-        }
+        self.take_away(slot, &path, &name)?;
         let check = FsCheck {
             filesystem,
             repair,

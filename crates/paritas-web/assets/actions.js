@@ -374,6 +374,7 @@
         said: x.m && `${capitalise(x.m.name)}, ${human(g.size || x.m.bytes)}`,
         body: () => [
           noParity() ? null : p('No data disk can be larger than the smallest parity disk. So to use larger disks, begin with parity: every parity disk first, then the data disks.'),
+          rest(),
           chooseMember(id, members(), (m) => (isParity(m) && m.bytes === smallestParity() ? 'begin here for larger data disks' : ''), (m) => (m.state === 'active' ? '' : m.state === 'missing' ? 'It is missing: use Replace a Failing Disk.' : 'Something is being done with it already.')),
         ],
       },

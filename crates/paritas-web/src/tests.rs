@@ -2309,6 +2309,67 @@ fn emptying_a_disk() {
     assert!(now().is_null());
 }
 
+/// A disk is erased only if its name is given twice, and never one that is
+/// in use.
+#[test]
+fn erasing_a_disk() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/erase.js")).status, 200);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/disk/erase", body)
+        })
+    };
+    let twice = |disk: &str| format!(r#"{{"disk":"{disk}","confirm":"{disk}"}}"#);
+    let contents = |path: &str| {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..get("/api/disks")
+        });
+        let disks = json(&r)["disks"].as_array().unwrap().clone();
+        let disk = disks.into_iter().find(|d| d["path"] == path).unwrap();
+        disk["contents"]["kind"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        app.respond(&post("/api/disk/erase", &twice("/dev/sdi")))
+            .status,
+        401
+    );
+    assert_eq!(send(r#"{"disk":"/dev/sdi"}"#).status, 400);
+    let other = r#"{"disk":"/dev/sdi","confirm":"/dev/sdj"}"#;
+    assert_eq!(send(other).status, 409);
+    assert_eq!(contents("/dev/sdi"), "data");
+    // In use, in the array, unreadable, blank, not there.
+    for disk in [
+        "/dev/nvme0n1",
+        "/dev/sdc",
+        "/dev/sde",
+        "/dev/sdg",
+        "/dev/x",
+        "P",
+        "disk4",
+        "disk3",
+    ] {
+        assert_eq!(send(&twice(disk)).status, 409, "{disk}");
+    }
+    assert_eq!(send(&twice("/dev/sdi")).status, 200);
+    assert_eq!(contents("/dev/sdi"), "blank");
+    // A filesystem goes, and another is made.
+    let fs = || {
+        let s = json(&get_in(&app, "/api/status"));
+        s["status"]["devices"][1]["filesystem"].clone()
+    };
+    assert_eq!(fs(), "btrfs");
+    assert_eq!(send(&twice("disk2")).status, 200);
+    assert!(fs().is_null());
+    demo.format("disk2", "ext4", false).unwrap();
+    assert_eq!(fs(), "ext4");
+}
+
 /// A data disk uses more of its own disk once that is ready and the array
 /// was started again.
 #[test]

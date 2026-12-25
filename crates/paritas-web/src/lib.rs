@@ -119,6 +119,7 @@
 //! | `POST /api/share/bin/empty` | `{"share":"media"}`: deletes all in its recycle bin for good. Logged in. |
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
+//! | `POST /api/disk/erase` | `{"disk":"/dev/sdx","confirm":"/dev/sdx"}`, or `disk2` for both: erases a disk that is not in the array and not in use, or a data disk's filesystem, with everything on it. `confirm` is its name as it was typed. Logged in. |
 //! | `POST /api/grow` | `{"member":"disk 2","cancel":false}`: has a data disk use the rest of its disk, as far as the smallest parity disk goes, from the next start of the array on; or ends that. Which could, and how far they are, is in `GET /api/status`'s `room` and `growing`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
 //! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` or `mend` with `"path"`. Logged in. |
@@ -216,6 +217,7 @@ const FSCHECK_JS: &str = include_str!("../assets/fscheck.js");
 const CHARTS_JS: &str = include_str!("../assets/charts.js");
 const HISTORY_JS: &str = include_str!("../assets/history.js");
 const USAGE_JS: &str = include_str!("../assets/usage.js");
+const ERASE_JS: &str = include_str!("../assets/erase.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
@@ -658,6 +660,7 @@ impl<'a> App<'a> {
             "/cache.js" => Reply::new(200, "text/javascript; charset=utf-8", CACHE_JS),
             "/empty.js" => Reply::new(200, "text/javascript; charset=utf-8", EMPTY_JS),
             "/fscheck.js" => Reply::new(200, "text/javascript; charset=utf-8", FSCHECK_JS),
+            "/erase.js" => Reply::new(200, "text/javascript; charset=utf-8", ERASE_JS),
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
@@ -1797,6 +1800,7 @@ impl<'a> App<'a> {
                 | "/api/change"
                 | "/api/change/cancel"
                 | "/api/grow"
+                | "/api/disk/erase"
                 | "/api/sas/take"
                 | "/api/sas/remove"
                 | "/api/sas/update"
@@ -2648,6 +2652,14 @@ impl<'a> App<'a> {
                     self.backend
                         .snapshots_act(share, action, label, body["time"].as_u64()),
                 )
+            }
+            "/api/disk/erase" => {
+                let (Some(disk), Some(confirm)) = (body["disk"].as_str(), body["confirm"].as_str())
+                else {
+                    return Reply::error(400, "give disk and confirm");
+                };
+                log(req, &format!("erase {disk}"));
+                Reply::done(self.backend.erase(disk, confirm))
             }
             "/api/grow" => {
                 let Some(member) = body["member"].as_str() else {
