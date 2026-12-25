@@ -2252,7 +2252,11 @@ impl Shared<'_> {
             } => self.change_disk(&member, &disk, erase),
             Request::CancelChange => self.cancel_change(),
             Request::Grow { member, cancel } => self.grow(&member, cancel),
-            Request::Erase { disk, confirm } => self.erase(&disk, &confirm),
+            Request::Erase {
+                disk,
+                confirm,
+                serial,
+            } => self.erase(&disk, &confirm, serial.as_deref()),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::Create { .. } => Err(
@@ -4841,7 +4845,11 @@ impl Idle<'_> {
                 self.disks.forget();
                 r
             }
-            Request::Erase { disk, confirm } => self.erase(&disk, &confirm),
+            Request::Erase {
+                disk,
+                confirm,
+                serial,
+            } => self.erase(&disk, &confirm, serial.as_deref()),
             Request::Rescan => crate::hotplug::rescan()
                 .map(|n| format!("asked {n} disk controller(s) to look for new disks"))
                 .map_err(|e| e.to_string()),

@@ -55,9 +55,27 @@ pub fn probe(path: &Path) -> Probe {
     }
 }
 
-/// Whether `path` is the disk the system started from (its `/boot`).
+/// Whether `path` is the disk the system started from (its `/boot`), or, with
+/// no disk mounted there, looks like it: a Paritas boot stick that was pulled
+/// out and put back.
 pub fn is_boot_disk(path: &Path) -> bool {
     sys::is_boot(path)
+}
+
+/// The label of the boot stick's partition, by which the Paritas OS finds it.
+#[cfg(target_os = "linux")]
+const STICK_LABEL: &str = "PARITAS";
+
+/// The numbers ("major:minor") of the devices mounted at `point`, in a
+/// `mountinfo` listing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mounted_at<'a>(mountinfo: &'a str, point: &str) -> Vec<&'a str> {
+    let mounts = mountinfo.lines().filter_map(|l| {
+        let mut fields = l.split(' ').skip(2);
+        let (device, _root, at) = (fields.next()?, fields.next()?, fields.next()?);
+        (at == point).then_some(device)
+    });
+    mounts.collect()
 }
 
 /// What a disk says of itself: its model, serial number, connection
@@ -251,11 +269,47 @@ mod sys {
     }
 
     /// Whether the system started from this disk: it or a partition is
-    /// mounted at `/boot` (the Paritas OS's stick).
+    /// mounted at `/boot` (the Paritas OS's stick), or no disk is, and it has
+    /// a partition labelled as that stick's is. One that was pulled out stays
+    /// mounted there, though it is gone; put back, it is another device.
     pub(super) fn is_boot(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| mount_points(name).iter().any(|m| m == "/boot"))
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if mount_points(name).iter().any(|m| m == "/boot") {
+            return true;
+        }
+        let there = |number: &&str| Path::new("/sys/dev/block").join(number).exists();
+        !super::mounted_at(&mountinfo(), "/boot").iter().any(there) && has_stick_partition(name)
+    }
+
+    /// Whether the disk `name` has the partition that the Paritas OS looks
+    /// for when it starts, by its label.
+    fn has_stick_partition(name: &str) -> bool {
+        let sys = Path::new("/sys/class/block").join(name);
+        let entries = std::fs::read_dir(sys).into_iter().flatten().flatten();
+        entries
+            .filter(|e| e.path().join("partition").exists())
+            .any(|e| {
+                let label = std::process::Command::new("blkid")
+                    .args(["-p", "-o", "value", "-s", "LABEL"])
+                    .arg(Path::new("/dev").join(e.file_name()))
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output();
+                label.is_ok_and(|l| String::from_utf8_lossy(&l.stdout).trim() == super::STICK_LABEL)
+            })
+    }
+
+    /// The system's mounts as well as this process's own: `paritas serve`
+    /// runs in a mount namespace of its own, made when it starts, which does
+    /// not see mounts made later (such as the boot stick's /boot).
+    fn mountinfo() -> String {
+        ["/proc/1/mountinfo", "/proc/self/mountinfo"]
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Where the disk `name` or its partitions are mounted.
@@ -269,15 +323,7 @@ mod sys {
             }
         }
         let mut out = Vec::new();
-        // The system's mounts as well as this process's own: `paritas serve`
-        // runs in a mount namespace of its own, made when it starts, which
-        // does not see mounts made later (such as the boot stick's /boot).
-        let mountinfo = ["/proc/1/mountinfo", "/proc/self/mountinfo"]
-            .iter()
-            .filter_map(|p| std::fs::read_to_string(p).ok())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for line in mountinfo.lines() {
+        for line in mountinfo().lines() {
             let fields: Vec<&str> = line.split(' ').collect();
             if fields.len() > 4 && devs.iter().any(|d| d == fields[2]) {
                 let point = fields[4].replace("\\040", " ");
@@ -434,7 +480,25 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_mmc_hardware_area, transport_of};
+    use super::{is_mmc_hardware_area, mounted_at, transport_of};
+
+    #[test]
+    fn what_is_mounted_where() {
+        let info = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                    40 22 8:17 / /boot rw,noatime shared:5 - vfat /dev/sdb1 rw\n\
+                    41 22 8:17 /x /boot/config rw - vfat /dev/sdb1 rw\n";
+        assert_eq!(mounted_at(info, "/boot"), ["8:17"]);
+        assert_eq!(mounted_at(info, "/"), ["8:1"]);
+        assert!(mounted_at(info, "/bo").is_empty() && mounted_at(info, "/mnt").is_empty());
+        // A folder below it, or a source of that name, is not it; lines cut
+        // short are nothing.
+        let none = "41 22 8:17 /boot /srv rw - vfat /boot rw\n\n42 22\n43 22 8:17 /boot";
+        assert!(mounted_at(none, "/boot").is_empty());
+        // One that was pulled out, with another mounted over it.
+        let two = "40 22 8:17 / /boot rw - vfat /dev/sdb1 rw\n\
+                   44 40 8:33 / /boot rw - vfat /dev/sdc1 rw";
+        assert_eq!(mounted_at(two, "/boot"), ["8:17", "8:33"]);
+    }
 
     #[test]
     fn mmc_hardware_areas() {

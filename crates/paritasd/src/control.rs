@@ -719,6 +719,10 @@ pub enum Request {
         disk: String,
         /// That name again, as the person typed it, to confirm.
         confirm: String,
+        /// The serial number of the disk as it was shown to them, if it has
+        /// one: another disk may have the name by now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial: Option<String>,
     },
     /// Have a data disk that is larger than what the array uses of it use
     /// the rest, as far as the smallest parity disk goes: made ready in the

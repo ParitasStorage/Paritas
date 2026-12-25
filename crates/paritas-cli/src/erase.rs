@@ -18,6 +18,9 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
     };
     // What cannot be erased at all is said before anything is asked.
     let target = Target::parse(&disk, &disk)?;
+    // The disk that was shown, should another have its name by the time the
+    // answer is there.
+    let mut serial = None;
     let confirm = match confirm {
         Some(word) => word,
         None => {
@@ -29,7 +32,9 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
                 )
                 .into());
             }
-            for line in what_is_lost(&target)? {
+            let (lines, seen) = what_is_lost(&target)?;
+            serial = seen;
+            for line in lines {
                 println!("{line}");
             }
             print!("Type {disk} to erase it: ");
@@ -42,7 +47,12 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
             answer
         }
     };
-    match ask_server(&Request::Erase { disk, confirm })? {
+    let request = Request::Erase {
+        disk,
+        confirm,
+        serial,
+    };
+    match ask_server(&request)? {
         Some(r) => done(r),
         None => Err(NOT_SERVED.into()),
     }
@@ -50,14 +60,17 @@ pub fn erase_cmd(disk: String, confirm: Option<String>) -> CmdResult {
 
 const NOT_SERVED: &str = "erasing a disk needs the server: start `paritas serve` first";
 
-fn what_is_lost(target: &Target) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+/// What is told before it is asked, and the disk's serial number.
+type Told = (Vec<String>, Option<String>);
+
+fn what_is_lost(target: &Target) -> Result<Told, Box<dyn std::error::Error>> {
     let answer = |req| -> Result<Response, Box<dyn std::error::Error>> {
         ask_server(&req)?.ok_or_else(|| NOT_SERVED.into())
     };
     match target {
         Target::Disk(path) => match answer(Request::Disks)? {
             Response::Disks(disks) => match disks.iter().find(|d| d.path == *path) {
-                Some(d) => Ok(of_disk(d)),
+                Some(d) => Ok((of_disk(d), d.serial.clone())),
                 None => Err(format!(
                     "{} is not an unassigned disk (paritas scan lists the array's)",
                     path.display()
@@ -68,7 +81,7 @@ fn what_is_lost(target: &Target) -> Result<Vec<String>, Box<dyn std::error::Erro
             _ => Err("an answer that was not expected".into()),
         },
         Target::Slot(slot) => match answer(Request::Status)? {
-            Response::Status(s) => Ok(of_filesystem(&s, *slot)),
+            Response::Status(s) => Ok((of_filesystem(&s, *slot), None)),
             Response::Stopped(_) => {
                 Err("the array is stopped: start it (paritas start) first".into())
             }

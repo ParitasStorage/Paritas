@@ -142,6 +142,18 @@ ours erase "$spare" --confirm "$spare" > /dev/null
 refused 'blank already' erase "$spare" --confirm "$spare"
 pass "a disk that is not in the array is erased"
 
+# With no disk mounted at /boot, one labelled as the boot stick is taken for it.
+if ! mountpoint -q /boot; then
+  printf 'label: gpt\n,64M,U\n' | sfdisk -q "$spare"
+  udevadm settle
+  mkfs.vfat -n PARITAS "${spare}p1" > /dev/null
+  refused 'boot stick' erase "$spare" --confirm "$spare"
+  blkid -p "${spare}p1" | grep -q PARITAS || fail "the boot stick was erased"
+  mkfs.vfat -n OTHER "${spare}p1" > /dev/null
+  ours erase "$spare" --confirm "$spare" > /dev/null
+  pass "a boot stick that is not mounted is not erased"
+fi
+
 echo keep > "$mnt/disk2/held"
 sleep 60 < "$mnt/disk2/held" &
 holds=$!

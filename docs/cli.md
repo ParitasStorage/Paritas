@@ -1240,9 +1240,10 @@ Erases a disk. **Everything on it is lost.** `DISK` is one of two things:
   disks first.
 
 It says what is lost and asks to type the disk's name; `--confirm` gives that name instead, for
-scripts. Refused are: a disk of the array, also one that dropped out of it (`paritas replace` and
-`paritas remove` are the ways for those), the cache's disks (`paritas cache remove` first), the boot stick,
-a disk that is mounted, held by something else or cannot be read, a missing data disk, and
+scripts. If another disk has the name by the time it is typed, as one was pulled out and another put in,
+that is refused. So are: a disk of the array, also one that dropped out of it (`paritas replace` and
+`paritas remove` are the ways for those), the cache's disks (`paritas cache remove` first), the boot stick
+(also while it is not mounted), a disk that is mounted, held by something else or cannot be read, a missing data disk, and
 one that Docker or the virtual machines are kept on. So is every disk that says it belongs to an array while
 the array of this server cannot be told.
 

@@ -3,13 +3,14 @@
 
 use super::*;
 use crate::control::DiskInfo;
-use crate::erase::{Target, partitions, refusal, still_a_member, superblock, wipe};
+use crate::erase::{Target, another_disk, partitions, refusal, still_a_member, superblock, wipe};
 use paritas_core::format::superblock::Superblock;
 
 /// Erases `disk`, one of `disks` (those that are not in the array or the
-/// cache), and not in use. `ours` is the array's superblock, if it is known.
+/// cache), and not in use: the one with the serial number `seen`, if that is
+/// given. `ours` is the array's superblock, if it is known.
 fn erase_disk(
-    disk: &Path,
+    (disk, seen): (&Path, Option<&str>),
     disks: &[DiskInfo],
     ours: Option<&Superblock>,
     options: &ServeOptions,
@@ -18,7 +19,7 @@ fn erase_disk(
     let Some(info) = disks.iter().find(|d| d.path == real) else {
         return Err(if crate::scan::is_boot_disk(&real) {
             format!(
-                "{} is the boot stick, which the system runs from",
+                "{} is the Paritas boot stick: it is not erased here",
                 real.display()
             )
         } else {
@@ -29,7 +30,9 @@ fn erase_disk(
             )
         });
     };
-    if let Some(why) = refusal(info, ours, options.changes.current().is_some()) {
+    let why = another_disk(info, seen)
+        .or_else(|| refusal(info, ours, options.changes.current().is_some()));
+    if let Some(why) = why {
         return Err(why);
     }
     // Refused by the kernel if it, or a partition, is mounted or held; and
@@ -60,7 +63,12 @@ fn erase_disk(
 }
 
 impl Shared<'_> {
-    pub(super) fn erase(&self, disk: &str, confirm: &str) -> std::result::Result<String, String> {
+    pub(super) fn erase(
+        &self,
+        disk: &str,
+        confirm: &str,
+        seen: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let done = match Target::parse(disk, confirm)? {
             Target::Slot(slot) => self.erase_filesystem(slot),
             Target::Disk(disk) => {
@@ -71,7 +79,7 @@ impl Shared<'_> {
                 let sb = self.array.superblock();
                 crate::scan::inventory(Some(&sb), &in_use)
                     .map_err(|e| e.to_string())
-                    .and_then(|disks| erase_disk(&disk, &disks, Some(&sb), self.options))
+                    .and_then(|disks| erase_disk((&disk, seen), &disks, Some(&sb), self.options))
             }
         };
         self.disks.forget();
@@ -128,7 +136,12 @@ impl Shared<'_> {
 }
 
 impl Idle<'_> {
-    pub(super) fn erase(&self, disk: &str, confirm: &str) -> std::result::Result<String, String> {
+    pub(super) fn erase(
+        &self,
+        disk: &str,
+        confirm: &str,
+        seen: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let Target::Disk(disk) = Target::parse(disk, confirm)? else {
             return Err(ARRAY_STOPPED.into());
         };
@@ -140,7 +153,7 @@ impl Idle<'_> {
         in_use.extend(configured_cache_disks(&self.options.shares_file));
         let done = crate::scan::inventory(sb.as_ref(), &in_use)
             .map_err(|e| e.to_string())
-            .and_then(|disks| erase_disk(&disk, &disks, sb.as_ref(), self.options));
+            .and_then(|disks| erase_disk((&disk, seen), &disks, sb.as_ref(), self.options));
         self.stopped.forget();
         self.disks.forget();
         if let Ok(said) = &done {

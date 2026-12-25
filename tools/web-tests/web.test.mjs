@@ -1228,9 +1228,12 @@ test('a disk is erased, once its name is typed', async () => {
   await d.set('erase-word', '/dev/sdi');
   await d.click('#erase-submit');
   await d.until('/Type \\/dev\\/sdj to confirm/.test(document.getElementById("erase-error").innerText)');
+  await d.js('{ const f = window.fetch; window.fetch = (u, o) => { if (/disk.erase/.test(u)) window.erased = JSON.parse(o.body); return f(u, o); }; }');
   await d.set('erase-word', '/dev/sdj');
   await d.click('#erase-submit');
   await d.until(`!document.getElementById("erase-dialog").open && /Blank/.test(${row('/dev/sdj')}.innerText)`, 'it is blank');
+  // The disk that was shown, not whichever has that name by then.
+  assert.deepEqual(await d.js('erased'), { disk: '/dev/sdj', confirm: '/dev/sdj', serial: 'DEMOSDJ4' });
   assert.equal(await d.js(`Boolean(${button('/dev/sdj')})`), false);
 });
 

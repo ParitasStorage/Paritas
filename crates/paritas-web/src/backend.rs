@@ -397,8 +397,9 @@ pub trait Backend: Send + Sync {
     fn cancel_change(&self) -> Result<String, String> {
         Err("this server cannot change disks".into())
     }
-    /// Erases an unassigned disk, or a data disk's filesystem.
-    fn erase(&self, _disk: &str, _confirm: &str) -> Result<String, String> {
+    /// Erases an unassigned disk (the one with that serial number, if one is
+    /// given), or a data disk's filesystem.
+    fn erase(&self, _disk: &str, _confirm: &str, _serial: Option<&str>) -> Result<String, String> {
         Err("this server cannot erase disks".into())
     }
     /// Has a data disk use the rest of its disk, or ends that.
@@ -1422,10 +1423,11 @@ mod socket {
             self.done(&Request::CancelChange)
         }
 
-        fn erase(&self, disk: &str, confirm: &str) -> Result<String, String> {
+        fn erase(&self, disk: &str, confirm: &str, serial: Option<&str>) -> Result<String, String> {
             self.done(&Request::Erase {
                 disk: disk.into(),
                 confirm: confirm.into(),
+                serial: serial.map(str::to_string),
             })
         }
 

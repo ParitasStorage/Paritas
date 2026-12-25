@@ -1471,8 +1471,8 @@ impl Backend for Demo {
         ))
     }
 
-    fn erase(&self, disk: &str, confirm: &str) -> Result<String, String> {
-        use paritasd::erase::{Target, refusal};
+    fn erase(&self, disk: &str, confirm: &str, serial: Option<&str>) -> Result<String, String> {
+        use paritasd::erase::{Target, another_disk, refusal};
         match Target::parse(disk, confirm)? {
             Target::Disk(path) => {
                 let disks = self.disks()?;
@@ -1485,6 +1485,7 @@ impl Backend for Demo {
                     DiskContents::OtherArray { .. } => None,
                     _ => refusal(info, None, false),
                 };
+                let why = another_disk(info, serial).or(why);
                 if let Some(why) = why {
                     return Err(why);
                 }

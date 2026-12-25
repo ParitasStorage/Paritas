@@ -2356,7 +2356,17 @@ fn erasing_a_disk() {
     ] {
         assert_eq!(send(&twice(disk)).status, 409, "{disk}");
     }
-    assert_eq!(send(&twice("/dev/sdi")).status, 200);
+    // Another disk has the name by now.
+    let gone = r#"{"disk":"/dev/sdi","confirm":"/dev/sdi","serial":"DEMO1"}"#;
+    let r = send(gone);
+    assert_eq!(r.status, 409);
+    let why = json(&r)["error"].as_str().unwrap().to_string();
+    assert!(
+        why.contains("another disk now (Demo HDD 4TB, DEMOSDI4)"),
+        "{why}"
+    );
+    let same = gone.replace("DEMO1", "DEMOSDI4");
+    assert_eq!(send(&same).status, 200);
     assert_eq!(contents("/dev/sdi"), "blank");
     // A filesystem goes, and another is made.
     let fs = || {

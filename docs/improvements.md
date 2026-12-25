@@ -329,9 +329,10 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **The boot stick is hidden from the disk lists by its mount at /boot**
   (added 2026-12-21). On the Paritas OS that is the stick; on a Debian
   system with a separate `/boot` partition, the system disk is hidden
-  from Unassigned disks for the same reason (it is in use anyway). If the
-  stick is not mounted (it failed or was pulled), it shows up as an
-  ordinary disk until the next start.
+  from Unassigned disks for the same reason (it is in use anyway). While
+  no disk is mounted there (the stick was pulled out and put back), any disk
+  with a partition labelled `PARITAS` is taken for it (2026-12-25), also
+  another server's.
 
 - **The diagnostics report's redaction is by rule, not by understanding**
   (added 2026-12-20). Settings and status keep only fields known to be

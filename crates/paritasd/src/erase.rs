@@ -99,6 +99,26 @@ pub fn refusal(disk: &DiskInfo, array: Option<&Superblock>, changing: bool) -> O
     })
 }
 
+/// Why `disk` is not the one that was meant: that had the serial number
+/// `seen`. A disk gets the name of another that was pulled out.
+pub fn another_disk(disk: &DiskInfo, seen: Option<&str>) -> Option<String> {
+    let seen = seen.filter(|s| !s.is_empty())?;
+    (disk.serial.as_deref() != Some(seen)).then(|| {
+        let now = [disk.model.as_deref(), disk.serial.as_deref()];
+        let now: Vec<&str> = now.into_iter().flatten().collect();
+        format!(
+            "{} is another disk now{}, not the one with the serial number {seen}: look at the \
+             list of disks again",
+            disk.path.display(),
+            if now.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", now.join(", "))
+            }
+        )
+    })
+}
+
 /// Why a disk with this superblock on it cannot be erased, if it cannot:
 /// [`refusal`] goes by the partition table, which may be damaged.
 pub fn still_a_member(
@@ -269,9 +289,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_disk_of_the_array_is_never_erased() {
-        let info = |contents| DiskInfo {
+    fn info(contents: DiskContents) -> DiskInfo {
+        DiskInfo {
             path: "/dev/sdx".into(),
             bytes: 1 << 40,
             data_bytes: None,
@@ -281,7 +300,30 @@ mod tests {
             link_mbps: None,
             contents,
             health: None,
-        };
+        }
+    }
+
+    /// Pulled out and another put in, which has the name now.
+    #[test]
+    fn not_another_disk_of_that_name() {
+        let mut disk = info(DiskContents::Data);
+        // Nothing was seen of it, or it says nothing of itself.
+        for seen in [None, Some("")] {
+            assert_eq!(another_disk(&disk, seen), None);
+        }
+        assert!(another_disk(&disk, Some("A1")).is_some());
+        disk.serial = Some("A1".into());
+        assert_eq!(another_disk(&disk, Some("A1")), None);
+        disk.model = Some("Example HDD".into());
+        let said = another_disk(&disk, Some("B2")).unwrap();
+        assert!(
+            said.contains("another disk now (Example HDD, A1)"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_disk_of_the_array_is_never_erased() {
         let ours = superblock_of(1, 2);
         let member = || "disk 2".to_string();
         let other = || DiskContents::OtherArray {
