@@ -162,7 +162,9 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 - **Memory grows with the number of data disks** (seen 2026-12-24): about 55 MB for each,
   which stay taken once they were used. Measured in virtual machines, all disks written to and read
   from at once: 742, 1137 and 1588 MiB with 8, 16 and 24 (0.7.0: 3169 with 24). Of the 55, 32 are the
-  buffers of requests; what the rest is, about 20 for each disk even when idle, is not known. Giving buffers back when a disk is
+  buffers of requests; what the rest is, about 20 for each disk even when idle, is not known. It is no leak: 40 rounds of
+  writing, reading and a parity check (2026-12-25, two data disks) raised what the allocator has in use from 99.5 to
+  100.7 MB, and it gave almost nothing back when asked to. Giving buffers back when a disk is
   idle would do more, but libublk took that out again: it raced with the kernel.
 - **An array without parity is a first version** (2026-12-24, for 1.1.0). It can begin with data disks alone,
   one or more, and get its parity later. The last parity disk cannot be taken out again (no parity disk can).
@@ -276,7 +278,9 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   **Begun 2026-12-25** ([ADR 0006](adr/0006-mirror-backup.md)): a server takes copies in
   (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`). Not yet: all of
   the sending side, the web page, removing old versions, a notification where the
-  receiver is full, and following the share the copies are in when that is renamed.
+  receiver is full, and following the share the copies are in when that is renamed. Who may write to that share
+  cannot open the copies, but can rename their folder: a share of their own, not shared over the network, is
+  best, and should be what the page suggests.
 
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby

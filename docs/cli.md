@@ -1887,7 +1887,8 @@ servers. (Sending copies is not there yet.) The Paritas OS only; needs
 `paritas serve`. `on` installs the package `restic`, which does the work.
 
 - `on --share backups` keeps the copies in the folder *Mirror Backups* of
-  that share, which only root can open. `--room` is the most all of them
+  that share, which only root can open. A share for them alone, not shared over
+  the network, is best: who may write to a share can rename the folders in it. `--room` is the most all of them
   together may take, in GiB; 0 for no limit. While there are copies, they
   stay in their share.
 - `invite "Ann's"` prints a text to give to the other server: this one's
