@@ -9,13 +9,20 @@ it is done (the commit that does it should say so).
 The order in which these are worked through, for all three repositories, is in
 [the roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md),
 which names entries by their titles below. It ranks what can cost someone their
-files first, then what cannot be changed once the beta (0.9.9) is out, then what people
+files first, then what cannot be changed once others run it, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
-Read through and ranked again 2026-12-23. **Before 0.9.9**, of this list, in order:
+Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25. What was to be done
+before it is done, and what is left of each is in its entry. **For 1.0.0**, of this list, all of it things
+to try, and not to build:
 
-All of what was named here was done for 0.7.0 (2026-12-24). What is left of each is in its entry.
+1. On hard disks: *Spinning down has not been tried on a real hard disk*, *Detaching has not been tried on
+   real hardware*, *Power cuts were tried on one board only*, *Measuring on real disks*.
+2. *Nobody else has reviewed it*.
+3. What was tried with stand-ins only: *Updating SAS cards has not been tried on a real card*, *The UPS
+   support is a first version*, *USB bridges vary*, and Windows 11 in a virtual machine (*Virtual machines are a first
+   version*).
 
 ## Performance
 
@@ -195,7 +202,7 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   disk. Linux 6.16 can change a ublk device's size (`UBLK_U_CMD_UPDATE_SIZE`); the kernel of Paritas OS, 6.12,
   cannot. The partition and the superblocks would then have to change with the array in use.
 - **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
-  disks. Not there:
+  disks and on the ZimaBoard. Not there:
   - If the new disk is not there when the array starts (a loose cable), what was copied is of no
     more use, though only a little changed meanwhile. The array could mark on its own disks what
     the new one misses, as it does for a member.
@@ -905,9 +912,8 @@ which someone writing to the share could have made a link meanwhile.
   - Newer images are told of (added 2026-12-23) by their tag only: not a new version under
     another tag, not from a registry that asks for a login, and not when a container of no stack
     was made anew by hand until the next day's look.
-  - A project's variables (`.env`, added 2026-12-23) are on the stick and in
-    its backups as they are, for root only. The templates still put the
-    passwords they make up in the Compose file, and Compose's own
+  - A project's variables (`.env`, added 2026-12-23), the passwords the templates make up
+    among them, are on the stick and in its backups as they are, for root only. Compose's own
     `env_file: .env` and `secrets:` need files in the project's folder.
   - Changing Docker's place (a disk, auto's choice, the boot stick)
     starts afresh: images, containers and volumes are not moved, and auto
@@ -926,8 +932,7 @@ which someone writing to the share could have made a link meanwhile.
     web pages and the control socket reach them.
   - The templates are built into the page: no list fetched from a URL
     (Portainer's templates URL), and no logos; a new template needs a
-    release. Their images are taken as `latest` or a major version, and
-    were not each tried on the OS.
+    release. Their images are taken as `latest` or a major version.
   - A volume's size is not shown (it would need `docker system df -v`,
     slow on a large disk).
   - Logs are followed by reading them again every 3 seconds, not
@@ -943,9 +948,6 @@ which someone writing to the share could have made a link meanwhile.
   - A project's ports are linked on the page, but there is no reverse
     proxy, nor a check that two projects publish the same port (the
     second one fails to start, and says so).
-  - Tried in the demo and with unit tests; the OS boot test should run a
-    small project end to end (it needs an image on the test image, as the
-    test has no internet).
 
 ## Virtual machines
 
@@ -1086,10 +1088,9 @@ which someone writing to the share could have made a link meanwhile.
   clients that cached the old NetBIOS name, and Windows' network browsing,
   can take minutes to catch up; avahi (`<name>.local`) is restarted at
   once.
-- **Stick backups stay on the server.** They are on every data disk now,
-  but a fire, a theft or a lost array takes them all. Sending one off the
-  server (by email, or to a share of another machine) would keep one
-  safe; a downloaded copy is the only one today.
+- **Stick backups leave the server only if someone sets it up.** They are on every data disk,
+  but a fire, a theft or a lost array takes them all. A scheduled file transfer can send them to another
+  computer (2026-12-24), and one can be downloaded; nothing reminds of either.
 - **Restoring most settings needs a restart.** Shares and notifications restored by themselves are
   used at once (2026-12-23); users, Docker, the network and the rest are put on the stick and used
   at the next start.
