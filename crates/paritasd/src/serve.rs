@@ -3882,7 +3882,7 @@ fn handle(array: &Array, slot: usize, job: &Job) -> i32 {
     let result = match job.op {
         libublk::sys::UBLK_IO_OP_READ => array.read(slot, job.offset, buf),
         libublk::sys::UBLK_IO_OP_WRITE => array.write(slot, job.offset, buf, job.fua),
-        libublk::sys::UBLK_IO_OP_FLUSH => array.flush(),
+        libublk::sys::UBLK_IO_OP_FLUSH => array.flush(slot),
         _ => return -libc::EOPNOTSUPP,
     };
     match result {

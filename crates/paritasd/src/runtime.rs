@@ -1961,7 +1961,7 @@ impl Array {
                     drop(lost);
                     drop(state);
                     if fua {
-                        self.flush()?;
+                        self.flush(slot)?;
                     }
                     return Ok(());
                 }
@@ -1988,8 +1988,32 @@ impl Array {
         ))
     }
 
-    /// Makes every completed write durable.
-    pub fn flush(&self) -> Result<()> {
+    /// Makes every completed write to data slot `slot` durable. An error if
+    /// its disk is lost and parity does not stand in for all of it: what was
+    /// written may be gone, though the disks that are left are in order.
+    pub fn flush(&self, slot: usize) -> Result<()> {
+        self.flush_members()?;
+        let state = self.state();
+        let member = Member::Data(slot);
+        let entry = state.sb.members.iter().find(|e| e.member == member);
+        let held = state.in_use(member)
+            || entry.is_some_and(|e| {
+                state
+                    .view
+                    .plan_read(slot, 0..e.data_region_bytes)
+                    .is_ok_and(|plan| plan.iter().all(|s| s.source != ReadSource::Unavailable))
+            });
+        if held {
+            return Ok(());
+        }
+        Err(Error::State(format!(
+            "{} is missing: what was written to it last may be lost",
+            crate::names::member_name(member)
+        )))
+    }
+
+    /// Makes what every disk was given durable, failing those that do not.
+    fn flush_members(&self) -> Result<()> {
         self.tolerant(|state| state.flush_all())
     }
 
@@ -2439,7 +2463,7 @@ impl Array {
         }
         // Made durable before a bit is cleared. A disk being filled that
         // failed may lack some of it: the bits say so until it is given up.
-        self.flush()?;
+        self.flush_members()?;
         if self.twin_broken() {
             return Ok(0);
         }
@@ -4227,7 +4251,7 @@ mod tests {
 
         // A data disk fails on a flush.
         array.inject_fault(Member::Data(2));
-        array.flush().unwrap();
+        array.flush(2).unwrap();
         assert_eq!(state(&array, Member::Data(2)), MemberState::Missing);
         array.write(0, 9 * MIB + 4096, &[0x78; 4096], true).unwrap();
 
@@ -4652,6 +4676,42 @@ mod tests {
             array.bring_back(|_, _| {}).unwrap();
             array.stop().unwrap();
         }
+    }
+
+    /// What was written to a disk that is lost with nothing to stand in for
+    /// it is not said to be safe: the filesystem has to know.
+    #[test]
+    fn a_flush_does_not_hide_a_lost_disk() {
+        let disks: Vec<TempDisk> = [60, 50].iter().map(|&s| TempDisk::new(s * MIB)).collect();
+        create(&CreateSpec {
+            parity: Vec::new(),
+            data: disks.iter().map(|d| d.path.clone()).collect(),
+            region_size: MIB,
+        })
+        .unwrap();
+        let paths: Vec<PathBuf> = disks.iter().map(|d| d.path.clone()).collect();
+        let (array, _) = Array::start(probe_all(&paths), &StartOptions::default()).unwrap();
+        array.write(1, 0, &[1; 4096], false).unwrap();
+        array.write(0, 0, &[2; 4096], false).unwrap();
+        array.flush(1).unwrap();
+        // It takes nothing any more, which the other disk's flush finds.
+        array.write(1, 4096, &[1; 4096], false).unwrap();
+        array.inject_fault(Member::Data(1));
+        array.flush(0).unwrap();
+        assert!(array.flush(1).is_err());
+        assert!(array.write(1, 8192, &[1; 4096], true).is_err());
+        array.write(0, 4096, &[2; 4096], true).unwrap();
+        array.flush(0).unwrap();
+        drop(array);
+
+        // With parity, nothing is lost with one disk.
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.write(1, 0, &[1; 4096], false).unwrap();
+        array.inject_fault(Member::Data(1));
+        array.flush(1).unwrap();
+        array.write(1, 0, &[3; 4096], true).unwrap();
     }
 
     /// The first parity disk works before the next start as well.
@@ -5368,7 +5428,7 @@ mod tests {
         assert_eq!(array.read_errors()[&Member::Data(1)], 1);
 
         array.inject_fault(Member::Parity(1));
-        array.flush().unwrap();
+        array.flush(0).unwrap();
         let new = TempDisk::new(40 * MIB);
         array.replace(Member::Parity(1), new.open(true)).unwrap();
         array.inject_bad_blocks(Member::Data(0), vec![9 * MIB..9 * MIB + 512], false);
