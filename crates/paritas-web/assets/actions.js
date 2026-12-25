@@ -343,6 +343,23 @@
     return steps;
   }
 
+  // Data disks that are larger than what is used of them, as parity was
+  // smaller when they were put in: no new disk is needed for that room.
+  function rest() {
+    const s = running();
+    const room = (s && s.room) || [];
+    const growing = (s && s.growing) || [];
+    if (!room.length && !growing.length) return null;
+    const rows = [
+      ...room.map((r) => {
+        const m = member(r.member);
+        return el('li', {}, link(diskHref(r.member), capitalise(r.member)), `: ${m ? `${human(m.bytes)} are used, and ` : ''}${human(r.bytes)} can be. `, button('Grow', () => doing('Starting…', () => ask('/api/grow', { member: r.member })), 'small'));
+      }),
+      ...growing.map((g) => el('li', {}, link(diskHref(g.member), capitalise(g.member)), g.ready ? `: ${human(g.bytes)} once the array was stopped and started.` : `: the rest is being made ready, ${Math.floor((100 * g.done) / Math.max(1, g.total))}%.`)),
+    ];
+    return callout('info', 'There is room on disks you have already. Parity was smaller when they were put in, and is larger now:', el('ul', { className: 'plain-list' }, ...rows));
+  }
+
   function largerSteps() {
     const id = 'larger';
     const g = chosen(id);
@@ -410,6 +427,7 @@
         title: 'Take the Old Disk Out',
         body: () => [
           p(parity ? `Parity is on the larger disk. Data disks of up to ${human(smallestParity())} can be used now${members().filter(isParity).length > 1 ? ', once every parity disk is as large' : ''}.` : `${capitalise(g.member)} has ${d && d.space ? human(d.space.bytes) : 'its new room'} now.`),
+          parity ? rest() : null,
           p(`The old disk${g.old ? ` (${g.old})` : ''} can be taken out. ${parity ? 'It is blank.' : 'It still has its files, as they were.'}`),
         ],
         last: true,
@@ -694,6 +712,8 @@
       members().map((m) => [m.name, m.state, m.disk, m.bytes, m.checkpoint, m.seconds_left, m.health && m.health.verdict]),
       (s.devices || []).map((d) => [d.name, d.bytes, d.filesystem, d.unknown_data]),
       s.changing,
+      s.room,
+      s.growing,
       s.emptying,
       s.cache && [s.cache.config, s.cache.disk],
     ];

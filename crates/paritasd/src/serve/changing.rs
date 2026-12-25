@@ -23,16 +23,20 @@ pub(super) fn run(shared: &Shared<'_>) {
     }
     shared.take_up_change();
     while !shared.finished.load(Ordering::SeqCst) {
-        let Some(was) = array.swapping() else {
-            thread::sleep(Duration::from_millis(500));
-            continue;
-        };
         // Bringing disks back, and rebuilding what is missing, comes first.
         if array.catching_up().is_some() || array.has_operations() {
             thread::sleep(Duration::from_secs(1));
             continue;
         }
         let began = Instant::now();
+        let Some(was) = array.swapping() else {
+            if !shared.grow_a_step() {
+                thread::sleep(Duration::from_millis(500));
+            } else if array.quiet_for() < CHECK_BUSY_WINDOW {
+                rest(began);
+            }
+            continue;
+        };
         let step = match array.swap_step() {
             Ok(Some(step)) => step,
             Ok(None) => continue,
@@ -43,10 +47,15 @@ pub(super) fn run(shared: &Shared<'_>) {
         };
         shared.tell_change(step);
         if array.quiet_for() < CHECK_BUSY_WINDOW {
-            thread::sleep((began.elapsed() * BUSY_FACTOR).min(Duration::from_secs(5)));
+            rest(began);
         }
     }
     // The array stops: the next start goes on from here.
+}
+
+/// Leaves the disks to the shares, for longer than what `began` then took.
+fn rest(began: Instant) {
+    thread::sleep((began.elapsed() * BUSY_FACTOR).min(Duration::from_secs(5)));
 }
 
 /// `Disk 2`, `Parity P`.
@@ -229,8 +238,21 @@ impl Shared<'_> {
                                 human_bytes(most)
                             )
                         } else {
+                            let room: Vec<String> =
+                                self.array.growable().into_keys().map(member_name).collect();
+                            let grow = match room.len() {
+                                0 => String::new(),
+                                1 => format!(
+                                    " {} can use more of its disk: see Grow on its page.",
+                                    capitalise_first(&room[0])
+                                ),
+                                _ => format!(
+                                    " {} can use more of their disks: see Grow on their pages.",
+                                    capitalise_first(&crate::names::list(&room))
+                                ),
+                            };
                             format!(
-                                " Data disks of up to {} can be used now.",
+                                " Data disks of up to {} can be used now.{grow}",
                                 human_bytes(most)
                             )
                         }

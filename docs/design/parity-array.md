@@ -272,6 +272,42 @@ starting the array.
 A data disk's served device keeps its size until the next start; its filesystem is grown when it
 is mounted then.
 
+#### A data disk into the rest of its own disk
+
+A data disk may hold more than its data region: it was larger than the smallest parity disk when it
+was added, or it replaced a smaller one. Once rule 4 allows for more, its data region is made larger in
+place (`Array::start_grow`, `grow_step`, in `runtime/growing.rs`; `paritas grow`, control `grow`):
+
+1. **Zeros.** While the array is served, the disk is filled with zeros from the end of its data region
+   to where that is to end. No partition is there, and nothing of the array reads or writes there. A
+   partition that someone else made behind the data region is the limit. Errors end the operation only.
+   A *growing record* in the metadata partition (in the slots of the filling record, which a member never
+   has, with a magic of its own; `crates/paritas-core/src/format/growing.rs`) says how far it is. It is
+   written every 30 seconds, after a flush, and names the disk by its member's UUID, which is
+   new for every disk that is made a member.
+2. **The size**, at the next start, before anything uses the array. For parity, a disk counts as zeros
+   beyond its data region (§3), and zeros are what it holds there by now: parity is right for the old size
+   and the new one, so no parity is written, and it does not matter in which state the other members are.
+   What the record says is not taken on trust alone: 17 places of 1 MiB are read, since a copy of
+   a disk made by its partitions has the record without the zeros. The size is that of the smallest parity
+   disk by then, if that is less.
+
+The size is in the disk's partition table and in the member table on every disk, which cannot be
+written at once. In order:
+
+- The partition table, with the partition larger *and named `paritas-growing`*: one write, so never one
+  without the other. The backup table is made durable before the primary is touched, so that one of them is
+  whole at any moment.
+- The superblock, as at every start.
+- The partition table again, with the partition's usual name, and the record is erased.
+
+`check_against` takes a partition that is larger than its member table entry for right if it has that name.
+A crash after the first step finds the old size in every superblock: the array is as it was, and
+that start does it again, or puts the partition back if there is no record. A crash among the superblocks
+finds the newest one with the new size, which the partition has already; no superblock ever names more than the
+partition holds. Versions before 1.1.0 refuse a disk between the first two steps, and take it as it is
+before and after.
+
 ### 7.6 New configuration (recompute all parity)
 The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.
 

@@ -1194,6 +1194,27 @@ test('a filesystem is checked, and says how it is', async () => {
   assert.match(d.asked, /Nothing is changed/);
 });
 
+test('a disk that parity had held back is made larger', async () => {
+  // Nothing about it where all of a disk is used.
+  await d.go('disk/disk1');
+  await d.until('!document.getElementById("fscheck-panel").hidden');
+  assert.equal(await d.js('document.getElementById("grow-panel").hidden'), true);
+  await d.go('storage/actions/larger');
+  await d.until('/Disk 4: 3.6 TiB are used, and 5.5 TiB can be/.test(document.getElementById("actions-body").innerText)', 'the guide names it');
+  await d.go('disk/disk4');
+  await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)');
+  const press = (words) => d.js(`[...document.querySelectorAll("#grow-body button")].find((b) => b.innerText === ${JSON.stringify(words)}).click()`);
+  await press('Grow');
+  await d.until('/Being made ready/i.test(document.getElementById("grow-body").innerText) && document.querySelector("#grow-body progress")');
+  await press('Stop');
+  await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)', 'stopped');
+  assert.match(d.asked, /stays as large as it is/);
+  await press('Grow');
+  await d.until('/has 5.5 TiB instead of 3.6 TiB once the array was stopped and started/.test(document.getElementById("grow-body").innerText)', 'ready', 20000);
+  await press('Keep It As It Is');
+  await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)', 'left as it is');
+});
+
 test('only some of a backup is restored', async () => {
   await d.go('settings/boot');
   await d.until('[...document.querySelectorAll("li button")].some((b) => b.innerText === "Restore")');

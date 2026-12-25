@@ -14,7 +14,7 @@
 //!    | 8 MiB | 7 MiB | Dirty-region bitmap, slot 1 (parity disks only) |
 //!    | 15 MiB | 960 KiB | Out-of-date record, slot 1 (parity disks only) |
 //!    | 15 MiB + 960 KiB | 16 KiB | Lost-bytes record, slot 1 |
-//!    | 15 MiB + 976 KiB | 4 KiB | Filling record, slot 1 |
+//!    | 15 MiB + 976 KiB | 4 KiB | Filling record (on a member: growing record), slot 1 |
 //!    | 16 MiB − 16 KiB | 16 KiB | Superblock, copy B |
 //!
 //! 2. **Data region**: the rest of the disk. On a data disk it holds the
@@ -25,6 +25,7 @@
 pub mod bitmap;
 pub mod crc32c;
 pub mod filling;
+pub mod growing;
 pub mod lost;
 pub mod outdated;
 pub mod superblock;

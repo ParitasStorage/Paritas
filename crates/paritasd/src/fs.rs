@@ -24,11 +24,17 @@ pub fn mount_point(root: &Path, slot: usize) -> PathBuf {
     root.join(format!("disk{}", slot + 1))
 }
 
-/// Whether a device has room its filesystem does not use: more than the
-/// filesystem's own tables, of which ext4 has the most.
+/// Whether a device of `device` bytes has room that its filesystem, of type
+/// `fs` and `filesystem` bytes, does not use: more than the filesystem's own
+/// tables. ext4 has the most, up to a fourteenth on a small device; XFS leaves
+/// out its log, of at most 2 GiB, and Btrfs next to nothing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn outgrown(device: u64, filesystem: u64) -> bool {
-    device > filesystem && device - filesystem > (device / 14).max(64 << 20)
+fn outgrown(device: u64, filesystem: u64, fs: &str) -> bool {
+    let own = match fs {
+        "ext4" => (device / 14).max(64 << 20),
+        _ => (device / 200).max(100 << 20),
+    };
+    device.saturating_sub(filesystem) > own
 }
 
 /// What is on a device.
@@ -357,7 +363,7 @@ mod sys {
         let Some(space) = space(point) else {
             return;
         };
-        if !super::outgrown(device, space.bytes) {
+        if !super::outgrown(device, space.bytes, fs) {
             return;
         }
         let point = point.as_os_str();
@@ -633,6 +639,25 @@ mod tests {
             assert_ne!(xfs_changes(&idle.replace(from, to)), xfs_changes(idle));
         }
         assert!(xfs_changes("dir 1").is_none() && changes("none-such").is_none());
+    }
+
+    #[test]
+    fn a_device_has_outgrown_its_filesystem() {
+        let (gib, tb) = (1u64 << 30, 1_000_000_000_000u64);
+        // As made on the whole of it, with their own tables taken off.
+        for (device, filesystem, fs) in [
+            (gib, gib - (64 << 20), "xfs"),
+            (8 * tb, 8 * tb - 2 * gib, "xfs"),
+            (4 * tb, 4 * tb, "btrfs"),
+            (4 * tb, 4 * tb / 100 * 98, "ext4"),
+            (4 * tb, 5 * tb, "xfs"),
+        ] {
+            assert!(!outgrown(device, filesystem, fs), "{device} {fs}");
+        }
+        // Grown by a twentieth, and by a third.
+        assert!(outgrown(21 * tb, 20 * tb - 2 * gib, "xfs"));
+        assert!(outgrown(4 * gib, 3 * gib - (64 << 20), "xfs"));
+        assert!(outgrown(8 * tb, 6 * tb, "ext4"));
     }
 
     #[test]

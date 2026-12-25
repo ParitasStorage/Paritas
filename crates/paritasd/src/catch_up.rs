@@ -12,6 +12,19 @@ use paritas_core::recovery::Member;
 /// A notification to send: level, subject and body.
 pub type Notice = (Level, String, String);
 
+/// The notification for a data disk that is larger from a start on.
+pub fn grown(member: Member, was: u64, now: u64) -> Notice {
+    (
+        Level::Info,
+        format!("{} is larger", capitalise_first(&member_name(member))),
+        format!(
+            "It has {} instead of {}. Its filesystem grows into the rest as it is mounted.",
+            human_bytes(now),
+            human_bytes(was)
+        ),
+    )
+}
+
 /// The notification for members brought back, and a line for each member
 /// that could not be.
 pub fn brought_back(done: &BroughtBack, unit: u64) -> (Option<Notice>, Vec<String>) {

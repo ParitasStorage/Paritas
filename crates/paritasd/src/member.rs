@@ -11,6 +11,7 @@ use crate::random::uuid_v4;
 use crate::{Error, Result};
 use paritas_core::format::bitmap::{self, DirtyBitmap};
 use paritas_core::format::filling::{self, Filling};
+use paritas_core::format::growing::{self, Growing};
 use paritas_core::format::outdated::{self, OutOfDate};
 use paritas_core::format::superblock::{CopyStatus, SUPERBLOCK_SIZE, Superblock, choose_copy};
 use paritas_core::format::{
@@ -142,13 +143,20 @@ impl Layout {
                 self.data_offset,
                 self.data_bytes,
                 match role {
-                    Role::Data => "paritas-data",
+                    Role::Data => DATA_NAME,
                     Role::Parity => "paritas-parity",
                 },
             ),
         ]
     }
 }
+
+/// The name of a data disk's data partition.
+const DATA_NAME: &str = "paritas-data";
+
+/// Its name while it is made larger than the member table says, until the
+/// table does: see [`MemberDisk::resize`].
+const GROWING_NAME: &str = "paritas-growing";
 
 /// Which superblock copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +448,96 @@ impl MemberDisk {
         Ok(())
     }
 
+    /// The table's entry of the data region.
+    fn data_partition(&self) -> &Partition {
+        let ours = |p: &&Partition| p.number == self.layout.data_partition;
+        let mut parts = self.table.partitions.iter();
+        parts.find(ours).expect("the layout was found in it")
+    }
+
+    /// How large the data region could be: up to the end of the disk, or up
+    /// to a partition behind it, which someone else made.
+    pub fn most_bytes(&self) -> u64 {
+        let bs = self.dev.logical_block_size();
+        let Some(g) = Geometry::new(self.dev.size(), bs) else {
+            return self.layout.data_bytes;
+        };
+        let end = self
+            .table
+            .partitions
+            .iter()
+            .map(|p| p.offset(bs))
+            .filter(|at| *at > self.layout.data_offset)
+            .fold((g.last_usable_lba + 1) * bs as u64, u64::min);
+        (end.saturating_sub(self.layout.data_offset) / DATA_PARTITION_ALIGN * DATA_PARTITION_ALIGN)
+            .max(self.layout.data_bytes)
+    }
+
+    /// Whether the partitions on the disk are still those that were read
+    /// when it was opened: nobody made one since in what looked free.
+    pub fn partitions_unchanged(&self) -> Result<bool> {
+        let now = gpt::read(&self.dev)?;
+        Ok(now.is_some_and(|t| t.partitions == self.table.partitions))
+    }
+
+    /// Writes zeros behind the data region, where no partition is; `range`
+    /// is relative to its start. For the data region to grow into.
+    pub fn zero_behind(&self, range: &Range<u64>) -> Result<()> {
+        if range.start < self.layout.data_bytes || range.end > self.most_bytes() {
+            return Err(Error::Invalid(format!(
+                "{}: {} to {} is not free behind the data region",
+                self.path().display(),
+                range.start,
+                range.end
+            )));
+        }
+        let at = self.layout.data_offset + range.start;
+        self.dev.zero(at, range.end - range.start)
+    }
+
+    /// Whether `range` behind the data region is zeros.
+    pub fn is_zero_behind(&self, range: &Range<u64>) -> Result<bool> {
+        let mut buf = vec![0u8; (range.end - range.start) as usize];
+        self.dev
+            .read_at(&mut buf, self.layout.data_offset + range.start)?;
+        Ok(buf.iter().all(|b| *b == 0))
+    }
+
+    /// Whether the partition table says that the data region was being made
+    /// larger.
+    pub fn is_growing(&self) -> bool {
+        self.data_partition().name == GROWING_NAME
+    }
+
+    /// Makes the data partition `bytes` large, durably. While `growing`, its
+    /// name says that the array's member table may not know of the size yet:
+    /// size and name change in one, and a crash between this and the
+    /// superblocks finds a disk that is larger than its entry and says why
+    /// (see [`check_against`](Self::check_against)). The caller has made sure
+    /// of what is there.
+    pub fn resize(&mut self, bytes: u64, growing: bool) -> Result<()> {
+        if bytes == 0 || bytes % DATA_PARTITION_ALIGN != 0 || bytes > self.most_bytes() {
+            return Err(Error::Invalid(format!(
+                "{}: the data region cannot be {bytes} bytes",
+                self.path().display()
+            )));
+        }
+        let bs = self.dev.logical_block_size() as u64;
+        let mut table = self.table.clone();
+        for p in &mut table.partitions {
+            if p.number == self.layout.data_partition {
+                p.last_lba = (self.layout.data_offset + bytes) / bs - 1;
+                p.name = if growing { GROWING_NAME } else { DATA_NAME }.into();
+            }
+        }
+        gpt::write(&self.dev, table.disk_guid, &table.partitions)?;
+        self.dev.flush()?;
+        table.primary_valid = true;
+        self.table = table;
+        self.layout.data_bytes = bytes;
+        Ok(())
+    }
+
     /// Makes a disk taken out of its array an ordinary one: the array's own
     /// partition goes, with the superblock that says which member it was,
     /// and its data region stays, with what is on it, as its only partition.
@@ -671,6 +769,35 @@ impl MemberDisk {
         (0..2).try_for_each(|slot| self.write_filling(slot, &zeros))
     }
 
+    /// The record of the disk's end being zeroed, if there is one.
+    pub fn read_growing(&self) -> Result<Option<Growing>> {
+        let mut slots = [
+            vec![0u8; filling::SLOT_BYTES as usize],
+            vec![0u8; filling::SLOT_BYTES as usize],
+        ];
+        for (slot, buf) in slots.iter_mut().enumerate() {
+            self.dev.read_at(
+                buf,
+                self.layout.metadata_offset + filling::SLOT_OFFSETS[slot],
+            )?;
+        }
+        Ok(growing::choose(&slots))
+    }
+
+    /// Writes that record, durably, after making durable what it tells of.
+    pub fn write_growing(&self, record: &mut Growing) -> Result<()> {
+        self.dev.flush()?;
+        let (slot, bytes) = record.encode_next();
+        self.write_filling(slot, &bytes)?;
+        self.dev.flush()
+    }
+
+    /// Erases that record. The slots are those of the filling record.
+    pub fn erase_growing(&self) -> Result<()> {
+        self.erase_filling()?;
+        self.dev.flush()
+    }
+
     /// Makes completed writes durable.
     pub fn flush(&self) -> Result<()> {
         self.dev.flush()?;
@@ -681,14 +808,17 @@ impl MemberDisk {
     }
 
     /// Checks the disk against its entry in a superblock: the data region's
-    /// size and partition type must match.
+    /// size and partition type must match. It may be larger if it says that it
+    /// was being made so: what is behind the entry's size is zeros, and is not
+    /// used.
     pub fn check_against(&self, sb: &Superblock) -> Result<()> {
         let entry = sb
             .members
             .iter()
             .find(|m| m.uuid == sb.member_uuid)
             .ok_or_else(|| Error::layout(self.path(), "superblock does not list this disk"))?;
-        if entry.data_region_bytes != self.layout.data_bytes {
+        let grew = self.is_growing() && self.layout.data_bytes > entry.data_region_bytes;
+        if entry.data_region_bytes != self.layout.data_bytes && !grew {
             return Err(Error::layout(
                 self.path(),
                 format!(
@@ -843,6 +973,65 @@ mod tests {
             MemberDisk::initialise_sized(disk.open(true), Role::Data, Some(40 * MIB + 512))
                 .is_err()
         );
+    }
+
+    /// The data region is made larger, with all that is in it and on the
+    /// disk as before, and only as far as nothing else is there.
+    #[test]
+    fn resize() {
+        for bs in [512, 4096] {
+            let disk = TempDisk::new(100 * MIB);
+            let open = || disk.open(true).with_file_block_size(bs);
+            let whole = Layout::plan(100 * MIB, bs, Role::Data).unwrap().data_bytes;
+            let mut m = MemberDisk::initialise_sized(open(), Role::Data, Some(40 * MIB)).unwrap();
+            assert_eq!(m.most_bytes(), whole);
+            let parts = m.table.partitions.clone();
+            m.write_data(&[5; 4096], 40 * MIB - 4096).unwrap();
+            // Only behind the data region, and not in the backup table.
+            assert!(m.zero_behind(&(39 * MIB..41 * MIB)).is_err());
+            assert!(m.zero_behind(&(41 * MIB..whole + MIB)).is_err());
+            m.zero_behind(&(40 * MIB..whole)).unwrap();
+            assert!(m.is_zero_behind(&(whole - MIB..whole)).unwrap());
+            for bad in [0, 50 * MIB + 4096, whole + MIB] {
+                assert!(m.resize(bad, true).is_err());
+            }
+            m.resize(60 * MIB, true).unwrap();
+            drop(m);
+            let mut m = MemberDisk::from_device(open()).unwrap();
+            assert!(m.is_growing() && !m.gpt_needs_repair());
+            assert_eq!(m.layout().data_bytes, 60 * MIB);
+            // Larger than its entry says is right then, smaller never is.
+            let me = Uuid([1; 16]);
+            let mut sb = superblock(me, 40 * MIB);
+            sb.members[0].member = Member::Data(0);
+            m.check_against(&sb).unwrap();
+            sb.members[0].data_region_bytes = 61 * MIB;
+            assert!(m.check_against(&sb).is_err());
+            m.resize(60 * MIB, false).unwrap();
+            sb.members[0].data_region_bytes = 40 * MIB;
+            assert!(m.check_against(&sb).is_err());
+            let mut got = [0; 4096];
+            m.read_data(&mut got, 40 * MIB - 4096).unwrap();
+            assert_eq!(got, [5; 4096]);
+            // Nothing but the end of that one partition changed.
+            assert_eq!(m.table.partitions[0], parts[0]);
+            assert_eq!(m.table.partitions[1].first_lba, parts[1].first_lba);
+            assert_eq!(m.table.partitions[1].unique_guid, parts[1].unique_guid);
+            // A partition that someone made behind it is left alone.
+            let mut parts = m.table.partitions.clone();
+            parts.push(Partition {
+                number: 3,
+                first_lba: (17 + 70) * MIB / bs as u64,
+                last_lba: (17 + 71) * MIB / bs as u64,
+                ..parts[1].clone()
+            });
+            gpt::write(m.device(), m.table.disk_guid, &parts).unwrap();
+            assert!(!m.partitions_unchanged().unwrap());
+            let m = MemberDisk::from_device(open()).unwrap();
+            assert!(m.partitions_unchanged().unwrap());
+            assert_eq!(m.most_bytes(), 70 * MIB);
+            assert!(m.zero_behind(&(60 * MIB..71 * MIB)).is_err());
+        }
     }
 
     #[test]

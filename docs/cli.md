@@ -337,7 +337,8 @@ largest parity disk already in the array.
   as far as that: its data partition is made that size, and the rest of
   the disk is left unpartitioned and unused (the command says how much of
   it is used). It must not have larger logical blocks than the array.
-  Parity is moved to a larger disk with `swap`, which raises this limit.
+  Parity is moved to a larger disk with `swap`, which raises this limit;
+  `grow` then has the disk use the rest.
 - With the server running, the array is opened (and closed again) to
   add the disk, even when the disk is then refused.
 - Every member must be active: missing disks are replaced, and a rebuild
@@ -406,7 +407,7 @@ disks probed. `DISK` must not be in the `DEVICES` list.
    nothing to replace, and `replace` says so and stops.
 2. Starts the array (resyncing after an unclean stop, as `run` does).
 3. Partitions `DISK` with a data region of the member's recorded size. A
-   larger disk's extra space is left unused for now. Refused if the disk
+   larger disk's extra space is left unused until `paritas grow`. Refused if the disk
    is too small, or has larger logical blocks than the array's disks
    (4 KiB on an array of 512-byte disks).
 4. Rebuilds the member from the other disks and parity, showing progress,
@@ -425,6 +426,27 @@ the rebuild from its checkpoint.
 | Option | Meaning |
 | --- | --- |
 | `--force` | Allow a disk that is not blank, including a disk of another array. |
+
+### `paritas grow <DISK>`, `paritas grow <DISK> --cancel`
+
+Has a data disk use all of its disk. One that is larger than the smallest parity disk is used
+only as far as that; once parity is on larger disks (`paritas swap`), or if a disk was replaced
+by a larger one (`paritas replace`), there is more room on it than is used. Needs `paritas
+serve`, with the array running.
+
+- **First** the rest of the disk is written full of zeros, in the background, as far as the
+  smallest parity disk reaches (in an array without parity, to its end). `paritas status` shows
+  how far it is (`growing`), and a notification says when it is done. The files on the disk are
+  not touched, the shares can be used, and the array stays protected.
+- **Then, once the array was stopped and started,** the disk is larger, and its filesystem is
+  grown as it is mounted (XFS, ext4 and Btrfs). Until then nothing changes.
+- It goes on after a restart or a power cut: at most the last half minute is done again.
+- `--cancel` ends it at any time before that start: the disk stays as large as it is.
+- Refused for a parity disk (it is used in full), a missing disk, one that is being changed or
+  emptied, and where there is nothing to gain: the message says what the disk could hold.
+
+The web page has it on the disk's own page, as *Use All of This Disk*, and *Storage › Actions ›
+Move to a Larger Disk* names the disks that can grow.
 
 ### `paritas swap <MEMBER> <DISK> [--erase]`, `paritas swap --cancel`
 

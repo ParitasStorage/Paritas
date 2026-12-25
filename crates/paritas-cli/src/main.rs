@@ -733,6 +733,18 @@ enum Command {
         #[arg(long)]
         cancel: bool,
     },
+    /// Have a data disk use all of its disk. One that is larger than the
+    /// smallest parity disk is used only as far as that; once parity is on
+    /// larger disks, this makes the rest ready in the background, and the disk
+    /// is larger once the array was stopped and started. Nothing on it
+    /// changes. Needs paritas serve.
+    Grow {
+        /// Which: disk1, disk2, …
+        disk: String,
+        /// End it before it is done: the disk stays as large as it is.
+        #[arg(long)]
+        cancel: bool,
+    },
     /// Optional packages: tools that stay installed across restarts and
     /// updates. The Paritas OS only; needs paritas serve.
     Package {
@@ -922,6 +934,7 @@ fn main() -> ExitCode {
             erase,
             cancel,
         } => swap_cmd(member.zip(disk).filter(|_| !cancel), erase),
+        Command::Grow { disk, cancel } => grow_cmd(disk, cancel),
         Command::Smart { action } => alerts::smart_cmd(action),
         Command::Lost { checked: None } => lost_cmd(),
         Command::Lost {
@@ -1803,6 +1816,11 @@ fn start_found(
         );
     }
     let mut notices = Vec::new();
+    for &(m, was, now) in &report.grown {
+        let told = paritasd::catch_up::grown(m, was, now);
+        println!("{}: {}", told.1, told.2);
+        notices.push(told);
+    }
     if background {
         // `paritas serve` brings disks back and resyncs while serving.
         let unit = started.record_unit();
@@ -3285,6 +3303,11 @@ fn swap_cmd(change: Option<(String, PathBuf)>, erase: bool) -> CmdResult {
     done(machines::ask(request)?)
 }
 
+/// `paritas grow DISK`.
+fn grow_cmd(member: String, cancel: bool) -> CmdResult {
+    done(machines::ask(Request::Grow { member, cancel })?)
+}
+
 /// `paritas lost --checked DISK`.
 fn lost_checked(member: String) -> CmdResult {
     match ask_server(&Request::CheckedSuspect { member })? {
@@ -4522,6 +4545,29 @@ fn ago(t: u64) -> String {
     }
 }
 
+/// How far a disk is that is to use more of its disk.
+fn growing_words(g: &paritasd::control::GrowStatus) -> String {
+    if g.ready {
+        return format!(
+            "{} is ready to be larger: {}, once the array was stopped and started",
+            g.member,
+            human(g.bytes)
+        );
+    }
+    let left = g
+        .seconds_left
+        .map(|t| format!(", about {} left", paritasd::notify::duration(t)));
+    format!(
+        "{} to {}: {}, {} of {} made ready{}",
+        g.member,
+        human(g.bytes),
+        progress(Some(g.done), g.total.max(1)),
+        human(g.done),
+        human(g.total),
+        left.unwrap_or_default()
+    )
+}
+
 fn print_live(s: &ArrayStatus) {
     println!("array      {}", s.array_uuid);
     println!("generation {}", s.generation);
@@ -4553,6 +4599,9 @@ fn print_live(s: &ArrayStatus) {
             human(c.total),
             left.unwrap_or_default()
         );
+    }
+    for g in &s.growing {
+        println!("growing    {}", growing_words(g));
     }
     println!();
     for m in &s.members {

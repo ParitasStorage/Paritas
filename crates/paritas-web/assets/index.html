@@ -19,6 +19,7 @@
 <script src="/cache.js" defer></script>
 <script src="/empty.js" defer></script>
 <script src="/fscheck.js" defer></script>
+<script src="/grow.js" defer></script>
 <script src="/hardware.js" defer></script>
 <script src="/assign.js" defer></script>
 <script src="/actions.js" defer></script>
@@ -1118,6 +1119,10 @@
         <p class="note">A short test takes minutes; an extended one reads the whole
           disk and takes hours. The disk keeps working meanwhile, a little slower.
           A notification tells how each ends.</p>
+      </section>
+      <section class="panel" id="grow-panel" hidden>
+        <h2>Use All of This Disk</h2>
+        <div id="grow-body" class="stack"></div>
       </section>
       <section class="panel" id="fscheck-panel" hidden>
         <h2>Filesystem</h2>

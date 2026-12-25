@@ -711,6 +711,16 @@ pub enum Request {
     },
     /// End that before it is done: the old disk stays.
     CancelChange,
+    /// Have a data disk that is larger than what the array uses of it use
+    /// the rest, as far as the smallest parity disk goes: made ready in the
+    /// background, and used from the next start of the array on.
+    Grow {
+        /// The disk: `disk2`.
+        member: String,
+        /// End that instead: it stays as large as it is.
+        #[serde(default)]
+        cancel: bool,
+    },
     /// The checksums of the files on the data disks (see [`crate::sums`]).
     Checksums,
     /// Have them compared, or change when they are.
@@ -1254,6 +1264,39 @@ pub struct ArrayStatus {
     /// The change of a member's disk, if one is under way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changing: Option<ChangeStatus>,
+    /// Data disks that are to use more of their disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub growing: Vec<GrowStatus>,
+    /// Data disks that could.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room: Vec<RoomStatus>,
+}
+
+/// A data disk that is to use more of its disk (see [`Request::Grow`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrowStatus {
+    /// The disk, by name.
+    pub member: String,
+    /// Bytes made ready.
+    pub done: u64,
+    /// Bytes to make ready.
+    pub total: u64,
+    /// Its size then.
+    pub bytes: u64,
+    /// Whether it is larger at the next start of the array.
+    pub ready: bool,
+    /// About how long it takes yet, once that can be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u64>,
+}
+
+/// A data disk that could be larger than it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomStatus {
+    /// The disk, by name.
+    pub member: String,
+    /// Its size then.
+    pub bytes: u64,
 }
 
 /// The change of a member's disk, under way.
@@ -1990,6 +2033,8 @@ impl ArrayStatus {
             cache: None,
             emptying: None,
             changing: None,
+            growing: Vec::new(),
+            room: Vec::new(),
         };
         // After a crash without parity there is nothing to recompute.
         let alone = !status.members.iter().any(|m| m.name.starts_with("parity"));

@@ -572,6 +572,7 @@ pub struct Demo {
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
     emptying: crate::demo_empty::DemoEmpty,
+    growing: crate::demo_grow::DemoGrow,
 }
 
 /// The version the demo runs, and those it pretends are published.
@@ -1079,7 +1080,8 @@ impl Backend for Demo {
                 suspect: Vec::new(),
                 set_aside: None,
                 failed: None,
-                health: healthy(41, 38_102, "ST4000VN008").map(|h| DiskHealth {
+                bytes: self.growing.bytes(),
+                health: healthy(41, 38_102, "ST6000VN001").map(|h| DiskHealth {
                     state: HealthState::Warning,
                     problems: vec![
                         "8 sectors pending reallocation".into(),
@@ -1129,7 +1131,11 @@ impl Backend for Demo {
                     1 => Some("btrfs".into()),
                     _ => Some("xfs".into()),
                 };
-                let bytes = tb * TB;
+                let bytes = if slot == 3 {
+                    self.growing.bytes()
+                } else {
+                    tb * TB
+                };
                 // Used: 71%, 38%, 92% of disks 1 to 3; a new filesystem's own.
                 let used = [71, 38, 92, 0][slot] * bytes / 100 + 7_000_000_000;
                 DeviceStatus {
@@ -1197,6 +1203,7 @@ impl Backend for Demo {
                 }
             }
         }
+        let (growing, room) = self.growing.status();
         Ok(Some(ArrayStatus {
             pid: std::process::id(),
             array_uuid: DEMO_UUID.into(),
@@ -1228,6 +1235,8 @@ impl Backend for Demo {
                         seconds_left: Some(60 - took),
                     })
                 }),
+            growing,
+            room,
             members: {
                 let down = self.spun_down.lock().unwrap();
                 for m in &mut members {
@@ -1445,6 +1454,13 @@ impl Backend for Demo {
         ))
     }
 
+    fn grow(&self, member: &str, cancel: bool) -> Result<String, String> {
+        if self.state.lock().unwrap().stopped {
+            return Err("the array is not running".into());
+        }
+        self.growing.act(member, cancel)
+    }
+
     fn cancel_change(&self) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         let (name, disk, ..) = state.changing.take().ok_or("no disk is being changed")?;
@@ -1494,6 +1510,7 @@ impl Backend for Demo {
             transfers: Default::default(),
             cache: Default::default(),
             emptying: Default::default(),
+            growing: Default::default(),
         };
         let s = live.status()?.expect("not stopped");
         Ok(Some(paritasd::control::StoppedStatus {
@@ -1531,6 +1548,7 @@ impl Backend for Demo {
             return Err("the array is already running".into());
         }
         state.stopped = false;
+        self.growing.started();
         self.docker.set_array(true);
         self.vms.set_array(true);
         Ok("starting the array".into())

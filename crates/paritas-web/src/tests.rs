@@ -2309,6 +2309,40 @@ fn emptying_a_disk() {
     assert!(now().is_null());
 }
 
+/// A data disk uses more of its own disk once that is ready and the array
+/// was started again.
+#[test]
+fn growing_a_disk() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/grow.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/grow")).status, 405);
+    let (cookie, csrf) = login(&app);
+    let send = |body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/grow", body)
+        })
+    };
+    let now = || json(&get_in(&app, "/api/status"))["status"].clone();
+    let body = r#"{"member":"disk 4"}"#;
+    assert_eq!(app.respond(&post("/api/grow", body)).status, 401);
+    assert_eq!(send("{}").status, 400);
+    assert_eq!(now()["room"][0]["member"], "disk 4");
+    assert_eq!(send(r#"{"member":"disk 1"}"#).status, 409);
+    assert_eq!(
+        send(r#"{"member":"disk 4","cancel":true}"#).status,
+        409,
+        "not begun"
+    );
+    assert_eq!(send(body).status, 200);
+    assert!(now()["room"].is_null());
+    assert_eq!(now()["growing"][0]["ready"], false);
+    assert_eq!(send(r#"{"member":"disk 4","cancel":true}"#).status, 200);
+    assert!(now()["growing"].is_null());
+}
+
 /// A disk is taken out only once it is empty, and then it is gone.
 #[test]
 fn taking_a_disk_out() {

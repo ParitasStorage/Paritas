@@ -76,7 +76,9 @@
 //! and are recomputed by the next [`Array::resync`] that can read every
 //! data disk there ([`Array::parity_in_doubt`] says how much is left).
 
+mod growing;
 mod swap;
+pub use growing::{GrowStep, Growth};
 pub use swap::{Swap, SwapStep};
 
 use crate::array::{inspect, write_superblocks};
@@ -103,6 +105,7 @@ use paritas_core::engine::plan::{ReadSource, WriteMode};
 use paritas_core::format::Uuid;
 use paritas_core::format::bitmap::DirtyBitmap;
 use paritas_core::format::filling::Filling;
+use paritas_core::format::growing::Growing;
 use paritas_core::format::lost::Lost;
 use paritas_core::format::outdated::OutOfDate;
 use paritas_core::format::superblock::{MemberState, Superblock};
@@ -289,6 +292,9 @@ pub struct StartReport {
     pub unusable: Vec<(PathBuf, Error)>,
     /// The change of a member's disk that goes on (see [`Swap`]).
     pub changing: Option<Swap>,
+    /// Data disks that are larger from this start on, with their bytes
+    /// before and now (see [`Growth`]).
+    pub grown: Vec<(Member, u64, u64)>,
     /// Protection after start.
     pub health: Health,
 }
@@ -878,6 +884,13 @@ pub struct Array {
     doubtful: Mutex<BTreeMap<Member, Vec<Range<u64>>>>,
     /// When it was last recorded how far the change of a disk is.
     swap_recorded: Mutex<std::time::Instant>,
+    /// The data disks that are to grow, with how far each is. Locked after
+    /// the state, never before, and only for a moment.
+    growing: Mutex<BTreeMap<Member, Growing>>,
+    /// Held while that is worked on or given up. Locked before the state.
+    grow_io: Mutex<()>,
+    /// When it was last recorded how far that is.
+    grow_recorded: Mutex<std::time::Instant>,
     /// When the array started, and the last file I/O since, in
     /// milliseconds after it plus one (0: none yet): a parity check backs
     /// off while the shares are busy.
@@ -1185,6 +1198,8 @@ impl Array {
             disks.insert(member, disk);
         }
         repaired.retain(|(path, _)| assembly.present.values().any(|p| p == path));
+        // Disks whose rest is ready to be used are larger from here on.
+        let planned = growing::plan(&disks, &mut next, &filling);
 
         let region_size = next.region_size;
         let covered = covered_bytes(&next);
@@ -1365,7 +1380,10 @@ impl Array {
                 eprintln!("paritasd: {}: {e}", path.display());
             }
         }
-        let state = State {
+        let grown = growing::enlarge(&mut disks, &mut next, planned);
+        #[cfg(test)]
+        growing::tests::cut("partitions");
+        let mut state = State {
             view: ArrayView::new(&next),
             sb: next,
             disks,
@@ -1379,6 +1397,9 @@ impl Array {
         };
         state.write_superblock()?;
         state.write_record(&mut state.record.lock().unwrap())?;
+        #[cfg(test)]
+        growing::tests::cut("superblocks");
+        let left = growing::settle(&mut state);
         let array = Array {
             state: RwLock::new(state),
             tracker: Mutex::new(Tracker {
@@ -1402,6 +1423,9 @@ impl Array {
             set_aside: Mutex::new(SetAside::default()),
             doubtful: Mutex::default(),
             swap_recorded: Mutex::new(std::time::Instant::now()),
+            growing: Mutex::new(left),
+            grow_io: Mutex::default(),
+            grow_recorded: Mutex::new(std::time::Instant::now()),
             born: std::time::Instant::now(),
             last_io: AtomicU64::new(0),
             catch_up: Mutex::new(CatchUp::default()),
@@ -1416,6 +1440,7 @@ impl Array {
 
         let report = StartReport {
             changing: array.swapping(),
+            grown,
             was_clean,
             bitmap_lost,
             dirty_regions: array.dirty_regions(),
@@ -3556,6 +3581,7 @@ impl Array {
         if let Some(twin) = state.disks.values().find_map(MemberDisk::twin) {
             twin.checkpoint(state.sb.generation);
         }
+        growing::record(&state, &mut self.growing.into_inner().unwrap());
         loop {
             let r = state.flush_all().and_then(|()| {
                 let (slot, bytes) = t.bitmap.encode_next();
@@ -3686,7 +3712,7 @@ mod tests {
         }
 
         /// Inverts 4 KiB of a parity disk.
-        fn corrupt_parity(&self, i: usize, offset: u64) {
+        pub(in crate::runtime) fn corrupt_parity(&self, i: usize, offset: u64) {
             let m = MemberDisk::open(&self.disks[i].path, true).unwrap();
             let mut buf = vec![0u8; 4096];
             m.read_data(&mut buf, offset).unwrap();

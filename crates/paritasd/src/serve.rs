@@ -33,6 +33,7 @@ mod checksums;
 mod counting;
 mod emptying;
 mod fsck;
+mod growing;
 mod mirroring;
 mod mounting;
 mod recycling;
@@ -2249,6 +2250,7 @@ impl Shared<'_> {
                 erase,
             } => self.change_disk(&member, &disk, erase),
             Request::CancelChange => self.cancel_change(),
+            Request::Grow { member, cancel } => self.grow(&member, cancel),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
             Request::Create { .. } => Err(
@@ -2486,6 +2488,8 @@ impl Shared<'_> {
         let mut status = ArrayStatus::of(self.array, &self.devices);
         status.cache = self.cache_status().map(Box::new);
         status.changing = self.change_status();
+        status.growing = self.growing_status();
+        status.room = self.room_status();
         status.emptying = self
             .options
             .emptying
@@ -5015,6 +5019,7 @@ impl Idle<'_> {
             Request::Replace { .. }
             | Request::ChangeDisk { .. }
             | Request::CancelChange
+            | Request::Grow { .. }
             | Request::Format { .. }
             | Request::Shares
             | Request::SaveShare { .. }

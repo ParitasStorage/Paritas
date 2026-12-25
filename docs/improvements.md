@@ -183,11 +183,15 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   notification says so). They could be stopped, and started again, as for a stop of the array.
 - **A replacement disk's extra space is unused.** A *missing* member replaced by a
   larger disk gets a data region of the old size (design doc §7.1). Changing a disk that
-  is in use takes all of it (`paritas swap`, 2026-12-23); a disk replaced by a larger one can
-  be used in full only by changing it again. The rebuild could take the new size as well, as it does
+  is in use takes all of it (`paritas swap`, 2026-12-23); one replaced by a larger one uses the rest
+  after `paritas grow` only (2026-12-24), which takes one more pass and a restart of the array. The rebuild could take the new size as well, as it does
   for parity: past the old size a disk counts as zeros in parity. But if the new disk then fails before
   it is done, one of the old size would no longer do, so the size should change at the end only, as it
   does when a disk in use is changed.
+- **Growing a disk needs the array started again** (added 2026-12-24). The rest of its disk is made ready
+  while the shares are used, but its device keeps its size until the next start, as after a change of its
+  disk. Linux 6.16 can change a ublk device's size (`UBLK_U_CMD_UPDATE_SIZE`); the kernel of Paritas OS, 6.12,
+  cannot. The partition and the superblocks would then have to change with the array in use.
 - **Changing a disk is a first version** (added 2026-12-23), tried on the boot test's virtual
   disks. Not there:
   - If the new disk is not there when the array starts (a loose cable), what was copied is of no
@@ -324,11 +328,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 
 ## Usability
 
-- **A larger data disk's extra space waits for larger parity** (added
-  2026-12-21). A data disk larger than the smallest parity disk is added, but only that much
-  of it is used; the rest stays unpartitioned. Once parity is on larger disks (*Change…*), the
-  data region and its filesystem could be grown into the rest: `paritas grow <disk>`, zeroing
-  the new part first, as when a disk is changed.
 - **Assign Disks offers two parity disks** (added 2026-12-21). The format
   and `paritas add --parity` take up to six parity rows; the page, like
   Unraid, stops at Q.

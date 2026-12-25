@@ -206,7 +206,8 @@ fn protective_mbr(g: &Geometry) -> Vec<u8> {
 
 /// Writes a new partition table: protective MBR, primary and backup headers
 /// and entry arrays. Partitions must fit the usable area, not overlap, and be
-/// numbered 1 to 128. Does not flush.
+/// numbered 1 to 128. The backup is durable before the primary is touched;
+/// the primary is not until the caller flushes.
 pub fn write(dev: &BlockDevice, disk_guid: Uuid, partitions: &[Partition]) -> Result<()> {
     let g = Geometry::new(dev.size(), dev.logical_block_size())
         .ok_or_else(|| Error::Invalid(format!("{}: too small for a GPT", dev.path().display())))?;
@@ -221,12 +222,15 @@ pub fn write(dev: &BlockDevice, disk_guid: Uuid, partitions: &[Partition]) -> Re
     };
     let entries = padded(entries);
 
-    // Backup first, then primary, so a write torn by power loss leaves one valid table.
+    // Backup first, then primary, so a write torn by power loss leaves one
+    // valid table: with a flush between them, or the disk could write some of
+    // both first.
     dev.write_at(&entries, (g.last_lba - g.entry_blocks()) * bs)?;
     dev.write_at(
         &encode_header(&g, disk_guid, false, entries_crc),
         g.last_lba * bs,
     )?;
+    dev.flush()?;
     dev.write_at(&entries, 2 * bs)?;
     dev.write_at(&encode_header(&g, disk_guid, true, entries_crc), bs)?;
     dev.write_at(&protective_mbr(&g), 0)

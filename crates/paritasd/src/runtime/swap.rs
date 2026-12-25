@@ -152,6 +152,7 @@ impl Array {
             if Self::swap_of(&state).is_some() {
                 return Err(Error::State("a disk is being changed already".into()));
             }
+            self.not_growing(member)?;
             Self::not_a_member(&state, &dev)?;
             (entry.data_region_bytes, data_limit(&state.sb))
         };
@@ -187,6 +188,7 @@ impl Array {
         let (Some(disk), Some(entry)) = (disks.get_mut(&member), entry) else {
             return Err(Error::State("the disk failed meanwhile".into()));
         };
+        self.not_growing(member)?;
         let record = Filling {
             array_uuid: sb.array_uuid,
             member,
@@ -501,6 +503,18 @@ impl Array {
         if tests::CUT.with(|c| c.get()) {
             // As if the power went: only the new disk has heard.
             panic!("cut");
+        }
+        Ok(())
+    }
+
+    /// Refuses a member whose own disk is being made larger. The caller holds
+    /// the state.
+    fn not_growing(&self, member: Member) -> Result<()> {
+        if self.growing.lock().unwrap().contains_key(&member) {
+            return Err(Error::State(format!(
+                "{} is to use more of its own disk: end that first",
+                crate::names::member_name(member)
+            )));
         }
         Ok(())
     }

@@ -397,6 +397,10 @@ pub trait Backend: Send + Sync {
     fn cancel_change(&self) -> Result<String, String> {
         Err("this server cannot change disks".into())
     }
+    /// Has a data disk use the rest of its disk, or ends that.
+    fn grow(&self, _member: &str, _cancel: bool) -> Result<String, String> {
+        Err("this server cannot make disks larger".into())
+    }
     /// The checksums of the files on the data disks.
     fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {
         Err("the array's server has no checksums".into())
@@ -1412,6 +1416,13 @@ mod socket {
 
         fn cancel_change(&self) -> Result<String, String> {
             self.done(&Request::CancelChange)
+        }
+
+        fn grow(&self, member: &str, cancel: bool) -> Result<String, String> {
+            self.done(&Request::Grow {
+                member: member.into(),
+                cancel,
+            })
         }
 
         fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {

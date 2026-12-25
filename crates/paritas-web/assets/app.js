@@ -949,6 +949,7 @@ function showRoute() {
   if (window.paritasCache) window.paritasCache.render(route === 'storage/cache');
   if (window.paritasEmpty) window.paritasEmpty.render(route === 'disk');
   if (window.paritasFsCheck) window.paritasFsCheck.render(route === 'disk');
+  if (window.paritasGrow) window.paritasGrow.render(route === 'disk');
   if (window.paritasHardware) window.paritasHardware.show(route);
   if (window.paritasAssign) window.paritasAssign.show(route);
   if (window.paritasActions) window.paritasActions.show();
@@ -1290,6 +1291,7 @@ function render(body) {
   if (window.paritasCache) window.paritasCache.render(false);
   if (window.paritasEmpty) window.paritasEmpty.render(false);
   if (window.paritasFsCheck) window.paritasFsCheck.render(route === 'disk');
+  if (window.paritasGrow) window.paritasGrow.render(route === 'disk');
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
