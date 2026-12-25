@@ -1478,6 +1478,19 @@ test('an array without parity is made only when that is agreed to', async () => 
   await d.go('storage/assign');
   await d.until('!document.getElementById("assign-intro-create").hidden && [...(document.querySelector("[data-assign-slot=data0]") || { options: [] }).options].some((o) => o.value)');
   await d.js('(() => { const s = document.querySelector("[data-assign-slot=data0]"); s.value = [...s.options].find((o) => o.value && !o.disabled).value; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
+  // Up to six parity disks: each appears once the one before it is chosen, and
+  // goes with it.
+  const pick = (slot, any) => d.js(`(() => { const s = document.querySelector("[data-assign-slot=${slot}]"); s.value = ${any ? '[...s.options].find((o) => o.value && !o.disabled).value' : '""'}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  const slots = () => d.js('[...document.querySelectorAll("[data-assign-slot^=parity]")].map((s) => s.dataset.assignSlot).join(" ")');
+  await pick('parity0', true);
+  assert.equal(await slots(), 'parity0 parity1');
+  await pick('parity1', true);
+  await pick('parity2', true);
+  assert.equal(await slots(), 'parity0 parity1 parity2 parity3');
+  assert.match(await d.text('#assign-slots'), /Parity 3.*Parity 4/s);
+  assert.match(await d.text('#assign-summary'), /surviving any three disks failing/);
+  await pick('parity0', false);
+  assert.equal(await slots(), 'parity0');
   await d.until('/nothing protects/.test(document.getElementById("assign-summary").textContent)');
   assert.equal(await d.js('document.getElementById("assign-alone-label").hidden'), false);
   assert.equal(await d.js('document.getElementById("assign-apply").disabled'), true);

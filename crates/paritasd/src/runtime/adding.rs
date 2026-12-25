@@ -106,9 +106,9 @@ pub fn can_add(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{MIB, Rig};
+    use super::super::tests::{MIB, Rig, gf_mul};
     use super::*;
-    use crate::array::inspect;
+    use crate::array::{CreateSpec, create, inspect};
     use crate::device::tests::TempDisk;
     use crate::scan::probe_all;
     use paritas_core::format::superblock::MemberEntry;
@@ -155,6 +155,119 @@ mod tests {
         let added = a.add_data_disk(large.open(true)).unwrap();
         assert_eq!((place.member, place.used), (added.member, added.data_bytes));
         assert_eq!((place.whole, added.unused), (whole, whole - place.used));
+    }
+
+    fn whole(disk: &TempDisk) -> Vec<u8> {
+        let m = MemberDisk::open(&disk.path, false).unwrap();
+        let mut buf = vec![0; m.layout().data_bytes as usize];
+        m.read_data(&mut buf, 0).unwrap();
+        buf
+    }
+
+    /// Every parity disk holds what ADR 0004 says, worked out without the
+    /// engine's maths.
+    fn assert_rows(parity: &[TempDisk], data: &[TempDisk]) {
+        let power = |n: usize| (0..n).fold(1u8, |c, _| gf_mul(c, 2));
+        let inverse = |a: u8| (1..=255).find(|b| gf_mul(a, *b) == 1).unwrap();
+        let data: Vec<Vec<u8>> = data.iter().map(whole).collect();
+        for (row, disk) in parity.iter().enumerate() {
+            let found = whole(disk);
+            let mut want = vec![0; found.len()];
+            for (slot, d) in data.iter().enumerate() {
+                let c = match row {
+                    0 => 1,
+                    1 => power(slot),
+                    _ => inverse(power(row - 1) ^ inverse(power(slot))),
+                };
+                let times: Vec<u8> = (0..=255).map(|b| gf_mul(c, b)).collect();
+                want.iter_mut()
+                    .zip(d)
+                    .for_each(|(w, b)| *w ^= times[*b as usize]);
+            }
+            assert!(found == want, "parity row {row} is wrong");
+        }
+    }
+
+    /// With six parity disks, any six disks can be lost at once: what was on
+    /// them is read from the others, written to, and made anew on new disks.
+    #[test]
+    fn six_disks_lost_with_six_parity_disks() {
+        let mut data: Vec<TempDisk> = [24, 22, 20, 23].map(|s| TempDisk::new(s * MIB)).into();
+        let mut parity: Vec<TempDisk> = (0..6).map(|_| TempDisk::new(24 * MIB)).collect();
+        let paths =
+            |disks: &[TempDisk]| -> Vec<PathBuf> { disks.iter().map(|d| d.path.clone()).collect() };
+        // Half of them from the start, the others added.
+        create(&CreateSpec {
+            parity: paths(&parity[..3]),
+            data: paths(&data),
+            region_size: MIB,
+        })
+        .unwrap();
+        for (k, d) in data.iter().enumerate() {
+            let m = MemberDisk::open(&d.path, true).unwrap();
+            let len = m.layout().data_bytes;
+            let fill: Vec<u8> = (0..len).map(|i| (i * 31 / 7 + k as u64) as u8).collect();
+            m.write_data(&fill, 0).unwrap();
+        }
+        let start = |parity: &[TempDisk], data: &[TempDisk]| {
+            let found = probe_all(&[paths(parity), paths(data)].concat());
+            Array::start(found, &StartOptions::default()).unwrap().0
+        };
+        let finish = |a: &Array| while a.step().unwrap().is_some() {};
+        let a = start(&parity[..3], &data);
+        finish(&a);
+        for (row, disk) in parity.iter().enumerate().skip(3) {
+            let added = a.add_parity_disk(disk.open(true)).unwrap();
+            assert_eq!(added.member, Member::Parity(row));
+            finish(&a);
+        }
+        assert_eq!(a.health().spare_redundancy, Some(6));
+        let seven = TempDisk::new(24 * MIB);
+        assert!(a.add_parity_disk(seven.open(true)).is_err());
+        for n in 0..60u64 {
+            let at = n * 7919 * 4096 % (2 * MIB);
+            a.write((n % 4) as usize, at, &[n as u8; 4096], false)
+                .unwrap();
+        }
+        a.stop().unwrap();
+        assert_rows(&parity, &data);
+
+        // Every data disk and P and Q; then two data disks and the last four.
+        for (rows, slots) in [
+            (vec![0, 1], vec![0, 1, 2, 3]),
+            (vec![2, 3, 4, 5], vec![1, 2]),
+        ] {
+            let mut before: Vec<Vec<u8>> = data.iter().map(whole).collect();
+            for &row in &rows {
+                parity[row] = TempDisk::new(24 * MIB);
+            }
+            for &slot in &slots {
+                data[slot] = TempDisk::new(24 * MIB);
+            }
+            let a = start(&parity, &data);
+            assert_eq!(a.health().spare_redundancy, Some(0));
+            for (slot, kept) in before.iter_mut().enumerate() {
+                let mut got = vec![0; kept.len()];
+                a.read(slot, 0, &mut got).unwrap();
+                assert!(got == *kept, "disk {} is not what it was", slot + 1);
+                let at = MIB as usize + 8192 * slot;
+                a.write(slot, at as u64, &[0xC3; 4096], false).unwrap();
+                kept[at..at + 4096].fill(0xC3);
+            }
+            for &row in &rows {
+                a.replace(Member::Parity(row), parity[row].open(true))
+                    .unwrap();
+            }
+            for &slot in &slots {
+                a.replace(Member::Data(slot), data[slot].open(true))
+                    .unwrap();
+            }
+            finish(&a);
+            assert_eq!(a.health().spare_redundancy, Some(6));
+            a.stop().unwrap();
+            assert!(data.iter().map(whole).collect::<Vec<_>>() == before);
+            assert_rows(&parity, &data);
+        }
     }
 
     #[test]

@@ -3549,7 +3549,7 @@ mod tests {
     pub(super) const MIB: u64 = 1 << 20;
 
     /// GF(2⁸) multiply, bit by bit (independent of `paritas_core::gf`).
-    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    pub(in crate::runtime) fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         let mut p = 0u8;
         while b != 0 {
             if b & 1 != 0 {

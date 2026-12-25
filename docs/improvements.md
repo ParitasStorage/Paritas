@@ -323,9 +323,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
 
 ## Usability
 
-- **Assign Disks offers two parity disks** (added 2026-12-21). The format
-  and `paritas add --parity` take up to six parity rows; the page, like
-  Unraid, stops at Q.
 - **The boot stick is hidden from the disk lists by its mount at /boot**
   (added 2026-12-21). On the Paritas OS that is the stick; on a Debian
   system with a separate `/boot` partition, the system disk is hidden

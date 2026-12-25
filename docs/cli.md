@@ -688,7 +688,8 @@ Logged in, it can also:
   its size used and its state.
   - **With no array yet** (*Create array…* on Storage leads there), each
     slot has a choice of the unassigned disks: parity P and disk 1 at least,
-    then parity Q and more data disks as wanted, as `paritas create` does.
+    then parity Q (up to six parity disks are possible) and more data disks as wanted, as `paritas
+    create` does.
     It shows the space for files and how many disks may fail, how much of
     each data disk larger than the smallest parity disk is used (and that
     making the largest disks parity uses all of every disk), warns of disks
@@ -697,8 +698,8 @@ Logged in, it can also:
     no old partition table or filesystem shows through). Disks in use
     cannot be chosen. The array then starts by itself, computing parity in
     the background.
-  - **With an array**, the empty slots (the next data disk, and parity Q
-    while there is only P) take a disk, as `paritas add` (and `--parity`)
+  - **With an array**, the empty slots (the next data disk, and the next parity
+    disk, up to six) take a disk, as `paritas add` (and `--parity`)
     does: with the array stopped (a *Stop the array* button is there while
     it runs), every member active (it says which to wait for or replace
     first), and after asking before erasing a disk that is not blank. It

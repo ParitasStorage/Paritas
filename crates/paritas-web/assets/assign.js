@@ -10,8 +10,8 @@
 'use strict';
 
 (() => {
-  // The most parity disks offered here (P and Q).
-  const MAX_PARITY = 2;
+  // The most parity disks there can be.
+  const MAX_PARITY = 6;
 
   let disks = [];
   let readAt = 0;
@@ -28,7 +28,9 @@
   const dirty = (d) => d.contents.kind !== 'blank';
   // What a disk holds as a member: its data region, or the whole disk.
   const dataBytes = (d) => d.data_bytes || d.bytes;
-  const PARITY_NAMES = ['P', 'Q'];
+  // As the server names them: P, Q, then 3 and up.
+  const parityName = (i) => ['P', 'Q'][i] || String(i + 1);
+  const anyOf = (n) => (n === 1 ? 'one disk' : `${['two', 'three', 'four', 'five', 'six'][n - 2]} disks`);
 
   // A <select> of the disks that can take a slot; `taken` are chosen
   // elsewhere.
@@ -95,11 +97,11 @@
     for (let i = 0; i < MAX_PARITY; i += 1) {
       const id = `parity${i}`;
       if (i > 0 && !chosen[`parity${i - 1}`] && !chosen[id]) break;
-      const select = picker(`assign-${id}`, `Disk for parity ${PARITY_NAMES[i]}`, chosen[id] || '', taken);
+      const select = picker(`assign-${id}`, `Disk for parity ${parityName(i)}`, chosen[id] || '', taken);
       select.dataset.assignSlot = id;
       const d = byPath(chosen[id]);
-      rows.push(row(`Parity ${PARITY_NAMES[i]}`, select, d ? human(dataBytes(d)) : '—', i === 0 ? 'Recommended' : 'Optional',
-        null, i === 0 ? (d ? null : 'Protects the other disks: any one of them can fail without losing a file. It has to be the largest.') : 'A second parity disk: the array survives any two disks failing.'));
+      rows.push(row(`Parity ${parityName(i)}`, select, d ? human(dataBytes(d)) : '—', i === 0 ? 'Recommended' : 'Optional',
+        null, i === 0 ? (d ? null : 'Protects the other disks: any one of them can fail without losing a file. It has to be the largest.') : i === 1 ? 'A second parity disk: the array survives any two disks failing.' : `Rarely needed, for arrays of very many disks: any ${anyOf(i + 1)} can fail then.`));
     }
     const p = plan();
     const dataKeys = Object.keys(chosen).filter((k) => k.startsWith('data') && chosen[k]);
@@ -130,7 +132,7 @@
       : p.alone
       ? `${plural(p.data.length, 'data disk', 'data disks')} and no parity disk: ${human(usableBytes)} for files, which nothing protects.`
       : `${plural(p.data.length, 'data disk', 'data disks')} and ${plural(p.parity.length, 'parity disk', 'parity disks')}: ` +
-        `${human(usableBytes)} for files, surviving any ${p.parity.length === 1 ? 'one disk' : 'two disks'} failing.` +
+        `${human(usableBytes)} for files, surviving any ${anyOf(p.parity.length)} failing.` +
         (capped.length
           ? ` ${capped.map((d) => d.path).join(' and ')} ${capped.length === 1 ? 'is' : 'are'} larger than parity, and only ` +
             'partly used: make the largest disks parity to use all of every disk.'
@@ -215,10 +217,10 @@
     for (const m of parity) rows.push(...memberRow(m));
     // The next parity row, empty.
     if (parity.length < MAX_PARITY) {
-      const name = `Parity ${PARITY_NAMES[parity.length]}`;
-      rows.push(emptyRow('parity', name, `a parity disk at least as large as the largest data disk (${human(largestData)})`, blocked, taken, (d) => {
+      const name = `Parity ${parityName(parity.length)}`;
+      rows.push(emptyRow('parity', name, `a parity disk at least as large as the largest data disk (${human(largestData)})${parity.length < 2 ? '' : '. Rarely needed: only for arrays of very many disks'}`, blocked, taken, (d) => {
         if (dataBytes(d) < largestData) return `Too small: parity must hold ${human(largestData)}.`;
-        if (dataBytes(d) > largestParity) return `Uses ${human(largestParity)} of its ${human(dataBytes(d))}: as much as parity ${PARITY_NAMES[0]}.`;
+        if (dataBytes(d) > largestParity) return `Uses ${human(largestParity)} of its ${human(dataBytes(d))}: as much as the largest parity disk.`;
         return null;
       }, (d) => Math.min(dataBytes(d), largestParity)));
     }
@@ -465,7 +467,8 @@
     if (t.dataset.assignSlot) {
       chosen[t.dataset.assignSlot] = t.value;
       // A slot emptied: the optional ones after it go too (P before Q).
-      if (!t.value && t.dataset.assignSlot === 'parity0') delete chosen.parity1;
+      const emptied = !t.value && t.dataset.assignSlot.startsWith('parity') ? Number(t.dataset.assignSlot.slice(6)) : MAX_PARITY;
+      for (let i = emptied + 1; i < MAX_PARITY; i += 1) delete chosen[`parity${i}`];
     } else if (t.dataset.assignNew === 'change') {
       pending = { ...pending, disk: t.value };
       $('assign-error').textContent = '';

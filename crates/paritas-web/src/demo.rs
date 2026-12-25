@@ -1361,7 +1361,9 @@ impl Backend for Demo {
             );
         }
         if parity {
-            return Err("this demo array has two parity disks, P and Q, already".into());
+            return Err(
+                "this demo keeps to two parity disks, P and Q: a server takes up to six".into(),
+            );
         }
         let busy = match &state.replaced {
             None => Some("disk 3 is Missing"),
