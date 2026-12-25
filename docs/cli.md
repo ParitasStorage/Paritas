@@ -1880,10 +1880,62 @@ as `paritas-settings-<day of the week>.tar`. They are kept in
 `/etc/paritas/transfer-plans.json`, with the password for the other computer if
 it needs one: readable by root only, never shown again.
 
+### `paritas mirror show | key [--enter] | accept | send <SHARE> [--to <SERVER>] [OPTIONS] | versions <SHARE> [--to <SERVER>] | forget <SERVER>`
+
+Mirror Backup: shares are sent to another Paritas server on a schedule, encrypted
+here first, with their versions. The other server takes them in with `paritas
+mirror receive`, below. The Paritas OS only; needs `paritas serve`. Not tried
+between two real servers yet, and not there yet: getting files back with a command, removing old
+versions, and the web page.
+
+- `accept` reads the other server's invitation from standard input (paste it, then
+  press Enter; a mail may have broken it into lines if it is piped in). It installs the package `restic`, looks for
+  the server on each of the addresses in the invitation, and makes it ready to take
+  copies in. The invitation holds that server's whole certificate: one that
+  answers with another is refused.
+- `key` prints the key the copies are encrypted with, 28 letters and digits in seven groups. It is made
+  once, for all servers and shares. **Without it nobody can read the copies, you neither**: write it down,
+  and keep it somewhere else than on this server. `key --enter` reads it from
+  standard input, as proof that it was written down; nothing is sent before that. Capitals and
+  hyphens do not matter there. On a server that sends to nobody yet, it takes the key of an earlier server
+  instead.
+- `send photos` sends that share, every day at 02:00 unless something else is
+  chosen. Given again, it changes what is given and leaves the rest:
+
+  | Option | Meaning |
+  | --- | --- |
+  | `--to <SERVER>` | The server, by its name or login as shown; needed if there is more than one. |
+  | `--at <HH:MM>` | The time of day. |
+  | `--days <DAYS>` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`, with commas between, or `every`. |
+  | `--limit <KIB>` | The most it may send, in KiB a second, 16 or more; 0 for no limit. |
+  | `--now` | Send it now too. |
+  | `--pause [BOOL]` | Let it wait; `--pause false` goes on. |
+  | `--stop` | Send it no more. The copies there stay. |
+
+- `versions photos` lists the versions the other server has, the newest first: the name, the time, and how
+  many files and bytes are in each.
+- `show` prints whether the key was typed back, the servers, and each share with
+  its days, its time and how it went last.
+- `forget` sends nothing more to a server. The copies there stay.
+
+Each run takes a snapshot of the share, sends what the other server does not have yet, and
+removes the snapshot. Where a disk has ext4, which has no snapshots, the share is sent as
+it is, and files may change meanwhile. A share is not sent while one of its disks is not mounted or is being checked, as
+its files would seem to be deleted. A run that was stopped goes on from what is there already; one that was missed, as the
+server was off, is made up for once. A run that fails is told of the first time and each seventh time after that, with the
+age of the last copy, as is the first that works again.
+
+What is set is kept in `/etc/paritas/mirror-sending.json`, for root only, with the key and the
+logins: they are in the backups of the settings too. Do not keep one of those with whoever has the copies.
+
+The other server has the copies as an ordinary [restic](https://restic.net/) repository. Any restic
+opens it, with the key as the password, exactly as it is shown: in capitals, with the hyphens. The
+[guide](https://github.com/ParitasStorage/ParitasOS/blob/development/docs/wiki/Mirror-Backup.md) has the steps.
+
 ### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> | end <NAME> [--delete [--yes]]`
 
 Mirror Backup: this server takes in the encrypted copies of other Paritas
-servers. (Sending copies is not there yet.) The Paritas OS only; needs
+servers, sent with the commands above. The Paritas OS only; needs
 `paritas serve`. `on` installs the package `restic`, which does the work.
 
 - `on --share backups` keeps the copies in the folder *Mirror Backups* of
@@ -1892,7 +1944,7 @@ servers. (Sending copies is not there yet.) The Paritas OS only; needs
   together may take, in GiB; 0 for no limit. While there are copies, they
   stay in their share.
 - `invite "Ann's"` prints a text to give to the other server: this one's
-  addresses, the fingerprint of its certificate, and a login made for that
+  addresses, its certificate, and a login made for that
   server alone. Who has the text can send copies here until it ends, so give
   it in a way nobody else reads. It is shown this once, and forgotten after a
   day if it was not used.

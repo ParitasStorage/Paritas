@@ -238,15 +238,12 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   another place, or a friend's, each keeping the other's (HexOS has this as
   *Buddy Backup*).
 
-  What is there already, and is not it: *File Transfer* copies what is
-  ticked once, by hand, to any computer with SSH, FTP or SMB, and keeps no
+  What is there already, and is not it: *File Transfer* copies to any computer with
+  SSH, FTP or SMB, by hand or on a schedule, not encrypted there, and keeps no
   versions; *Remote Access* (Tailscale) lets two servers in different homes
-  reach each other without opening a router. Mirror Backup would use both:
-  the copying of the first, over the network of the second. New is all that
-  follows:
-  - The two servers paired once, from the web page, by exchanging keys
-    over HTTPS (not the web password); the copy runs over SSH with that
-    key, limited to receiving replicas. A code one person reads to the
+  reach each other without opening a router, and Mirror Backup goes over it. All that
+  follows was wanted for it; what is done is said below:
+  - The two servers paired once, from the web page: an invitation that one person gives to the
     other, and nothing to know of keys or addresses.
   - **Encrypted before it leaves**, always to a server of someone else's,
     and by choice to one's own: contents and names. The friend sees how much
@@ -276,8 +273,12 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   - Either direction, and one server receiving from several.
 
   **Begun 2026-12-25** ([ADR 0006](adr/0006-mirror-backup.md)): a server takes copies in
-  (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`). Not yet: all of
-  the sending side, the web page, removing old versions, a notification where the
+  (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`), and sends its
+  own shares, encrypted, on days and at a time chosen, from a snapshot (`paritas mirror accept`, `key`,
+  `send`, `versions`), not yet tried between two servers. Not yet: restoring by a command, removing old versions, the web
+  page, the first copy on a disk that is carried over, a folder instead of a whole share, reading
+  back now and then what is there, a new server that has the key only (its invitation leads to a new, empty
+  folder), a notification where the
   receiver is full, and following the share the copies are in when that is renamed. Who may write to that share
   cannot open the copies, but can rename their folder: a share of their own, not shared over the network, is
   best, and should be what the page suggests.

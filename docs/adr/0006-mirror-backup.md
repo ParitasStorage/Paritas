@@ -1,6 +1,7 @@
 # ADR 0006: Mirror Backup keeps restic repositories on another Paritas server
 
-- **Status:** Accepted: restic (2026-12-25, by the maintainer). The receiving side is built
+- **Status:** Accepted: restic (2026-12-25, by the maintainer). Receiving and sending are built; sending has not been
+  tried between two real servers yet
 - **Date:** 2026-12-25
 
 ## Context
@@ -28,7 +29,7 @@ restic (option 3), with its own server, as a package like rclone. Nobody has to 
 backup can be read without Paritas, with any restic and the key.
 
 1. **Pairing.** The receiving server makes an *invitation*, a text to paste on the sending one. It has the
-   addresses, the certificate's fingerprint, and a login for that pair alone. No SSH, no shell, never the web
+   addresses, the whole certificate, so that nothing has to be fetched and believed, and a login for that pair alone. No SSH, no shell, never the web
    password, and no new way into the web page: the login opens one folder of the receiving program. An invitation
    nobody used is forgotten after a day. (A short code typed in within minutes was the first idea. It would have
    needed something on the web page that answers without a login.)

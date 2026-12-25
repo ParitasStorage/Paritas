@@ -42,7 +42,7 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
 - **The `paritas` command**, for the same things in a terminal: its
   [manual](docs/cli.md).
 
-Wanted, and not there yet: Mirror Backup (a server takes in copies of others, but does not send its own), encryption, more than one cache, tiers of
+Wanted, and not there yet: the rest of Mirror Backup (encrypted copies on another server are made by the command line only), encryption, more than one cache, tiers of
 storage by speed, testing a new disk before it is used, starting disks in stages, and plugins. What comes
 when is in the [roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md).
 
