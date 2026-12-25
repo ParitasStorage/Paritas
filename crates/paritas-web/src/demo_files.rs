@@ -99,6 +99,27 @@ impl Default for DemoFiles {
                 add(place, path, *node);
             }
         }
+        // The snapshots of media: as it is, and with what was deleted since.
+        let mut then: Vec<(String, Node)> = tree
+            .iter()
+            .filter(|((place, path), _)| place == "share/media" && !path.starts_with(".recycle"))
+            .map(|((_, path), (node, _))| (path.clone(), *node))
+            .collect();
+        then.push((
+            "photos/2024/before-the-storm.jpg".into(),
+            Node::File(6_100_000),
+        ));
+        for time in crate::demo_snapshots::times() {
+            let at = paritasd::snapshots::name_of(time);
+            let mut keep = |path: String, node| {
+                let place = "snapshots/media".to_string();
+                tree.insert((place, path), (node, WHEN));
+            };
+            keep(at.clone(), Node::Dir);
+            for (path, node) in &then {
+                keep(format!("{at}/{path}"), *node);
+            }
+        }
         DemoFiles {
             tree: Mutex::new(tree),
             jobs: std::sync::Arc::new(FileJobs::default()),
@@ -130,6 +151,7 @@ impl DemoFiles {
             label: label.into(),
             path: PathBuf::from(match place.split_once('/') {
                 Some(("share", n)) => format!("/mnt/user/{n}"),
+                Some(("snapshots", n)) => format!("/mnt/snapshots/{n}"),
                 Some(("disk", n)) => format!("/mnt/disk{n}"),
                 Some((_, n)) => format!("/mnt/disks/{n}"),
                 None => String::new(),
@@ -155,6 +177,13 @@ impl DemoFiles {
             root(
                 "share/media",
                 "media",
+                "fuse.mergerfs",
+                16_000 * GIB,
+                9_100 * GIB,
+            ),
+            root(
+                "snapshots/media",
+                "media: Snapshots",
                 "fuse.mergerfs",
                 16_000 * GIB,
                 9_100 * GIB,

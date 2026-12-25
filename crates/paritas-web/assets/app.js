@@ -2796,6 +2796,7 @@ function renderShares(body) {
       const rules = [ALLOCATIONS[c.allocation] || c.allocation];
       if (c.keep_together) rules.push('folders kept together');
       if (c.min_free) rules.push(`leave ${human(c.min_free)} free`);
+      if (c.snapshots) rules.push(`snapshots: ${paritasSnapshots.words(c.snapshots)}`);
       if (c.cache && c.cache !== 'no') rules.push(CACHE_MODES[c.cache] || `cache ${c.cache}`);
       const actions = el('td', { className: 'actions' });
       if (session.logged_in) {
@@ -2803,7 +2804,10 @@ function renderShares(body) {
         edit.dataset.shareEdit = c.name;
         const remove = el('button', { type: 'button', className: 'button small' }, 'Remove');
         remove.dataset.shareRemove = c.name;
-        actions.append(edit, remove);
+        const snapshots = el('button', { type: 'button', className: 'button small' }, 'Snapshots…');
+        snapshots.dataset.shareSnapshots = c.name;
+        snapshots.setAttribute('aria-label', `Snapshots of ${c.name}`);
+        actions.append(edit, snapshots, remove);
       }
       return el(
         'tr',
@@ -2893,6 +2897,7 @@ function openShare(name) {
     $('share-recycle').append(el('option', { value: keep }, `Keep what is deleted for ${keep} days`));
   }
   $('share-recycle').value = keep;
+  paritasSnapshots.fill(c.snapshots);
   $('share-smb').value = c.smb.security;
   $('share-hidden').checked = c.smb.hidden;
   $('share-tm').checked = Boolean(c.smb.time_machine);
@@ -2988,6 +2993,7 @@ async function submitShare(event) {
     keep_together: $('share-together').checked,
     min_free: Math.round(gib * 2 ** 30),
     disks,
+    snapshots: paritasSnapshots.chosen(),
     smb: {
       security: $('share-smb').value,
       hidden: $('share-hidden').checked,
@@ -4990,6 +4996,7 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.member) openReplace(target.dataset.member);
   else if (target.dataset.format) openFormat(target.dataset.format);
   else if (target.dataset.shareEdit) openShare(target.dataset.shareEdit);
+  else if (target.dataset.shareSnapshots) paritasSnapshots.show(target.dataset.shareSnapshots);
   else if (target.dataset.shareRemove) removeShare(target.dataset.shareRemove);
   else if (target.id === 'share-new') openShare(null);
   else if (target.dataset.userPassword) openUser(target.dataset.userPassword);

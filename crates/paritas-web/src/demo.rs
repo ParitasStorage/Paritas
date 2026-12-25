@@ -485,6 +485,12 @@ fn initial_shares() -> Vec<(ShareConfig, bool)> {
             ShareConfig {
                 name: "media".into(),
                 keep_together: true,
+                snapshots: paritasd::snapshots::Keep {
+                    hourly: 24,
+                    daily: 7,
+                    weekly: 4,
+                    monthly: 0,
+                },
                 cache: paritasd::cache::CacheMode::Yes,
                 min_free: 20 << 30,
                 smb: SmbExport {
@@ -561,6 +567,7 @@ pub struct Demo {
     ups: crate::demo_ups::DemoUps,
     sas: crate::demo_sas::DemoSas,
     sums: crate::demo_sums::DemoSums,
+    snapshots: crate::demo_snapshots::DemoSnapshots,
     transfers: crate::demo_transfers::DemoTransfers,
     /// The demo's cache.
     cache: crate::demo_cache::DemoCache,
@@ -1483,6 +1490,7 @@ impl Backend for Demo {
             ups: Default::default(),
             sas: Default::default(),
             sums: Default::default(),
+            snapshots: Default::default(),
             transfers: Default::default(),
             cache: Default::default(),
             emptying: Default::default(),
@@ -2201,6 +2209,20 @@ impl Backend for Demo {
 
     fn start_transfer(&self, t: paritasd::transfers::Transfer) -> Result<String, String> {
         self.transfers.start(&self.files.jobs, t)
+    }
+
+    fn snapshots(&self, share: &str) -> Result<paritasd::snapshots::ShareSnapshots, String> {
+        Ok(self.snapshots.info(share))
+    }
+
+    fn snapshots_act(
+        &self,
+        share: &str,
+        action: &str,
+        label: Option<String>,
+        time: Option<u64>,
+    ) -> Result<String, String> {
+        self.snapshots.act(share, action, label, time)
     }
 
     fn checksums(&self) -> Result<paritasd::sums::SumsInfo, String> {

@@ -1359,3 +1359,33 @@ test('an array without parity is made only when that is agreed to', async () => 
   assert.deepEqual([asked.parity, asked.data.length, asked.unprotected], [[], 1, true]);
   await d.load('dashboard');
 });
+
+test('snapshots of a share: chosen, taken, opened and removed', async () => {
+  await d.go('shares');
+  const row = '[...document.querySelectorAll("#shares tr")].find((r) => r.querySelector("th") && /^media/.test(r.querySelector("th").textContent))';
+  await d.until(`${row} && /snapshots: 24 hourly, 7 daily, 4 weekly/.test(${row}.innerText)`);
+  // Saving something else keeps them.
+  await d.js(`${row}.querySelector("[data-share-edit]").click()`);
+  await d.until('document.getElementById("share-dialog").open');
+  assert.equal(await d.js('document.getElementById("share-snapshots").value'), 'month');
+  await d.set('share-snapshots', 'year');
+  await d.js('document.getElementById("share-form").requestSubmit()');
+  await d.until(`!document.getElementById("share-dialog").open && /4 weekly, 12 monthly/.test(${row}.innerText)`);
+  await d.js(`${row}.querySelector("[data-share-snapshots]").click()`);
+  const rows = () => d.js('document.querySelectorAll("#snapshots-rows tr").length');
+  await d.until('document.querySelectorAll("#snapshots-rows tr").length === 9');
+  assert.match(await d.js('document.getElementById("snapshots-rows").innerText'), /Before sorting the photos/);
+  await d.set('snapshots-label', 'Before the move');
+  await d.js('document.getElementById("snapshots-form").requestSubmit()');
+  await d.until('/Before the move/.test(document.querySelector("#snapshots-rows tr").innerText)');
+  await d.js('window.confirm = () => true; [...document.querySelectorAll("#snapshots-rows tr")][0].querySelector("button").click()');
+  await d.until('document.querySelectorAll("#snapshots-rows tr").length === 9');
+  assert.equal(await rows(), 9);
+  // In the File Explorer, where what was deleted since still is.
+  await d.js('document.querySelector("#snapshots-rows a").click()');
+  await d.until('!document.getElementById("snapshots-dialog").open && location.hash.startsWith("#/files/snapshots%2Fmedia/")');
+  await d.until('/photos/.test(document.querySelector(".page:not([hidden])").innerText)');
+  const at = decodeURIComponent(await d.js('location.hash')).split('/').pop();
+  await d.go(`files/snapshots%2Fmedia/${encodeURIComponent(at)}/photos/2024`);
+  await d.until('/before-the-storm\\.jpg/.test(document.querySelector(".page:not([hidden])").innerText)');
+});

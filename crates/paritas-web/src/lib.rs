@@ -176,6 +176,7 @@ mod demo_files;
 mod demo_hardware;
 mod demo_history;
 mod demo_sas;
+mod demo_snapshots;
 mod demo_sums;
 mod demo_tailscale;
 mod demo_transfers;
@@ -205,6 +206,7 @@ const UPS_JS: &str = include_str!("../assets/ups.js");
 const CERTIFICATE_JS: &str = include_str!("../assets/certificate.js");
 const SAS_JS: &str = include_str!("../assets/sas.js");
 const SUMS_JS: &str = include_str!("../assets/sums.js");
+const SNAPSHOTS_JS: &str = include_str!("../assets/snapshots.js");
 const TRANSFER_JS: &str = include_str!("../assets/transfer.js");
 const CACHE_JS: &str = include_str!("../assets/cache.js");
 const EMPTY_JS: &str = include_str!("../assets/empty.js");
@@ -645,6 +647,7 @@ impl<'a> App<'a> {
             "/history.js" => Reply::new(200, "text/javascript; charset=utf-8", HISTORY_JS),
             "/usage.js" => Reply::new(200, "text/javascript; charset=utf-8", USAGE_JS),
             "/sums.js" => Reply::new(200, "text/javascript; charset=utf-8", SUMS_JS),
+            "/snapshots.js" => Reply::new(200, "text/javascript; charset=utf-8", SNAPSHOTS_JS),
             "/transfer.js" => Reply::new(200, "text/javascript; charset=utf-8", TRANSFER_JS),
             "/docker-templates.js" => {
                 Reply::new(200, "text/javascript; charset=utf-8", DOCKER_TEMPLATES_JS)

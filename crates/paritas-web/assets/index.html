@@ -29,6 +29,7 @@
 <script src="/certificate.js" defer></script>
 <script src="/sas.js" defer></script>
 <script src="/sums.js" defer></script>
+<script src="/snapshots.js" defer></script>
 <script src="/transfer.js" defer></script>
 <script src="/console.js" defer></script>
 </head>
@@ -3378,6 +3379,30 @@
   </form>
 </dialog>
 
+<dialog id="snapshots-dialog" class="wide" aria-labelledby="snapshots-title">
+  <form id="snapshots-form">
+    <h2 id="snapshots-title">Snapshots</h2>
+    <label for="snapshots-label">Take one now, called</label>
+    <div class="input-row">
+      <input type="text" id="snapshots-label" autocomplete="off" maxlength="80" placeholder="Before the move">
+      <button type="submit" class="button primary" id="snapshots-take">Take One Now</button>
+    </div>
+    <p class="dialog-note">One made by hand stays until you remove it. To get something back, open a snapshot,
+      choose the file or folder, and copy it to where it belongs.</p>
+    <div class="table-wrap" id="snapshots-table" hidden>
+      <table>
+        <thead><tr><th scope="col">Taken</th><th scope="col">Name</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody id="snapshots-rows"></tbody>
+      </table>
+    </div>
+    <p id="snapshots-none" class="muted" hidden>None yet. Have them taken by themselves (Edit…), or take one now.</p>
+    <p class="form-error" id="snapshots-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Close</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="share-dialog" aria-labelledby="share-title">
   <form id="share-form">
     <h2 id="share-title">New share</h2>
@@ -3449,6 +3474,11 @@
         goes on taking room until then. What is overwritten, or deleted over NFS or by programs on the
         server, is not kept.</p>
     </div>
+    <label for="share-snapshots">Snapshots</label>
+    <select id="share-snapshots"></select>
+    <p class="dialog-note">How the share was at earlier times: in the File Explorer, and in Windows under
+      <em>Previous Versions</em>. They take only the room of what changed since, and cannot be written to
+      over the network. They are on the same disks, so they are no backup.</p>
     <label for="share-nfs">NFS clients (such as <code>192.168.1.0/24</code>; empty: not shared)</label>
     <input type="text" id="share-nfs" autocomplete="off" spellcheck="false">
     <label class="confirm"><input type="checkbox" id="share-nfs-ro"> <span>NFS clients only read</span></label>
