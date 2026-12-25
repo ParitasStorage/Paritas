@@ -24,6 +24,12 @@ pub enum SumsCommand {
         /// The days.
         days: u32,
     },
+    /// Repair a damaged file from parity and the other disks. It is written
+    /// only if that gives its old contents back, which its checksum tells.
+    Mend {
+        /// The file, as "show" names it.
+        file: String,
+    },
     /// Take a file as it is now, though its contents changed: it is right.
     Accept {
         /// The file, as "show" names it.
@@ -54,6 +60,7 @@ pub fn sums_cmd(action: SumsCommand) -> CmdResult {
         SumsCommand::Resume => act("resume", None, None),
         SumsCommand::Cancel => act("cancel", None, None),
         SumsCommand::Every { days } => act("schedule", Some(days), None),
+        SumsCommand::Mend { file } => act("mend", None, Some(file)),
         SumsCommand::Accept { file } => act("accept", None, Some(file)),
     }
 }
@@ -94,6 +101,12 @@ fn show(i: &SumsInfo) {
             Wrong::Unreadable => "cannot be read",
         };
         println!("{how}: {}", d.path);
+        if d.mending {
+            println!("  it is being repaired from parity");
+        }
+        if let Some(why) = &d.not_mended {
+            println!("  not repaired: {why}");
+        }
     }
     if i.more_damaged {
         println!("and more");

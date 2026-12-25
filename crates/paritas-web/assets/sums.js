@@ -80,7 +80,20 @@
         accept.addEventListener('click', () => {
           if (window.confirm(`Take ${d.path} as it is now? Only if you opened it and it is right: it is not reported again.`)) act(accept, { action: 'accept', path: d.path });
         });
-        return el('li', {}, el('span', { className: 'mono' }, d.path), el('span', { className: 'muted' }, `${HOW[d.wrong] || d.wrong} · found ${when(d.found)}`), d.wrong === 'changed' ? accept : null);
+        const mend = el('button', { type: 'button', className: 'button small' }, 'Repair from Parity');
+        mend.title = 'Make it anew from parity and the other disks. It is written only if that gives its old contents back.';
+        mend.setAttribute('aria-label', `Repair ${d.path} from parity`);
+        mend.addEventListener('click', () => act(mend, { action: 'mend', path: d.path }));
+        const how = d.mending ? 'Being repaired from parity…' : `${HOW[d.wrong] || d.wrong} · found ${when(d.found)}`;
+        return el(
+          'li',
+          {},
+          el('span', { className: 'mono' }, d.path),
+          el('span', { className: 'muted' }, how),
+          d.mending ? null : mend,
+          d.wrong === 'changed' && !d.mending ? accept : null,
+          d.not_mended ? el('span', { className: 'crit-text' }, `Not repaired: ${d.not_mended}.`) : null,
+        );
       }),
       ...(info.more_damaged ? [el('li', { className: 'muted' }, 'And more.')] : []),
     );

@@ -2720,6 +2720,60 @@ impl Array {
             .is_some_and(|run| run.regions.iter().any(|r| overlaps(r * rs, rs)))
     }
 
+    /// What data slot `slot` should hold from `offset` on, made from parity and
+    /// the other disks: its own disk is not read. An error where they cannot
+    /// give it, as while a disk is missing or a rebuild runs.
+    pub fn made_from_parity(&self, slot: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let range = offset..offset + buf.len() as u64;
+        let _lock = self.locks.lock(range.clone());
+        let state = self.state();
+        let member = Member::Data(slot);
+        let mut sources = RequestIo::new(&state);
+        for seg in state.view.segments(range) {
+            let plan = state
+                .view
+                .reconstruction_of_all(&[member], seg.start)
+                .ok_or_else(|| Error::State("parity does not cover it now".into()))?;
+            let outputs = reconstruct_all(&mut sources, &plan, &seg).map_err(exec_error)?;
+            let index = plan.lost().iter().position(|&m| m == member).unwrap();
+            let (from, to) = ((seg.start - offset) as usize, (seg.end - offset) as usize);
+            buf[from..to].copy_from_slice(&outputs[index]);
+        }
+        Ok(())
+    }
+
+    /// Writes `right` to the disk of data slot `slot` at `offset`, where it
+    /// holds `wrong`, and leaves parity alone: for bytes that changed on the
+    /// disk by themselves, which parity still has as they were. `false` if
+    /// the disk holds something else by now; nothing is written then.
+    pub fn put_right(&self, slot: usize, offset: u64, wrong: &[u8], right: &[u8]) -> Result<bool> {
+        let range = offset..offset + right.len() as u64;
+        let _lock = self.locks.lock(range);
+        let state = self.state();
+        let member = Member::Data(slot);
+        if !state.view.readable(member, offset) {
+            return Err(Error::State(format!(
+                "{} is not in use",
+                crate::names::member_name(member)
+            )));
+        }
+        let mut io = RequestIo::new(&state);
+        let mut now = vec![0u8; wrong.len()];
+        io.read(member, offset, &mut now)?;
+        if now != wrong {
+            return Ok(false);
+        }
+        io.write(member, offset, right)?;
+        io.read(member, offset, &mut now)?;
+        if now != right {
+            return Err(Error::State(format!(
+                "{} did not keep what was written to it",
+                crate::names::member_name(member)
+            )));
+        }
+        Ok(true)
+    }
+
     /// Data put right from parity in doubt since this was last asked: places
     /// of data disks whose contents may be wrong, which nothing can tell
     /// afterwards.
@@ -4554,6 +4608,47 @@ mod tests {
             is(&array, slot, at, byte);
             array.stop().unwrap();
             let (array, _) = start(&[0, 1, 3, 4], false).unwrap();
+            array.bring_back(|_, _| {}).unwrap();
+            array.stop().unwrap();
+        }
+    }
+
+    /// Bytes that changed on a data disk by themselves are given back by
+    /// parity, which stays as it is.
+    #[test]
+    fn silent_damage_is_put_right_from_parity() {
+        let rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        let at = 5 * MIB + 8192;
+        let good = read_slot_at(&array, 1, at, 4096);
+        array.stop().unwrap();
+        let bad = vec![0x5A; 4096];
+        MemberDisk::open(&rig.disks[3].path, true)
+            .unwrap()
+            .write_data(&bad, at)
+            .unwrap();
+        let (array, _) = rig.start(&[]);
+        assert_eq!(read_slot_at(&array, 1, at, 4096), bad);
+        let mut made = vec![0; 4096];
+        array.made_from_parity(1, at, &mut made).unwrap();
+        assert!(made == good);
+        // Something else is there by now: left alone.
+        assert!(!array.put_right(1, at, &[1; 4096], &made).unwrap());
+        assert_eq!(read_slot_at(&array, 1, at, 4096), bad);
+        assert!(array.put_right(1, at, &bad, &made).unwrap());
+        assert!(read_slot_at(&array, 1, at, 4096) == good);
+        array.stop().unwrap();
+        rig.assert_parity();
+        // Another disk short, one parity disk still gives it; two, not.
+        for (skip, gives) in [(&[2][..], true), (&[0, 2][..], false)] {
+            let (array, _) =
+                Array::start(probe_all(&rig.paths(skip)), &StartOptions::default()).unwrap();
+            let done = array.made_from_parity(1, at, &mut made);
+            assert_eq!(done.is_ok() && made == good, gives, "{done:?}");
+            made.fill(0);
+            array.stop().unwrap();
+            let (array, _) = rig.start(&[]);
             array.bring_back(|_, _| {}).unwrap();
             array.stop().unwrap();
         }

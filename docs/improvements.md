@@ -693,12 +693,11 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   shows wired interfaces, VLANs, Docker and virtual machines, not bonds,
   bridges made by hand or Tailscale and WireGuard links, nor which shares
   and services listen where.
-- **Silent damage is found, not mended** (added 2026-12-23: file checksums, and
-  the files at a parity check's mismatches). Next:
-  - **Mend it from parity.** With one parity disk a check cannot tell which disk is
-    wrong; a file's checksum can: make the damaged place anew from parity and the
-    other disks, and if the file then has its old checksum, that was it. The user
-    is asked, and nothing else is written.
+- **Silent damage is found by comparing, and mended when asked** (added 2026-12-23: file checksums, and
+  the files at a parity check's mismatches; mending 2026-12-24). Next:
+  - A file is repaired from what one plan gives. With two parity disks of which one is wrong too, the other
+    could still give the right contents: both could be tried.
+  - The files at a check's mismatches are only named: those with a checksum could be repaired from there.
   - Files on the cache are not compared, and one that is moved (by hand, the mover,
     or the emptying of a disk) loses its checksum. Both could carry it over: they
     read the file anyway.

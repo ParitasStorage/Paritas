@@ -1789,7 +1789,7 @@ the web page, shares, SSH and containers' ports. The settings are in
 are sent to Tailscale. The web page has the same on **Settings › Remote
 Access**.
 
-### `paritas checksums show | start | pause | resume | cancel | every <DAYS> | accept <FILE>`
+### `paritas checksums show | start | pause | resume | cancel | every <DAYS> | mend <FILE> | accept <FILE>`
 
 Finds *silent damage*: files whose contents changed though nobody wrote to them,
 by a disk, a cable or bad memory. A disk tells of what it cannot read, and
@@ -1806,7 +1806,12 @@ Needs `paritas serve`.
 - A file is *damaged* if its contents changed and its size, date and change time did
   not. The system sets the change time at every write, also by programs that put the
   date back, so none is reported because of them.
-- A damaged file is told in a notification, and listed by `show` until it is put back
+- **`mend <FILE>`** repairs a damaged file from parity and the other disks. Its old contents are made anew
+  from them and compared with its checksum of before, and only if they are the same is the disk
+  written, where it holds something else. So it cannot make a file worse. It is not possible if parity was
+  changed to agree with the damage (a check with `--policy rewrite` since, or a replaced parity
+  disk), if another disk is damaged at the same place, or on Btrfs. How it went is told in a notification.
+- A damaged file is told in a notification, and listed by `show` until it is repaired, or put back
   from a backup. If it is right as it is (you opened it, and it is), `accept` takes
   it so.
 - *Reads differently each time* points at the cable, the controller or the memory

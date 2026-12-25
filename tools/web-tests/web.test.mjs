@@ -525,7 +525,8 @@ test('silent damage: files a parity check names, and checksums', async () => {
   await d.go('storage/settings');
   await d.until('/Damaged:[\\s\\S]*lake\\.jpg[\\s\\S]*may be damaged[\\s\\S]*harbour/.test(document.getElementById("check-history").innerText)');
   await d.until('!document.getElementById("sums-panel").hidden && /lake\\.jpg/.test(document.getElementById("sums-files").innerText)');
-  await d.click('#sums-files button');
+  await d.press('#sums-files', 'Repair from Parity');
+  await d.until('/Being repaired from parity/.test(document.getElementById("sums-files").innerText)');
   await d.until('document.getElementById("sums-damaged").hidden');
   await d.press('#sums-actions', 'Compare Now');
   await d.until('/Reading disk 1/.test(document.getElementById("sums-progress").innerText)');

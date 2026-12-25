@@ -23,6 +23,9 @@ pub(super) fn run(shared: &Shared<'_>) {
         if !shared.ready.load(Ordering::SeqCst) || shared.stopping() {
             continue;
         }
+        if shared.sums_wait().is_none() {
+            shared.mend_files();
+        }
         sums.begin_if_due();
         if !sums.wanted() {
             continue;
@@ -108,6 +111,88 @@ impl Shared<'_> {
             .then(|| "a disk is being emptied".into())
     }
 
+    /// Makes the damaged files anew that this was asked for, and says how it
+    /// went.
+    fn mend_files(&self) {
+        use crate::notify::Level;
+        while let Some(path) = self.options.sums.to_mend() {
+            let (level, title, body) = match self.mend_file(Path::new(&path)) {
+                // Stopped: it goes on at the next start.
+                Ok(None) => return,
+                Ok(Some(said)) => {
+                    self.options.sums.mended(&path, None);
+                    (Level::Info, "A damaged file is right again", said)
+                }
+                Err(why) => {
+                    self.options.sums.mended(&path, Some(why.clone()));
+                    (Level::Warning, "A damaged file could not be repaired", why)
+                }
+            };
+            eprintln!("paritasd: {path}: {body}");
+            self.options
+                .notifier
+                .notify(level, title, format!("{path}: {body}."));
+        }
+    }
+
+    /// Makes the file anew from parity (see [`crate::mend`]). Returns what was
+    /// done, or `None` if the array stops meanwhile.
+    fn mend_file(&self, path: &Path) -> std::result::Result<Option<String>, String> {
+        use crate::mend::Outcome;
+        use crate::sums::{known, stamp, sum_on_disk};
+        let disks = self.mounted_disks();
+        let (slot, at) = disks
+            .iter()
+            .find(|(_, at)| path.starts_with(at))
+            .ok_or("its disk is not mounted")?;
+        let present = |i: &SlotInfo| i.slot == *slot && i.present;
+        if !self.array.data_slots().iter().any(present) {
+            return Err("its disk is missing: its files are made from parity as it is".into());
+        }
+        let filesystem = self.filesystems.lock().unwrap().get(slot).cloned();
+        let filesystem = filesystem.and_then(|f| f.mountable).unwrap_or_default();
+        if !["xfs", "ext4"].contains(&filesystem.as_str()) {
+            return Err(format!(
+                "where a file lies on its disk is known on XFS and ext4 only, not on {filesystem}"
+            ));
+        }
+        let root = crate::shares::host_path(at);
+        let rel = path.strip_prefix(at).expect("it starts with it");
+        let (was, sum) = known(&root, rel).ok_or("its old checksum is not known")?;
+        let mut file = std::fs::File::open(root.join(rel)).map_err(|e| e.to_string())?;
+        let is = |file: &std::fs::File| file.metadata().is_ok_and(|m| stamp(&m) == was);
+        if !is(&file) {
+            return Err("it was written to since its checksum was taken".into());
+        }
+        let extents = crate::mend::extents(&file)?;
+        let disk = SlotDisk(self.array, *slot);
+        let mut go = |_| !self.stopping() && !self.finished.load(Ordering::SeqCst);
+        let done = crate::mend::mend(&disk, &extents, was.0, &sum, &mut go, &|| is(&file))?;
+        let said = match done {
+            Outcome::Stopped => return Ok(None),
+            Outcome::Not => {
+                return Err(
+                    "parity and the other disks do not give its old contents back: parity was \
+                     changed to agree with the damage, or another disk is damaged there too. Put \
+                     it back from a backup"
+                        .into(),
+                );
+            }
+            Outcome::Mended(bytes) => format!(
+                "it was repaired from parity ({} were wrong), and has its old checksum again",
+                crate::notify::human_bytes(bytes)
+            ),
+            Outcome::Right => "its disk holds the right contents: it was read wrong before, which \
+                               points at the cable, the controller or the memory"
+                .into(),
+        };
+        match sum_on_disk(&mut file) {
+            Ok(now) if now == sum => Ok(Some(said)),
+            Ok(_) => Err("it still reads differently".into()),
+            Err(e) => Err(format!("it cannot be read: {e}")),
+        }
+    }
+
     fn compare_disk(&self, slot: usize, at: &Path) {
         let sums = &self.options.sums;
         let name = member_name(Member::Data(slot));
@@ -126,6 +211,7 @@ impl Shared<'_> {
                     return Go::Stop;
                 }
                 let Some(why) = self.sums_wait() else {
+                    self.mend_files();
                     break;
                 };
                 sums.waiting(Some(why));
@@ -162,6 +248,24 @@ impl Shared<'_> {
                 );
             }
         }
+    }
+}
+
+/// The disk of a data slot, as a file on it is made anew.
+struct SlotDisk<'a>(&'a Array, usize);
+
+impl crate::mend::Disk for SlotDisk<'_> {
+    fn held(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), String> {
+        let read = self.0.read(self.1, offset, buf);
+        read.map_err(|e| e.to_string())
+    }
+    fn made(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), String> {
+        let made = self.0.made_from_parity(self.1, offset, buf);
+        made.map_err(|e| e.to_string())
+    }
+    fn put(&self, offset: u64, wrong: &[u8], right: &[u8]) -> std::result::Result<bool, String> {
+        let put = self.0.put_right(self.1, offset, wrong, right);
+        put.map_err(|e| e.to_string())
     }
 }
 

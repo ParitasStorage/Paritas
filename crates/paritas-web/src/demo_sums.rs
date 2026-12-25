@@ -7,6 +7,8 @@ use std::time::Instant;
 struct State {
     info: SumsInfo,
     began: Option<Instant>,
+    /// Since when a file is made anew: a few seconds, in the demo.
+    mending: Option<Instant>,
 }
 
 /// The demo's checksums.
@@ -42,10 +44,13 @@ impl Default for DemoSums {
                     path: "/mnt/disk2/photos/2019/lake.jpg".into(),
                     wrong: Wrong::Changed,
                     found: now - 19 * DAY,
+                    mending: false,
+                    not_mended: None,
                 }],
                 ..SumsInfo::default()
             },
             began: None,
+            mending: None,
         }))
     }
 }
@@ -54,6 +59,10 @@ impl DemoSums {
     pub fn info(&self) -> SumsInfo {
         let mut s = self.0.lock().unwrap();
         let at = s.began.map_or(0, |b| b.elapsed().as_secs());
+        if s.mending.is_some_and(|m| m.elapsed().as_secs() >= 5) {
+            s.mending = None;
+            s.info.damaged.retain(|d| !d.mending);
+        }
         if let Some(r) = s.info.running.as_mut().filter(|r| !r.paused) {
             r.bytes = (at * (900 << 20)).min(TOTAL);
         }
@@ -110,6 +119,16 @@ impl DemoSums {
                     return Err(format!("{path} is not among the damaged files"));
                 }
                 "it is taken as it is now, from the next check on".into()
+            }
+            "mend" => {
+                let path = path.ok_or("name the file")?;
+                let d = s.info.damaged.iter_mut().find(|d| d.path == path);
+                d.ok_or_else(|| format!("{path} is not among the damaged files"))?
+                    .mending = true;
+                s.mending = Some(Instant::now());
+                "it is being made anew from parity: only if that gives its old contents back, it \
+                 is written"
+                    .into()
             }
             other => return Err(format!("unknown action {other:?}")),
         })

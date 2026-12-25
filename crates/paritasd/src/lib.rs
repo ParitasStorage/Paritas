@@ -45,6 +45,7 @@ pub mod health;
 pub mod hotplug;
 pub mod logs;
 pub mod member;
+pub mod mend;
 pub mod mirror;
 pub mod names;
 pub mod notify;

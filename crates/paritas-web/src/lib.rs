@@ -118,7 +118,7 @@
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
 //! | `GET /api/checksums` | `{"checksums":{…}}` ([`SumsInfo`](paritasd::sums::SumsInfo)). Logged in. |
-//! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` with `"path"`. Logged in. |
+//! | `POST /api/checksums` | `{"action":"start"}`, or `pause`, `resume`, `cancel`, `schedule` with `"every_days"`, `accept` or `mend` with `"path"`. Logged in. |
 //! | `GET /api/sas` | `{"sas":{…}}` ([`SasInfo`](paritasd::sas::SasInfo)). Logged in. |
 //! | `POST /api/sas/take`, `/api/sas/remove` | `{"folder":"/mnt/user/…"}`; `{"name":"2118it.bin"}`. Logged in. |
 //! | `POST /api/sas/update` | `{"slot":"0000:01:00.0","firmware":"2118it.bin"}`, with `"bios"` too if wanted. Logged in. |

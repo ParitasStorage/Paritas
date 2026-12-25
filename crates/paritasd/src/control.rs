@@ -715,12 +715,12 @@ pub enum Request {
     Checksums,
     /// Have them compared, or change when they are.
     ChecksumsAct {
-        /// `start`, `pause`, `resume`, `cancel`, `schedule` or `accept`.
+        /// `start`, `pause`, `resume`, `cancel`, `schedule`, `accept` or `mend`.
         action: String,
         /// The days between, for `schedule`; 0 for never.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         every_days: Option<u32>,
-        /// The file, for `accept`.
+        /// The file, for `accept` and `mend`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },

@@ -131,7 +131,7 @@ fn path_of(root: &Path, path: &[u8]) -> PathBuf {
 }
 
 /// A file's size, date and change time.
-fn stamp(m: &std::fs::Metadata) -> (u64, i128, i128) {
+pub(crate) fn stamp(m: &std::fs::Metadata) -> (u64, i128, i128) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -307,6 +307,42 @@ pub struct Damaged {
     pub wrong: Wrong,
     /// When that was found first, in seconds since 1970.
     pub found: u64,
+    /// Whether it is being made anew from parity, or is to be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mending: bool,
+    /// Why it could not be, if that was tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_mended: Option<String>,
+}
+
+/// What the list on the disk at `root` has of the file `rel` there: its size,
+/// date and change time, and its checksum.
+pub fn known(root: &Path, rel: &Path) -> Option<((u64, i128, i128), String)> {
+    let mut path = Vec::new();
+    for part in rel.components() {
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend(bytes_of(part.as_os_str()));
+    }
+    let e = Listed::open(&root.join(OWN).join(LIST)).take(&path)?;
+    Some(((e.size, e.modified, e.changed), e.sum))
+}
+
+/// The SHA-256 of `f` as its disk has it, in hex.
+pub fn sum_on_disk(f: &mut File) -> std::io::Result<String> {
+    from_disk(f);
+    f.seek(SeekFrom::Start(0))?;
+    let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut piece = vec![0; PIECE];
+    loop {
+        match f.read(&mut piece)? {
+            0 => break,
+            n => sum.update(&piece[..n]),
+        }
+    }
+    let sum = sum.finish();
+    Ok(sum.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// What a pass counted.
@@ -757,10 +793,45 @@ impl Sums {
                 s.accepted.push(path.into());
                 Ok("it is taken as it is now, from the next check on".into())
             }
+            "mend" => {
+                let path = path.ok_or("name the file")?;
+                if !served {
+                    return Err("the array is stopped: start it first".into());
+                }
+                let found = s.damaged.iter_mut().find(|d| d.path == path);
+                let d = found.ok_or_else(|| format!("{path} is not among the damaged files"))?;
+                d.mending = true;
+                d.not_mended = None;
+                Ok(
+                    "it is being made anew from parity: only if that gives its old contents back, \
+                    it is written"
+                        .into(),
+                )
+            }
             _ => Err(format!(
-                "unknown action {action:?}: use start, pause, resume, cancel, schedule or accept"
+                "unknown action {action:?}: use start, pause, resume, cancel, schedule, accept or \
+                 mend"
             )),
         })
+    }
+
+    /// The next file to make anew from parity, if one was asked for.
+    pub fn to_mend(&self) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.damaged.iter().find(|d| d.mending).map(|d| d.path.clone())
+    }
+
+    /// Says how making `path` anew went: with why not, it stays listed.
+    pub fn mended(&self, path: &str, why_not: Option<String>) {
+        self.change(true, |s| match why_not {
+            None => s.damaged.retain(|d| d.path != path),
+            Some(why) => {
+                for d in s.damaged.iter_mut().filter(|d| d.path == path) {
+                    d.mending = false;
+                    d.not_mended = Some(why.clone());
+                }
+            }
+        });
     }
 
     /// Begins a pass if one is due.
@@ -948,6 +1019,8 @@ impl Watch for Pass<'_> {
             path: self.shown(path),
             wrong,
             found: crate::check::now(),
+            mending: false,
+            not_mended: None,
         });
     }
 
@@ -983,7 +1056,8 @@ pub fn told(disk: &str, found: &[Damaged]) -> (String, String) {
             if n == 1 { "" } else { "s" }
         ),
         format!(
-            "Their contents are not what they were, though nobody wrote to them: {}. Put them back \
+            "Their contents are not what they were, though nobody wrote to them: {}. Have them \
+             repaired from parity (Storage › Settings, or paritas checksums mend), or put them back \
              from a backup. Then look for the cause: the disk's health, its cable, and the \
              server's memory.",
             names.join(", ")
@@ -1202,6 +1276,8 @@ mod tests {
                 path: format!("{}/a", d.0.display()),
                 wrong: Wrong::Changed,
                 found: 1,
+                mending: false,
+                not_mended: None,
             };
             sums.change(true, |s| s.damaged.push(gone.clone()));
             assert!(sums.act(true, "accept", None, Some("/x")).is_err());
@@ -1212,11 +1288,39 @@ mod tests {
             assert_eq!((ended.damaged, ended.counts.skipped), (0, 2));
             assert!(sums.info().running.is_none() && sums.info().next_due.unwrap() > ended.at);
             sums.change(true, |s| s.damaged.push(gone.clone()));
+            // To be made anew from parity: tried once, and told why not.
+            let mend = |served| sums.act(served, "mend", None, Some(&gone.path));
+            assert!(mend(false).is_err() && sums.to_mend().is_none());
+            assert!(sums.act(true, "mend", None, Some("/x")).is_err());
+            mend(true).unwrap();
+            assert_eq!(sums.to_mend().as_deref(), Some(&*gone.path));
+            sums.mended(&gone.path, Some("no".into()));
+            assert!(sums.to_mend().is_none());
+            assert_eq!(sums.info().damaged[0].not_mended.as_deref(), Some("no"));
+            mend(true).unwrap();
+            assert_eq!(sums.info().damaged[0].not_mended, None);
+            sums.mended(&gone.path, None);
+            assert!(sums.info().damaged.is_empty());
+            // What the list has of a file, and its checksum as it is. (It was
+            // too new to be in it until here.)
+            assert!(known(&d.0, Path::new("a")).is_none());
+            let mut all = Look {
+                left: 99,
+                found: Vec::new(),
+                accept: false,
+            };
+            pass(&d.0, Duration::ZERO, &mut all).unwrap();
+            let (stamped, sum) = known(&d.0, Path::new("a")).unwrap();
+            let mut a = File::open(d.0.join("a")).unwrap();
+            assert_eq!(stamp(&a.metadata().unwrap()), stamped);
+            assert_eq!(sum_on_disk(&mut a).unwrap(), sum);
+            assert!(known(&d.0, Path::new("b")).is_none());
+            sums.change(true, |s| s.damaged.push(gone.clone()));
             sums.act(true, "accept", None, Some(&gone.path)).unwrap();
             assert!(sums.info().damaged.is_empty() && sums.info().accepted.len() == 1);
             let (title, text) = told("disk 2", &[gone]);
             assert_eq!(title, "1 damaged file on disk 2");
-            assert!(text.contains("/a. Put them back"));
+            assert!(text.contains("/a. Have them repaired"));
             let _ = std::fs::remove_dir_all(&d.0);
         }
 
