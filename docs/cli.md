@@ -339,8 +339,8 @@ largest parity disk already in the array.
   it is used). It must not have larger logical blocks than the array.
   Parity is moved to a larger disk with `swap`, which raises this limit;
   `grow` then has the disk use the rest.
-- With the server running, the array is opened (and closed again) to
-  add the disk, even when the disk is then refused.
+- What cannot be added (too small, blocks that are too large, a member that is not active) is
+  refused by what the array's disks say, before the array is started for it.
 - Every member must be active: missing disks are replaced, and a rebuild
   or another fold finishes, first.
 

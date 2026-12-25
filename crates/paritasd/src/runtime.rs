@@ -76,8 +76,10 @@
 //! and are recomputed by the next [`Array::resync`] that can read every
 //! data disk there ([`Array::parity_in_doubt`] says how much is left).
 
+mod adding;
 mod growing;
 mod swap;
+pub use adding::can_add;
 pub use growing::{GrowStep, Growth};
 pub use swap::{Swap, SwapStep};
 
@@ -2193,31 +2195,16 @@ impl Array {
     /// unused (a parity disk must be at least as large as every data
     /// disk). Its logical block size must not exceed the array's.
     pub fn add_data_disk(&self, dev: BlockDevice) -> Result<Added> {
-        let path = dev.path().to_path_buf();
-        let (slot, limit) = {
+        let place = {
             let state = self.state();
-            Self::check_addable(&state, &dev)?;
-            let used: Vec<usize> = state
-                .sb
-                .members
-                .iter()
-                .filter_map(|e| match e.member {
-                    Member::Data(s) => Some(s),
-                    Member::Parity(_) => None,
-                })
-                .collect();
-            let slot = (0..paritas_core::coefficients::MAX_DATA_SLOTS)
-                .find(|s| !used.contains(s))
-                .ok_or_else(|| Error::State("the array has no free data slot".into()))?;
-            (slot, data_limit(&state.sb))
+            Self::not_there_yet(&state, &dev)?;
+            adding::place(&state.sb, self.block_size, &dev, false)?
         };
-        self.check_block_size(&dev)?;
-        let member = Member::Data(slot);
-        let layout = crate::member::Layout::plan(dev.size(), dev.logical_block_size(), Role::Data)
-            .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
-        let capped = layout.data_bytes > limit;
-        let disk = MemberDisk::initialise_sized(dev, Role::Data, capped.then_some(limit))?;
-        let bytes = disk.layout().data_bytes;
+        let (member, bytes) = (place.member, place.used);
+        let Member::Data(slot) = member else {
+            unreachable!("a data disk was asked for");
+        };
+        let disk = MemberDisk::initialise_sized(dev, Role::Data, Some(bytes))?;
         let mut t = self.tracker();
         {
             let mut state = self.state.write().unwrap();
@@ -2237,7 +2224,7 @@ impl Array {
         Ok(Added {
             member,
             data_bytes: bytes,
-            unused: layout.data_bytes - bytes,
+            unused: place.whole - bytes,
             alone: !self.superblock().has_parity(),
         })
     }
@@ -2254,56 +2241,16 @@ impl Array {
     /// disk is (the dirty-region bitmap covers no more), the rest left
     /// unpartitioned. Its logical block size must not exceed the array's.
     pub fn add_parity_disk(&self, dev: BlockDevice) -> Result<Added> {
-        let path = dev.path().to_path_buf();
-        let (row, largest_parity, largest_data) = {
+        let place = {
             let state = self.state();
-            Self::check_addable(&state, &dev)?;
-            let parity: Vec<u64> = state
-                .sb
-                .members
-                .iter()
-                .filter(|e| matches!(e.member, Member::Parity(_)))
-                .map(|e| e.data_region_bytes)
-                .collect();
-            if parity.len() >= paritas_core::coefficients::MAX_PARITY {
-                return Err(Error::State(format!(
-                    "the array has {} parity disks already, the most it can have",
-                    parity.len()
-                )));
-            }
-            let largest_data = state
-                .sb
-                .members
-                .iter()
-                .filter(|e| matches!(e.member, Member::Data(_)))
-                .map(|e| e.data_region_bytes)
-                .max()
-                .unwrap_or(0);
-            (
-                parity.len(),
-                // The first one can be of any size.
-                parity.iter().copied().max().unwrap_or(u64::MAX),
-                largest_data,
-            )
+            Self::not_there_yet(&state, &dev)?;
+            adding::place(&state.sb, self.block_size, &dev, true)?
         };
-        self.check_block_size(&dev)?;
-        let member = Member::Parity(row);
-        let layout =
-            crate::member::Layout::plan(dev.size(), dev.logical_block_size(), Role::Parity)
-                .ok_or_else(|| Error::Invalid(format!("{}: disk too small", path.display())))?;
-        if layout.data_bytes < largest_data {
-            return Err(Error::Invalid(format!(
-                "{} is too small to be parity: it holds {} of data, and the largest data disk \
-                 holds {}; a parity disk must be at least as large as every data disk",
-                path.display(),
-                crate::notify::human_bytes(layout.data_bytes),
-                crate::notify::human_bytes(largest_data)
-            )));
-        }
-        let capped = layout.data_bytes > largest_parity;
-        let disk =
-            MemberDisk::initialise_sized(dev, Role::Parity, capped.then_some(largest_parity))?;
-        let bytes = disk.layout().data_bytes;
+        let (member, bytes) = (place.member, place.used);
+        let Member::Parity(row) = member else {
+            unreachable!("a parity disk was asked for");
+        };
+        let disk = MemberDisk::initialise_sized(dev, Role::Parity, Some(bytes))?;
         // Lock order: tracker, then state, as in replace.
         let mut t = self.tracker();
         {
@@ -2334,7 +2281,7 @@ impl Array {
         Ok(Added {
             member,
             data_bytes: bytes,
-            unused: layout.data_bytes - bytes,
+            unused: place.whole - bytes,
             alone: false,
         })
     }
@@ -2395,21 +2342,9 @@ impl Array {
         self.tolerant(|state| self.persist(&mut t, state))
     }
 
-    /// Refuses a disk that cannot be added now: while a member is not
-    /// active, or if it is a member already.
-    fn check_addable(state: &State, dev: &BlockDevice) -> Result<()> {
+    /// Refuses a disk that is a member already.
+    fn not_there_yet(state: &State, dev: &BlockDevice) -> Result<()> {
         let path = dev.path();
-        if let Some(e) = state
-            .sb
-            .members
-            .iter()
-            .find(|e| e.state != MemberState::Active)
-        {
-            return Err(Error::State(format!(
-                "{} is {:?}: a disk can be added only when every member is active",
-                e.member, e.state
-            )));
-        }
         let canonical = path.canonicalize().ok();
         for (m, d) in &state.disks {
             let same_number = d

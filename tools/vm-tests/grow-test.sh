@@ -96,7 +96,7 @@ pass "it is made ready while it is used, and nothing changes yet"
 ours stop > /dev/null
 for i in $(seq 1 100); do mountpoint -q "$mnt/disk1" || break; sleep 0.2; done
 ours start > /dev/null
-for i in $(seq 1 100); do mountpoint -q "$mnt/disk1" && break; sleep 0.2; done
+for i in $(seq 1 100); do mountpoint -q "$mnt/disk1" && [ "$(size disk1)" -gt 900 ] && break; sleep 0.2; done
 [ "$(size disk1)" -gt 900 ] || fail "its filesystem has $(size disk1) MiB"
 (cd "$mnt/disk1/files" && sha256sum --quiet -c "$dir/sums") || fail "files changed"
 ours status | grep -q '^growing' && fail "it grows still"
@@ -105,6 +105,18 @@ head -c 500M /dev/urandom > "$mnt/disk1/files/7"
 (cd "$mnt/disk1/files" && sha256sum ./7 >> "$dir/sums")
 no_mismatch
 pass "it is larger after the next start, with its files, and parity agrees"
+
+ours stop > /dev/null
+for i in $(seq 1 100); do mountpoint -q "$mnt/disk1" || break; sleep 0.2; done
+gens() { paritas scan "$p2" "$d1" "$d2" | grep -o ' gen [0-9]*'; }
+before=$(gens)
+tiny=$(disk tiny 12)
+refused 'too small' add "$tiny"
+refused 'too small to be parity' add "$p" --erase --parity
+[ -n "$before" ] && [ "$(gens)" = "$before" ] || fail "the array was opened for a disk that was refused"
+ours start > /dev/null
+for i in $(seq 1 100); do mountpoint -q "$mnt/disk1" && break; sleep 0.2; done
+pass "a disk that cannot be added is refused without opening the array"
 
 printf 'label: gpt\n,64M\n,\n' | sfdisk -q "$spare"
 udevadm settle

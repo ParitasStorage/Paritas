@@ -5184,14 +5184,23 @@ impl Idle<'_> {
         if ours.contains(&disk) {
             return Err(format!("{} is already in the array", disk.display()));
         }
+        // By what was read already: the array is not started for a disk
+        // that cannot be added.
+        if let Some(sb) = &array_uuid {
+            crate::runtime::can_add(sb, &members, &disk, parity).map_err(|e| e.to_string())?;
+        }
         self.stopped.forget();
         self.disks.forget();
         let options = crate::runtime::StartOptions {
             array: array_uuid.map(|s| s.array_uuid).or(find.array),
             ..Default::default()
         };
-        let (array, _) = Array::start(crate::scan::probe_all(&members), &options)
+        let (array, report) = Array::start(crate::scan::probe_all(&members), &options)
             .map_err(|e| format!("cannot open the array: {e}"))?;
+        for &(m, was, now) in &report.grown {
+            let (level, subject, body) = crate::catch_up::grown(m, was, now);
+            self.options.notifier.notify(level, subject, body);
+        }
         let added = BlockDevice::open(&disk, true)
             .map_err(|e| e.to_string())
             .and_then(|dev| {

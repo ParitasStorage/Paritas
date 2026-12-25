@@ -216,6 +216,9 @@ Rebuilding a **parity** disk works the same way, recomputing parity from the dat
 
 **Adding a parity disk** (`Array::add_parity_disk`; `paritas add --parity`, `add_disk` with `parity`, an empty parity slot on Storage › Array › Assignment): only when every member is active, in the next parity row (Q after P; rows stay contiguous, up to `MAX_PARITY`). `ops::start_parity_add` appends a `rebuilding` entry with its checkpoint at zero, so the new row is computed from the data disks by the same rebuild steps as a replaced parity disk, and covers nothing until it is done (no more failures are survived meanwhile). It must be at least as large as the largest data disk, and is used only as far as the largest parity disk already in the array, which the dirty-region bitmap covers. Its bitmap slots are written at once, as for a replacement.
 
+Whether a disk can be added, and where, is decided from the superblock and the disk's size alone
+(`runtime/adding.rs`), so the server refuses one that cannot be before it opens the array.
+
 ### 7.3 Remove a data disk (fold-out)
 The reverse of fold-in. The disk's contribution is XORed back out of P and Q region by region, in state `folding_out`. When complete, the slot is freed and the disk can be removed with its filesystem intact.
 

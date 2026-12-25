@@ -2123,6 +2123,19 @@ fn add(
         )
         .into());
     }
+    // Refused by what the disks say, before the array is started for it.
+    let devices = devices_or_scan(devices)?;
+    if let (Ok(found), _) = inspect(probe_all(&devices), parse_array(array.clone())?) {
+        let a = found.assembly;
+        let members: Vec<PathBuf> = a.present.values().cloned().collect();
+        let mut sb = a.next_superblock();
+        // Those that a start brings back are in use by then.
+        let back = paritasd::runtime::returning_members(&a);
+        for e in sb.members.iter_mut().filter(|e| back.contains(&e.member)) {
+            e.state = paritas_core::format::superblock::MemberState::Active;
+        }
+        paritasd::runtime::can_add(&sb, &members, &disk, parity)?;
+    }
     let stop = interrupt_flag()?;
     let started = start_array(array, devices)?;
     let added = BlockDevice::open(&disk, true).and_then(|dev| {

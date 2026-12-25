@@ -200,11 +200,6 @@ All of what was named here was done for 0.7.0 (2026-12-24). What is left of each
   - If the old disk fails before the end, what was copied is thrown away, and a rebuild
     starts from nothing. It could go on from the place reached.
   - Several at once; a whole array moved to larger disks in one go.
-- **A refused `add` opens the array first.** With the server running, the
-  array is stopped; `add` starts it to check the disk, then stops it
-  again, even when the disk is too large (the generation goes up by two,
-  and the members' partition tables are read again). The size and slot
-  checks could use the superblock the server already read.
 - **Disks are added only with the array stopped.** Adding a data disk stops
   the shares while the array restarts (as in Unraid); serving a new slot
   while running would avoid that. Taking one out does not stop it (added
