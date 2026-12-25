@@ -297,6 +297,8 @@ pub struct StartReport {
     /// Data disks that are larger from this start on, with their bytes
     /// before and now (see [`Growth`]).
     pub grown: Vec<(Member, u64, u64)>,
+    /// Data disks that were ready to be larger and are not, with why.
+    pub not_grown: Vec<(Member, String)>,
     /// Protection after start.
     pub health: Health,
 }
@@ -1201,7 +1203,7 @@ impl Array {
         }
         repaired.retain(|(path, _)| assembly.present.values().any(|p| p == path));
         // Disks whose rest is ready to be used are larger from here on.
-        let planned = growing::plan(&disks, &mut next, &filling);
+        let mut growth = growing::plan(&disks, &mut next, &filling);
 
         let region_size = next.region_size;
         let covered = covered_bytes(&next);
@@ -1382,7 +1384,7 @@ impl Array {
                 eprintln!("paritasd: {}: {e}", path.display());
             }
         }
-        let grown = growing::enlarge(&mut disks, &mut next, planned);
+        growing::enlarge(&mut disks, &mut next, &mut growth);
         #[cfg(test)]
         growing::tests::cut("partitions");
         let mut state = State {
@@ -1442,7 +1444,8 @@ impl Array {
 
         let report = StartReport {
             changing: array.swapping(),
-            grown,
+            grown: growth.grown,
+            not_grown: growth.not_grown,
             was_clean,
             bitmap_lost,
             dirty_regions: array.dirty_regions(),

@@ -293,7 +293,7 @@ place (`Array::start_grow`, `grow_step`, in `runtime/growing.rs`; `paritas grow`
    and the new one, so no parity is written, and it does not matter in which state the other members are.
    What the record says is not taken on trust alone: 17 places of 1 MiB are read, since a copy of
    a disk made by its partitions has the record without the zeros. The size is that of the smallest parity
-   disk by then, if that is less.
+   disk by then, if that is less. A disk that was ready and does not grow is told of, with why.
 
 The size is in the disk's partition table and in the member table on every disk, which cannot be
 written at once. In order:

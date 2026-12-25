@@ -12,8 +12,28 @@ use paritas_core::recovery::Member;
 /// A notification to send: level, subject and body.
 pub type Notice = (Level, String, String);
 
-/// The notification for a data disk that is larger from a start on.
-pub fn grown(member: Member, was: u64, now: u64) -> Notice {
+/// The notifications for the data disks that are larger from this start on,
+/// and for those that should have been.
+pub fn growth(report: &crate::runtime::StartReport) -> Vec<Notice> {
+    let grown = report.grown.iter();
+    let grown = grown.map(|&(m, was, now)| self::grown(m, was, now));
+    let not = report.not_grown.iter().map(|(m, why)| not_grown(*m, why));
+    grown.chain(not).collect()
+}
+
+fn not_grown(member: Member, why: &str) -> Notice {
+    let name = capitalise_first(&member_name(member));
+    (
+        Level::Warning,
+        format!("{name} is not larger"),
+        format!(
+            "The rest of its disk was ready, but is not used: {why}. Nothing was lost, and \
+             {name} is as it was."
+        ),
+    )
+}
+
+fn grown(member: Member, was: u64, now: u64) -> Notice {
     (
         Level::Info,
         format!("{} is larger", capitalise_first(&member_name(member))),

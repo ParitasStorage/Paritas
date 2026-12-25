@@ -78,12 +78,13 @@ pub enum GrowStep {
     },
 }
 
-/// A disk whose size changes with this start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Enlarged {
-    member: Member,
-    was: u64,
-    now: u64,
+/// What a start does about the disks whose ends are ready.
+#[derive(Debug, Default)]
+pub(super) struct Plan {
+    /// Those that are larger from now on, with their bytes before and now.
+    pub(super) grown: Vec<(Member, u64, u64)>,
+    /// Those that stay as they are, though they were ready, with why.
+    pub(super) not_grown: Vec<(Member, String)>,
 }
 
 /// Has the table `next` give the disks their new size whose ends are ready,
@@ -92,9 +93,9 @@ pub(super) fn plan(
     disks: &BTreeMap<Member, MemberDisk>,
     next: &mut Superblock,
     filling: &[(PathBuf, Filling)],
-) -> Vec<Enlarged> {
+) -> Plan {
     let limit = data_limit(next);
-    let mut out = Vec::new();
+    let mut out = Plan::default();
     for (&member, disk) in disks {
         let Some(record) = record_of(member, disk, next) else {
             continue;
@@ -108,24 +109,34 @@ pub(super) fn plan(
         let was = entry.data_region_bytes;
         let align = paritas_core::format::DATA_PARTITION_ALIGN;
         let now = record.total.min(limit).min(disk.most_bytes()) / align * align;
-        if now <= was {
-            continue;
-        }
-        match looks_zeroed(disk, was..now) {
-            Ok(true) => {
+        match may_grow(disk, limit, was..now) {
+            Ok(()) => {
                 entry.data_region_bytes = now;
-                out.push(Enlarged { member, was, now });
+                out.grown.push((member, was, now));
             }
-            Ok(false) => eprintln!(
-                "paritasd: {}: the rest of its disk does not hold the zeros written there, so {} \
-                 stays as large as it is",
-                disk.path().display(),
-                crate::names::member_name(member)
-            ),
-            Err(e) => eprintln!("paritasd: {e}"),
+            Err(why) => out.not_grown.push((member, why)),
         }
     }
     out
+}
+
+/// Whether the data region can end where `new` does, rather than where that
+/// begins; or why not.
+fn may_grow(disk: &MemberDisk, limit: u64, new: Range<u64>) -> std::result::Result<(), String> {
+    if limit <= new.start {
+        return Err(format!(
+            "a parity disk was added since, which holds no more than it does, {}",
+            crate::notify::human_bytes(new.start)
+        ));
+    }
+    if new.is_empty() {
+        return Err("someone made a partition on the rest of its disk".into());
+    }
+    match looks_zeroed(disk, new) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("something else was written there since it was made ready".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The record on `disk`, if it is about this disk as the member it is now.
@@ -165,23 +176,22 @@ fn looks_zeroed(disk: &MemberDisk, range: Range<u64>) -> Result<bool> {
 pub(super) fn enlarge(
     disks: &mut BTreeMap<Member, MemberDisk>,
     next: &mut Superblock,
-    planned: Vec<Enlarged>,
-) -> Vec<(Member, u64, u64)> {
-    let mut out = Vec::new();
-    for e in planned {
-        let Some(disk) = disks.get_mut(&e.member) else {
-            continue;
+    plan: &mut Plan,
+) {
+    let not_grown = &mut plan.not_grown;
+    plan.grown.retain(|&(member, was, now)| {
+        let disk = disks.get_mut(&member).expect("it was planned for its disk");
+        let Err(e) = disk.resize(now, true) else {
+            return true;
         };
-        match disk.resize(e.now, true) {
-            Ok(()) => out.push((e.member, e.was, e.now)),
-            Err(err) => {
-                eprintln!("paritasd: {err}");
-                let entry = next.members.iter_mut().find(|m| m.member == e.member);
-                entry.expect("it was planned").data_region_bytes = e.was;
-            }
-        }
-    }
-    out
+        let entry = next.members.iter_mut().find(|m| m.member == member);
+        entry.expect("it was planned").data_region_bytes = was;
+        not_grown.push((
+            member,
+            format!("its partition could not be made larger: {e}"),
+        ));
+        false
+    });
 }
 
 /// Once every disk has the superblock: a partition that was marked as made
@@ -285,6 +295,11 @@ impl Array {
             data_limit(&state.sb),
         );
         let human = crate::notify::human_bytes;
+        if most <= now && disk.has_partition_behind() {
+            return refused(format!(
+                "the rest of {name}'s disk has a partition that someone else made: it is left alone"
+            ));
+        }
         if most <= now {
             return refused(format!("{name} uses all of its disk: {}", human(now)));
         }
@@ -590,6 +605,7 @@ pub(super) mod tests {
         let (a, report) = rig.start(&[]);
         assert!(report.was_clean && !report.bitmap_lost);
         assert_eq!(report.grown, vec![(D0, was, total)]);
+        assert!(report.not_grown.is_empty());
         assert_eq!(size(&a, 0), total);
         assert!(a.growths().is_empty() && a.growable().is_empty());
         // What was there is there, what is new is zeros, and all of it is
@@ -602,6 +618,16 @@ pub(super) mod tests {
         a.write(0, total - 4096, &[8; 4096], true).unwrap();
         let check = a.check(CheckPolicy::Report, |_, _| {}).unwrap();
         assert_eq!(check.mismatched, 0);
+        // A crash while the new part is written to: parity is made to agree
+        // there as anywhere else.
+        a.write(0, total - 8192, &[9; 4096], false).unwrap();
+        drop(a);
+        rig.corrupt_parity(0, total - 8192);
+        rig.corrupt_parity(1, total - 8192);
+        let (a, report) = rig.start(&[]);
+        assert!(!report.was_clean && report.grown.is_empty());
+        let found = a.resync(|_, _| {}).unwrap();
+        assert!(found.mismatched >= 4096);
         a.stop().unwrap();
         rig.assert_parity();
         assert_settled(&rig, total);
@@ -726,6 +752,23 @@ pub(super) mod tests {
             let sector = 512;
             let end = base[2].len();
             let mut cases: Vec<(String, Images)> = Vec::new();
+            // A disk writes what it was given between two flushes in any
+            // order: a header may be there before its entries.
+            let primary = sector..2 * sector;
+            for (name, backup, header) in [
+                ("backup header alone", None, end - sector..end),
+                (
+                    "primary header alone",
+                    Some(end - 33 * sector..end),
+                    primary,
+                ),
+            ] {
+                let mut torn = base.clone();
+                for part in backup.into_iter().chain([header]) {
+                    torn[2][part.clone()].copy_from_slice(&parted[2][part]);
+                }
+                cases.push((name.into(), torn));
+            }
             let mut one = base.clone();
             for (name, part) in [
                 ("backup entries", end - 33 * sector..end - sector),
@@ -841,6 +884,10 @@ pub(super) mod tests {
         drop(dev);
         let (a, report) = rig.start(&[]);
         assert!(report.grown.is_empty() && a.growths().is_empty());
+        let [(D0, why)] = &report.not_grown[..] else {
+            panic!("{:?}", report.not_grown);
+        };
+        assert!(why.contains("something else was written"), "{why}");
         assert_eq!(size(&a, 0), was);
         // It can be begun again, and is right then.
         a.start_grow(D0).unwrap();
@@ -872,6 +919,78 @@ pub(super) mod tests {
         assert_eq!(check.mismatched, 0);
         a.stop().unwrap();
         assert_settled(&rig, 22 * MIB);
+    }
+
+    /// Not at all, if parity is as small as before, or if someone made a
+    /// partition there while the array was stopped: which is left alone.
+    #[test]
+    fn why_it_did_not_grow_is_told() {
+        let rig = larger_parity();
+        let ready = |rig: &Rig| {
+            let (a, _) = rig.start(&[]);
+            let g = a.start_grow(D0).unwrap();
+            until_ready(&a);
+            (a, g)
+        };
+        let not_grown = |rig: &Rig, was: u64| {
+            let (a, report) = rig.start(&[]);
+            assert!(report.grown.is_empty() && a.growths().is_empty());
+            assert_eq!(size(&a, 0), was);
+            let [(m, why)] = &report.not_grown[..] else {
+                panic!("{:?}", report.not_grown);
+            };
+            assert_eq!(*m, D0);
+            // Told once.
+            a.stop().unwrap();
+            let (a, report) = rig.start(&[]);
+            assert!(report.not_grown.is_empty());
+            a.stop().unwrap();
+            why.clone()
+        };
+        let (a, g) = ready(&rig);
+        a.stop().unwrap();
+        let disk = MemberDisk::open(&rig.disks[2].path, true).unwrap();
+        let mut table = crate::gpt::read(disk.device()).unwrap().unwrap();
+        let block = u64::from(table.block_size);
+        let theirs = crate::gpt::Partition {
+            number: 3,
+            unique_guid: uuid_v4(),
+            first_lba: (17 * MIB + g.was) / block,
+            last_lba: (17 * MIB + g.was + 4 * MIB) / block - 1,
+            name: "theirs".into(),
+            ..table.partitions[1].clone()
+        };
+        table.partitions.push(theirs.clone());
+        crate::gpt::write(disk.device(), table.disk_guid, &table.partitions).unwrap();
+        let at = 17 * MIB + g.was;
+        disk.device().write_at(&[0x77; 4096], at).unwrap();
+        drop(disk);
+        let why = not_grown(&rig, g.was);
+        assert!(why.contains("someone made a partition"), "{why}");
+        let disk = MemberDisk::open(&rig.disks[2].path, true).unwrap();
+        let table = crate::gpt::read(disk.device()).unwrap().unwrap();
+        assert!(table.partitions.contains(&theirs));
+        let mut kept = [0; 4096];
+        disk.device().read_at(&mut kept, at).unwrap();
+        assert_eq!(kept, [0x77; 4096]);
+        // Nor can it be asked for while that is there.
+        drop(disk);
+        let (a, _) = rig.start(&[]);
+        let said = a.start_grow(D0).unwrap_err().to_string();
+        assert!(said.contains("that someone else made"), "{said}");
+        a.stop().unwrap();
+
+        // As small as it was: a third parity disk no larger than the data
+        // disks.
+        let mut rig = larger_parity();
+        let (a, g) = ready(&rig);
+        let third = TempDisk::new(32 * MIB);
+        a.add_parity_disk(open(&third)).unwrap();
+        while a.step().unwrap().is_some() {}
+        a.stop().unwrap();
+        rig.disks.push(third);
+        let why = not_grown(&rig, g.was);
+        assert!(why.contains("a parity disk was added"), "{why}");
     }
 
     /// Without parity, as far as the disk goes, and nothing is asked of a

@@ -5205,8 +5205,7 @@ impl Idle<'_> {
         };
         let (array, report) = Array::start(crate::scan::probe_all(&members), &options)
             .map_err(|e| format!("cannot open the array: {e}"))?;
-        for &(m, was, now) in &report.grown {
-            let (level, subject, body) = crate::catch_up::grown(m, was, now);
+        for (level, subject, body) in crate::catch_up::growth(&report) {
             self.options.notifier.notify(level, subject, body);
         }
         let added = BlockDevice::open(&disk, true)

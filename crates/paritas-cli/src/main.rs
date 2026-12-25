@@ -1829,8 +1829,7 @@ fn start_found(
         );
     }
     let mut notices = Vec::new();
-    for &(m, was, now) in &report.grown {
-        let told = paritasd::catch_up::grown(m, was, now);
+    for told in paritasd::catch_up::growth(&report) {
         println!("{}: {}", told.1, told.2);
         notices.push(told);
     }

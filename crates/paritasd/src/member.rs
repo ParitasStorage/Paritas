@@ -473,6 +473,14 @@ impl MemberDisk {
             .max(self.layout.data_bytes)
     }
 
+    /// Whether there is a partition behind the data region, which someone
+    /// else made.
+    pub fn has_partition_behind(&self) -> bool {
+        let bs = self.dev.logical_block_size();
+        let mut parts = self.table.partitions.iter();
+        parts.any(|p| p.offset(bs) > self.layout.data_offset)
+    }
+
     /// Whether the partitions on the disk are still those that were read
     /// when it was opened: nobody made one since in what looked free.
     pub fn partitions_unchanged(&self) -> Result<bool> {
@@ -998,7 +1006,7 @@ mod tests {
             m.resize(60 * MIB, true).unwrap();
             drop(m);
             let mut m = MemberDisk::from_device(open()).unwrap();
-            assert!(m.is_growing() && !m.gpt_needs_repair());
+            assert!(m.is_growing() && !m.gpt_needs_repair() && !m.has_partition_behind());
             assert_eq!(m.layout().data_bytes, 60 * MIB);
             // Larger than its entry says is right then, smaller never is.
             let me = Uuid([1; 16]);
@@ -1029,6 +1037,7 @@ mod tests {
             assert!(!m.partitions_unchanged().unwrap());
             let m = MemberDisk::from_device(open()).unwrap();
             assert!(m.partitions_unchanged().unwrap());
+            assert!(m.has_partition_behind());
             assert_eq!(m.most_bytes(), 70 * MIB);
             assert!(m.zero_behind(&(60 * MIB..71 * MIB)).is_err());
         }
