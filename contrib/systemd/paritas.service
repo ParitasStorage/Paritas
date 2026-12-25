@@ -47,6 +47,11 @@ ExecStop=-/usr/local/sbin/paritas stop --exit
 # (a device in use) after this long, systemd kills the server: the array is
 # then left unclean, and resynced at the next start.
 TimeoutStopSec=5min
+# Only the server itself is waited for, and killed: a program it started (such
+# as blkid) that was reading one of its devices when it died cannot end before
+# the next server answers, which would not be started before that. The next
+# server ends those that are left.
+KillMode=process
 # If the server dies (killed, crashed, out of memory), start it again: it
 # goes on with the devices the dead one left, whose filesystems and shares
 # stay mounted and wait meanwhile, and resyncs the regions that were being

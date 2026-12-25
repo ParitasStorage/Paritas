@@ -58,6 +58,52 @@ pub(super) fn forget() {
     let _ = std::fs::remove_file(RECORD);
 }
 
+/// This server's unit, whose programs are its own.
+const UNIT: &str = "/paritas.service";
+
+/// Ends the programs an earlier server started and left in its unit, such as a
+/// `blkid` that was reading one of its devices. systemd does not wait for them
+/// (`KillMode=process`): such a read goes on once the device has a server
+/// again, so to wait for its end first is to wait for ever.
+pub(super) fn end_helpers() {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(group) = unit_group(&own) else {
+        return;
+    };
+    let procs = format!("/sys/fs/cgroup{group}/cgroup.procs");
+    let ended = end_others(Path::new(&procs));
+    if ended > 0 {
+        eprintln!("paritasd: ended {ended} program(s) of the server before this one");
+    }
+}
+
+/// The group of processes in what `/proc/self/cgroup` says, if it is the
+/// server's unit: elsewhere, in someone's shell, the others are not its own.
+fn unit_group(own: &str) -> Option<&str> {
+    own.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .filter(|g| g.ends_with(UNIT))
+}
+
+/// Ends every process listed in the file `procs` but this one, and says how
+/// many. They need not be gone when this returns.
+fn end_others(procs: &Path) -> usize {
+    let mut ended = BTreeSet::new();
+    // Again, for one that was being started by another.
+    for _ in 0..3 {
+        let list = std::fs::read_to_string(procs).unwrap_or_default();
+        for pid in list.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+            if pid > 1 && pid != std::process::id() as i32 {
+                // SAFETY: only sends a signal.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                ended.insert(pid);
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    ended.len()
+}
+
 /// Whether a process is there and has not ended.
 fn runs(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
@@ -249,5 +295,35 @@ mod tests {
         assert!(!runs(pid));
         child.wait().unwrap();
         assert!(!runs(pid));
+    }
+
+    #[test]
+    fn only_the_servers_own_unit_is_cleared() {
+        let unit = "0::/system.slice/paritas.service\n";
+        assert_eq!(unit_group(unit), Some("/system.slice/paritas.service"));
+        for elsewhere in [
+            "0::/user.slice/user-0.slice/session-3.scope\n",
+            "0::/system.slice/paritas-web.service\n",
+            "0::/\n",
+            "",
+        ] {
+            assert_eq!(unit_group(elsewhere), None, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn programs_that_were_left_are_ended() {
+        let mut left = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = left.id() as i32;
+        let procs = std::env::temp_dir().join(format!("paritas-left-{pid}"));
+        // With this one among them, which goes on.
+        std::fs::write(&procs, format!("{}\n{pid}\n", std::process::id())).unwrap();
+        assert_eq!(end_others(&procs), 1);
+        assert!(!left.wait().unwrap().success());
+        std::fs::remove_file(&procs).unwrap();
+        assert_eq!(end_others(&procs), 0);
     }
 }

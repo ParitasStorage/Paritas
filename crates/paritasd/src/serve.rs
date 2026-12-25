@@ -5505,6 +5505,8 @@ pub fn daemon(
     mut events: impl FnMut(Event),
 ) -> Result<()> {
     let server = options.socket.as_deref().map(Server::bind).transpose()?;
+    // The socket is bound, so no other server runs.
+    takeover::end_helpers();
     private_mounts()?;
     // An earlier server that died without stopping leaves its mounts
     // behind: in the copy this namespace started with (where they pin its
