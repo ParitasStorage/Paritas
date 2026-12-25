@@ -66,6 +66,7 @@ pub const SAFE_KEYS: &[&str] = &[
     "transport",
     "unsupported",
     "version",
+    "waiting_for",
     "warnings",
     "why",
 ];
@@ -221,7 +222,11 @@ fn plainly_safe(s: &str) -> bool {
     {
         return true;
     }
-    s.starts_with("/dev/") && !s.starts_with("/dev/disk/") || is_interface(s)
+    // A time of day, such as the hours of parity checks: hidden, it would be
+    // in every line of the logs from that minute, too.
+    s.starts_with("/dev/") && !s.starts_with("/dev/disk/")
+        || is_interface(s)
+        || crate::cache::parse_time(s).is_ok()
 }
 
 /// A network interface's name as the kernel or udev gives it (`enp2s0`,
@@ -1341,10 +1346,17 @@ mod tests {
             "interfaces": [{"name": "enp2s0", "mac": "52:54:00:12:34:56", "addresses": ["192.168.1.23/24"], "up": true}],
             "array_uuid": "3f6c2a1e-8b4d-4e7a-9c15-0d2b6e8f4a71",
             "email": {"server": "smtp.example.net", "password": "hunter2", "level": "warning"},
+            "parity_check": {"waiting_for": "for its hours, 01:00 to 06:00",
+                             "hours": {"from": "01:00", "to": "06:00"}},
             "new_field": "something personal"
         }));
         let s = v.to_string();
+        // Times of day are nobody's, and are in every log.
+        let logged = "Dec 25 01:00:12 paritas[790]: it is 01:00";
+        assert_eq!(r.text(logged), logged);
         for kept in [
+            "for its hours, 01:00 to 06:00",
+            r#""from":"01:00""#,
             "disk 1",
             "/dev/sdc",
             "active",

@@ -1,5 +1,6 @@
-// A data disk's page › Room: a disk that is larger than what the array uses
-// of it, as parity was smaller when it was put in. Its rest is made ready in
+// A data disk's page › Use All of This Disk: one that is larger than what the
+// array uses of it, as parity was smaller when it was put in, or as it took a
+// smaller disk's place. Its rest is made ready in
 // the background, and used once the array was stopped and started. Drawn from
 // the status (`room` and `growing`), so it follows as the status is polled.
 // Loaded after app.js, whose helpers ($, el, human, capitalise, post, session,
@@ -43,7 +44,7 @@
     const parts = [];
     if (room) {
       parts.push(
-        el('p', {}, `The array uses ${human(m.bytes)} of this disk, as parity was no larger when it was put in. It can use ${human(room.bytes)} now.`),
+        el('p', {}, `The array uses ${human(m.bytes)} of this disk. It can use ${human(room.bytes)} now: parity was smaller when it was put in, or it took the place of a smaller disk.`),
         el('p', { className: 'muted' }, 'The rest is written full of zeros first, which takes hours on a large disk. The files stay as they are, the shares can be used, and the array stays protected. The disk is larger once the array was stopped and started after that.'),
         el('div', { className: 'panel-actions' }, button('Grow', 'primary', { member: m.name })),
       );

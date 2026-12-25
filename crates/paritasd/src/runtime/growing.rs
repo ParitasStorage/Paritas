@@ -1,4 +1,4 @@
-//! Growing a data disk into the rest of its disk (design doc §7.4).
+//! Growing a data disk into the rest of its disk (design doc §7.8).
 //!
 //! A data disk larger than the smallest parity disk is used as far as that.
 //! Once parity is larger, the rest can be used too, in two parts:

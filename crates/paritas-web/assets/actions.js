@@ -344,7 +344,8 @@
   }
 
   // Data disks that are larger than what is used of them, as parity was
-  // smaller when they were put in: no new disk is needed for that room.
+  // smaller when they were put in, or as they took a smaller one's place: no
+  // new disk is needed for that room.
   function rest() {
     const s = running();
     const room = (s && s.room) || [];
@@ -357,7 +358,7 @@
       }),
       ...growing.map((g) => el('li', {}, link(diskHref(g.member), capitalise(g.member)), g.ready ? `: ${human(g.bytes)} once the array was stopped and started.` : `: the rest is being made ready, ${Math.floor((100 * g.done) / Math.max(1, g.total))}%.`)),
     ];
-    return callout('info', 'There is room on disks you have already. Parity was smaller when they were put in, and is larger now:', el('ul', { className: 'plain-list' }, ...rows));
+    return callout('info', 'There is room on disks you have already that is not used yet:', el('ul', { className: 'plain-list' }, ...rows));
   }
 
   function largerSteps() {

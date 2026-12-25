@@ -43,8 +43,8 @@ Every member uses a GPT partition table with two partitions:
   - On a **data disk**, it contains the filesystem directly (XFS, btrfs, ZFS, optionally inside LUKS) and uses the standard Linux filesystem type GUID. This keeps ADR 0002's promise: the disk can be mounted on any Linux machine without Paritas.
   - On a **parity disk**, it holds raw parity.
 - Parity covers partition 2 only. Because every member uses the same metadata size, "data disk ≤ parity disk" holds at the partition level.
-- **Exact placement:** partition 1 starts at 1 MiB; partition 2 starts at 17 MiB and ends at the last usable byte rounded down to 1 MiB, so disks of the same size always get the same data region. On a parity disk, partition 2 has the Paritas parity type GUID `99252c02-a7d9-42ef-bfe1-e51c48715132`, so tools do not mistake it for a filesystem. The partition names are `paritas-metadata`, `paritas-data` and `paritas-parity`.
-- **Finding members:** a disk is a member if its GPT has exactly one metadata partition; its data region is the partition that starts right after it. Members are identified by the UUIDs in their superblocks, never by device name or port. At assembly, a disk whose data region size or partition type does not match its member table entry is refused.
+- **Exact placement:** partition 1 starts at 1 MiB; partition 2 starts at 17 MiB and ends at the last usable byte rounded down to 1 MiB, so disks of the same size always get the same data region. On a parity disk, partition 2 has the Paritas parity type GUID `99252c02-a7d9-42ef-bfe1-e51c48715132`, so tools do not mistake it for a filesystem. The partition names are `paritas-metadata`, `paritas-data` (`paritas-growing` for the moment that one is made larger, §7.8) and `paritas-parity`.
+- **Finding members:** a disk is a member if its GPT has exactly one metadata partition; its data region is the partition that starts right after it. Members are identified by the UUIDs in their superblocks, never by device name or port. At assembly, a disk whose data region size or partition type does not match its member table entry is refused, unless it says that it was being made larger (§7.8).
 - **Creating an array** wipes the first 18 MiB and last 1 MiB of each disk (old partition tables and filesystem signatures), zeroes the metadata partitions, and writes the GPT and superblocks. The parity disks start `rebuilding` from zero (§7.6), so parity is computed on first start.
 
 > **Caution for users:** mounting a data disk read-write outside the array changes its contents without updating parity. The array marks the disk as possibly modified if its filesystem shows a mount it did not make, and recommends a parity check.
@@ -197,7 +197,7 @@ Rebuilding a **parity** disk works the same way, recomputing parity from the dat
 **Replacing** (`Array::replace` in `runtime.rs`; `paritas replace` in the CLI):
 
 - Only a `missing` member can be replaced. Its entry keeps its slot or row, takes the new disk's UUID, and moves to `rebuilding` at checkpoint 0. The change is committed to every member's superblock, the new disk included, under the state lock, so no request sees it half-made. This works while the array is in use.
-- The new disk's data region is made exactly the member's recorded size, even on a larger disk: every member's partition must match its table entry (§2), and parity's size sets the bitmap's size (§2.2). Using the extra space is §7.4 and §7.5.
+- The new disk's data region is made exactly the member's recorded size, even on a larger disk: every member's partition must match its table entry (§2), and parity's size sets the bitmap's size (§2.2). Using the extra space is §7.8.
 - A disk with larger logical blocks than the array's devices is refused, since filesystems on them may not mount on the larger size (§4, Alignment).
 - A stale disk (§2.1) is re-added the same way, by replacing its member with it, and is rebuilt in full.
 - If the new disk fails during the rebuild, it is marked `missing` again and the checkpoint is lost; a further replacement starts over.
@@ -275,7 +275,34 @@ starting the array.
 A data disk's served device keeps its size until the next start; its filesystem is grown when it
 is mounted then.
 
-#### A data disk into the rest of its own disk
+### 7.6 New configuration (recompute all parity)
+The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.
+
+**Accepting out-of-date disks** (`array::trust`; `paritas trust`, control `trust`, *Accept as it is…* on the web page) is the first piece of it: with the array stopped, named data disks that are marked missing but found are made active as they are, and every parity row whose disk is present restarts `rebuilding` from zero. Every data slot must be active afterwards. It is the way back when more disks dropped out at once than parity covers (a hub or controller failure) but the disks are fine.
+
+### 7.7 No parity yet
+
+An array can be made of data disks alone, and be given parity later. It is the same array with zero
+parity rows, and little is special about it:
+
+- **Its superblocks are of format version 2,** the only difference, so that a version that knows arrays with
+  parity only refuses it rather than misjudge it. The first parity disk makes them version 1.
+- **Nothing is recorded of writes.** The dirty-region bitmap and the out-of-date record are kept on parity disks;
+  without any there is nothing that a crash could make disagree. The bitmap is in memory only, and covers the
+  largest data disk.
+- **A missing disk is not emulated:** its files are away, and the array starts without it only if asked
+  (`--force`). Found again, it is active at once and as it is, since nothing was written in its place.
+- **A disk that fails while served is *cut off*** (`Array::cut_off`; the same with parity that does not cover all
+  of the slot). What it was given last may not have reached it, and any slot's flush may be the one that finds out, so
+  from then on no flush of that slot succeeds, also once the disk is back: its filesystem stops. When the disk is back,
+  the filesystem is unmounted, the slot reconnected, and the filesystem mounted anew, replaying its log.
+- **Disks are added and taken out at once,** with nothing to fold.
+- **The first parity disk** (`add_parity_disk`) can be of any size not smaller than the largest data disk, and is
+  used in full. The bitmap grows to its size, and it is computed from zero like any parity disk that is
+  rebuilt: until that is done, nothing is protected.
+- There is nothing to check, so scheduled parity checks are left out.
+
+### 7.8 Grow a data disk into the rest of its own disk
 
 A data disk may hold more than its data region: it was larger than the smallest parity disk when it
 was added, or it replaced a smaller one. Once rule 4 allows for more, its data region is made larger in
@@ -310,33 +337,6 @@ that start does it again, or puts the partition back if there is no record. A cr
 finds the newest one with the new size, which the partition has already; no superblock ever names more than the
 partition holds. Versions before 1.1.0 refuse a disk between the first two steps, and take it as it is
 before and after.
-
-### 7.6 New configuration (recompute all parity)
-The fallback for anything else, such as reordering slots, recovering from a mistake or importing disks. Parity is recomputed from scratch from all data disks. The array is unprotected until it finishes.
-
-**Accepting out-of-date disks** (`array::trust`; `paritas trust`, control `trust`, *Accept as it is…* on the web page) is the first piece of it: with the array stopped, named data disks that are marked missing but found are made active as they are, and every parity row whose disk is present restarts `rebuilding` from zero. Every data slot must be active afterwards. It is the way back when more disks dropped out at once than parity covers (a hub or controller failure) but the disks are fine.
-
-### 7.7 No parity yet
-
-An array can be made of data disks alone, and be given parity later. It is the same array with zero
-parity rows, and little is special about it:
-
-- **Its superblocks are of format version 2,** the only difference, so that a version that knows arrays with
-  parity only refuses it rather than misjudge it. The first parity disk makes them version 1.
-- **Nothing is recorded of writes.** The dirty-region bitmap and the out-of-date record are kept on parity disks;
-  without any there is nothing that a crash could make disagree. The bitmap is in memory only, and covers the
-  largest data disk.
-- **A missing disk is not emulated:** its files are away, and the array starts without it only if asked
-  (`--force`). Found again, it is active at once and as it is, since nothing was written in its place.
-- **A disk that fails while served is *cut off*** (`Array::cut_off`; the same with parity that does not cover all
-  of the slot). What it was given last may not have reached it, and any slot's flush may be the one that finds out, so
-  from then on no flush of that slot succeeds, also once the disk is back: its filesystem stops. When the disk is back,
-  the filesystem is unmounted, the slot reconnected, and the filesystem mounted anew, replaying its log.
-- **Disks are added and taken out at once,** with nothing to fold.
-- **The first parity disk** (`add_parity_disk`) can be of any size not smaller than the largest data disk, and is
-  used in full. The bitmap grows to its size, and it is computed from zero like any parity disk that is
-  rebuilt: until that is done, nothing is protected.
-- There is nothing to check, so scheduled parity checks are left out.
 
 ## 8. Parity check
 
