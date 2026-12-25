@@ -215,7 +215,9 @@ pub fn answer(
         Request::ForgetMirror { name } => done(sending.forget(&name)),
         Request::SaveMirrorCopy { copy } => {
             let root = mount_root.unwrap_or(Path::new(crate::fs::DEFAULT_MOUNT_ROOT));
-            let shares = std::fs::read_dir(root.join(crate::shares::USER_DIR));
+            // Where they are mounted: this process has mounts of its own.
+            let there = root.join(crate::shares::USER_DIR);
+            let shares = std::fs::read_dir(sending.programs.host(&there));
             let shares: Vec<String> = shares
                 .into_iter()
                 .flatten()
@@ -1207,6 +1209,41 @@ mod tests {
             "/share",
         ];
         assert_eq!(args[2..], rest);
+    }
+
+    /// The shares are looked for in the system's `/mnt/user`: the server's own
+    /// is empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_share_is_found_where_the_system_has_it() {
+        use crate::control::{Request, Response};
+        let mut rig = rig("where");
+        let i = rig.invitation();
+        let key = rig.s.key().unwrap();
+        rig.s.make_ready(i.clone(), &key).unwrap();
+        rig.s.enter_key(&key).unwrap();
+        std::fs::create_dir_all(rig.root.join("mnt/user/my films")).unwrap();
+        let s = std::mem::take(&mut rig.s);
+        let s = Arc::new(s);
+        let plan = |share: &str| {
+            let copy = Copy {
+                share: share.into(),
+                to: i.name.clone(),
+                at: "02:00".into(),
+                ..Copy::default()
+            };
+            let (jobs, req) = (Default::default(), Request::SaveMirrorCopy { copy });
+            answer(
+                &s,
+                &Packages::default(),
+                &jobs,
+                Some(Path::new("/mnt")),
+                req,
+            )
+            .unwrap()
+        };
+        assert!(matches!(plan("my films"), Response::Done(_)));
+        assert!(matches!(plan("music"), Response::Error(e) if e == "there is no share music"));
     }
 
     #[test]
