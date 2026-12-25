@@ -464,15 +464,36 @@ mod sys {
         }
         let list = branch_list(branches)?;
         let options = mount_options(config, cache_first(config, branches));
-        crate::fs::host_run(
-            "mergerfs",
-            &[
-                "-o".as_ref(),
-                options.as_ref(),
-                list.as_ref(),
-                point.as_os_str(),
-            ],
-        )
+        let own: [&std::ffi::OsStr; 4] = [
+            "-o".as_ref(),
+            options.as_ref(),
+            list.as_ref(),
+            point.as_os_str(),
+        ];
+        // Out of the server's own unit, with which systemd ends all that is in
+        // it: the share outlives a server that dies. At a shutdown it ends
+        // after the server, which unmounts it.
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            let mut args: Vec<&std::ffi::OsStr> = [
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--property=Before=paritas.service",
+                "--description=Paritas: a share",
+                "--",
+                "mergerfs",
+            ]
+            .iter()
+            .map(|a| a.as_ref())
+            .collect();
+            args.extend(own);
+            match crate::fs::host_run("systemd-run", &args) {
+                Ok(()) => return Ok(()),
+                Err(_) if !is_mount_point(point) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        crate::fs::host_run("mergerfs", &own)
     }
 
     /// Changes a mounted share's disks and allocation in place.

@@ -463,6 +463,20 @@ mod sys {
         gone
     }
 
+    /// Takes off every share, in the system's mount namespace, whoever uses it:
+    /// the devices under them are about to go, and a share left without them
+    /// would take files into memory.
+    pub fn detach_shares() {
+        let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+        for m in array_mounts_in(&info).iter().filter(|m| m.device.is_none()) {
+            let detached = host_command("umount")
+                .and_then(|mut cmd| run(cmd.arg("--lazy").arg(&m.point), "umount").map(drop));
+            if let Err(e) = detached {
+                eprintln!("paritasd: {}: {e}", m.point.display());
+            }
+        }
+    }
+
     /// Where the device `/dev/<name>` is mounted in the system's mount
     /// namespace.
     pub fn mount_points(name: &str) -> Vec<PathBuf> {

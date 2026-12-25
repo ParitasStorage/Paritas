@@ -675,6 +675,10 @@ enum Command {
         #[command(subcommand)]
         action: remote::TailscaleCommand,
     },
+    /// Removes the devices a server that died left for the next one (for
+    /// paritas-gone.service).
+    #[command(hide = true)]
+    ReleaseDevices,
     /// Checksums of the files on the data disks, to find silent damage:
     /// files whose contents changed though nobody wrote to them. Needs
     /// paritas serve.
@@ -894,6 +898,7 @@ fn main() -> ExitCode {
         Command::Tailscale { action } => remote::tailscale_cmd(action),
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
+        Command::ReleaseDevices => release_devices(),
         Command::Checksums { action } => sums::sums_cmd(action),
         Command::Swap {
             member,
@@ -1446,6 +1451,19 @@ fn create_cmd(
         println!("nothing protects it until a parity disk is added: paritas add --parity <DISK>");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn release_devices() -> CmdResult {
+    if paritasd::serve::give_up_devices() {
+        println!("removed: nothing served them any more");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_devices() -> CmdResult {
+    Err("the array devices are Linux's (ublk)".into())
 }
 
 fn parse_array(array: Option<String>) -> Result<Option<Uuid>, String> {
@@ -2261,6 +2279,9 @@ fn serve(
         });
     }
     let start = |first: bool, force: bool, devices: &[PathBuf]| {
+        // Not after a crash: what uses the array waits for this.
+        #[cfg(target_os = "linux")]
+        let first = first && !paritasd::serve::devices_left();
         if first && !wait.is_zero() {
             wait_for_members(array, devices, wait, Some(&changes)).map_err(|e| e.to_string())?;
         }

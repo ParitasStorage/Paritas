@@ -296,9 +296,14 @@ again.
 
 To serve at boot, install the systemd unit in `contrib/systemd/`.
 
-If the server is killed instead, the devices disappear (mounted filesystems
-get I/O errors) and the array is left unclean; the next start resyncs the
-regions that were being written.
+If the server is killed or crashes instead, its devices stay, and what is asked of them waits
+(`UBLK_F_USER_RECOVERY`). The next server, which the systemd unit starts within a second, goes on
+with them: filesystems, shares and containers stay as they are and only pause for a few seconds, and what the
+dead server had not answered is asked again. A disk that is gone by then is treated as one that failed
+in use, not waited for. If the next server cannot go on with them (another array, a start that
+fails, or systemd giving up after five crashes: `paritas-gone.service`), they are removed, the shares
+first: what uses them gets errors then, rather than waiting for ever. Run by hand, without systemd, the
+devices of a server that was killed wait until `paritas serve` is started again.
 
 ### `paritas add <DISK> [--erase] [--parity] [--array <UUID>] [DEVICES]...`
 

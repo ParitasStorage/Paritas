@@ -1,0 +1,10 @@
+# Started by paritas.service when that is given up: removes the devices that a
+# server which died left for the next one. What uses them gets errors then,
+# rather than waiting for a server that does not come.
+
+[Unit]
+Description=Paritas parity array: devices nobody serves
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/paritas release-devices

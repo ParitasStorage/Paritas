@@ -36,6 +36,7 @@ mod fsck;
 mod mirroring;
 mod mounting;
 mod recycling;
+mod takeover;
 
 use crate::array::check_replacement_disk;
 use crate::control::{
@@ -3998,8 +3999,17 @@ fn ublk_error(e: &libublk::UblkError) -> String {
     }
 }
 
-/// Serves one slot: creates its device and runs it until it is stopped.
-fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sender<Result<u32>>) {
+pub use takeover::{give_up as give_up_devices, left as devices_left};
+
+/// Serves one slot: creates its device, or goes on with the one a server that
+/// died left (`taken`), and runs it until it is stopped.
+fn serve_slot(
+    array: Arc<Array>,
+    info: SlotInfo,
+    queues: u16,
+    taken: bool,
+    ready: mpsc::Sender<Result<u32>>,
+) {
     let fail = |what: &str, e: libublk::UblkError| {
         Error::State(format!(
             "disk {}: {what}: {}",
@@ -4014,7 +4024,12 @@ fn serve_slot(array: Arc<Array>, info: SlotInfo, queues: u16, ready: mpsc::Sende
             .nr_queues(queues)
             .depth(QUEUE_DEPTH)
             .io_buf_bytes(IO_BUF_BYTES)
-            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .ctrl_flags(takeover::FLAGS)
+            .dev_flags(if taken {
+                UblkFlags::UBLK_DEV_F_RECOVER_DEV
+            } else {
+                UblkFlags::UBLK_DEV_F_ADD_DEV
+            })
             .build()
     };
     let first = Instant::now();
@@ -4169,15 +4184,18 @@ pub fn serve(
 
     let (ready_tx, ready_rx) = mpsc::channel();
     let mut threads = Vec::new();
+    let queues = options.queues.max(1);
+    // Those of a server that died: its mounts and shares go on with them.
+    let taken = takeover::take(&array, &slots, queues);
+    takeover::note(&array, &slots);
     for info in &slots {
         let array = array.clone();
         let ready = ready_tx.clone();
         let info = *info;
-        let queues = options.queues.max(1);
         threads.push(
             thread::Builder::new()
                 .name(format!("ublk-slot{}", info.slot))
-                .spawn(move || serve_slot(array, info, queues, ready))
+                .spawn(move || serve_slot(array, info, queues, taken, ready))
                 .map_err(|e| Error::State(format!("cannot start a thread: {e}")))?,
         );
     }
@@ -4194,6 +4212,11 @@ pub fn serve(
         }
     }
     started.sort_unstable();
+    if taken && failure.is_none() {
+        eprintln!("paritasd: went on with the devices of the server that died");
+        // A share whose own program ended too is mounted anew.
+        takeover::detach_dead();
+    }
     for info in &slots {
         if started.contains(&(info.slot as u32)) {
             events(Event::Started {
@@ -4342,6 +4365,7 @@ pub fn serve(
     for t in threads {
         let _ = t.join();
     }
+    takeover::forget();
     // A check's progress is saved only now and then while it runs.
     options.checks.save_now();
     let array = Arc::into_inner(array)
@@ -5214,11 +5238,10 @@ pub fn daemon(
     // devices, so new ones cannot be made), and in the system's (where they
     // block mounting again). The socket is bound, so no other server runs.
     crate::fs::detach_copied_mounts();
-    for point in crate::fs::detach_dead_mounts() {
-        eprintln!(
-            "{} was left mounted by a server that ended without stopping: taken off",
-            point.display()
-        );
+    // Its devices, if they wait to be taken over, are not dead; and to look at
+    // a share on them would wait as well.
+    if !takeover::left() {
+        takeover::detach_dead();
     }
     #[cfg(target_os = "linux")]
     {
@@ -5251,6 +5274,8 @@ pub fn daemon(
         // Wait, answering requests, until a start is asked for.
         let wanted = idle.wanted.lock().unwrap().is_some();
         if !wanted {
+            // Nobody takes them over while it waits.
+            takeover::give_up();
             events(Event::Waiting);
             idle.finished.store(false, Ordering::SeqCst);
             thread::scope(|s| {
@@ -5264,6 +5289,7 @@ pub fn daemon(
             });
         }
         if exit.load(Ordering::SeqCst) {
+            takeover::give_up();
             return Ok(());
         }
         let devices = idle.find.lock().unwrap().devices.clone();
@@ -5293,6 +5319,7 @@ pub fn daemon(
         });
         // Asked to end meanwhile: not starting is no failure to tell of.
         if result.is_err() && exit.load(Ordering::SeqCst) {
+            takeover::give_up();
             return Ok(());
         }
         *idle.starting.lock().unwrap() = None;

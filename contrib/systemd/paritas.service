@@ -31,6 +31,7 @@ Wants=systemd-udev-settle.service
 After=systemd-udev-settle.service systemd-modules-load.service
 StartLimitIntervalSec=10min
 StartLimitBurst=5
+OnFailure=paritas-gone.service
 
 [Service]
 Type=simple
@@ -45,12 +46,16 @@ ExecStop=-/usr/local/sbin/paritas stop --exit
 # then left unclean, and resynced at the next start.
 TimeoutStopSec=5min
 # If the server dies (killed, crashed, out of memory), start it again: it
-# takes off the mounts the dead one left, resyncs the regions that were
-# being written, and serves the array again. A clean exit (`paritas stop
-# --exit`) is not restarted. Five failures within ten minutes give up
-# (StartLimit… above).
+# goes on with the devices the dead one left, whose filesystems and shares
+# stay mounted and wait meanwhile, and resyncs the regions that were being
+# written. A clean exit (`paritas stop --exit`) is not restarted. Five
+# failures within ten minutes give up (StartLimit… above): then
+# paritas-gone.service removes the devices, so that nothing waits for ever.
+# Direct: a crash that is followed by a new start is no failure to
+# paritas-gone.service, which would remove the devices at once.
 Restart=on-failure
-RestartSec=10s
+RestartMode=direct
+RestartSec=1s
 
 [Install]
 WantedBy=multi-user.target
