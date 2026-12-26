@@ -440,6 +440,16 @@ pub(super) fn plainer(text: &str) -> String {
     if let Some((_, words)) = known.iter().find(|(sign, _)| all.contains(sign)) {
         return (*words).into();
     }
+    if text.contains("no matching ID found") {
+        return "there is no such version: it may have been removed there".into();
+    }
+    // The name the share has in there is nothing to people.
+    if let Some(path) = text
+        .strip_prefix(&format!("path {}/", SHARE.trim_start_matches('/')))
+        .and_then(|rest| rest.strip_suffix(": not found"))
+    {
+        return format!("there is nothing called {path} in that version");
+    }
     text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
@@ -1400,6 +1410,11 @@ mod tests {
         let why = told("unexpected HTTP response (500): 500 Internal Server Error");
         assert!(why.contains("no more room"), "{why}");
         assert_eq!(told("something else"), "something else");
+        // As restic 0.18 said them.
+        let why = told("failed to find snapshot: no matching ID found for prefix \\\"00000000\\\"");
+        assert!(why.contains("no such version"), "{why}");
+        let why = told("path share/my films/no: not found");
+        assert_eq!(why, "there is nothing called my films/no in that version");
         let ended = "Save(<data/1>) returned error, retrying after 1s: (507): 507 Insufficient \
                      Storage\n{\"message_type\":\"exit_error\",\"code\":130,\"message\":\"context canceled\"}";
         assert!(plainer(ended).contains("no more room"));
