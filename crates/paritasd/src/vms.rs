@@ -2459,7 +2459,10 @@ impl Vms {
             let _ = run("ip", &["link", "delete", &link(&config, n)]);
         }
         let mut properties: Vec<String> = [
-            "Before=paritas.service",
+            // Not ended by systemd at a shutdown: the server shuts the machine
+            // down. No order between the two, or a server asked to stop while
+            // it starts a machine would wait for it, and that for the server.
+            "DefaultDependencies=no",
             "KillMode=mixed",
             "TimeoutStopSec=20s",
             "NoNewPrivileges=yes",
