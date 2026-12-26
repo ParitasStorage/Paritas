@@ -6631,6 +6631,17 @@ const SHUTDOWN_KILL: Duration = Duration::from_secs(40);
 /// out to go down: longer than systemd waits for it.
 const END_REMEMBERED: Duration = Duration::from_secs(10 * 60);
 
+/// Whether systemd is stopping this server's unit.
+fn unit_stopping() -> bool {
+    crate::system::managed()
+        && crate::docker::system_programs()
+            .run(
+                "systemctl",
+                &["show", "-P", "ActiveState", "paritas.service"],
+            )
+            .is_ok_and(|state| state.trim() == "deactivating")
+}
+
 /// Whether the system is being shut down or restarted.
 fn system_stopping() -> bool {
     crate::docker::system_programs()
@@ -6869,7 +6880,14 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                     Err(why) => busy.push(why),
                 }
             }
-            if guests_stopped {
+            // Ended by systemd, with the system or alone: that does not take
+            // no for an answer, so it is tried again, and nothing is started
+            // meanwhile. Docker, which waits for this server's unit, could not
+            // be: it would only be waited for.
+            let ended = exit.load(Ordering::Relaxed);
+            let system_ends = ended && system_stopping();
+            let ended = system_ends || (ended && unit_stopping());
+            if guests_stopped && !ended {
                 shared.start_docker_and_vms();
             }
             shared.options.transfers.set_ending(false);
@@ -6883,7 +6901,7 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
             }
             // The system goes down: it kills this server before long, and the
             // array would be left unclean. What uses the disks is ended.
-            if exit.load(Ordering::Relaxed) && system_stopping() {
+            if system_ends {
                 let since = *going_down.get_or_insert_with(Instant::now);
                 let now = since.elapsed() > SHUTDOWN_KILL;
                 if since.elapsed() > SHUTDOWN_ASK {
@@ -6911,6 +6929,8 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                         }
                     }
                 }
+            }
+            if ended {
                 thread::sleep(Duration::from_secs(2));
                 continue;
             }

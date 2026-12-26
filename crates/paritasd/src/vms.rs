@@ -862,6 +862,9 @@ pub struct Vms {
     /// systemd starts nothing ordered after the server while that is being
     /// stopped, so waiting for it would hold the stop up for ever.
     cancelled: std::sync::atomic::AtomicBool,
+    /// Held for reading while a machine is being started: a stop waits for
+    /// those before it looks at which run.
+    starts: std::sync::RwLock<()>,
 }
 
 impl Default for Vms {
@@ -931,6 +934,7 @@ impl Vms {
             tell: Mutex::new(None),
             state: Mutex::default(),
             cancelled: Default::default(),
+            starts: Default::default(),
         }
     }
 
@@ -1748,6 +1752,8 @@ impl Vms {
         if self.state.lock().unwrap().ready.is_none() {
             return Ok(());
         }
+        // One whose start began before would run unseen.
+        drop(self.starts.write().unwrap());
         let mut up: Vec<String> = self
             .all()
             .into_iter()
@@ -2407,6 +2413,10 @@ impl Vms {
     }
 
     fn start(&self, name: &str) -> Result<String, String> {
+        let _under_way = self.starts.read().unwrap();
+        if self.cancelled() {
+            return Err("the array is stopping".into());
+        }
         let result = self.start_with(name);
         // It runs, or its PCI devices go back to the server.
         self.state.lock().unwrap().pci_starting.remove(name);
@@ -2853,6 +2863,8 @@ mod tests {
         brings: Arc<Mutex<String>>,
         locked: Arc<Mutex<bool>>,
         agent: Arc<Mutex<bool>>,
+        /// How long a unit takes to start.
+        starts_in: Arc<Mutex<Duration>>,
     }
 
     impl Fake {
@@ -2895,6 +2907,9 @@ mod tests {
         fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
             let line = format!("{program} {}", args.join(" "));
             self.ran.lock().unwrap().push(line.clone());
+            if program == "systemd-run" {
+                std::thread::sleep(*self.starts_in.lock().unwrap());
+            }
             let mut units = self.units.lock().unwrap();
             Ok(match (program, args) {
                 ("systemctl", ["is-active", _, u]) => {
@@ -3205,6 +3220,7 @@ mod tests {
             brings: Arc::default(),
             locked: Arc::default(),
             agent: Arc::default(),
+            starts_in: Arc::default(),
         };
         let vms = Arc::new(Vms::with_programs(
             Some(root.join("vms.json")),
@@ -3391,6 +3407,7 @@ mod tests {
             brings: Arc::default(),
             locked: Arc::default(),
             agent: Arc::default(),
+            starts_in: Arc::default(),
         };
         let new = || {
             Arc::new(Vms::with_programs(
@@ -3526,6 +3543,7 @@ mod tests {
             brings: Arc::default(),
             locked: Arc::default(),
             agent: Arc::default(),
+            starts_in: Arc::default(),
         };
         let vms = Arc::new(Vms::with_programs(
             Some(root.join("vms.json")),
@@ -3582,6 +3600,73 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The array stops as a machine is being started: that one is ended too,
+    /// and no other starts any more.
+    #[cfg(unix)]
+    #[test]
+    fn stopped_while_one_starts() {
+        let root = std::env::temp_dir().join(format!("paritas-vm-starts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join("mnt");
+        std::fs::create_dir_all(mount.join("disk1")).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(
+            root.join("proc/meminfo"),
+            "MemTotal: 8388608 kB\nMemAvailable: 8388608 kB\n",
+        )
+        .unwrap();
+        let fake = Fake {
+            root: root.clone(),
+            ran: Arc::default(),
+            units: Arc::default(),
+            obeys: Arc::new(Mutex::new(true)),
+            has: Arc::default(),
+            brings: Arc::default(),
+            locked: Arc::default(),
+            agent: Arc::default(),
+            starts_in: Arc::default(),
+        };
+        let vms = Arc::new(Vms::with_programs(
+            Some(root.join("vms.json")),
+            root.join("machines"),
+            Box::new(fake.clone()),
+        ));
+        vms.set(Some(true), None).unwrap();
+        vms.array_started(&mount);
+        for name in ["one", "two"] {
+            vms.save(spec(name), true).unwrap();
+        }
+        *fake.starts_in.lock().unwrap() = Duration::from_millis(400);
+        std::thread::scope(|s| {
+            s.spawn(|| vms.act("one", "start"));
+            while fake.last("systemd-run").is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(fake.units.lock().unwrap().is_empty(), "it is under way");
+            vms.cancel_start();
+            let late = vms.act("two", "start").unwrap_err();
+            assert!(late.contains("stopping"), "{late}");
+            vms.array_stopping().unwrap();
+            assert!(fake.units.lock().unwrap().is_empty(), "one runs on");
+        });
+        assert!(fake.units.lock().unwrap().is_empty());
+        assert!(
+            !fake
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| { r.starts_with("systemd-run") && r.contains("paritas-vm-two") })
+        );
+        // Refused, and going on: they start again.
+        *fake.starts_in.lock().unwrap() = Duration::ZERO;
+        vms.allow_start();
+        vms.array_started(&mount);
+        vms.act("two", "start").unwrap();
+        vms.array_stopping().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The guest tools' disc is fetched once, checked, put in the CD drive
     /// and taken out; what a guest agent says is shown.
     #[cfg(unix)]
@@ -3606,6 +3691,7 @@ mod tests {
             brings: Arc::new(Mutex::new("something else".into())),
             locked: Arc::default(),
             agent: Arc::default(),
+            starts_in: Arc::default(),
         };
         let vms = Arc::new(Vms::with_programs(
             Some(root.join("vms.json")),
