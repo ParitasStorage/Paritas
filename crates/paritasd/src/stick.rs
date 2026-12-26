@@ -677,22 +677,11 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
             fs::create_dir_all(&path).map_err(|x| err(&path, x))?;
             continue;
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|x| err(parent, x))?;
-        }
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        let tmp = path.with_file_name(format!(".{file_name}.restore"));
-        {
-            use io::Write;
-            let mut f = fs::File::create(&tmp).map_err(|x| err(&tmp, x))?;
-            let data = match &shares {
-                Some(merged) if Part::Shares.covers(&e.name) => merged.as_slice(),
-                _ => e.data,
-            };
-            f.write_all(data).map_err(|x| err(&tmp, x))?;
-            f.sync_all().map_err(|x| err(&tmp, x))?;
-        }
-        fs::rename(&tmp, &path).map_err(|x| err(&path, x))?;
+        let data = match &shares {
+            Some(merged) if Part::Shares.covers(&e.name) => merged.as_slice(),
+            _ => e.data,
+        };
+        crate::record::save(&path, data).map_err(|x| err(&path, x))?;
         done.written += 1;
     }
     let kept: std::collections::BTreeSet<&str> = entries
@@ -704,6 +693,13 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
     walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
     for (name, path, dir) in found {
         let name = name.replace('\\', "/");
+        // The copies kept beside files stay, or go, with them.
+        if !dir && let Some(of) = name.strip_suffix(".tmp") {
+            if wanted(of) && !kept.contains(of) && !is_record(of) && of != "config/users/numbers" {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
         // Written anew below.
         if name == "config/users/numbers" {
             continue;
@@ -717,7 +713,8 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
         }
     }
     if given > 0 && wanted("config/users/numbers") {
-        fs::write(&numbers, format!("{given}\n")).map_err(|x| err(&numbers, x))?;
+        crate::record::save(&numbers, format!("{given}\n").as_bytes())
+            .map_err(|x| err(&numbers, x))?;
     }
     Ok(done)
 }

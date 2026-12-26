@@ -129,9 +129,7 @@ mod sys {
             let listing = std::fs::read_to_string(format!("/etc/{file}"))
                 .map_err(|e| format!("/etc/{file}: {e}"))?;
             let path = dir.join(file);
-            let tmp = dir.join(format!("{file}.new"));
-            std::fs::write(&tmp, lines_of(&listing, &users))
-                .and_then(|()| std::fs::rename(&tmp, &path))
+            crate::record::save(&path, lines_of(&listing, &users).as_bytes())
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         Ok(())
@@ -162,14 +160,8 @@ mod sys {
     /// a power cut cannot have it given again.
     fn keep_highest(number: u32) -> Result<(), String> {
         let file = numbers_file();
-        let err = |e| format!("{}: {e}", file.display());
-        let tmp = file.with_extension("new");
-        std::fs::create_dir_all(file.parent().expect("a file in a folder")).map_err(err)?;
-        let mut f = std::fs::File::create(&tmp).map_err(err)?;
-        writeln!(f, "{number}")
-            .and_then(|()| f.sync_all())
-            .and_then(|()| std::fs::rename(&tmp, &file))
-            .map_err(err)
+        crate::record::save(&file, format!("{number}\n").as_bytes())
+            .map_err(|e| format!("{}: {e}", file.display()))
     }
 
     fn passwd() -> Result<String, String> {

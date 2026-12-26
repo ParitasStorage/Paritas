@@ -1727,13 +1727,14 @@ impl Docker {
             return Err(format!("Compose does not take this file: {e}"));
         }
         // The variables first: the file that asks for them comes after.
-        if trial_env.is_file() {
-            std::fs::rename(&trial_env, &env_file)
+        if let Some(text) = env.filter(|t| !t.trim().is_empty()) {
+            crate::record::save(&env_file, text.as_bytes())
                 .map_err(|e| format!("{}: {e}", env_file.display()))?;
         }
-        std::fs::rename(&trial, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        crate::record::save(&file, compose.as_bytes())
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         if env.is_some_and(|t| t.trim().is_empty()) && env_file.is_file() {
-            std::fs::remove_file(&env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
+            crate::record::remove(&env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
         }
         tidy();
         let mut config = self.config();
@@ -2438,10 +2439,10 @@ not json"#;
         );
         docker.save_project("web", yaml, Some(" \n"), None).unwrap();
         assert!(!env_file.exists() && docker.env_text("web").unwrap().is_empty());
-        let left: Vec<_> = std::fs::read_dir(dir.join("compose/web"))
-            .unwrap()
-            .collect();
-        assert_eq!(left.len(), 1, "{left:?}");
+        let left = std::fs::read_dir(dir.join("compose/web")).unwrap();
+        let mut left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["compose.yaml", "compose.yaml.tmp"]);
         docker
             .save_project("tools", yaml, None, Some(false))
             .unwrap();
