@@ -45,6 +45,12 @@ fn copy(share: &str, at: &str, next: u32, runs: Vec<Sent>) -> CopyInfo {
             to: "m1".into(),
             at: at.into(),
             limit: Some(2000),
+            keep: paritasd::snapshots::Keep {
+                daily: 30,
+                weekly: 12,
+                monthly: 24,
+                ..Default::default()
+            },
             ..Copy::default()
         },
         running: false,
@@ -92,6 +98,8 @@ impl Default for DemoMirror {
                 invited: paritasd::notify::now() - 40 * DAY,
                 used: true,
                 last: Some(paritasd::notify::now() - DAY / 3),
+                removes: true,
+                alarm: false,
             }],
             ..ReceivingInfo::default()
         };
@@ -248,7 +256,11 @@ impl DemoMirror {
                     "no copies are taken in any more: those that are there stay".into()
                 })
             }
-            Request::InviteMirror { label, again } => {
+            Request::InviteMirror {
+                label,
+                again,
+                removes,
+            } => {
                 if label.trim().is_empty() {
                     return Err("give the other server a name of up to 64 characters".into());
                 }
@@ -261,8 +273,20 @@ impl DemoMirror {
                     invited: paritasd::notify::now(),
                     used: false,
                     last: None,
+                    removes,
+                    alarm: false,
                 });
                 Ok(json!(format!("paritas-mirror-1.demo-{name}")))
+            }
+            Request::LetMirrorRemove { name, removes } => {
+                let mut senders = s.receiving.senders.iter_mut();
+                let x = senders.find(|x| x.name == name);
+                x.ok_or("there is no such server")?.removes = removes;
+                done(if removes {
+                    "it may remove its old copies, once a month".into()
+                } else {
+                    "all its copies stay".into()
+                })
             }
             Request::EndMirror { name, .. } => {
                 s.receiving.senders.retain(|x| x.name != name);

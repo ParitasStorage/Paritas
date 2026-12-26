@@ -8,12 +8,16 @@
 //! A login is made with the invitation that carries it ([`Invitation`]). One
 //! that nobody used within [`WAITS`] is forgotten.
 
+mod removing;
+
 use super::{Invitation, PACKAGE, PORT};
 use crate::docker::Programs;
 use crate::packages::Packages;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+pub use removing::REMOVING_PORT;
 
 /// Where what is set is kept by default.
 pub const DEFAULT_CONFIG: &str = "/etc/paritas/mirror-receiving.json";
@@ -85,6 +89,12 @@ struct Sender {
     login: String,
     /// When it was invited.
     invited: u64,
+    /// Whether its old copies may be removed.
+    #[serde(default)]
+    removes: bool,
+    /// The last time that was done.
+    #[serde(default)]
+    door: removing::Door,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,6 +122,13 @@ pub struct SenderInfo {
     /// When its last copy came, in seconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<u64>,
+    /// Whether its old copies may be removed, once a month.
+    #[serde(default)]
+    pub removes: bool,
+    /// Whether much was removed the last time, and the owner has to say if
+    /// that was right.
+    #[serde(default)]
+    pub alarm: bool,
 }
 
 /// How it is.
@@ -228,18 +245,33 @@ pub fn answer(
         Request::SetMirrorReceiving { settings } => {
             done(receiving.set(packages, settings, &shares))
         }
-        Request::InviteMirror { label, again } => {
+        Request::InviteMirror {
+            label,
+            again,
+            removes,
+        } => {
             let again = again.as_deref().map(|name| (name, shares.as_path()));
             let args = ["-d", "-j", "address", "show"];
             let found = receiving.programs.run("ip", &args).unwrap_or_default();
             let at = addresses(&found, tailscale.info().addresses);
             let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-            match receiving.invite(&label, again, name.trim(), at, crate::record::now()) {
+            match receiving.invite(
+                &label,
+                again,
+                removes,
+                name.trim(),
+                at,
+                crate::record::now(),
+            ) {
                 Ok(text) => Response::MirrorInvitation(text),
                 Err(e) => Response::Error(e),
             }
         }
         Request::EndMirror { name, delete } => done(receiving.end(&name, delete, &shares)),
+        Request::LetMirrorRemove { name, removes } => done(receiving.let_remove(&name, removes)),
+        Request::SettleMirror { name, bring_back } => {
+            done(receiving.settle(&name, bring_back, &receiving.tops(mount_root)))
+        }
         // Its program stays while it is on.
         Request::RemovePackage { name } if name == PACKAGE && receiving.kept().settings.enabled => {
             Response::Error(
@@ -344,6 +376,8 @@ impl Receiving {
                     invited: s.invited,
                     used: self.used(&kept, s, shares),
                     last: self.last(&kept, s, shares),
+                    removes: s.removes,
+                    alarm: s.door.alarm,
                 })
                 .collect(),
             settings: kept.settings,
@@ -366,6 +400,35 @@ impl Receiving {
     fn give(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let file = self.programs.host(&Path::new(GIVEN).join(name));
         crate::record::save(&file, bytes).map_err(|e| format!("{name}: {e}"))
+    }
+
+    /// What `systemd-run` is told of a unit that sees the copies in `folder`.
+    fn unit(name: &str, folder: &Path) -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            format!("--unit={name}"),
+            "--collect".into(),
+            "--quiet".into(),
+            "--description=Paritas: Mirror Backup, copies of other servers".into(),
+        ];
+        args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
+        // A folder with a space: quoted, for systemd.
+        args.push(format!("--property=BindPaths=\"{}\"", folder.display()));
+        args.push(format!("--property=BindReadOnlyPaths={GIVEN}"));
+        args
+    }
+
+    /// The program in it, with the logins in the file `logins`.
+    fn program(folder: &Path, port: u16, logins: &str) -> Vec<String> {
+        vec![
+            "/usr/bin/restic-rest-server".into(),
+            "--private-repos".into(),
+            "--tls".into(),
+            format!("--listen=:{port}"),
+            format!("--tls-cert={GIVEN}/certificate.pem"),
+            format!("--tls-key={GIVEN}/key.pem"),
+            format!("--htpasswd-file={GIVEN}/{logins}"),
+            format!("--path={}", folder.display()),
+        ]
     }
 
     fn run(&self, kept: &Kept, shares: &Path) -> Result<(), String> {
@@ -391,31 +454,10 @@ impl Receiving {
         self.give_logins(kept)?;
         let _ = self.programs.run("systemctl", &["stop", UNIT]);
         let _ = self.programs.run("systemctl", &["reset-failed", UNIT]);
-        let mut args: Vec<String> = vec![
-            format!("--unit={UNIT}"),
-            "--collect".into(),
-            "--quiet".into(),
-            "--description=Paritas: Mirror Backup, copies of other servers".into(),
-        ];
-        args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
-        // A folder with a space: quoted, for systemd.
-        args.push(format!("--property=BindPaths=\"{}\"", folder.display()));
-        args.push(format!("--property=BindReadOnlyPaths={GIVEN}"));
-        args.extend(
-            [
-                "--",
-                "/usr/bin/restic-rest-server",
-                "--append-only",
-                "--private-repos",
-                "--tls",
-            ]
-            .map(String::from),
-        );
-        args.push(format!("--listen=:{PORT}"));
-        args.push(format!("--tls-cert={GIVEN}/certificate.pem"));
-        args.push(format!("--tls-key={GIVEN}/key.pem"));
-        args.push(format!("--htpasswd-file={GIVEN}/logins"));
-        args.push(format!("--path={}", folder.display()));
+        let mut args = Receiving::unit(UNIT, &folder);
+        args.push("--".into());
+        args.extend(Receiving::program(&folder, PORT, "logins"));
+        args.push("--append-only".into());
         if let Some(room) = kept.settings.room {
             args.push(format!("--max-size={}", room << 30));
         }
@@ -506,6 +548,7 @@ impl Receiving {
         &self,
         label: &str,
         again: Option<(&str, &Path)>,
+        removes: bool,
         server: &str,
         addresses: Vec<String>,
         now: u64,
@@ -518,13 +561,16 @@ impl Receiving {
             return Err("take copies in first".into());
         }
         let mut made = Invitation::new(server, addresses, PORT, &der(&kept.certificate)?);
+        let mut door = removing::Door::default();
         if let Some((name, shares)) = again {
             let known = kept.senders.iter().any(|s| s.name == name);
             if !known && !self.left(&kept, shares).iter().any(|l| l == name) {
                 return Err("there are no copies of such a server".into());
             }
             made.name = name.to_string();
-            kept.senders.retain(|s| s.name != name);
+            let old = kept.senders.iter().position(|s| s.name == name);
+            // What there is to be said of its copies stays with them.
+            door = old.map(|n| kept.senders.remove(n).door).unwrap_or_default();
         }
         if kept.senders.len() >= MOST {
             return Err(format!("at most {MOST} servers can send here"));
@@ -535,6 +581,8 @@ impl Receiving {
             label,
             login: made.login(),
             invited: now,
+            removes,
+            door,
         });
         self.save(&kept)?;
         self.give_logins(&kept)?;
@@ -558,12 +606,14 @@ impl Receiving {
             None => return Err("there is no such server".into()),
         };
         if delete {
-            let folder = Receiving::folder(&kept.settings, shares).join(name);
-            match std::fs::remove_dir_all(self.programs.host(&folder)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {e}", folder.display()));
+            let folder = Receiving::folder(&kept.settings, shares);
+            for folder in [folder.join(name), folder.join(".before").join(name)] {
+                match std::fs::remove_dir_all(self.programs.host(&folder)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("{}: {e}", folder.display()));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         Ok(format!(
@@ -694,7 +744,7 @@ mod tests {
         }
         fn invite(&self, label: &str, now: u64) -> Invitation {
             let at = vec!["192.0.2.7".to_string()];
-            Invitation::read(&self.r.invite(label, None, "attic", at, now).unwrap()).unwrap()
+            Invitation::read(&self.r.invite(label, None, true, "attic", at, now).unwrap()).unwrap()
         }
         /// As restic does with its first copy.
         fn begins(&self, i: &Invitation) -> PathBuf {
@@ -819,7 +869,7 @@ mod tests {
         let again = |name: &str| {
             let text = rig
                 .r
-                .invite("Ann's new", Some((name, shares)), "attic", at(), 2000);
+                .invite("Ann's new", Some((name, shares)), true, "attic", at(), 2000);
             text.map(|t| Invitation::read(&t).unwrap())
         };
         assert!(again("mffff").is_err());
@@ -857,6 +907,108 @@ mod tests {
         assert!(!there.exists() && rig.r.info(shares).left.is_empty());
     }
 
+    /// A month later its old copies are removed, by its own server; and what a
+    /// thief there removes is brought back.
+    #[test]
+    fn old_copies_are_removed_and_a_theft_is_seen() {
+        const MONTH: u64 = 31 * 24 * 3600;
+        let rig = rig("room");
+        let shares = Path::new(SHARES);
+        // The share is on one disk here, which is the share itself.
+        let disk = rig.root.join("mnt/disk1");
+        std::fs::create_dir_all(&disk).unwrap();
+        std::fs::rename(rig.root.join("mnt/user/safe"), disk.join("safe")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(disk.join("safe"), rig.root.join("mnt/user/safe")).unwrap();
+        let tops = [disk.clone()];
+        rig.r.start(shares);
+        let now = crate::record::now();
+        let i = rig.invite("Ann's", now - MONTH - 60);
+        let at = rig.begins(&i);
+        for d in ["snapshots", "locks", "keys", "data/00"] {
+            std::fs::create_dir_all(at.join(d)).unwrap();
+        }
+        std::fs::write(at.join("keys/k"), "key").unwrap();
+        for n in 0..4 {
+            std::fs::write(at.join(format!("snapshots/{n}")), "x").unwrap();
+            std::fs::write(at.join(format!("data/00/{n}")), vec![0; 1000]).unwrap();
+        }
+        let door = |rig: &Rig| {
+            rig.ran
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("--unit=paritas-mirror-removing"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // Only if the owner allows it, and only while its sender is there.
+        rig.r.let_remove(&i.name, false).unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now), None);
+        rig.r.let_remove(&i.name, true).unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now + 3600), None);
+        std::fs::write(at.join("locks/1"), "x").unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now), None);
+        assert!(door(&rig).is_empty());
+        std::fs::remove_file(at.join("locks/1")).unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now), None);
+        let line = door(&rig).pop().unwrap();
+        assert!(!line.contains("--append-only") && line.contains("--listen=:8481"));
+        assert!(line.contains("--private-repos") && line.contains("RuntimeMaxSec=3600"));
+        let given = rig.root.join("run/paritas/mirror-receiving/removing-login");
+        assert_eq!(std::fs::read_to_string(given).unwrap(), i.login());
+
+        // One version goes: right, and closed once it is quiet.
+        std::fs::remove_file(at.join("snapshots/0")).unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now + 10), None);
+        assert!(rig.r.kept().senders[0].door.open);
+        assert_eq!(rig.r.make_room(shares, &tops, now + 300), None);
+        assert!(!rig.r.kept().senders[0].door.open);
+        // Not again before a month is over.
+        assert_eq!(rig.r.make_room(shares, &tops, now + 310), None);
+        assert_eq!(door(&rig).len(), 1);
+
+        // The next time someone else has its login, and removes nearly all.
+        let mut kept = rig.r.kept();
+        kept.senders[0].door.opened = now - MONTH;
+        rig.r.save(&kept).unwrap();
+        assert_eq!(rig.r.make_room(shares, &tops, now), None);
+        for n in 1..4 {
+            let _ = std::fs::remove_file(at.join(format!("snapshots/{n}")));
+            let _ = std::fs::remove_file(at.join(format!("data/00/{n}")));
+        }
+        std::fs::remove_file(at.join("keys/k")).unwrap();
+        // As restic's server does it: never in place, or both names would have
+        // the new content.
+        std::fs::remove_file(at.join("config")).unwrap();
+        std::fs::write(at.join("config"), "another").unwrap();
+        // What came to be there meanwhile is not lost by bringing back.
+        std::fs::write(at.join("snapshots/new"), "x").unwrap();
+        let (subject, text) = rig.r.make_room(shares, &tops, now + 3600).unwrap();
+        assert!(
+            subject.starts_with("Copies of Ann's were removed"),
+            "{subject}"
+        );
+        assert!(text.contains("cannot be opened without"), "{text}");
+        assert!(rig.r.info(shares).senders[0].alarm);
+        rig.r.settle(&i.name, true, &tops).unwrap();
+        let names = |d: &str| {
+            let mut all: Vec<String> = std::fs::read_dir(at.join(d))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(names("snapshots"), ["1", "2", "3", "new"]);
+        assert_eq!((names("data/00").len(), names("keys").len()), (4, 1));
+        assert_eq!(std::fs::read_to_string(at.join("config")).unwrap(), "x");
+        let s = &rig.r.info(shares).senders[0];
+        assert!(!s.alarm && !s.removes);
+        // Its folder is none of a server that sends no more.
+        assert!(rig.r.info(shares).left.is_empty());
+    }
+
     /// For tools/vm-tests/mirror-test.sh: what the real programs are given.
     #[test]
     #[ignore = "writes files for a test with the real programs"]
@@ -884,9 +1036,13 @@ mod tests {
         let rig = rig("refused");
         let (shares, packages) = (Path::new(SHARES), Packages::default());
         let at = || vec!["192.0.2.7".to_string()];
-        assert!(rig.r.invite(" ", None, "attic", at(), 0).is_err());
-        assert!(rig.r.invite("a\nb", None, "attic", at(), 0).is_err());
-        assert!(rig.r.invite("Ann", None, "attic", Vec::new(), 0).is_err());
+        assert!(rig.r.invite(" ", None, true, "attic", at(), 0).is_err());
+        assert!(rig.r.invite("a\nb", None, true, "attic", at(), 0).is_err());
+        assert!(
+            rig.r
+                .invite("Ann", None, true, "attic", Vec::new(), 0)
+                .is_err()
+        );
         assert!(rig.r.info(shares).senders.is_empty());
         // The copies do not move to another share by themselves.
         let i = rig.invite("Ann", 0);
@@ -904,12 +1060,12 @@ mod tests {
             ..ReceivingSettings::default()
         };
         rig.r.set(&packages, off, shares).unwrap();
-        assert!(rig.r.invite("Bob", None, "attic", at(), 0).is_err());
+        assert!(rig.r.invite("Bob", None, true, "attic", at(), 0).is_err());
         assert_eq!(rig.r.info(shares).senders.len(), 1);
         // Elsewhere than on the Paritas OS.
         let none = Receiving::default();
         assert_eq!(
-            none.invite("Ann", None, "a", at(), 0),
+            none.invite("Ann", None, true, "a", at(), 0),
             Err(NOT_MANAGED.into())
         );
         assert_eq!(none.start(shares), None);

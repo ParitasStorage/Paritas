@@ -3025,6 +3025,9 @@
     <input type="time" id="mirror-copy-at" value="02:00" required>
     <label for="mirror-copy-limit">At most, in KiB a second</label>
     <input type="number" id="mirror-copy-limit" min="16" step="1" placeholder="As fast as possible">
+    <label for="mirror-copy-keep">Old versions</label>
+    <select id="mirror-copy-keep"></select>
+    <p class="note">They are removed once a month, if the other server allows it.</p>
     <p class="note">The first time, everything is sent, which can take days over a home’s internet connection. After that,
       only what is new or changed. If the server is off at that time, the share is sent once it is back on. You are told
       if it fails.</p>
@@ -3064,6 +3067,9 @@
         its copies with its key. The old one cannot log in any more.</p>
       <label for="mirror-invite-name">What it is called here</label>
       <input type="text" id="mirror-invite-name" autocomplete="off" maxlength="64" placeholder="Ann’s server">
+      <label class="confirm"><input type="checkbox" id="mirror-invite-removes" checked> <span>It may remove its old copies
+        once a month. The state before is kept for that month, in case someone broke in there. Without this, its
+        copies only grow.</span></label>
     </div>
     <div id="mirror-invite-made" hidden>
       <label for="mirror-invite-text">The invitation</label>

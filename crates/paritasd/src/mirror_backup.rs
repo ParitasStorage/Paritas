@@ -13,15 +13,14 @@
 //!   can copy it from paper: without it, the copies are worth nothing.
 //! - What `restic` is asked for, and what it says ([`Said`]).
 
-#[cfg(target_os = "linux")]
 mod finding;
+#[cfg(target_os = "linux")]
 mod parts;
 pub mod receiving;
 #[cfg(target_os = "linux")]
 mod running;
 pub mod sending;
 
-use crate::snapshots::Keep;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -287,24 +286,6 @@ impl Default for Key {
     }
 }
 
-/// What `restic forget` is told to keep, by a share's rule for snapshots; none
-/// if the rule keeps nothing, as everything would be removed then.
-pub fn keeping(keep: &Keep) -> Option<Vec<String>> {
-    let kinds = [
-        ("hourly", keep.hourly),
-        ("daily", keep.daily),
-        ("weekly", keep.weekly),
-        ("monthly", keep.monthly),
-    ];
-    keep.any().then(|| {
-        kinds
-            .iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(kind, n)| format!("--keep-{kind}={n}"))
-            .collect()
-    })
-}
-
 /// What a line of `restic backup --json` says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -500,18 +481,6 @@ mod tests {
         assert!(Key::read(&key[1..]).unwrap_err().contains("this has 27"));
         assert!(Key::read("").is_err());
         assert!(Key::read("U").unwrap_err().contains("no \"U\""));
-    }
-
-    #[test]
-    fn versions_are_kept_by_the_rule() {
-        let keep = Keep {
-            daily: 7,
-            monthly: 12,
-            ..Keep::default()
-        };
-        let args = keeping(&keep).unwrap();
-        assert_eq!(args, ["--keep-daily=7", "--keep-monthly=12"]);
-        assert_eq!(keeping(&Keep::default()), None);
     }
 
     #[test]

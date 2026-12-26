@@ -9,6 +9,7 @@ use paritasd::mirror_backup::sending::{Copy, SendingInfo};
 #[cfg(target_os = "linux")]
 use paritasd::mirror_backup::{receiving, sending};
 use paritasd::plans::Ended;
+use paritasd::snapshots::Keep;
 
 #[derive(Subcommand)]
 pub enum MirrorCommand {
@@ -51,11 +52,16 @@ pub enum MirrorCommand {
         /// Send it now too.
         #[arg(long)]
         now: bool,
+        /// Which versions stay there, where the other server lets old ones be
+        /// removed: one for each of the last so many hours, days, weeks and
+        /// months, such as "daily=30,weekly=12,monthly=24"; "all" for all.
+        #[arg(long, value_name = "RULE")]
+        keep: Option<String>,
         /// Let it wait, or go on (`--pause false`).
         #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
         pause: Option<bool>,
         /// Send it no more. The copies there stay.
-        #[arg(long, conflicts_with_all = ["at", "days", "limit", "now", "pause"])]
+        #[arg(long, conflicts_with_all = ["at", "days", "limit", "keep", "now", "pause"])]
         stop: bool,
     },
     /// Get files back from a server, into a new folder of a share here. Nothing
@@ -114,6 +120,29 @@ pub enum ReceiveCommand {
         /// can read what the lost one sent.
         #[arg(long, value_name = "SERVER")]
         instead_of: Option<String>,
+        /// Keep all it sends for good. Otherwise it may remove its old copies
+        /// once a month, and the state before is kept for that month.
+        #[arg(long)]
+        keep_all: bool,
+    },
+    /// Let a server remove its old copies once a month, or not.
+    RemoveOld {
+        /// Its name, as shown.
+        name: String,
+        /// true or false.
+        #[arg(action = clap::ArgAction::Set)]
+        allowed: bool,
+    },
+    /// Much of a server's copies was removed, and it did not mean that: bring
+    /// them back as they were before. It removes nothing any more after that.
+    BringBack {
+        /// Its name, as shown.
+        name: String,
+    },
+    /// Much of a server's copies was removed, and that was right.
+    ThatIsRight {
+        /// Its name, as shown.
+        name: String,
     },
     /// Let a server send no more; its copies stay.
     End {
@@ -267,6 +296,12 @@ fn send(
             share: share.clone(),
             to: to.clone(),
             at: "02:00".into(),
+            keep: Keep {
+                daily: 30,
+                weekly: 12,
+                monthly: 24,
+                ..Keep::default()
+            },
             ..Copy::default()
         },
         |c| c.copy.clone(),
@@ -345,6 +380,7 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
             at,
             days: on,
             limit,
+            keep,
             now,
             pause,
             stop: false,
@@ -356,6 +392,12 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
                 }
                 if let Some(l) = limit {
                     c.limit = Some(l).filter(|l| *l > 0);
+                }
+                if let Some(rule) = keep {
+                    c.keep = match rule.as_str() {
+                        "all" => Default::default(),
+                        rule => crate::parse_snapshots(rule)?,
+                    };
                 }
                 c.paused = pause.unwrap_or(c.paused);
                 Ok(())
@@ -418,12 +460,20 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
             settings.enabled = false;
             done(ask(Request::SetMirrorReceiving { settings })?)
         }
-        ReceiveCommand::Invite { name, instead_of } => {
+        ReceiveCommand::Invite {
+            name,
+            instead_of,
+            keep_all,
+        } => {
             let again = match instead_of {
                 Some(old) => Some(sender_called(&info()?, &old)?),
                 None => None,
             };
-            match ask(Request::InviteMirror { label: name, again })? {
+            match ask(Request::InviteMirror {
+                label: name,
+                again,
+                removes: !keep_all,
+            })? {
                 Response::MirrorInvitation(text) => {
                     println!("{text}");
                     eprintln!(
@@ -434,6 +484,21 @@ pub fn mirror_cmd(action: MirrorCommand) -> CmdResult {
                 }
                 other => done(other),
             }
+        }
+        ReceiveCommand::RemoveOld { name, allowed } => {
+            let name = sender_called(&info()?, &name)?;
+            let removes = allowed;
+            done(ask(Request::LetMirrorRemove { name, removes })?)
+        }
+        ReceiveCommand::BringBack { name } => {
+            let name = sender_called(&info()?, &name)?;
+            let bring_back = true;
+            done(ask(Request::SettleMirror { name, bring_back })?)
+        }
+        ReceiveCommand::ThatIsRight { name } => {
+            let name = sender_called(&info()?, &name)?;
+            let bring_back = false;
+            done(ask(Request::SettleMirror { name, bring_back })?)
         }
         ReceiveCommand::End { name, delete, yes } => {
             let all = info()?;
@@ -515,8 +580,18 @@ fn show(i: &ReceivingInfo) {
             "server     {}  {}  {}",
             x.label,
             x.name,
-            if x.used { "sends here" } else { "invited" }
+            match (x.used, x.removes) {
+                (false, _) => "invited",
+                (_, true) => "sends here, and may remove its old copies once a month",
+                _ => "sends here, and all it sent stays",
+            }
         );
+        if x.alarm {
+            println!(
+                "           MUCH WAS REMOVED: is that right? paritas mirror receive bring-back, or \
+                 that-is-right"
+            );
+        }
     }
     for l in &i.left {
         println!("copies     {l}  from a server that no longer sends");

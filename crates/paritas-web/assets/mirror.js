@@ -116,7 +116,7 @@
     const [tone, word] = c.running ? ['busy', 'Being sent'] : c.paused ? ['off', 'Paused'] : last ? RESULTS[last.result] || ['off', last.result] : ['off', 'Not sent yet'];
     const days = c.days && c.days.length ? c.days.map((d) => DAYS[d]).join(', ') : 'Every day';
     const { share, to } = c;
-    const plan = { share, to, days: c.days || [], at: c.at, paused: c.paused, ...(c.limit ? { limit: c.limit } : {}) };
+    const plan = { share, to, days: c.days || [], at: c.at, paused: c.paused, keep: c.keep || {}, ...(c.limit ? { limit: c.limit } : {}) };
     const age = last && last.result !== 'done' ? el('p', { className: 'warn-text' }, good ? `The last good copy is from ${when(good.ended)}.` : 'There is no copy of it there yet.') : null;
     return el(
       'li',
@@ -218,6 +218,21 @@
     if (info && !info.sending.key_noted) openKey(false);
   });
 
+  // Which versions stay: by how many of the last days, weeks and months.
+  const KEEPS = [
+    ['year', 'A month of days, 12 weeks, 2 years of months', { hourly: 0, daily: 30, weekly: 12, monthly: 24 }],
+    ['quarter', 'A week of days, 8 weeks, 6 months', { hourly: 0, daily: 7, weekly: 8, monthly: 6 }],
+    ['all', 'Keep all of them', { hourly: 0, daily: 0, weekly: 0, monthly: 0 }],
+  ];
+  const sameKeep = (a, b) => ['hourly', 'daily', 'weekly', 'monthly'].every((k) => ((a && a[k]) || 0) === ((b && b[k]) || 0));
+  function fillKeep(keep) {
+    const found = KEEPS.find(([, , k]) => sameKeep(k, keep));
+    const own = found ? [] : [['own', `Keep ${['hourly', 'daily', 'weekly', 'monthly'].filter((k) => keep[k]).map((k) => `${keep[k]} ${k}`).join(', ')}`]];
+    $('mirror-copy-keep').replaceChildren(...[...KEEPS, ...own].map(([value, words]) => el('option', { value }, words)));
+    $('mirror-copy-keep').value = found ? found[0] : 'own';
+  }
+  const chosenKeep = () => (KEEPS.find(([v]) => v === $('mirror-copy-keep').value) || [0, 0, changing.keep])[2];
+
   // ----- What is sent, and when -----
 
   let changing = null;
@@ -233,6 +248,7 @@
     $('mirror-copy-days').replaceChildren(...DAYS.map((d, i) => el('label', { className: 'confirm' }, el('input', { type: 'checkbox', value: String(i), checked: !days.length || days.includes(i) }), ' ', el('span', {}, d))));
     $('mirror-copy-at').value = plan ? plan.at : '02:00';
     $('mirror-copy-limit').value = plan && plan.limit ? String(plan.limit) : '';
+    fillKeep(plan ? plan.keep : KEEPS[0][2]);
     $('mirror-copy-dialog').showModal();
   }
 
@@ -256,7 +272,7 @@
     $('mirror-copy-error').textContent = problem;
     if (problem) return;
     $('mirror-copy-submit').disabled = true;
-    const [ok, body] = await post('/api/mirror/copy', { share, to, at, days: days.length === 7 ? [] : days, paused: Boolean(changing && changing.paused), ...(limit ? { limit } : {}) });
+    const [ok, body] = await post('/api/mirror/copy', { share, to, at, days: days.length === 7 ? [] : days, paused: Boolean(changing && changing.paused), keep: chosenKeep(), ...(limit ? { limit } : {}) });
     $('mirror-copy-submit').disabled = false;
     if (!ok) {
       $('mirror-copy-error').textContent = fail(body);
@@ -349,11 +365,15 @@
           'li',
           { className: 'tf-plan' },
           el('div', { className: 'tf-plan-head' }, el('strong', {}, x.label), badge(x.used ? 'ok' : 'busy', x.used ? 'Sends here' : 'Invited')),
-          el('p', { className: 'muted' }, x.used ? (x.last ? `Last copy ${when(x.last)}` : 'No copy has come to its end yet') : `Invited ${when(x.invited)}. An invitation is good for a day.`),
+          x.alarm ? el('div', { className: 'callout crit' }, el('p', {}, `Much of these copies was removed. If ${x.label} did not mean that, someone may have broken in there.`), el('div', { className: 'panel-actions' }, button('Bring Them Back', 'primary', (b) => act(b, '/api/mirror/settle', { name: x.name, bring_back: true })), button('That Is Right', 'secondary', (b) => {
+            if (window.confirm(`Did you ask ${x.label}? What was removed is gone for good in a month.`)) act(b, '/api/mirror/settle', { name: x.name, bring_back: false });
+          }))) : null,
+          el('p', { className: 'muted' }, x.used ? (x.last ? `Last copy ${when(x.last)}. ${x.removes ? 'It may remove its old copies, once a month.' : 'All its copies stay.'}` : 'No copy has come to its end yet') : `Invited ${when(x.invited)}. An invitation is good for a day.`),
           el(
             'div',
             { className: 'panel-actions' },
             on && x.used ? again(x.name, x.label) : null,
+            button(x.removes ? 'Keep All Its Copies' : 'Let It Remove Old Copies', 'secondary', (b) => act(b, '/api/mirror/removes', { name: x.name, removes: !x.removes })),
             button(x.used ? 'End…' : 'Take Back', 'danger-outline', (b) => endSender(b, x)),
           ),
         ),
@@ -400,6 +420,7 @@
     $('mirror-invite-title').textContent = again ? 'Invite a New Server in Its Place' : 'Invite a Server';
     $('mirror-invite-again').hidden = !again;
     $('mirror-invite-name').value = label || '';
+    $('mirror-invite-removes').checked = true;
     $('mirror-invite-error').textContent = '';
     $('mirror-invite-made').hidden = true;
     $('mirror-invite-ask').hidden = false;
@@ -412,7 +433,7 @@
     event.preventDefault();
     const again = $('mirror-invite-dialog').dataset.again;
     $('mirror-invite-submit').disabled = true;
-    const [ok, body] = await post('/api/mirror/invite', { label: $('mirror-invite-name').value, ...(again ? { again } : {}) });
+    const [ok, body] = await post('/api/mirror/invite', { label: $('mirror-invite-name').value, removes: $('mirror-invite-removes').checked, ...(again ? { again } : {}) });
     $('mirror-invite-submit').disabled = false;
     if (!ok) {
       $('mirror-invite-error').textContent = fail(body);

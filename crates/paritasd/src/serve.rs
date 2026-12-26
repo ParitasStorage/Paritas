@@ -2381,6 +2381,8 @@ impl Shared<'_> {
             | Request::InviteMirror { .. }
             | Request::EndMirror { .. }
             | Request::EnterMirrorKey { .. }
+            | Request::LetMirrorRemove { .. }
+            | Request::SettleMirror { .. }
             | Request::AcceptMirror { .. }
             | Request::ForgetMirror { .. }
             | Request::SaveMirrorCopy { .. }
@@ -4606,7 +4608,15 @@ pub fn serve(
                         shared.options.vms.return_pci();
                         shared.options.tailscale.keep();
                         if let Some(shares) = shared.user_root() {
-                            shared.options.receiving.tidy(&shares, crate::record::now());
+                            let receiving = &shared.options.receiving;
+                            receiving.tidy(&shares, crate::record::now());
+                            let tops = receiving.tops(shared.mount_root.as_deref());
+                            let now = crate::record::now();
+                            if let Some((subject, text)) = receiving.make_room(&shares, &tops, now)
+                            {
+                                let level = crate::notify::Level::Warning;
+                                shared.options.notifier.notify(level, subject, text);
+                            }
                         }
                         for _ in 0..8 {
                             if shared.finished.load(Ordering::SeqCst) {
@@ -5123,6 +5133,8 @@ impl Idle<'_> {
             | Request::InviteMirror { .. }
             | Request::EndMirror { .. }
             | Request::EnterMirrorKey { .. }
+            | Request::LetMirrorRemove { .. }
+            | Request::SettleMirror { .. }
             | Request::AcceptMirror { .. }
             | Request::ForgetMirror { .. }
             | Request::SaveMirrorCopy { .. }

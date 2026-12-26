@@ -41,8 +41,8 @@ backup can be read without Paritas, with any restic and the key.
 4. **Each run** takes a snapshot of the share, or uses one that is minutes old, and copies from that, so files are not
    changing under it. It runs in the hours chosen, at the speed chosen, and goes on the next night.
 5. **Versions** follow the share's rule for snapshots: so many days, weeks and months. Because the sender can only
-   add, a break-in there cannot delete the copies. How old ones are removed is *proposed, not decided*: see
-   [Removing Old Versions](#removing-old-versions-proposed-not-decided).
+   add, a break-in there cannot delete the copies. How old ones are removed: see
+   [Removing Old Versions](#removing-old-versions).
 6. **Restoring:** a file, a folder or the share, to this server or a new one with the key. It is mounted read-only
    beside the snapshots, so the File Explorer's *Put Back* works on it.
 7. **Being sure:** a small part is read back after each run, all of it over some months. A run that failed twice, or a
@@ -100,7 +100,7 @@ On the development VM, 2026-12-25, with restic 0.18.0 and restic-rest-server 0.1
 - Removing old versions needs the key, and a server that lets the sender delete: see below. 100,000 small files in 30
   versions: 4 seconds, 150 MB of memory, and at most 47 of 320 MiB sent again.
 
-## Removing Old Versions (Proposed, Not Decided)
+## Removing Old Versions
 
 Tried on 2026-12-25. A second key for the repository protects nothing, as each key can do everything; what
 counts is what the server lets a login do. A second `restic-rest-server` without `--append-only` on the same folder works beside the
@@ -114,21 +114,25 @@ back after everything else was deleted. (The server never changes a file in plac
 | **B.** The receiver removes them, with the key | Simple | It can read the copies then |
 | **C.** A new repository each year; the old one is deleted whole | No server that deletes, no key | All is sent again, and takes the room twice meanwhile |
 
-A is the one advised:
+**A was chosen** (2026-12-25, by the maintainer), and is built so:
 
-1. The sender asks, at most every four weeks. The receiver's owner agreed to it for this server once, or does each time.
-2. The receiver makes the links in a folder its servers do not see, on each disk of the share, and opens the second server for
-   this one login and at most an hour.
-3. The sender runs `unlock`, then `forget --group-by=tags --prune` with `--keep-within-daily`, `-weekly` and `-monthly`. Not
-   with `--keep-daily` or `--keep-last`: ten versions with false dates to come pushed all the true ones out of those.
-4. The receiver closes it and starts the first server again, which would not see the new room otherwise. It compares without
-   the key: if more than half is gone, or the key's file has changed, both owners are told, and the links stay.
+1. The receiver's owner allows it for each server, as it is invited or later. Once a month, right after a copy of that server has
+   come, the receiver opens the second server on port 8481, for this one login and at most an hour. Nobody has to ask: a sender
+   looks for it after each copy, once its last removal is a month old.
+2. Before that, each file gets a second name in the folder `.before`, on each disk of the share. It stays for 31 days, until the
+   next time.
+3. The sender runs `unlock`, then `forget --group-by=tags` with `--keep-within-daily`, `-weekly` and `-monthly` for each share
+   that has a rule, and `prune`. Not with `--keep-daily`: ten versions with false dates to come pushed all the true ones out of
+   that. The last version stays whatever its age.
+4. The receiver closes it once nothing happened for two minutes, or the hour is over, and starts the first server again, which
+   would not see the new room otherwise. It compares without the key: if more than half is gone, all versions are, or
+   the key's file or the settings have changed, its owner is told, and nothing more is removed until they said that it is
+   right, or had all of it brought back. What came since stays as well.
 
 Killed at seven moments, a removal did no damage. It has not been tried with terabytes, over a slow line, or on a share of
 several disks.
 
 ## To Be Decided by the Maintainer
 
-1. Who removes old versions: way A above, or nobody until the receiver's room runs out?
-2. Is a server that is no Paritas server (any restic server, or a cloud's storage) allowed as the other side? It
+1. Is a server that is no Paritas server (any restic server, or a cloud's storage) allowed as the other side? It
    costs little then.

@@ -111,6 +111,17 @@ impl Shared<'_> {
             Err(why) if stop.load(Ordering::SeqCst) => (JobState::Cancelled, why, 0),
             Err(why) => (JobState::Failed, why, 0),
         };
+        let mut message = message;
+        if state == JobState::Done {
+            match options.sending.remove_old(copy, &options.files, id, &stop) {
+                Some(Ok(words)) => message.push_str(&format!(". And {words}")),
+                // The copy is there all the same.
+                Some(Err(why)) => {
+                    message.push_str(&format!(". Old versions there were not removed: {why}"));
+                }
+                None => {}
+            }
+        }
         let result = match state {
             JobState::Done => Ended::Done,
             // Cancelled by the array's stop: at once when it is back.

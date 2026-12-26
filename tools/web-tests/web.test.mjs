@@ -634,6 +634,18 @@ test('mirror backup: a share is sent, a server invited, files got back', async (
   await d.until('/backup, .*files/.test(document.getElementById("mirror-restore-version").textContent)');
   await d.js('document.getElementById("mirror-restore-form").requestSubmit()');
   await d.until('!document.getElementById("mirror-restore-dialog").open && /Restored/.test(document.getElementById("notice").innerText)');
+  // Which old copies stay, here and of another server.
+  await d.press('#mirror-copies', 'Change…');
+  assert.equal(await d.js('document.getElementById("mirror-copy-keep").value'), 'year');
+  await d.js('{ document.getElementById("mirror-copy-keep").value = "all"; document.getElementById("mirror-copy-form").requestSubmit(); }');
+  await d.until('!document.getElementById("mirror-copy-dialog").open');
+  await d.press('#mirror-copies', 'Change…');
+  assert.equal(await d.js('document.getElementById("mirror-copy-keep").value'), 'all');
+  await d.js('document.getElementById("mirror-copy-dialog").close()');
+  await d.press('#mirror-in-list', 'Keep All Its Copies');
+  await d.until('/All its copies stay/.test(document.getElementById("mirror-in-list").innerText)');
+  await d.press('#mirror-in-list', 'Let It Remove Old Copies');
+  await d.until('/may remove its old copies, once a month/.test(document.getElementById("mirror-in-list").innerText)');
   // Another server is invited, and one takes the place of one that was lost.
   assert.match(await d.text('#mirror-in-list'), /Ann’s server[^]*Sends here/);
   await d.click('#mirror-invite');
