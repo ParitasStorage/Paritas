@@ -3053,13 +3053,23 @@ impl Shared<'_> {
     /// cache.
     fn points(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = self.user_root().into_iter().collect();
-        out.extend(self.mounted_disks().into_iter().map(|(_, at)| at));
+        out.extend(self.disk_mounts().into_iter().map(|(_, at)| at));
         out.extend(self.cache_point());
         out
     }
 
     /// The data disks mounted at their mount points, with those points.
     fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
+        // One that went missing with nothing to stand in for it still has its
+        // mount, and gives errors: new files would go there, and be lost.
+        let cut_off = self.array.cut_off();
+        let mut disks = self.disk_mounts();
+        disks.retain(|(slot, _)| !cut_off.iter().any(|(s, _)| s == slot));
+        disks
+    }
+
+    /// The same, with those that went missing.
+    fn disk_mounts(&self) -> Vec<(usize, PathBuf)> {
         let Some(root) = &self.mount_root else {
             return Vec::new();
         };
@@ -3528,6 +3538,17 @@ impl Shared<'_> {
         // A name that could reach outside a disk's root never gets this far.
         crate::shares::check_name(name)?;
         let mut file = SharesFile::load(&self.shares_file)?;
+        let away = self.disks_away();
+        if delete_files && !away.is_empty() {
+            return Err(format!(
+                "{} not in use now, and files of the share may be there, which would come back with \
+                 it: delete the share after that",
+                match away.as_slice() {
+                    [one] => format!("{one} is"),
+                    some => format!("{} are", crate::names::list(some)),
+                }
+            ));
+        }
         let disks = self.mounted_disks();
         let folders: Vec<PathBuf> = self
             .cache_point()

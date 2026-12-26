@@ -49,12 +49,20 @@ pub(super) fn run(shared: &Shared<'_>) {
     let mut waiting: BTreeMap<usize, Waiting> = BTreeMap::new();
     let mut held_up: BTreeMap<usize, Waiting> = BTreeMap::new();
     let mut looked = Instant::now();
+    let mut away = 0;
     while !shared.finished.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(300));
         if looked.elapsed() < Duration::from_secs(2) || shared.stop.load(Ordering::SeqCst) {
             continue;
         }
         looked = Instant::now();
+        // The shares do without a disk that went missing for good: once, and
+        // not again as it comes back, which brings it into them.
+        let now = shared.array.cut_off().len();
+        if now > away {
+            shared.sync_shares_quietly();
+        }
+        away = now;
         shared.mount_what_is_not(&mut waiting, looked);
         shared.mount_anew(&mut held_up, looked);
     }
