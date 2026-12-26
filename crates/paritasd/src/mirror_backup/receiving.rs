@@ -191,8 +191,13 @@ fn addresses(ip_json: &str, tailscale: Vec<String>) -> Vec<String> {
     for a in &mut out {
         a.truncate(a.find('/').unwrap_or(a.len()));
     }
-    // Good on their own cable only.
-    out.retain(|a| !a.starts_with("fe80:") && !a.starts_with("169.254."));
+    // Good on their own cable only, or (fec0) given up long ago.
+    let here = |a: &str| {
+        ["fe80:", "fec0:", "169.254."]
+            .iter()
+            .any(|p| a.starts_with(p))
+    };
+    out.retain(|a| !here(a));
     // Short ones first: IPv4, which more routers get right.
     out.sort_by_key(|a| a.contains(':'));
     let mut seen = std::collections::BTreeSet::new();
@@ -706,6 +711,7 @@ mod tests {
             {"ifname":"enp1s0","link_type":"ether","address":"x","operstate":"UP","addr_info":[
                 {"family":"inet6","local":"2001:db8::7","prefixlen":64,"scope":"global"},
                 {"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"},
+                {"family":"inet6","local":"fec0::7","prefixlen":64,"scope":"site"},
                 {"family":"inet","local":"192.0.2.7","prefixlen":24,"scope":"global"}]},
             {"ifname":"docker0","link_type":"ether","linkinfo":{"info_kind":"bridge"},"addr_info":[
                 {"family":"inet","local":"172.17.0.1","prefixlen":16,"scope":"global"}]}]"#;
