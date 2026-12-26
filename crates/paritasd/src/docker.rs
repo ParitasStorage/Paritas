@@ -2184,7 +2184,7 @@ mod tests {
     /// An update removes the images it replaced; nothing else does.
     #[test]
     fn an_update_clears_what_it_replaced() {
-        let dir = std::env::temp_dir().join(format!("paritas-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("paritas-docker-update-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("web")).unwrap();
         let fake = Fake {
             root: dir.clone(),
