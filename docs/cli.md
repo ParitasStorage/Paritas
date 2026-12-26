@@ -156,7 +156,8 @@ while no parity disk was present, or after other software ran the array.
 
 **With nothing to stand in for a disk** (an array without parity, or more disks
 missing than parity covers) its files are away with it. Its filesystem stops at
-once, and what was being written gets an error, rather than be called safe. When
+once, and what was being written gets an error, rather than be called safe. The shares go on without it: new files
+go to the other disks. No snapshot is taken and no share is sent meanwhile, nor is one deleted with its files. When
 the disk is found again, its filesystem is unmounted and mounted anew, which
 brings it in order from its own log, and its files are in the shares again. A
 program that still uses the filesystem holds that up: it is tried again until
@@ -1884,8 +1885,7 @@ it needs one: readable by root only, never shown again.
 Mirror Backup: shares are sent to another Paritas server on a schedule, encrypted
 here first, with their versions. The other server takes them in with `paritas
 mirror receive`, below. The Paritas OS only; needs `paritas serve`. Not tried
-between two homes yet, and not there yet: removing old versions. The web page has it on
-**Tools › Mirror Backup**.
+between two homes yet. The web page has it on **Tools › Mirror Backup**.
 
 - `accept` reads the other server's invitation from standard input (paste it, then
   press Enter twice; it does not matter if a mail broke it into lines). It installs the package `restic`, looks for
@@ -1907,17 +1907,19 @@ between two homes yet, and not there yet: removing old versions. The web page ha
   | `--at <HH:MM>` | The time of day. |
   | `--days <DAYS>` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`, with commas between, or `every`. |
   | `--limit <KIB>` | The most it may send, in KiB a second, 16 or more; 0 for no limit. |
+  | `--keep <RULE>` | Which versions stay there, where the other server lets old ones be removed: one for each of the last so many hours, days, weeks and months, such as `daily=30,weekly=12,monthly=24` (what a new one has), or `all`. The newest always stays. |
   | `--now` | Send it now too. |
   | `--pause [BOOL]` | Let it wait; `--pause false` goes on. |
   | `--stop` | Send it no more. The copies there stay. |
 
 - `versions` lists the versions the other server has, the newest first: the name, the share, the time, and how
-  many files and bytes are in each. `versions photos` lists those of that share only.
+  many files and bytes are in each. `versions photos` lists those of that share only. The first copy of a large share is
+  sent in parts, each a version of its own: they are marked `a part`, and have some of the share only.
 - `restore 68b14297 --into photos` gets a version back, in the background, into a new folder *Restored
   68b14297* of the share named. Nothing that is there is overwritten. `--path holiday/beach.jpg` gets only that file or
   folder of it. The files keep their owners, modes and times; an owner is a number, so on a server that was set up anew
   it may be another user. `--from` says which server, if there is more than one. The File Explorer shows how far it
-  is, under *Transfers*, and cancels it.
+  is, under *Transfers*, and cancels it. A notification says when it is done.
 - `show` prints whether the key was typed back, the servers, and each share with
   its days, its time and how it went last.
 - `forget` sends nothing more to a server. The copies there stay.
@@ -1927,7 +1929,9 @@ removes the snapshot. Where a disk has ext4, which has no snapshots, the share i
 it is, and files may change meanwhile. A share is not sent while one of its disks is not mounted or is being checked, as
 its files would seem to be deleted. A run that was stopped goes on from what is there already, as soon as it can if it was the array that stopped; one that was missed, as the
 server was off, is made up for once. To one server, one share is sent at a time. A run ends at once if the other server has no room or
-answers with another certificate, and after five minutes without an answer. A run that fails is told of the first time and each seventh time after that, with the
+answers with another certificate, and after five minutes without an answer. All addresses of the
+invitation are asked at once, and the right server is known by its certificate, so that two homes may use the same
+addresses. A share that holds the copies of others is not sent. A run that fails is told of the first time and each seventh time after that, with the
 age of the last copy, as is the first that works again.
 
 What is set is kept in `/etc/paritas/mirror-sending.json`, with the logins, and the key beside it in
@@ -1938,7 +1942,7 @@ The other server has the copies as an ordinary [restic](https://restic.net/) rep
 opens it, with the key as the password, exactly as it is shown: in capitals, with the hyphens. The
 [guide](https://github.com/ParitasStorage/ParitasOS/blob/development/docs/wiki/Mirror-Backup.md) has the steps.
 
-### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> [--instead-of <SERVER>] | end <NAME> [--delete [--yes]]`
+### `paritas mirror receive show | on [--share <SHARE>] [--room <GIB>] | off | invite <NAME> [--instead-of <SERVER>] [--keep-all] | remove-old <NAME> true|false | bring-back <NAME> | that-is-right <NAME> | end <NAME> [--delete [--yes]]`
 
 Mirror Backup: this server takes in the encrypted copies of other Paritas
 servers, sent with the commands above. The Paritas OS only; needs
@@ -1953,19 +1957,31 @@ servers, sent with the commands above. The Paritas OS only; needs
   addresses, its certificate, and a login made for that
   server alone. Who has the text can send copies here until it ends, so give
   it in a way nobody else reads. It is shown this once, and forgotten after a
-  day if it was not used.
+  day if it was not used. The server may remove its old versions once a month, unless `--keep-all` is given.
 - `invite "Ann's" --instead-of "Ann's"` is for a server that was lost or set up anew. `--instead-of` names the
   old one, by its name or login; the login of copies whose server was ended will do, too. The new server gets its place: it can read the copies, once its
   key was entered there (`paritas mirror key --enter`, before `accept`), and adds to them. The old login ends at once.
-- `show` lists who sends, by name and login, whether they have begun, and copies whose server sends no more.
+- `remove-old "Ann's" false` has all copies of a server stay from now on; `true` lets it remove old ones, by
+  the rule it has for each share (`send --keep`). See below.
+- `bring-back "Ann's"` and `that-is-right "Ann's"` are the two answers to *much was removed*. The first puts everything
+  back as it was before, with what came since, and the server removes nothing until `remove-old` allows it again. The
+  second takes it as meant.
+- `show` lists who sends, by name and login, whether they have begun and may remove old copies, where much was
+  removed, and copies whose server no longer sends.
 - `end` takes a server's login away. Its copies stay, unless `--delete`.
 - `off` takes no more copies in, and keeps everything that is there.
 
 The copies are encrypted on the server that sends them. This one sees their
 sizes and times, and cannot read names or contents. A server that sends can
-add copies only: it cannot change or remove what it sent before, nor see those
+add copies only: it cannot change or remove what it sent before, but for the hour below, nor see those
 of another. They are taken in on port 8480, on every network the server is in;
-do not open that port to the internet.
+do not open that port to the internet, nor 8481.
+
+**Removing old versions.** Once in 31 days, right after a copy of a server that may, a second port, 8481, is opened
+for that server alone, for an hour at most. It removes what its rule does not keep. The state before is kept until the
+next time, so what was removed takes room until then. If more than half is gone afterwards, or
+all versions, or what the copies cannot be opened without has changed, a notification says so, and nothing more is removed
+until `bring-back` or `that-is-right`.
 
 ### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
 
