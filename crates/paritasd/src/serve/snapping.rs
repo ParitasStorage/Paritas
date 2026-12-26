@@ -481,7 +481,8 @@ impl Shared<'_> {
         let away = self.disks_away();
         if !away.is_empty() {
             let disks = crate::names::list(&away);
-            let why = format!("{disks} is not mounted, and its files would be missing");
+            let is = if away.len() == 1 { "is" } else { "are" };
+            let why = format!("{disks} {is} not in use now, and files would be missing");
             return Err(why.into());
         }
         let Some(_staying) = self.files_stay() else {
