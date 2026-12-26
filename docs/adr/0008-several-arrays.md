@@ -1,0 +1,79 @@
+# ADR 0008: Several Arrays, and Room for Pools Beside Them
+
+- **Status:** Proposed (nothing is built yet)
+- **Date:** 2026-12-25
+
+## Context
+
+Paritas serves one array on a machine. Several are wanted: solid-state disks beside hard disks, important files with two parity
+disks and others with one, a set of disks that is kept apart. Later, pools of another kind (ZFS, as TrueNAS has them) are to
+stand beside the arrays.
+
+What assumes one array today (read in the code, 2026-12-25):
+
+- **Names.** `disk 3`, `/mnt/disk3` and `/dev/ublkb2` come from the disk's slot in its array. Shares, snapshots, the
+  mover, health, spinning down, the command line and the page all speak of `disk 3`: about 390 places in the code.
+- **The server.** One `Shared` holds the array, and with it all that is there once: Docker, the shares, the cache.
+- **The page and the control socket** have one status.
+
+What does not: the format on the disks. Each disk knows its array by a UUID. The slots of an array may be any of the 251 there
+are, with gaps: an array whose fourth disk was taken out has disks 1, 2, 3 and 5, and a test makes arrays of any slots.
+
+## Decision Proposed
+
+1. **Disks are numbered through the whole machine.** The second array begins with a number that is free: with disks 1 to 5 in
+   the first, it has disks 6, 7 and 8, on `/mnt/disk6` and so on. These *are* its slots. So every name stays unique,
+   and what speaks of `disk 6` needs no change; nor does the format, and earlier versions of Paritas read each of the arrays.
+2. **An array has a name** ("Main", "Fast"), kept with the settings beside its UUID. With one array it is not shown. Parity disks are
+   named with it where there are several: *Parity P of Fast*.
+3. **One server process serves all.** `Shared` is parted into what is there once (shares, cache, Docker, notifications) and
+   what each array has (its engine, its checks, its rebuilds, its stop and start). A process for each would keep a crash
+   to one array, but shares, the mover and snapshots need all of them, and the server comes back within seconds after a
+   crash already.
+4. **Each array starts, stops and fails by itself.** One that waits for a missing disk does not hold up the others.
+5. **A share belongs to one array,** chosen when it is made, and is spread over that one's disks. Its protection is
+   always that of its array. A share moves to another array by copying, as a job.
+6. **One cache for all.** The mover takes each file to the array of its share.
+7. **Work in the background takes turns:** one parity check or rebuild at a time for each array, scheduled checks of
+   different arrays on different days.
+8. **What a share belongs to is a *place*:** an array now, a pool later. Only what really needs parity asks which it is.
+
+## What It Costs
+
+| Step | What | Size |
+| --- | --- | --- |
+| 1 | An array made with free numbers; arrays found and listed apart; names | S |
+| 2 | `Shared` parted, several arrays served at once | L |
+| 3 | A share's array; mover, snapshots, checksums by it | M |
+| 4 | `--array` for the commands that need it; the page's array switcher, shown only where there are two; making a second one | M |
+| 5 | The full-system test: two arrays, one without a disk, a crash, an update from one array and back | M |
+
+Steps 1 to 5 are one release. Each can be put on the branch `development` by itself, as long as one array works as before.
+
+## What Can Go Wrong
+
+- **Two arrays with the same numbers,** when disks from another server are put in: both have a disk 1. The second is not
+  started, and said why. For an array with one parity disk its numbers can be changed safely, as they do not count in
+  that parity; with two, the second parity has to be computed anew. That is a job of its own, later.
+- **Going back to a version before this:** it serves one array, the one it is told of or the only one there. The others stay as they
+  are. It must not take them for foreign disks and offer to erase them without saying what they are: it says already that they
+  belong to an array.
+- **251 data disks** in all, instead of in each array.
+
+## Pools With ZFS, Later
+
+A pool is a *place* for shares with its own ways to protect them. ZFS has snapshots, checksums and repairs itself, so those of Paritas
+stand back there. To be decided then, and not now:
+
+- **The licence.** ZFS' (CDDL) and the kernel's (GPL) are widely held not to fit together. Debian ships its source, built on each
+  machine, and no ready module. Paritas' image is made ready and read-only, so it would have to ship one, as Ubuntu does,
+  or build it at the first use. The same kinds of pools are there without that question: Btrfs or `md` and LVM, which are in the
+  kernel.
+- **Memory.** ZFS takes much of it, on servers that may have 4 GB.
+- **Which shapes:** mirrors and RAID-Z, made and repaired from the page, disks changed and pools grown.
+
+## To Be Decided by the Maintainer
+
+1. Disks numbered through the whole machine (disks 6, 7, 8 in the second array), rather than from 1 in each?
+2. A share in one array only, rather than spread over several?
+3. One cache for all arrays, or one for each? One is proposed: a second can be added later.
