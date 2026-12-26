@@ -109,7 +109,7 @@ pub fn cache_cmd(action: CacheCommand) -> CmdResult {
 
 fn show() -> CmdResult {
     let status = match ask_server(&Request::Status)? {
-        Some(Response::Status(s)) => s,
+        Some(Response::Status(s)) => *s,
         Some(Response::Stopped(_)) => {
             return Err("the array is stopped: start it (paritas start) to use the cache".into());
         }

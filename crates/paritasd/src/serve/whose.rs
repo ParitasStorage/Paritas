@@ -9,6 +9,11 @@ use crate::control::DiskInfo;
 /// What one array has for itself. What goes by a disk's number is not here:
 /// that is the disk's alone on the whole machine.
 pub(super) struct One {
+    /// What it is called, if it is not the first one: its parity disks are
+    /// named with it, as every array may have a parity P.
+    pub(super) beside: Option<String>,
+    /// Its parity checks.
+    pub(super) checks: Arc<crate::check::Checks>,
     pub(super) array: Arc<Array>,
     /// What serves its devices.
     pub(super) serving: adding::Serving,
@@ -33,8 +38,19 @@ pub(super) struct One {
 }
 
 impl One {
-    pub(super) fn new(array: Arc<Array>, serving: adding::Serving) -> One {
+    pub(super) fn new(
+        array: Arc<Array>,
+        serving: adding::Serving,
+        beside: Option<String>,
+        checks: &Arc<crate::check::Checks>,
+    ) -> One {
+        let checks = match beside {
+            None => Arc::clone(checks),
+            Some(_) => Arc::new(checks.beside(&array.uuid())),
+        };
         One {
+            beside,
+            checks,
             array,
             serving,
             adding: Mutex::new(()),
@@ -61,6 +77,16 @@ impl One {
                     paces.insert(name, (step.state, crate::pace::Pace::new()));
                 }
             }
+        }
+    }
+}
+
+impl One {
+    /// What a member is called on this machine.
+    pub(super) fn name_of(&self, member: Member) -> String {
+        match (&self.beside, member) {
+            (Some(array), Member::Parity(_)) => format!("{} of {array}", member_name(member)),
+            _ => member_name(member),
         }
     }
 }
@@ -118,6 +144,36 @@ impl Shared<'_> {
         all.iter().flat_map(|one| one.array.devices()).collect()
     }
 
+    /// The same, by their names.
+    pub(super) fn named(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for one in self.arrays() {
+            let disks = one.array.devices().into_iter();
+            out.extend(disks.map(|(m, p)| (one.name_of(m), p)));
+        }
+        out
+    }
+
+    /// Notes which devices there are, for a server after a crash.
+    pub(super) fn note_served(&self) {
+        let devices = self.devices();
+        let all = self.arrays();
+        let slots: Vec<Vec<SlotInfo>> = all
+            .iter()
+            .map(|one| {
+                let mut slots = one.array.data_slots();
+                slots.retain(|i| devices.iter().any(|(s, _)| *s == i.slot));
+                slots
+            })
+            .collect();
+        let all: Vec<takeover::Slots<'_>> = all
+            .iter()
+            .zip(&slots)
+            .map(|(one, slots)| (&*one.array, &slots[..]))
+            .collect();
+        takeover::note(&all);
+    }
+
     /// The disks of what is served.
     pub(super) fn array_disks(&self) -> Vec<PathBuf> {
         self.members().into_iter().map(|(_, p)| p).collect()
@@ -143,4 +199,85 @@ impl Shared<'_> {
         let sb = self.main.array.superblock();
         crate::scan::inventory(Some(&sb), in_use).map_err(|e| e.to_string())
     }
+}
+
+/// Starts the other arrays that this server knows (see [`crate::arrays`]),
+/// to be served beside `main`, each with what it is called. One that is not
+/// known is left alone: its disks may have come from another server. One that
+/// cannot be started, or lacks a disk that it had at its last stop, does not
+/// hold up the others; that is told.
+pub(super) fn start_others(
+    main: &Array,
+    devices: &[PathBuf],
+    options: &ServeOptions,
+) -> Vec<(Array, String)> {
+    let file = crate::arrays::file_beside(&options.shares_file);
+    let known = match crate::arrays::ArraysFile::load(&file) {
+        Ok(known) if !known.arrays.is_empty() => known,
+        Ok(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("paritasd: which other arrays there are is not known: {e}");
+            return Vec::new();
+        }
+    };
+    let ours = main.superblock();
+    let devices = match devices {
+        [] => crate::scan::candidates().unwrap_or_default(),
+        some => some.to_vec(),
+    };
+    let in_use: Vec<PathBuf> = main.devices().into_iter().map(|(_, p)| p).collect();
+    let devices: Vec<PathBuf> = devices
+        .into_iter()
+        .filter(|d| !in_use.contains(d))
+        .collect();
+    let mut taken = crate::arrays::slots(&ours);
+    let mut started = Vec::new();
+    for found in crate::arrays::found(&crate::scan::probe_all(&devices)) {
+        let uuid = found.superblock.array_uuid;
+        let Some(name) = known.name(uuid).filter(|_| uuid != ours.array_uuid) else {
+            continue;
+        };
+        let slots = crate::arrays::slots(&found.superblock);
+        let result = if slots.is_disjoint(&taken) {
+            start_one(uuid, &found.disks)
+        } else {
+            Err("it has a disk of the same number as another array".into())
+        };
+        match result {
+            Ok(array) => {
+                eprintln!("paritasd: {name} started, beside the first array");
+                taken.extend(slots);
+                started.push((array, name.to_owned()));
+            }
+            Err(why) => {
+                eprintln!("paritasd: {name} was not started: {why}");
+                options.notifier.notify(
+                    crate::notify::Level::Alert,
+                    format!("{name} was not started"),
+                    format!("This array is not in use: {why}. The others are."),
+                );
+            }
+        }
+    }
+    started
+}
+
+fn start_one(
+    uuid: paritas_core::format::Uuid,
+    disks: &[PathBuf],
+) -> std::result::Result<Array, String> {
+    let probes = crate::scan::probe_all(disks);
+    let (inspection, _) = crate::array::inspect(probes, Some(uuid));
+    let gone = inspection.map_err(|e| e.to_string())?.newly_missing();
+    if !gone.is_empty() {
+        let gone: Vec<String> = gone.into_iter().map(member_name).collect();
+        return Err(format!("{} not found", crate::names::list(&gone)));
+    }
+    let options = crate::runtime::StartOptions {
+        array: Some(uuid),
+        ..Default::default()
+    };
+    let (array, _) =
+        Array::start(crate::scan::probe_all(disks), &options).map_err(|e| e.to_string())?;
+    Ok(array)
 }

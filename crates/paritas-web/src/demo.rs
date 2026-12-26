@@ -1250,6 +1250,8 @@ impl Backend for Demo {
         }
         let (growing, room) = self.growing.status();
         Ok(Some(ArrayStatus {
+            name: None,
+            beside: Vec::new(),
             pid: std::process::id(),
             array_uuid: DEMO_UUID.into(),
             generation: 214,

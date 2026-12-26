@@ -332,9 +332,9 @@ fn read_other_health(in_use: &[PathBuf], options: &ServeOptions) {
 #[cfg(not(target_os = "linux"))]
 fn read_other_health(_: &[PathBuf], _: &ServeOptions) {}
 
-fn read_health(disks: &[(Member, PathBuf)], options: &ServeOptions) {
-    for (member, path) in disks {
-        read_disk_health(member_name(*member), path, options);
+fn read_health(disks: &[(String, PathBuf)], options: &ServeOptions) {
+    for (name, path) in disks {
+        read_disk_health(name.clone(), path, options);
     }
 }
 
@@ -2211,7 +2211,7 @@ impl Shared<'_> {
             self.disks.forget();
         }
         let result = match req {
-            Request::Status => return Response::Status(self.status()),
+            Request::Status => return Response::Status(Box::new(self.status())),
             Request::Format {
                 member,
                 filesystem,
@@ -2224,7 +2224,7 @@ impl Shared<'_> {
                 hours,
             } => match action.as_str() {
                 "schedule" => schedule_checks(&self.options.checks, every_days, hours),
-                _ => self.parity_check(&action, policy.as_deref()),
+                _ => self.parity_check(&self.main, &action, policy.as_deref()),
             },
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
@@ -2318,8 +2318,8 @@ impl Shared<'_> {
                 parity,
             } => self.add_disk(&disk, erase, parity),
             Request::CheckHealth => {
-                read_health(&self.members(), self.options);
-                return Response::Status(self.status());
+                read_health(&self.named(), self.options);
+                return Response::Status(Box::new(self.status()));
             }
             Request::Detach { disk } => self.detach(&disk),
             Request::SpinDownNow { disks } => self.spin_down_now(&disks),
@@ -2501,19 +2501,20 @@ impl Shared<'_> {
     /// Starts, pauses, resumes or cancels a parity check.
     fn parity_check(
         &self,
+        one: &whose::One,
         action: &str,
         policy: Option<&str>,
     ) -> std::result::Result<String, String> {
         use crate::check::{Outcome, Policy};
-        let checks = &self.options.checks;
+        let checks = &one.checks;
         match action {
             "start" => {
                 let policy = policy.map(Policy::parse).transpose()?.unwrap_or_default();
-                if !self.main.array.superblock().has_parity() {
+                if !one.array.superblock().has_parity() {
                     return Err("the array has no parity disk: there is nothing to check".into());
                 }
-                let uuid = self.main.array.superblock().array_uuid.to_string();
-                checks.start(&uuid, self.main.array.check_bytes(), policy, false)?;
+                let uuid = one.array.superblock().array_uuid.to_string();
+                checks.start(&uuid, one.array.check_bytes(), policy, false)?;
                 Ok(format!(
                     "parity check started ({}), in the background: the shares stay available{}",
                     match policy {
@@ -2521,7 +2522,7 @@ impl Shared<'_> {
                         Policy::Rewrite => "rewriting parity where it is wrong",
                         Policy::Repair => "repairing the disk found wrong",
                     },
-                    if self.main.array.has_operations() {
+                    if one.array.has_operations() {
                         "; it begins once the rebuild finishes"
                     } else {
                         ""
@@ -2552,25 +2553,48 @@ impl Shared<'_> {
     }
 
     fn status(&self) -> ArrayStatus {
-        let devices = self.devices();
-        let mut status = ArrayStatus::of(&self.main.array, &devices);
-        status.cache = self.cache_status().map(Box::new);
-        status.changing = self.change_status();
-        status.growing = self.growing_status();
-        status.room = self.room_status();
+        let mut status = self.status_of(&self.main);
+        let beside = self.beside.read().unwrap().clone();
+        if !beside.is_empty() {
+            let file = crate::arrays::file_beside(&self.shares_file);
+            let names = crate::arrays::ArraysFile::load(&file).unwrap_or_default();
+            let name = names.name(self.main.array.superblock().array_uuid);
+            status.name = Some(name.unwrap_or("Main").to_owned());
+            status.beside = beside.iter().map(|one| self.status_of(one)).collect();
+        }
+        status
+    }
+
+    fn status_of(&self, one: &whose::One) -> ArrayStatus {
+        let slots = one.array.data_slots();
+        let mut devices = self.devices();
+        devices.retain(|(s, _)| slots.iter().any(|i| i.slot == *s && !i.leaving));
+        let mut status = ArrayStatus::of(&one.array, &devices);
+        status.name = one.beside.clone();
+        for m in &mut status.members {
+            if let Ok(member) = parse_member(&m.name) {
+                m.name = one.name_of(member);
+            }
+        }
+        if one.beside.is_none() {
+            status.cache = self.cache_status().map(Box::new);
+            status.changing = self.change_status();
+            status.growing = self.growing_status();
+            status.room = self.room_status();
+        }
         status.emptying = self
             .options
             .emptying
             .status(&status.array_uuid)
             .map(Box::new);
-        status.parity_check = crate::control::CheckInfo::of(self.options.checks.book());
-        if !self.main.array.superblock().has_parity() {
+        status.parity_check = crate::control::CheckInfo::of(one.checks.book());
+        if !one.array.superblock().has_parity() {
             // Left out until there is something to check.
             status.parity_check.next_due = None;
         }
         if status.parity_check.running.is_some() {
             let check = &mut status.parity_check;
-            check.waiting_for = self.main.array.check_blocked();
+            check.waiting_for = one.array.check_blocked();
             let blocked = check.waiting_for.is_some();
             if let Some(hours) = check
                 .hours
@@ -2580,13 +2604,13 @@ impl Shared<'_> {
                 check.waiting_for = Some(format!("for its hours, {hours}"));
             }
             check.waiting = check.waiting_for.is_some();
-            status.parity_check.slowed = self.main.check_after.lock().unwrap().is_some();
+            status.parity_check.slowed = one.check_after.lock().unwrap().is_some();
             if !blocked {
-                status.parity_check.seconds_left = self.options.checks.seconds_left();
+                status.parity_check.seconds_left = one.checks.seconds_left();
             }
         }
         let health = self.options.health.lock().unwrap().clone();
-        let paces = self.main.paces.lock().unwrap().clone();
+        let paces = one.paces.lock().unwrap().clone();
         for m in &mut status.members {
             m.suspect = self.options.suspects.of(&m.name);
             if let (Some(at), Some((_, pace))) = (m.checkpoint, paces.get(&m.name)) {
@@ -2706,19 +2730,34 @@ impl Shared<'_> {
     /// since the last clean stop was written to elsewhere (see
     /// [`crate::elsewhere`]), so parity is rewritten from the data.
     fn written_elsewhere(&self) {
-        let alone = !self.main.array.superblock().has_parity();
         let changed = self.options.signatures.changed(
             &self.main.array.superblock().array_uuid.to_string(),
             &self.devices(),
         );
-        if changed.is_empty() || (alone && self.main.array.swapping().is_none()) {
+        for one in self.arrays() {
+            let slots = crate::arrays::slots(&one.array.superblock());
+            let its: Vec<usize> = changed
+                .iter()
+                .copied()
+                .filter(|s| slots.contains(s))
+                .collect();
+            if !its.is_empty() {
+                self.changed_elsewhere(&one, &its);
+            }
+        }
+    }
+
+    /// Parity of `one` does not follow what was written to its disks `changed`.
+    fn changed_elsewhere(&self, one: &whose::One, changed: &[usize]) {
+        let alone = !one.array.superblock().has_parity();
+        if alone && one.array.swapping().is_none() {
             return;
         }
         // What was copied to a new disk is not what is on the old one now.
-        if let Some(Member::Data(slot)) = self.main.array.swapping().map(|s| s.member)
+        if let Some(Member::Data(slot)) = one.array.swapping().map(|s| s.member)
             && changed.contains(&slot)
         {
-            self.main.array.cancel_swap();
+            one.array.cancel_swap();
         }
         if alone {
             return;
@@ -2728,7 +2767,7 @@ impl Shared<'_> {
             .map(|s| member_name(Member::Data(*s)))
             .collect();
         let names = crate::names::list(&names);
-        let started = match self.parity_check("start", Some("rewrite")) {
+        let started = match self.parity_check(one, "start", Some("rewrite")) {
             Ok(_) => "A parity check rewriting parity from the data has started; until it \
                       ends, a disk that fails may be rebuilt wrong where that was written."
                 .to_string(),
@@ -2757,16 +2796,20 @@ impl Shared<'_> {
     /// while the array is not at work on its own.
     fn test_when_due(&self, status: &ArrayStatus, disks: &[(String, PathBuf)]) {
         let options = self.options;
-        let at_work = status.parity_check.running.is_some()
-            || !status.rebuilding.is_empty()
-            || status.members.iter().any(|m| m.checkpoint.is_some());
+        let all: Vec<&ArrayStatus> = status.all().collect();
+        let at_work = all.iter().any(|a| {
+            a.parity_check.running.is_some()
+                || !a.rebuilding.is_empty()
+                || a.members.iter().any(|m| m.checkpoint.is_some())
+        });
         if at_work || !options.self_tests.lock().unwrap().is_empty() {
             return;
         }
         let mut known: Vec<(String, (String, PathBuf))> = disks
             .iter()
             .filter_map(|d| {
-                let m = status.members.iter().find(|m| m.name == d.0)?;
+                let mut members = all.iter().flat_map(|a| &a.members);
+                let m = members.find(|m| m.name == d.0)?;
                 let of_health = m.health.as_ref().and_then(|h| h.serial.clone());
                 let serial = of_health.or_else(|| m.about.as_ref()?.serial.clone())?;
                 Some((serial, d.clone()))
@@ -3892,7 +3935,7 @@ impl Shared<'_> {
             .lock()
             .unwrap()
             .remove(&member_name(member));
-        read_health(&[(member, disk.to_path_buf())], self.options);
+        read_health(&[(one.name_of(member), disk.to_path_buf())], self.options);
         let mut message = format!(
             "{} replaced by {}; {}",
             member_name(member),
@@ -4394,27 +4437,15 @@ fn private_mounts() -> Result<()> {
     Ok(())
 }
 
-/// Serves every data slot until a stop is asked for (through `server`, or
-/// by setting `exit`) and no device is in use, running pending operations
-/// in the background. Answers requests on `server` meanwhile. Returns the
-/// array, with no I/O in progress, for the caller to stop. Expects to run
-/// in its own mount namespace (see [`daemon`]).
-pub fn serve(
-    array: Array,
-    options: &ServeOptions,
-    server: Option<&Server>,
-    exit: &AtomicBool,
-    mut events: impl FnMut(Event),
-) -> Result<Array> {
-    let stop = &AtomicBool::new(false);
-    crate::cache::ignore_lease_signal();
+/// Makes an array ready to be served, and says which of its slots get a
+/// device.
+fn prepare(array: &Array, options: &ServeOptions, events: &mut impl FnMut(Event)) -> Vec<SlotInfo> {
     array.set_step_bytes(0); // one region per step while serving
-    let array = Arc::new(array);
     // Without parity nothing has to be rebuilt on a disk that is back: it is
     // in use before anything is mounted, or Docker looks for its data.
     if !array.superblock().has_parity() && !array.returning_members().is_empty() {
         match array.bring_back(|_, _| {}) {
-            Ok(done) => tell_brought_back(&done, &array, options, &[], &mut events),
+            Ok(done) => tell_brought_back(&done, array, options, &[], events),
             Err(e) => events(Event::Error(format!("catching up failed: {e}"))),
         }
     }
@@ -4423,26 +4454,67 @@ pub fn serve(
     // is being taken out. One whose disk is back can be read once that is up
     // to date, and is mounted then.
     let returning = array.returning_members();
-    let slots: Vec<SlotInfo> = array
+    array
         .data_slots()
         .into_iter()
         .filter(|s| s.readable || returning.contains(&Member::Data(s.slot)))
         .filter(|s| !s.leaving)
+        .collect()
+}
+
+/// Serves every data slot until a stop is asked for (through `server`, or
+/// by setting `exit`) and no device is in use, running pending operations
+/// in the background. Answers requests on `server` meanwhile. Returns the
+/// array, with no I/O in progress, for the caller to stop. Expects to run
+/// in its own mount namespace (see [`daemon`]).
+///
+/// `beside` are other arrays, with what they are called: served with it, and
+/// given back after it.
+pub fn serve(
+    array: Array,
+    beside: Vec<(Array, String)>,
+    options: &ServeOptions,
+    server: Option<&Server>,
+    exit: &AtomicBool,
+    mut events: impl FnMut(Event),
+) -> Result<Vec<Array>> {
+    let stop = &AtomicBool::new(false);
+    crate::cache::ignore_lease_signal();
+    let mut arrays = vec![(Arc::new(array), None)];
+    arrays.extend(
+        beside
+            .into_iter()
+            .map(|(a, name)| (Arc::new(a), Some(name))),
+    );
+    let slots: Vec<Vec<SlotInfo>> = arrays
+        .iter()
+        .map(|(array, _)| prepare(array, options, &mut events))
         .collect();
 
     let (ready_tx, ready_rx) = mpsc::channel();
     let queues = options.queues.max(1);
-    let serving = adding::Serving {
-        array: array.clone(),
-        queues,
-        threads: Mutex::default(),
-    };
+    let all: Vec<takeover::Slots<'_>> = arrays
+        .iter()
+        .zip(&slots)
+        .map(|((array, _), slots)| (&**array, &slots[..]))
+        .collect();
     // Those of a server that died: its mounts and shares go on with them.
-    let taken = takeover::take(&array, &slots, queues);
-    takeover::note(&array, &slots);
-    for info in &slots {
-        serving.serve(*info, taken, ready_tx.clone())?;
+    let taken = takeover::take(&all, queues);
+    takeover::note(&all);
+    let mut ones = Vec::new();
+    for ((array, name), slots) in arrays.into_iter().zip(&slots) {
+        let serving = adding::Serving {
+            array: Arc::clone(&array),
+            queues,
+            threads: Mutex::default(),
+        };
+        for info in slots {
+            serving.serve(*info, taken, ready_tx.clone())?;
+        }
+        let one = whose::One::new(array, serving, name, &options.checks);
+        ones.push(Arc::new(one));
     }
+    let slots: Vec<SlotInfo> = slots.into_iter().flatten().collect();
     drop(ready_tx);
     let mut started: Vec<u32> = Vec::new();
     let mut failure = None;
@@ -4472,11 +4544,10 @@ pub fn serve(
         }
     }
 
-    let main = Arc::new(whose::One::new(array, serving));
     if failure.is_none() {
         let shared = Shared {
-            main: Arc::clone(&main),
-            beside: Default::default(),
+            main: Arc::clone(&ones[0]),
+            beside: ones[1..].to_vec().into(),
             disks: DiskCache::new(),
             options,
             stop,
@@ -4525,7 +4596,7 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || {
                     while !shared.finished.load(Ordering::SeqCst) {
-                        let devices = shared.members();
+                        let devices = shared.named();
                         read_health(&devices, options);
                         let mut in_use: Vec<PathBuf> =
                             devices.into_iter().map(|(_, p)| p).collect();
@@ -4631,28 +4702,51 @@ pub fn serve(
             shared.sync_shares(&mut events);
             shared.ready.store(true, Ordering::SeqCst);
             shared.start_docker_and_vms();
-            maintain(&shared, &mut events);
+            // Each of the others is looked after by a thread of its own.
+            let (say, said) = mpsc::channel();
+            for one in &ones[1..] {
+                let (shared, say) = (&shared, say.clone());
+                s.spawn(move || {
+                    let mut kept = Kept::default();
+                    while !shared.finished.load(Ordering::SeqCst) {
+                        let mut events = |event| drop(say.send(event));
+                        if !look_after(shared, one, &mut kept, &mut events) {
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                });
+            }
+            drop(say);
+            maintain(&shared, &said, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
     }
 
-    let one = Arc::into_inner(main)
-        .ok_or_else(|| Error::State("the array is still in use by the server".into()))?;
-    one.serving.end_all();
-    let array = Arc::clone(&one.array);
-    drop(one);
+    let mut arrays = Vec::new();
+    for one in ones {
+        let one = Arc::into_inner(one)
+            .ok_or_else(|| Error::State("the array is still in use by the server".into()))?;
+        one.serving.end_all();
+        // A check's progress is saved only now and then while it runs.
+        one.checks.save_now();
+        let array = Arc::clone(&one.array);
+        drop(one);
+        arrays.push(
+            Arc::into_inner(array).ok_or_else(|| {
+                Error::State("array still in use after the devices stopped".into())
+            })?,
+        );
+    }
     takeover::forget();
-    // A check's progress is saved only now and then while it runs.
-    options.checks.save_now();
-    let array = Arc::into_inner(array)
-        .ok_or_else(|| Error::State("array still in use after the devices stopped".into()))?;
     match failure {
         Some(e) => {
             // Stop cleanly anyway; report why serving failed.
-            array.stop()?;
+            for array in arrays {
+                array.stop()?;
+            }
             Err(e)
         }
-        None => Ok(array),
+        None => Ok(arrays),
     }
 }
 
@@ -5037,7 +5131,9 @@ impl Idle<'_> {
             }
             Request::CheckHealth => {
                 let find = self.find.lock().unwrap().clone();
-                read_health(&find.array_members(), self.options);
+                let members = find.array_members().into_iter();
+                let named: Vec<_> = members.map(|(m, p)| (member_name(m), p)).collect();
+                read_health(&named, self.options);
                 let mut status = find.stopped_status();
                 status.last_error = self.last_error.lock().unwrap().clone();
                 status.held = self.held.lock().unwrap().clone();
@@ -5688,8 +5784,17 @@ pub fn daemon(
             };
             started = true;
             notifier.notify(crate::notify::Level::Info, "The array started", "");
-            let served = serve(array, options, server.as_ref(), exit, &mut events)
+            let beside = {
+                let devices = idle.find.lock().unwrap().devices.clone();
+                whose::start_others(&array, &devices, options)
+            };
+            let mut served = serve(array, beside, options, server.as_ref(), exit, &mut events)
                 .map_err(|e| e.to_string())?;
+            let others = served.split_off(1);
+            let served = served.remove(0);
+            for other in others {
+                stopped(other)?;
+            }
             // A disk given by name that the array stopped using stays
             // listed; one it started using (a replacement) is added.
             let mut find = idle.find.lock().unwrap();
@@ -6208,6 +6313,7 @@ fn watch(shared: &Shared<'_>) {
     let array_uuid = shared.status().array_uuid;
     let mut last: Option<Snapshot> = notifier.last_told(&array_uuid);
     notifier.resume();
+    let mut lasts: BTreeMap<String, Snapshot> = BTreeMap::new();
     while !shared.finished.load(Ordering::SeqCst) {
         let settings = notifier.settings().unwrap_or_default();
         let status = shared.status();
@@ -6219,24 +6325,26 @@ fn watch(shared: &Shared<'_>) {
         }
         notifier.told(&status.array_uuid, &snap, &settings);
         last = Some(snap);
+        for other in &status.beside {
+            let snap = Snapshot::of(other);
+            let last = lasts.insert(other.array_uuid.clone(), snap.clone());
+            for (level, subject, body) in changes(last.as_ref(), &snap, &settings) {
+                let name = other.name.as_deref().unwrap_or_default();
+                notifier.notify(level, format!("{name}: {subject}"), body);
+            }
+        }
         let now = crate::stick::status(None);
         for (level, subject, body) in crate::stick::changes(&stick, &now) {
             notifier.notify(level, subject, body);
         }
         stick = now;
-        let disks: Vec<(String, PathBuf)> = shared
-            .main
-            .array
-            .devices()
-            .into_iter()
-            .filter(|(m, _)| {
-                shared.data_slots().iter().all(|s| match m {
-                    Member::Data(slot) => s.slot != *slot || s.present,
-                    Member::Parity(_) => true,
-                })
-            })
-            .map(|(m, p)| (member_name(m), p))
-            .collect();
+        let slots = shared.data_slots();
+        let away = |name: &str| {
+            let of = |s: &&SlotInfo| member_name(Member::Data(s.slot)) == name;
+            slots.iter().find(of).is_some_and(|s| !s.present)
+        };
+        let mut disks = shared.named();
+        disks.retain(|(name, _)| !away(name));
         shared.test_when_due(&status, &disks);
         // A disk testing itself looks idle, and spinning it down would end
         // its test.
@@ -6248,9 +6356,9 @@ fn watch(shared: &Shared<'_>) {
         let gate = crate::spinup::gate();
         if gate.info().settings != crate::spinup::SpinUpSettings::default() {
             let spin_down = &shared.options.spin_down;
-            let sleep = |m| spin_down.state(&member_name(m)).down_since.is_some();
-            let known = shared.members().into_iter();
-            let known: Vec<(PathBuf, bool)> = known.map(|(m, p)| (p, sleep(m))).collect();
+            let sleep = |name: &str| spin_down.state(name).down_since.is_some();
+            let known = shared.named().into_iter();
+            let known: Vec<(PathBuf, bool)> = known.map(|(m, p)| (p, sleep(&m))).collect();
             let measured = shared.options.ups.watts();
             gate.know(&known, measured);
             if let Some((subject, body)) = shared.options.spin_up.tell(&gate.info()) {
@@ -6360,11 +6468,14 @@ fn check_step(shared: &Shared<'_>, one: &whose::One) -> bool {
     use crate::check::{Outcome, Policy};
     use crate::notify::Level;
     let array = &one.array;
-    let checks = &shared.options.checks;
+    let checks = &one.checks;
     let notifier = &shared.options.notifier;
     let sb = array.superblock();
     let uuid = sb.array_uuid.to_string();
+    // Not two at a time by the schedule: the other waits for its end.
+    let running = |o: &Arc<whose::One>| o.checks.book().running.is_some();
     if sb.has_parity()
+        && !shared.arrays().iter().any(running)
         && checks.due()
         && checks
             .start(&uuid, array.check_bytes(), Policy::Report, true)
@@ -6442,7 +6553,7 @@ fn check_step(shared: &Shared<'_>, one: &whose::One) -> bool {
     let done = checks.book().running.is_some_and(|r| r.position >= r.total);
     if done {
         if let Some(record) = checks.end(Outcome::Finished, None) {
-            tell_check(shared, record);
+            tell_check(shared, one, record);
         }
     }
     true
@@ -6450,7 +6561,7 @@ fn check_step(shared: &Shared<'_>, one: &whose::One) -> bool {
 
 /// Tells how a check ended: with the files at the places where parity
 /// disagreed, which takes a walk of the disks, so on a thread of its own.
-fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
+fn tell_check(shared: &Shared<'_>, one: &whose::One, mut record: crate::check::Record) {
     let notifier = Arc::clone(&shared.options.notifier);
     if record.found.places.is_empty() {
         let (level, subject, body) = crate::notify::check_finished(&record);
@@ -6476,7 +6587,7 @@ fn tell_check(shared: &Shared<'_>, mut record: crate::check::Record) {
             })
         })
         .collect();
-    let checks = Arc::clone(&shared.options.checks);
+    let checks = Arc::clone(&one.checks);
     thread::spawn(move || {
         let files = crate::damage::files_at(&record.found, &mounts);
         checks.set_files(&record, files.clone());
@@ -6614,7 +6725,7 @@ fn look_after(
 }
 
 /// Runs operations and cleaning until a stop is asked for and allowed.
-fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
+fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl FnMut(Event)) {
     let (stop, exit) = (shared.stop, shared.exit);
     let mut kept = Kept::default();
     let mut refused = None::<String>;
@@ -6786,6 +6897,7 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
             stop.store(false, Ordering::Relaxed);
         }
         let worked = look_after(shared, &shared.main, &mut kept, events);
+        said.try_iter().for_each(&mut *events);
         if !worked {
             thread::sleep(Duration::from_millis(200));
         }

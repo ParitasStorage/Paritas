@@ -103,7 +103,8 @@ it.
 
 Data disks are numbered through the whole machine. With another array on the connected disks, the
 new one's numbers begin after the highest that is in use, and the command says which they are. The
-server serves one array: name it with `paritas serve --array <UUID>` where there are two.
+server serves the one named with `paritas serve --array <UUID>`, and beside it those that
+`arrays.json`, beside `shares.json`, names.
 
 ### `paritas status [--array <UUID>] [DEVICES]...`
 

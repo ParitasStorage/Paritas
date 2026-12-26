@@ -1273,7 +1273,7 @@ impl PassedFile {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     /// The answer to [`Request::Status`].
-    Status(ArrayStatus),
+    Status(Box<ArrayStatus>),
     /// The answer to [`Request::Disks`].
     Disks(Vec<DiskInfo>),
     /// The answer to [`Request::Shares`].
@@ -1454,6 +1454,12 @@ pub struct ArrayStatus {
     /// Data disks that could.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub room: Vec<RoomStatus>,
+    /// What the array is called, where there are several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The other arrays that are served beside this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<ArrayStatus>,
 }
 
 /// A data disk that is to use more of its disk (see [`Request::Grow`]).
@@ -2130,6 +2136,16 @@ pub enum DiskContents {
 }
 
 impl ArrayStatus {
+    /// This one and those that are served beside it.
+    pub fn all(&self) -> impl Iterator<Item = &ArrayStatus> {
+        std::iter::once(self).chain(&self.beside)
+    }
+
+    /// The device of the data disk called `name`, in whichever array it is.
+    pub fn device(&self, name: &str) -> Option<&DeviceStatus> {
+        self.all().flat_map(|a| &a.devices).find(|d| d.name == name)
+    }
+
     /// The state of `array`, served as `devices` (slot, block device).
     pub fn of(array: &Array, devices: &[(usize, PathBuf)]) -> ArrayStatus {
         let sb = array.superblock();
@@ -2208,6 +2224,8 @@ impl ArrayStatus {
             })
             .collect();
         let mut status = ArrayStatus {
+            name: None,
+            beside: Vec::new(),
             pid: std::process::id(),
             array_uuid: sb.array_uuid.to_string(),
             generation: sb.generation,

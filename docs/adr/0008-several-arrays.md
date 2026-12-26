@@ -1,6 +1,6 @@
 # ADR 0008: Several Arrays, and Room for Pools Beside Them
 
-- **Status:** Accepted (2026-12-26); step 1 is built
+- **Status:** Accepted (2026-12-26); steps 1 and 2 are built, but for what is named under *As Built*
 - **Date:** 2026-12-25
 
 ## Context
@@ -86,4 +86,19 @@ stand back there. To be decided then, and not now:
   array whose disks are not connected keeps its numbers, as long as another one is connected. The only array of a machine begins
   with disk 1.
 - `paritas create` makes a second array while the server is stopped (`paritas stop --exit`), and `paritas scan` lists the arrays, with those that have a number
-  in common. The server still serves one.
+  in common.
+
+## As Built: Step 2
+
+- The server serves the first array and, beside it, every other that `arrays.json` names and whose disks are all there. One it does not know is
+  left alone: its disks may have come from another server. One that lacks a disk it had at its last stop, or has a number of another's,
+  is not started, and that is told; the others are.
+- `serve/whose.rs`: what each array has for itself (its engine, its device threads, its parity checks, its pace), and which array a disk belongs to. Each
+  is looked after by a thread of its own: its rebuilds and checks do not wait for another's.
+- Parity checks are kept in a file for each array beside the first. A scheduled one waits while another runs.
+- A parity disk of an array beside the first is called *Parity P of Fast*, in the status, the health readings and the messages.
+- After a crash the devices of all are taken over, or of none.
+- `paritas status` shows them all. `tools/vm-tests/two-arrays-test.sh` serves two, kills the server, takes a disk away.
+- **Not yet:** they start and stop together, not each by itself. Nothing but the file names an array to the server: a second one made by
+  `paritas create` has to be let in by hand. Adding, changing and growing a disk, replacing a parity disk and starting a check mean the first
+  array.

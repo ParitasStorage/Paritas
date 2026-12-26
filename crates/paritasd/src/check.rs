@@ -307,6 +307,22 @@ impl Checks {
         }
     }
 
+    /// The books of another array that is served beside this one, in a file
+    /// of their own: at first with this one's schedule.
+    pub fn beside(&self, array_uuid: &str) -> Checks {
+        let name = format!("parity-checks-{array_uuid}.json");
+        let file = self.file.as_ref().map(|f| f.with_file_name(name));
+        let new = file.as_ref().is_none_or(|f| !f.exists());
+        let checks = Checks::new(file);
+        if new {
+            let ours = self.book();
+            let mut book = checks.book.lock().unwrap();
+            book.every_days = ours.every_days;
+            book.hours = ours.hours;
+        }
+        checks
+    }
+
     /// A copy of the books.
     pub fn book(&self) -> Book {
         self.book.lock().unwrap().clone()

@@ -431,6 +431,7 @@ fn is_record(name: &str) -> bool {
     };
     state.starts_with("health/")
         || state.ends_with(".tmp")
+        || state.starts_with("parity-checks-")
         || [
             "notifications.json",
             "notified-state.json",

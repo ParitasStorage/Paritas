@@ -214,11 +214,13 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   (2026-12-25), but only once every other is in use: several new ones wait for each other. A
   parity disk cannot be taken out, and the device of a disk that was stays until another
   gets its place, or the array stops.
-- **Only one array is served** (roadmap; ADR 0008 has the plan). A second one can be made
-  (2026-12-26), with disk numbers of its own, but the server, the control socket and the web
-  page know one. Left:
-  - Several served at once: each starts, stops, adds, replaces and checks by itself, and one that
-    waits for a disk does not hold up the others.
+- **Several arrays are half built** (roadmap; ADR 0008 has the plan). A second one can be made
+  (2026-12-26), with disk numbers of its own, and is served beside the first if `arrays.json` names
+  it. The web page and most commands know the first only. Left:
+  - Each started and stopped by itself; disks added, changed and grown, and a check started, in each; a new one let in
+    by a command and from the page.
+  - Shares are spread over the disks of all arrays until each belongs to one: not to be released before.
+  - What was told of an array beside the first is told again after the server starts anew.
   - Each share bound to one array; the mover, snapshots and checksums go by it.
   - `--array` for the commands that need it, the names shown, and an array switcher on the page,
     only where there are two.

@@ -1228,7 +1228,7 @@ enum ServerState {
 fn server_state() -> Result<ServerState, Box<dyn std::error::Error>> {
     match ask_server(&Request::Status)? {
         None => Ok(ServerState::Absent),
-        Some(Response::Status(s)) => Ok(ServerState::Running(Box::new(s))),
+        Some(Response::Status(s)) => Ok(ServerState::Running(s)),
         Some(Response::Stopped(s)) => Ok(ServerState::Stopped(s)),
         Some(other) => done(other).map(|()| ServerState::Absent),
     }
@@ -2885,7 +2885,7 @@ fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult
     let Some(status) = server_status()? else {
         return Err("formatting needs the array served: start `paritas serve` first".into());
     };
-    let Some(device) = status.devices.iter().find(|d| d.name == member) else {
+    let Some(device) = status.device(&member) else {
         return Err(format!("{member} is not served").into());
     };
     if let Some(fs) = &device.filesystem {
@@ -4827,6 +4827,9 @@ fn growing_words(g: &paritasd::control::GrowStatus) -> String {
 }
 
 fn print_live(s: &ArrayStatus) {
+    if let Some(name) = &s.name {
+        println!("name       {name}");
+    }
     println!("array      {}", s.array_uuid);
     println!("generation {}", s.generation);
     println!("running    served by process {}", s.pid);
@@ -4966,6 +4969,10 @@ fn print_live(s: &ArrayStatus) {
         for line in cache::describe(c) {
             println!("{line}");
         }
+    }
+    for other in &s.beside {
+        println!();
+        print_live(other);
     }
 }
 

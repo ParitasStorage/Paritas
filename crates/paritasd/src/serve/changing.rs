@@ -221,7 +221,10 @@ impl Shared<'_> {
                 let name = member_name(swap.member);
                 // The old disk's health is not the new one's.
                 self.options.health.lock().unwrap().remove(&name);
-                read_health(&[(swap.member, swap.disk.clone())], self.options);
+                read_health(
+                    &[(member_name(swap.member), swap.disk.clone())],
+                    self.options,
+                );
                 self.disks.forget();
                 let more = match swap.member {
                     _ if swap.total == swap.was => String::new(),

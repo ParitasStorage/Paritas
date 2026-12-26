@@ -917,7 +917,7 @@ mod socket {
     impl Backend for SocketBackend {
         fn status(&self) -> StatusResult {
             match self.ask(&Request::Status)? {
-                Some(Response::Status(s)) => Ok(Some(s)),
+                Some(Response::Status(s)) => Ok(Some(*s)),
                 Some(Response::Stopped(_)) => Ok(None),
                 Some(Response::Error(why)) => Err(why),
                 Some(other) => Err(unexpected(&other)),

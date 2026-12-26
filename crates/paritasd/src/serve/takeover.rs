@@ -45,9 +45,44 @@ impl Served {
     }
 }
 
+/// An array with its slots that have devices.
+pub(super) type Slots<'a> = (&'a Array, &'a [SlotInfo]);
+
+/// What is served, by the arrays' UUIDs.
+#[derive(Debug, PartialEq, Eq)]
+struct Record(Vec<Served>);
+
+impl Record {
+    fn of(arrays: &[Slots<'_>]) -> Record {
+        let mut all: Vec<Served> = arrays.iter().map(|(a, s)| Served::of(a, s)).collect();
+        all.sort_by(|a, b| a.array.cmp(&b.array));
+        Record(all)
+    }
+
+    /// One array as it always was, for a version that knows of one; several
+    /// as a list.
+    fn text(&self) -> Vec<u8> {
+        match &self.0[..] {
+            [one] => serde_json::to_vec(one),
+            all => serde_json::to_vec(all),
+        }
+        .expect("serialises")
+    }
+
+    fn read(path: &Path) -> Option<Record> {
+        let one = crate::record::load::<Served>(path).map(|one| vec![one]);
+        one.or_else(|| crate::record::load(path)).map(Record)
+    }
+
+    fn slots(&self) -> BTreeSet<usize> {
+        let slots = self.0.iter().flat_map(|a| a.slots.keys());
+        slots.copied().collect()
+    }
+}
+
 /// Notes what is served now.
-pub(super) fn note(array: &Array, slots: &[SlotInfo]) {
-    let text = serde_json::to_vec(&Served::of(array, slots)).expect("serialises");
+pub(super) fn note(arrays: &[Slots<'_>]) {
+    let text = Record::of(arrays).text();
     if let Err(e) = crate::record::save(Path::new(RECORD), &text) {
         eprintln!("paritasd: {RECORD}: {e}");
     }
@@ -115,14 +150,14 @@ fn runs(pid: i32) -> bool {
 
 /// The devices that wait for a server, of the slots in the record.
 fn waiting() -> BTreeSet<usize> {
-    let Some(served) = crate::record::load::<Served>(Path::new(RECORD)) else {
+    let Some(served) = Record::read(Path::new(RECORD)) else {
         return BTreeSet::new();
     };
     let asked = Instant::now();
     let there = |slot: &usize| Path::new(&format!("/sys/class/ublk-char/ublkc{slot}")).exists();
     served
-        .slots
-        .into_keys()
+        .slots()
+        .into_iter()
         .filter(there)
         .filter(|&slot| {
             loop {
@@ -153,17 +188,17 @@ pub fn left() -> bool {
     !waiting().is_empty()
 }
 
-/// Takes over the devices left behind, if they are what `array` serves now in
-/// `slots`, with this many queues. Returns whether they were; if not, they
+/// Takes over the devices left behind, if they are what `arrays` serve now,
+/// with this many queues. Returns whether they were; if not, they
 /// were removed.
-pub(super) fn take(array: &Array, slots: &[SlotInfo], queues: u16) -> bool {
+pub(super) fn take(arrays: &[Slots<'_>], queues: u16) -> bool {
     let waiting = waiting();
     if waiting.is_empty() {
         return false;
     }
-    let now = Served::of(array, slots);
-    let was = crate::record::load::<Served>(Path::new(RECORD));
-    let same = was.as_ref() == Some(&now) && waiting.iter().eq(now.slots.keys());
+    let now = Record::of(arrays);
+    let was = Record::read(Path::new(RECORD));
+    let same = was.as_ref() == Some(&now) && waiting == now.slots();
     let taken = same
         && waiting.iter().all(|&slot| {
             UblkCtrl::new_simple(slot as i32).is_ok_and(|ctrl| {
@@ -289,6 +324,31 @@ pub(super) fn detach_dead() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_record_of_one_array_and_of_several() {
+        let served = |array: &str, first: usize| Served {
+            array: array.into(),
+            block_size: 4096,
+            slots: BTreeMap::from([(first, 1 << 30), (first + 1, 2 << 30)]),
+        };
+        let path = std::env::temp_dir().join(format!("paritas-devices-{}", std::process::id()));
+        for record in [
+            Record(vec![served("a", 0)]),
+            Record(vec![served("a", 0), served("b", 5)]),
+        ] {
+            crate::record::save(&path, &record.text()).unwrap();
+            assert_eq!(Record::read(&path).as_ref(), Some(&record));
+        }
+        assert_eq!(
+            Record::read(&path).unwrap().slots(),
+            BTreeSet::from([0, 1, 5, 6])
+        );
+        // As a version for one array wrote it, and reads it.
+        let one = serde_json::to_vec(&served("a", 0)).unwrap();
+        assert_eq!(Record(vec![served("a", 0)]).text(), one);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_process_that_ended() {

@@ -149,14 +149,10 @@ impl Shared<'_> {
         let mut all = self.devices.write().unwrap();
         all.push((slot, path.clone()));
         all.sort_unstable();
-        let served: Vec<SlotInfo> = slots
-            .into_iter()
-            .filter(|i| all.iter().any(|(s, _)| *s == i.slot))
-            .collect();
         drop(all);
         // From now on it is one of the array's.
         self.leaving.lock().unwrap().remove(&slot);
-        takeover::note(&self.main.array, &served);
+        self.note_served();
         if let Err(e) = self.probe_and_mount(slot, &path) {
             eprintln!("paritasd: {}: {e}", member_name(Member::Data(slot)));
         }
