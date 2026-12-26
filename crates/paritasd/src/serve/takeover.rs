@@ -202,17 +202,22 @@ pub fn give_up() -> bool {
 /// and as long as one holds some open, the kernel keeps the dead device, whose
 /// number the next server needs. That starts them again.
 fn end_guests() {
-    let units = [
+    let ask = |args: &[&str]| {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+        if let Err(e) = crate::fs::host_run("systemctl", &args) {
+            eprintln!("paritasd: {e}");
+        }
+    };
+    // Not waited for: at a shutdown the socket is stopped after every service,
+    // so after this server's, which may be what waits here (ExecStopPost).
+    ask(&["stop", "--no-block", "docker.socket"]);
+    ask(&[
         "stop",
         "paritas-vm-*.service",
-        "docker.socket",
         "docker.service",
         // They outlive Docker, each in its own.
         "docker-*.scope",
-    ];
-    if let Err(e) = crate::fs::host_run("systemctl", &units.map(std::ffi::OsStr::new)) {
-        eprintln!("paritasd: {e}");
-    }
+    ]);
 }
 
 /// Where a device is noted that was removed and that something may still hold:
