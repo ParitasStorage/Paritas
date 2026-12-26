@@ -2927,9 +2927,11 @@ function openShare(name) {
   $('share-all').checked = !c.disks;
   const devices = lastStatus?.status?.devices || [];
   $('share-disks').replaceChildren(
-    ...devices.map((d, i) => {
-      const box = el('input', { type: 'checkbox', value: String(i + 1) });
-      box.checked = !c.disks || c.disks.includes(i + 1);
+    ...devices.map((d) => {
+      // Its own number: there is a gap where a disk was taken out.
+      const number = Number(d.name.replace(/\D/g, ''));
+      const box = el('input', { type: 'checkbox', value: String(number) });
+      box.checked = !c.disks || c.disks.includes(number);
       return el('label', { className: 'confirm' }, box, el('span', {}, capitalise(d.name)));
     }),
   );

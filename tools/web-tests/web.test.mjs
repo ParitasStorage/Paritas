@@ -1107,6 +1107,22 @@ test('a share is renamed', async () => {
   await d.until('/backup/.test(document.getElementById("shares").innerText)');
 });
 
+test('a share uses the disks that are ticked, by their own numbers', async () => {
+  // Disk 2 was taken out: the second in the list is disk 3.
+  const shown = await d.js(`(() => {
+    const keep = lastStatus;
+    try {
+      lastStatus = { ...keep, status: { ...keep.status, devices: [1, 3, 4].map((i) => ({ name: 'disk ' + i })) } };
+      openShare();
+      return [...document.querySelectorAll('#share-disks label')].map((l) => l.innerText.trim() + '=' + l.querySelector('input').value).join(' ');
+    } finally {
+      lastStatus = keep;
+      document.getElementById('share-dialog').close();
+    }
+  })()`);
+  assert.equal(shown, 'Disk 1=1 Disk 3=3 Disk 4=4');
+});
+
 test('a filesystem is checked, and says how it is', async () => {
   await d.go('disk/disk1');
   await d.until('!document.getElementById("fscheck-panel").hidden');
