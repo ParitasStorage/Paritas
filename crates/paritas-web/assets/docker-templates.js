@@ -769,6 +769,33 @@ window.paritasTemplates = [
 `,
   },
   {
+    id: 'esphome',
+    title: 'ESPHome',
+    category: 'Home',
+    description: 'Makes sensors and switches of ESP32 and ESP8266 boards, for Home Assistant. It is on the host’s network (port 6052), to find them; log in as admin.',
+    fields: [
+      { key: 'PASSWORD', label: 'Password of admin', type: 'secret' },
+      { key: 'USB', label: 'Board on this server', type: 'choice', options: [
+        { label: 'None: over the network', text: '' },
+        { label: 'By a USB adapter (/dev/ttyUSB0), plugged in now', text: `    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0` },
+      ] },
+    ],
+    compose: `services:
+  esphome:
+    image: ghcr.io/esphome/esphome:stable
+    network_mode: host
+    environment:
+      ESPHOME_USERNAME: admin
+      ESPHOME_PASSWORD: "{{PASSWORD}}"
+      TZ: Etc/UTC
+{{USB}}
+    volumes:
+      - ./config:/config
+    restart: unless-stopped
+`,
+  },
+  {
     id: 'tasmoadmin',
     title: 'TasmoAdmin',
     category: 'Home',
