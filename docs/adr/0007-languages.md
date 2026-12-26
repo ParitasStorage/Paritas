@@ -1,6 +1,7 @@
 # ADR 0007: The web page in other languages, with the English text as the key
 
-- **Status:** Proposed (nothing is built yet)
+- **Status:** Not now (2026-12-25, by the maintainer): the web page stays in English. That it gets harder with every
+  page is known, and accepted. What follows is how it could be done, should that change.
 - **Date:** 2026-12-25
 
 ## Context
@@ -54,9 +55,3 @@ Right-to-left languages need the layout mirrored: not in the first step, though 
 - 4,000 texts for each language. The first one shows which English sentences cannot be translated well.
 - Each new page needs `tr` in its script. A test finds texts that were not marked.
 - About 250 KB for a language in the program, 60 KB when it is sent to the browser.
-
-## To Be Decided by the Maintainer
-
-1. Which language first, and who reads it on the screen?
-2. Is a language offered that no one has checked, marked as such?
-3. The command line, the log and the guide stay in English: is that right?
