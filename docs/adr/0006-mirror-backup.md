@@ -53,8 +53,9 @@ backup can be read without Paritas, with any restic and the key.
 
 Where the program is not as proposed (2026-12-25):
 
-- **Point 2:** it listens on every address the server has, not on the home network and Tailscale only (*The server
-  answers on every address it has* in docs/improvements.md).
+- **Point 2:** the program itself listens on every address the server has. The allowlists (`paritas allowlist`) drop what
+  comes from elsewhere than the server's own networks, private ones and Tailscale before it gets there, unless
+  the user allows a network, opens it to everyone, or turns them off.
 - **Point 4:** each run takes a snapshot of its own, and removes it afterwards. It begins at a time chosen; there is no
   end to the hours.
 - **Point 5:** a share has a rule of its own for its versions there, apart from the one for its snapshots.

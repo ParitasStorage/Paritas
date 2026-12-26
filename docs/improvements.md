@@ -17,8 +17,7 @@ Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-
 before it is done, and what is left of each is in its entry. The work for 0.9.10, 1.0.0 and 1.1.0 was listed anew on
 2026-12-25, in tables in the roadmap. **For 1.0.0**, of this list:
 
-1. To build: *Going back a version drops newer settings*, *The server answers on every address it has* (to be
-   decided first), and the health of a disk whose USB enclosure always says that it sleeps (*Spinning down has not
+1. To build: *Going back a version drops newer settings*, and the health of a disk whose USB enclosure always says that it sleeps (*Spinning down has not
    been tried on a real hard disk*).
 2. To try on hard disks: that entry, *Detaching has not been tried on real hardware*, *Power cuts were tried on
    one board only*, *Measuring on real disks*, *The read error budget is simple*.
@@ -1087,9 +1086,9 @@ which someone writing to the share could have made a link meanwhile.
   would need none, at the cost of checking the signature only after.
 - **Announcing releases is set on the web page only** (added 2026-12-21):
   `paritas system update` has no way to turn the daily look for a new
-  release on or off, or to count development versions. And a server that runs a development version
-  is not told of the next one unless *Show development versions* is ticked, which it is not at first;
-  it is told as *info* then, which mail and push leave out by default. A server with a beta should count them by itself.
+  release on or off, or to count development versions. And a new version is told of as *info*, which mail and push
+  leave out unless that is chosen: whoever does not look at the page hears nothing of a beta that puts something right.
+  (That a server with a beta is told of the next one without a box ticked comes with 0.9.10.)
 - **Newer settings block every change, not only theirs.** A version that
   finds settings in a newer format (`format.json`) changes none, rather
   than knowing which files changed; and only the server's requests and

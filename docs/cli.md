@@ -803,7 +803,7 @@ Logged in, it can also:
   array open in it (`cd /mnt/disk1`) keeps the array from stopping, as in
   any shell.
 - **Reach it from away** (logged in), on Settings › Remote Access:
-  Tailscale, as `paritas tailscale`.
+  Tailscale, as `paritas tailscale`, and who may reach the server at all, as `paritas allowlist`.
 - **See the boot disk** (logged in), on Settings › Boot Disk: the USB stick
   the system started from, as `paritas system stick` shows it, with its
   device, size, model, serial number and connection (USB 2 is enough for
@@ -1999,8 +1999,9 @@ servers, sent with the commands above. The Paritas OS only; needs
 The copies are encrypted on the server that sends them. This one sees their
 sizes and times, and cannot read names or contents. A server that sends can
 add copies only: it cannot change or remove what it sent before, but for the hour below, nor see those
-of another. They are taken in on port 8480, on every network the server is in;
-do not open that port to the internet, nor 8481.
+of another. They are taken in on port 8480, from the networks that may reach the server (`paritas allowlist`): a
+server in another home needs Tailscale, or an entry there.
+Do not open that port to the internet, nor 8481.
 
 **Removing old versions.** Once in 31 days, right after a copy of a server that may, a second port, 8481, is opened
 for that server alone, for an hour at most. It removes what its rule does not keep. The state before is kept until the
@@ -2044,6 +2045,32 @@ the web page, shares, SSH and containers' ports. The settings are in
 `tailscale-state.json` beside it, so in the settings' backups too. No logs
 are sent to Tailscale. The web page has the same on **Settings › Remote
 Access**.
+
+### `paritas allowlist [--enabled <BOOL>] [--open <SERVICES>] [--networks <NETWORKS>]`
+
+Who may reach the server; on the Paritas OS, with `paritas serve`. What comes from elsewhere is
+dropped by the kernel before any program sees it, over IPv4 and IPv6. Without an option it shows
+how it is, and how many attempts were dropped since that was last changed.
+
+The networks the server is in, all private ones, and Tailscale are always let in. They, and answers to what the
+server asked for, need no entry.
+
+| Option | Meaning |
+| --- | --- |
+| `--enabled <BOOL>` | `true` (at first): use the allowlists. `false`: everyone who finds the server can reach all of it. |
+| `--open <SERVICES>` | What everyone may reach, with commas between: `web` (the web page), `shares` (SMB and NFS), `ssh`, `mirror` (copies of other servers), `containers` (what Docker's containers publish), or `none`. Those given replace the ones there were. At first: `containers`. |
+| `--networks <NETWORKS>` | Networks and addresses that are let in too, with commas between, such as `203.0.113.7,2001:db8:12::/48`, at most 64, or `none`. Those given replace the ones there were. They may reach everything; there is no list for one service. |
+
+- Containers are open at first, as someone who publishes one to the internet did so on purpose, at the router. A
+  container in the server's own network counts as the server, and one with an address of its own in the home's
+  network is not covered. Containers that are open are so over IPv4 only, mostly.
+- The web page refuses a change that would shut out whoever makes it; this command does not. Someone who is shut out logs in from
+  the home network or over Tailscale, or runs `paritas allowlist --enabled false` at the server.
+- It takes the place of no router: open no port there that is not needed.
+
+The settings are in `/etc/paritas/allowlists.json`. The rules are described in [the OS
+guide](https://github.com/ParitasStorage/ParitasOS/blob/development/docs/os.md#who-may-reach-the-server). The web page has the
+same on **Settings › Remote Access**.
 
 ### `paritas checksums show | start | pause | resume | cancel | every <DAYS> | mend <FILE> | accept <FILE>`
 
