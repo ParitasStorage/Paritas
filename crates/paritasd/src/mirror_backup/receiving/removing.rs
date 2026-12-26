@@ -63,6 +63,15 @@ fn files(folder: &Path) -> impl Iterator<Item = (String, std::fs::Metadata)> + u
     there.filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?)))
 }
 
+/// Whether the sender is at work in the repository at `at`. restic names a lock
+/// by its contents, in 64 digits. What rest-server had begun to write as the
+/// disk was full, or the power went, stays there under another name, and no
+/// `restic unlock` removes it: it would keep the old copies for ever.
+fn locked(at: &Path) -> bool {
+    let named = |n: &str| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit());
+    files(&at.join("locks")).any(|(name, _)| named(&name))
+}
+
 fn modified(path: &Path) -> Option<u64> {
     let at = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
@@ -263,7 +272,7 @@ impl Receiving {
             let here = at(sender);
             let still = |d: &str| modified(&here.join(d)).is_none_or(|t| now >= t + QUIET);
             let done = || {
-                files(&here.join("locks")).next().is_none()
+                !locked(&here)
                     && still("locks")
                     && still("snapshots")
                     && files(&here.join("snapshots")).count() as u64 != sender.door.before.versions
@@ -298,8 +307,7 @@ impl Receiving {
             let since = s.door.opened.max(s.invited);
             s.removes && !s.door.alarm && now >= since + PERIOD && {
                 let here = at(s);
-                modified(&here.join("snapshots")).is_some_and(|t| now < t + FRESH)
-                    && files(&here.join("locks")).next().is_none()
+                modified(&here.join("snapshots")).is_some_and(|t| now < t + FRESH) && !locked(&here)
             }
         };
         let sender = kept.senders.iter().find(ready)?;

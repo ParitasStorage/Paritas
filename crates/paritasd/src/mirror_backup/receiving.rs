@@ -981,10 +981,15 @@ mod tests {
         assert_eq!(rig.r.make_room(shares, &tops, now), None);
         rig.r.let_remove(&i.name, true).unwrap();
         assert_eq!(rig.r.make_room(shares, &tops, now + 3600), None);
-        std::fs::write(at.join("locks/1"), "x").unwrap();
+        let lock = "0f".repeat(32);
+        let cut_short = format!("locks/{lock}.rest-server-temp5642054818913649105");
+        let lock = at.join("locks").join(lock);
+        std::fs::write(&lock, "x").unwrap();
         assert_eq!(rig.r.make_room(shares, &tops, now), None);
         assert!(door(&rig).is_empty());
-        std::fs::remove_file(at.join("locks/1")).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        // One that was never finished holds nothing up.
+        std::fs::write(at.join(cut_short), "").unwrap();
         assert_eq!(rig.r.make_room(shares, &tops, now), None);
         let line = door(&rig).pop().unwrap();
         assert!(!line.contains("--append-only") && line.contains("--listen=:8481"));
