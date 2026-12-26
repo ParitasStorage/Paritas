@@ -215,13 +215,12 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   parity disk cannot be taken out, and the device of a disk that was stays until another
   gets its place, or the array stops.
 - **Several arrays are half built** (roadmap; ADR 0008 has the plan). A second one can be made
-  (2026-12-26), with disk numbers of its own, and is served beside the first if `arrays.json` names
-  it. The web page and most commands know the first only. Left:
+  (2026-12-26), with disk numbers of its own, and is served beside the first if it was let in (`paritas array add`), and a share belongs to
+  one of them. The web page and most commands know the first only. Left:
   - Each started and stopped by itself; disks added, changed and grown, and a check started, in each; a new one let in
-    by a command and from the page.
-  - Shares are spread over the disks of all arrays until each belongs to one: not to be released before.
+    from the page, and at once (`paritas array add` counts from the next start on).
+  - A share moved to another array.
   - What was told of an array beside the first is told again after the server starts anew.
-  - Each share bound to one array; the mover, snapshots and checksums go by it.
   - `--array` for the commands that need it, the names shown, and an array switcher on the page,
     only where there are two.
   - Parity checks of different arrays on different days, and alerts that name the array.

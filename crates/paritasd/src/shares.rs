@@ -93,7 +93,12 @@ pub struct ShareConfig {
     /// new files.
     #[serde(default)]
     pub min_free: u64,
-    /// The data disks it may use, by number (1 for disk 1); all if `None`.
+    /// The array it belongs to, by UUID: new files go to that one's disks
+    /// only. The first one if `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<String>,
+    /// The data disks it may use, by number (1 for disk 1); all of its array
+    /// if `None`.
     #[serde(default)]
     pub disks: Option<Vec<usize>>,
     /// What it does with the cache, if there is one.

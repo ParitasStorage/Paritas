@@ -40,6 +40,11 @@ pub fn slots(sb: &Superblock) -> BTreeSet<usize> {
     sb.members.iter().filter_map(|e| slot(e.member)).collect()
 }
 
+/// The same as they are shown: from 1.
+fn numbers(sb: &Superblock) -> BTreeSet<usize> {
+    slots(sb).iter().map(|s| s + 1).collect()
+}
+
 /// The arrays among `probes`, by the first number of their disks.
 pub fn found(probes: &[(PathBuf, Probe)]) -> Vec<FoundArray> {
     let mut arrays: BTreeMap<Uuid, FoundArray> = BTreeMap::new();
@@ -139,7 +144,7 @@ impl ArraysFile {
     /// of its is forgotten: it was there before, or cannot be served beside it.
     pub fn remember(&mut self, sb: &Superblock) -> bool {
         let uuid = sb.array_uuid.to_string();
-        let disks: BTreeSet<usize> = slots(sb).iter().map(|s| s + 1).collect();
+        let disks = numbers(sb);
         let before = self.arrays.len();
         self.arrays
             .retain(|a| a.uuid == uuid || a.disks.is_disjoint(&disks));
@@ -167,7 +172,11 @@ impl ArraysFile {
 
     /// Gives an array another name.
     pub fn rename(&mut self, uuid: Uuid, name: &str) -> Result<(), String> {
-        let (name, uuid) = (name.trim(), uuid.to_string());
+        self.rename_known(&uuid.to_string(), name)
+    }
+
+    fn rename_known(&mut self, uuid: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
         if name.is_empty() || name.chars().count() > LONGEST_NAME {
             return Err(format!("a name has 1 to {LONGEST_NAME} characters"));
         }
@@ -181,6 +190,67 @@ impl ArraysFile {
         let known = self.arrays.iter_mut().find(|a| a.uuid == uuid);
         known.ok_or("there is no such array")?.name = name.to_owned();
         Ok(())
+    }
+
+    /// Lets `array` be served (`add`), or no longer (`forget`), or names it
+    /// (`rename`). Says what was done.
+    fn act(
+        &mut self,
+        found: &[FoundArray],
+        action: &str,
+        array: &str,
+        name: Option<&str>,
+    ) -> Result<String, String> {
+        let known = |a: &&Known| a.uuid == array || a.name.eq_ignore_ascii_case(array);
+        let known = self.arrays.iter().find(known).cloned();
+        let none = || format!("no array called {array} is known (paritas array)");
+        match action {
+            "add" => {
+                if let Some(k) = known {
+                    return Err(format!("{} is known already", k.name));
+                }
+                let is = |a: &&FoundArray| a.superblock.array_uuid.to_string() == array;
+                let new = found
+                    .iter()
+                    .find(is)
+                    .ok_or("no connected disk belongs to that array")?;
+                let its = numbers(&new.superblock);
+                if let Some(k) = self.arrays.iter().find(|k| !k.disks.is_disjoint(&its)) {
+                    return Err(format!(
+                        "it has a disk of the same number as {}: the two cannot be served \
+                         together",
+                        k.name
+                    ));
+                }
+                self.remember(&new.superblock);
+                if let Some(name) = name {
+                    self.rename(new.superblock.array_uuid, name)?;
+                }
+                let name = self.name(new.superblock.array_uuid).unwrap_or_default();
+                Ok(format!(
+                    "{name} is served from the next start on (paritas stop, paritas start)"
+                ))
+            }
+            "forget" => {
+                let known = known.ok_or_else(none)?;
+                if self.arrays.first() == Some(&known) {
+                    return Err(format!("{} is the first array: it stays", known.name));
+                }
+                self.arrays.retain(|a| *a != known);
+                Ok(format!(
+                    "{} is not served any more from the next start on; its disks keep what is on \
+                     them",
+                    known.name
+                ))
+            }
+            "rename" => {
+                let known = known.ok_or_else(none)?;
+                let name = name.ok_or("say what it is to be called")?;
+                self.rename_known(&known.uuid, name)?;
+                Ok(format!("{} is called {} now", known.name, name.trim()))
+            }
+            other => Err(format!("{other:?} is not one of add, forget and rename")),
+        }
     }
 
     fn has_name(&self, name: &str) -> bool {
@@ -246,6 +316,88 @@ pub fn taken_now(
     let mut disks = crate::scan::candidates().unwrap_or_default();
     disks.retain(|p| !erased.contains(&real(p)));
     Ok(known.taken(&found(&crate::scan::probe_all(&disks)), but))
+}
+
+/// An array, as it is listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrayInfo {
+    /// Its UUID.
+    pub uuid: String,
+    /// What it is called; `None` if the server does not know it, and does not
+    /// serve it.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The numbers of its data disks, from 1.
+    pub disks: BTreeSet<usize>,
+    /// How many of its disks are connected, and how many it has.
+    pub connected: usize,
+    /// The same, of all of them; 0 if none is connected.
+    pub members: usize,
+}
+
+/// The arrays that `known` names, in its order, then the others of `found`.
+fn list(known: &ArraysFile, found: &[FoundArray]) -> Vec<ArrayInfo> {
+    let of = |uuid: &str| {
+        let is = |a: &&FoundArray| a.superblock.array_uuid.to_string() == uuid;
+        found.iter().find(is)
+    };
+    let info = |uuid: String, name: Option<String>, disks: BTreeSet<usize>| {
+        let here = of(&uuid);
+        ArrayInfo {
+            connected: here.map_or(0, |a| a.disks.len()),
+            members: here.map_or(0, |a| a.superblock.members.len()),
+            disks: here.map_or(disks, |a| numbers(&a.superblock)),
+            name,
+            uuid,
+        }
+    };
+    let mut all: Vec<ArrayInfo> = known
+        .arrays
+        .iter()
+        .map(|k| info(k.uuid.clone(), Some(k.name.clone()), k.disks.clone()))
+        .collect();
+    for a in found {
+        let uuid = a.superblock.array_uuid.to_string();
+        if !all.iter().any(|k| k.uuid == uuid) {
+            all.push(info(uuid, None, BTreeSet::new()));
+        }
+    }
+    all
+}
+
+/// Answers what is asked of the arrays; hands back any other request.
+pub fn answer(
+    shares_file: &Path,
+    req: crate::control::Request,
+) -> Result<crate::control::Response, Box<crate::control::Request>> {
+    use crate::control::{Request, Response};
+    let look = || {
+        let known = ArraysFile::load(&file_beside(shares_file))?;
+        let disks = crate::scan::candidates().map_err(|e| e.to_string())?;
+        Ok::<_, String>((known, found(&crate::scan::probe_all(&disks))))
+    };
+    let done = match req {
+        Request::Arrays => {
+            return Ok(match look() {
+                Ok((known, found)) => Response::Arrays(list(&known, &found)),
+                Err(e) => Response::Error(e),
+            });
+        }
+        Request::ActOnArray {
+            action,
+            array,
+            name,
+        } => look().and_then(|(mut known, found)| {
+            let said = known.act(&found, &action, &array, name.as_deref())?;
+            known.save(&file_beside(shares_file))?;
+            Ok(said)
+        }),
+        other => return Err(Box::new(other)),
+    };
+    Ok(match done {
+        Ok(said) => Response::Done(said),
+        Err(e) => Response::Error(e),
+    })
 }
 
 /// The numbers, from 1, that two arrays both have: they cannot be served
@@ -347,6 +499,45 @@ mod tests {
         assert_eq!(file.taken(&[], None), set(&[]));
         assert!(file.forget(second.array_uuid) && !file.forget(second.array_uuid));
         assert_eq!(file.taken(&here, None), set(&[0, 1]));
+    }
+
+    #[test]
+    fn let_in_named_and_forgotten() {
+        let (first, second, other) = (
+            sb(0x10, 1, &[0, 1]),
+            sb(0x90, 1, &[2, 3]),
+            sb(0x50, 1, &[1]),
+        );
+        let here = found(&[
+            probe("/dev/a", first.clone()),
+            probe("/dev/b", second.clone()),
+            probe("/dev/c", second.clone()),
+            probe("/dev/d", other.clone()),
+        ]);
+        let mut file = ArraysFile::default();
+        file.remember(&first);
+        let names = |file: &ArraysFile| -> Vec<Option<String>> {
+            list(file, &here).into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(names(&file), [Some("Main".into()), None, None]);
+        let id = second.array_uuid.to_string();
+        file.act(&here, "add", &id, Some("Fast")).unwrap();
+        let said = file.act(&here, "add", &id, None).unwrap_err();
+        assert!(said.contains("known already"), "{said}");
+        let said = file.act(&here, "add", &other.array_uuid.to_string(), None);
+        assert!(said.unwrap_err().contains("same number as Main"));
+        let listed = list(&file, &here);
+        assert_eq!(listed[1].name.as_deref(), Some("Fast"));
+        assert_eq!((listed[1].connected, listed[1].members), (2, 3));
+        assert_eq!(listed[1].disks, set(&[3, 4]));
+        // Also one that is not connected.
+        file.act(&[], "rename", "fast", Some("Quick")).unwrap();
+        assert_eq!(list(&file, &[])[1].name.as_deref(), Some("Quick"));
+        assert!(file.act(&here, "forget", "Main", None).is_err());
+        file.act(&here, "forget", "Quick", None).unwrap();
+        assert_eq!(names(&file), [Some("Main".into()), None, None]);
+        assert!(file.act(&here, "forget", "Quick", None).is_err());
+        assert!(file.act(&here, "rename", "Main", None).is_err());
     }
 
     #[test]

@@ -1076,6 +1076,20 @@ reading leaves a spun-down disk alone. `paritas status` marks a spun-down
 disk `spun down`; the web page's **Storage › Settings** shows the same and
 sets the delays.
 
+### `paritas array [list|add <UUID> [--name <NAME>]|forget <ARRAY>|rename <ARRAY> <NAME>]`
+
+Several arrays on one server. Without an action, or with `list`, it shows those that are served, in
+their order, then those that are on connected disks and are not served: name, UUID and the numbers
+of the data disks.
+
+- `add` lets an array be served beside the others, if none of its disks has a number of theirs. Disks from another
+  server are never used by themselves.
+- `forget` ends that. Its disks keep what is on them. The first array cannot be forgotten.
+- `rename` gives it another name (1 to 32 characters).
+
+`add` and `forget` count from the next start of the array on (`paritas stop`, `paritas start`). An array that lacks a
+disk it had when it was last stopped is not started; the others are, and that is told. Needs `paritas serve`.
+
 ### `paritas spin-up [--at-once <N>] [--limit <WATTS>] [--warn <WATTS>] [--server <WATTS>] [--spinning <WATTS>] [--starting <WATTS>] [--ups <BOOL>]`
 
 Has the array's disks spin up in turn. A disk takes about three times its usual power while it comes up to speed, and
@@ -1377,6 +1391,7 @@ disk (and is lost at stop).
 | `--keep-together yes\|no` | Put a new file or folder only on a disk that already holds its parent folder, so that a folder's contents stay on one disk (Unraid's split level, at every level). Default no. |
 | `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
 | `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
+| `--array <ARRAY>` | The array it belongs to, by name or UUID, where there are several (see `paritas array`). New files go to the disks of that one only, and `--disks` can name no others. The first array without it. Files that are on the disks already are not moved. |
 | `--cache no\|yes\|only\|prefer` | What it does with the cache (see `paritas cache`). **no** (the default): new files go to the data disks. **yes**: to the cache first, while it has more than its minimum free, then to the data disks as without it; the mover moves them to the array. **only**: to the cache, and kept there (not protected by parity; a write fails once the cache is full). **prefer**: to the cache, kept there, and the mover brings the share's files on the data disks over while the cache has room. Files already on the cache are seen in the share whatever this is. |
 | `--smb off\|public\|secure\|private` | Share it over SMB (Windows, macOS and Linux file sharing). **public**: anyone on the network reads and writes, without signing in. **secure**: anyone reads; the `--smb-write` users write. **private**: only the `--smb-read` users read and the `--smb-write` users read and write. Default off. |
 | `--smb-hidden yes\|no` | Leave it out of the list of shares clients browse (it can still be opened by name). |

@@ -5,6 +5,7 @@
 //! control socket instead (see `paritasd::control`).
 
 mod alerts;
+mod arrays;
 mod cache;
 mod containers;
 mod empty;
@@ -282,6 +283,10 @@ enum ShareCommand {
         /// The disks it may use, such as 1,2,4, or "all".
         #[arg(long, value_name = "LIST")]
         disks: Option<String>,
+        /// The array it belongs to, by name or UUID, where there are several
+        /// (paritas array): new files go to that one's disks only.
+        #[arg(long, value_name = "ARRAY")]
+        array: Option<String>,
         /// What it does with the cache: no (new files go to the data
         /// disks), yes (to the cache first, moved to the array by the
         /// mover), only (to the cache, and kept there) or prefer (kept on
@@ -821,6 +826,11 @@ enum Command {
     /// Look for disks put in since (rescans every SCSI and SATA
     /// controller). Linux only.
     Rescan,
+    /// Several arrays on one server: which there are, and which are served.
+    Array {
+        #[command(subcommand)]
+        action: Option<arrays::ArrayAction>,
+    },
     /// Spin disks up in turn, for a power supply that many at once are too
     /// much for. Shows how that is set, or changes what is given.
     SpinUp {
@@ -994,6 +1004,7 @@ fn main() -> ExitCode {
         Command::Rescan => rescan(),
         Command::SpinDown { action } => spin_down(action),
         Command::SpinUp { change } => spin_up(change),
+        Command::Array { action } => arrays::run(action),
         Command::Startup {
             automatic,
             wait,
@@ -1165,6 +1176,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Disks(_)
         | Response::Shares(_)
         | Response::Users(_)
+        | Response::Arrays(_)
         | Response::Tailscale(_)
         | Response::MirrorReceiving(_)
         | Response::MirrorInvitation(_)
@@ -3145,6 +3157,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             keep_together,
             min_free,
             disks,
+            array,
             cache,
             smb,
             smb_hidden,
@@ -3178,6 +3191,9 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             }
             if let Some(c) = cache {
                 config.cache = paritasd::cache::CacheMode::parse(&c)?;
+            }
+            if let Some(a) = array {
+                config.array = Some(a);
             }
             if let Some(d) = disks {
                 config.disks = if d.trim() == "all" {

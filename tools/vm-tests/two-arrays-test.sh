@@ -18,7 +18,9 @@ cleanup() {
     [ -f "$f" ] && losetup -j "$f" | cut -d: -f1 | xargs -r -n1 losetup -d
   done
   rm -rf "$dir"
-  rmdir "$mnt"/* "$mnt" 2> /dev/null || true
+  # Only empty folders, written out in full: never what a variable says.
+  rmdir /mnt/paritas-two-arrays-test/user/films /mnt/paritas-two-arrays-test/user/vms 2> /dev/null || true
+  rmdir /mnt/paritas-two-arrays-test/disk[0-9]* /mnt/paritas-two-arrays-test/user /mnt/paritas-two-arrays-test 2> /dev/null || true
 }
 server=
 trap cleanup EXIT
@@ -62,10 +64,12 @@ n3=$(sed -nE 's/^its data disks are disks ([0-9]+) and ([0-9]+):.*/\1/p' "$dir/c
 serve $one $two
 until_status '^ *parity P .* active'
 [ -b /dev/ublkb0 ] && ! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "an array that is not known is served"
+ours array | grep -q "^Main .*$a  disks 1 and 2$" || fail "the first array is not listed"
+ours array | grep -q "^(not served) .*$b  disks $n3 and $n4$" || fail "the second array is not listed"
+ours array add "$b" --name Fast | grep -q 'Fast is served from the next start' || fail "it is not let in"
 stopped
-pass "an array that is not known is left alone"
+pass "an array that is not known is left alone, until it is let in"
 
-echo "{\"arrays\": [{\"uuid\": \"$a\", \"name\": \"Main\"}, {\"uuid\": \"$b\", \"name\": \"Fast\"}]}" > "$dir/arrays.json"
 serve $one $two
 until_status "^ *parity P of Fast .* active"
 until_status '^ *parity P  .* active'
@@ -74,10 +78,29 @@ write disk1 a; write disk2 b; write "disk$n3" c; write "disk$n4" d
 right
 pass "two arrays are served, each with its parity"
 
+# New files of a share go to its own array only; what lies elsewhere is seen.
+ours share set films > /dev/null
+ours share set vms --array Fast --allocation most-free > /dev/null
+for i in 1 2 3 4 5 6; do head -c 3M /dev/urandom > "$mnt/user/films/f$i"; head -c 3M /dev/urandom > "$mnt/user/vms/v$i"; done
+[ "$(ls "$mnt"/disk[12]/films/f? | wc -l)" = 6 ] || fail "files of films are not all in the first array"
+[ "$(ls "$mnt/disk$n3"/vms/v? "$mnt/disk$n4"/vms/v? 2> /dev/null | wc -l)" = 6 ] || fail "files of vms are not all in Fast"
+! ls -d "$mnt/disk$n3/films" "$mnt/disk$n4/films" "$mnt"/disk[12]/vms 2> /dev/null || fail "a share has folders in the other array"
+mkdir "$mnt/disk$n3/films"; echo there > "$mnt/disk$n3/films/other"
+ours share set films --keep-together no > /dev/null
+[ "$(cat "$mnt/user/films/other")" = there ] || fail "a file in the other array is not seen"
+for i in 7 8 9; do echo $i > "$mnt/user/films/f$i"; done
+[ "$(ls "$mnt/disk$n3/films")" = other ] || fail "a new file went to the other array"
+if ours share set films --disks "1,$n3" > "$dir/said" 2>&1; then fail "disks of two arrays are taken"; fi
+grep -q "disk $n3 belongs to another array" "$dir/said" || fail "it said: $(cat "$dir/said")"
+sha256sum "$mnt"/user/films/* "$mnt"/user/vms/* >> "$dir/sums"
+pass "a share keeps to its array"
+
 kill -9 "$server"; wait "$server" 2> /dev/null || true
 serve $one $two
 until_status "^ *disk $n4 .* on $mnt/disk$n4"
 grep -q "went on with the devices" "$dir/log" || fail "the devices were not taken over"
+until_status "on $mnt/disk2"
+for i in $(seq 1 50); do mountpoint -q "$mnt/user/vms" && break; sleep 0.2; done
 right; write disk1 e; write "disk$n4" f; right
 stopped
 pass "both go on after the server was killed"
@@ -92,9 +115,12 @@ serve $one "$p2" "$d3"
 until_status "on $mnt/disk2"
 grep -q "Fast was not started: disk $n4 not found" "$dir/log" || fail "nothing is said of the missing disk"
 [ -b /dev/ublkb1 ] && ! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "it is served without its disk"
+for i in $(seq 1 50); do mountpoint -q "$mnt/user/films" && break; sleep 0.2; done
+! ls -d "$mnt"/disk[12]/vms 2> /dev/null || fail "the share of an array that is away goes to the other"
 stopped
 serve $one $two
 until_status "on $mnt/disk$n4"
+for i in $(seq 1 50); do mountpoint -q "$mnt/user/vms" && break; sleep 0.2; done
 right
 stopped
 pass "one that lacks a disk is not started, and the other is; with the disk it is again"

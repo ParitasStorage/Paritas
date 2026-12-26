@@ -870,6 +870,10 @@ fn answer_common(
             Err(why) => Response::Error(why),
         });
     }
+    let req = match crate::arrays::answer(&options.shares_file, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
     let req = match crate::docker::answer(&options.docker, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
@@ -1985,7 +1989,7 @@ impl Shared<'_> {
             .mounted_disks()
             .into_iter()
             .filter(|(slot, _)| closed != Some(*slot))
-            .filter(|(slot, _)| share.disks.as_ref().is_none_or(|d| d.contains(&(slot + 1))))
+            .filter(|(slot, _)| self.may_use(share, *slot))
             .collect();
         let choose = |rel: &Path, size: u64| {
             let candidates: Vec<crate::cache::Candidate> = disks
@@ -2368,6 +2372,8 @@ impl Shared<'_> {
             | Request::Tailscale
             | Request::Allowlist
             | Request::SetAllowlist { .. }
+            | Request::Arrays
+            | Request::ActOnArray { .. }
             | Request::MirrorReceiving
             | Request::MirrorSending
             | Request::MirrorKey
@@ -3150,12 +3156,15 @@ impl Shared<'_> {
             .into_iter()
             .map(|c| (c.name.clone(), (c, true)))
             .collect();
-        for (_, point) in self.mounted_disks() {
+        for (slot, point) in self.mounted_disks() {
+            let one = self.whose(slot);
+            let array = one.beside.is_some().then(|| one.array.uuid());
             for name in crate::shares::folders_on(&point) {
                 shares.entry(name.clone()).or_insert_with(|| {
                     (
                         ShareConfig {
                             name,
+                            array: array.clone(),
                             ..ShareConfig::default()
                         },
                         false,
@@ -3214,12 +3223,7 @@ impl Shared<'_> {
         let closed = self.closed_slot();
         for (slot, point) in self.mounted_disks() {
             let dir = point.join(&config.name);
-            let create = disks_writable
-                && closed != Some(slot)
-                && config
-                    .disks
-                    .as_ref()
-                    .is_none_or(|d| d.contains(&(slot + 1)));
+            let create = disks_writable && closed != Some(slot) && self.may_use(config, slot);
             if create {
                 crate::shares::make_share_dir(&dir)?;
             } else if !crate::shares::host_path(&dir).is_dir() {
@@ -3230,6 +3234,9 @@ impl Shared<'_> {
                 create,
                 min_free: None,
             });
+        }
+        if branches.is_empty() && self.array_of(config).is_none() {
+            return Err("the array it belongs to is not in use".into());
         }
         Ok(branches)
     }
@@ -3526,7 +3533,7 @@ impl Shared<'_> {
         file.save(&self.shares_file)
     }
 
-    fn save_share(&self, config: ShareConfig) -> std::result::Result<String, String> {
+    fn save_share(&self, mut config: ShareConfig) -> std::result::Result<String, String> {
         crate::shares::check_name(&config.name)?;
         crate::exports::check(&config)?;
         let users = crate::users::list()?;
@@ -3544,9 +3551,25 @@ impl Shared<'_> {
         if self.mount_root.is_none() {
             return Err("shares need the disks mounted (paritas serve without --no-mount)".into());
         }
+        // Given by name or UUID, kept by UUID; the first one needs none, so
+        // that a version for one array reads the settings as they always were.
+        let one = match config.array.as_deref() {
+            None => Arc::clone(&self.main),
+            Some(name) => self.called(name)?,
+        };
+        config.array = one.beside.is_some().then(|| one.array.uuid());
         if let Some(disks) = &config.disks {
             if disks.is_empty() {
                 return Err("a share needs at least one disk".into());
+            }
+            let its = crate::arrays::slots(&one.array.superblock());
+            if let Some(n) = disks.iter().find(|n| {
+                let slot = n.wrapping_sub(1);
+                self.has_slot(slot) && !its.contains(&slot)
+            }) {
+                return Err(format!(
+                    "disk {n} belongs to another array: a share uses the disks of its own"
+                ));
             }
             for n in disks {
                 if *n == 0 || !self.has_slot(*n - 1) {
@@ -5218,6 +5241,8 @@ impl Idle<'_> {
             | Request::Tailscale
             | Request::Allowlist
             | Request::SetAllowlist { .. }
+            | Request::Arrays
+            | Request::ActOnArray { .. }
             | Request::MirrorReceiving
             | Request::MirrorSending
             | Request::MirrorKey

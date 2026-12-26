@@ -694,6 +694,19 @@ pub enum Request {
         /// All that is chosen.
         settings: crate::spinup::SpinUpSettings,
     },
+    /// The arrays: those that are known and those on connected disks (see
+    /// [`crate::arrays`]).
+    Arrays,
+    /// Let an array be served beside the others, or no longer, or name it.
+    ActOnArray {
+        /// `add`, `forget` or `rename`.
+        action: String,
+        /// Its UUID, or, if it is known, its name.
+        array: String,
+        /// Its new name.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Who may reach the server (see [`crate::allowlist`]).
     Allowlist,
     /// Change who may reach the server.
@@ -1144,6 +1157,7 @@ impl Request {
                 | Request::RemovePackage { .. }
                 | Request::SetTailscale { .. }
                 | Request::SetAllowlist { .. }
+                | Request::ActOnArray { .. }
                 | Request::SetSpinUp { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
@@ -1328,6 +1342,8 @@ pub enum Response {
     SpinUp(Box<crate::spinup::SpinUpInfo>),
     /// The answer to [`Request::Allowlist`].
     Allowlist(Box<crate::allowlist::AllowlistInfo>),
+    /// The answer to [`Request::Arrays`].
+    Arrays(Vec<crate::arrays::ArrayInfo>),
     /// The answer to [`Request::MirrorReceiving`].
     MirrorReceiving(crate::mirror_backup::receiving::ReceivingInfo),
     /// The answer to [`Request::InviteMirror`]: the text to carry over. It is

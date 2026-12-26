@@ -2931,7 +2931,7 @@ function renderShares(body) {
         holdsCell(s),
         place,
         el('td', { className: 'wrap' }, rules.join(', ')),
-        el('td', { className: 'wrap' }, c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks'),
+        el('td', { className: 'wrap' }, shareDisks(c)),
         network,
         actions,
       );
@@ -2988,6 +2988,16 @@ $('share-count').addEventListener('click', async () => {
 
 let editingShare = null;
 
+// Which disks a share may use, with its array where there are several.
+function shareDisks(c) {
+  const status = lastStatus?.status;
+  const disks = c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks';
+  if (!c.array && !status?.beside?.length) return disks;
+  const array = c.array ? (status?.beside || []).find((a) => a.array_uuid === c.array) : status;
+  const name = array ? array.name || 'Main' : 'an array that is not in use now';
+  return c.disks ? `${disks} (${name})` : `All disks of ${name}`;
+}
+
 function openShare(name) {
   const share = lastShares.find((s) => s.config.name === name);
   const c = share
@@ -3042,15 +3052,16 @@ function openShare(name) {
   $('share-together').checked = c.keep_together;
   $('share-minfree').value = String(Math.round((c.min_free / 2 ** 30) * 100) / 100);
   $('share-all').checked = !c.disks;
-  const devices = lastStatus?.status?.devices || [];
-  $('share-disks').replaceChildren(
-    ...devices.map((d, i) => {
-      const box = el('input', { type: 'checkbox', value: String(i + 1) });
-      box.checked = !c.disks || c.disks.includes(i + 1);
-      return el('label', { className: 'confirm' }, box, el('span', {}, capitalise(d.name)));
-    }),
-  );
-  syncDiskPicks();
+  // Asked only where there are several, or if its own is not in use now.
+  const arrays = [lastStatus?.status, ...(lastStatus?.status?.beside || [])].filter(Boolean);
+  const picks = arrays.map((a, i) => el('option', { value: i ? a.array_uuid : '' }, a.name || 'Main'));
+  if (c.array && !arrays.some((a) => a.array_uuid === c.array)) {
+    picks.push(el('option', { value: c.array }, 'An array that is not in use now'));
+  }
+  $('share-array').replaceChildren(...picks);
+  $('share-array').value = c.array || '';
+  $('share-array-field').hidden = picks.length < 2;
+  fillDiskPicks(c.disks);
   $('share-error').textContent = '';
   $('share-dialog').showModal();
   if (!share) $('share-name').focus();
@@ -3070,6 +3081,23 @@ function syncSmb() {
     pick.querySelector('option[value="read"]').disabled = security === 'secure';
     if (security === 'secure' && pick.value === 'read') pick.value = 'none';
   }
+}
+
+// The disks of the array that is chosen, by their own numbers: there may be
+// gaps where one was taken out.
+function fillDiskPicks(chosen) {
+  const status = lastStatus?.status;
+  const id = $('share-array').value;
+  const array = id ? (status?.beside || []).find((a) => a.array_uuid === id) : status;
+  $('share-disks').replaceChildren(
+    ...(array?.devices || []).map((d) => {
+      const number = Number(d.name.replace(/\D/g, ''));
+      const box = el('input', { type: 'checkbox', value: String(number) });
+      box.checked = !chosen || chosen.includes(number);
+      return el('label', { className: 'confirm' }, box, el('span', {}, capitalise(d.name)));
+    }),
+  );
+  syncDiskPicks();
 }
 
 function syncDiskPicks() {
@@ -3102,6 +3130,7 @@ async function submitShare(event) {
     keep_together: $('share-together').checked,
     min_free: Math.round(gib * 2 ** 30),
     disks,
+    array: $('share-array').value || null,
     snapshots: paritasSnapshots.chosen(),
     smb: {
       security: $('share-smb').value,
@@ -5194,6 +5223,7 @@ $('stop-form').addEventListener('submit', submitStop);
 $('format-form').addEventListener('submit', submitFormat);
 $('share-form').addEventListener('submit', submitShare);
 $('share-all').addEventListener('change', syncDiskPicks);
+$('share-array').addEventListener('change', () => fillDiskPicks(null));
 $('share-smb').addEventListener('change', syncSmb);
 $('share-tm').addEventListener('change', syncSmb);
 $('user-form').addEventListener('submit', submitUser);

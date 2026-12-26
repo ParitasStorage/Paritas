@@ -111,6 +111,40 @@ impl Shared<'_> {
         Arc::clone(one.unwrap_or(&self.main))
     }
 
+    /// The array that `share` belongs to, if that is served now.
+    pub(super) fn array_of(&self, share: &ShareConfig) -> Option<Arc<One>> {
+        match &share.array {
+            None => Some(Arc::clone(&self.main)),
+            Some(uuid) => self
+                .arrays()
+                .into_iter()
+                .find(|one| one.array.uuid() == *uuid),
+        }
+    }
+
+    /// Whether new files of `share` may go to the data disk `slot`: one of its
+    /// array's, and of those it is set to use.
+    pub(super) fn may_use(&self, share: &ShareConfig, slot: usize) -> bool {
+        let chosen = |d: &Vec<usize>| d.contains(&(slot + 1));
+        share.disks.as_ref().is_none_or(chosen)
+            && self
+                .array_of(share)
+                .is_some_and(|one| crate::arrays::slots(&one.array.superblock()).contains(&slot))
+    }
+
+    /// The array called `name`, or with that UUID.
+    pub(super) fn called(&self, name: &str) -> std::result::Result<Arc<One>, String> {
+        let file = crate::arrays::file_beside(&self.shares_file);
+        let known = crate::arrays::ArraysFile::load(&file)?;
+        let is = |one: &Arc<One>| {
+            let sb = one.array.superblock();
+            let called = known.name(sb.array_uuid).unwrap_or("Main");
+            sb.array_uuid.to_string() == name || called.eq_ignore_ascii_case(name)
+        };
+        let found = self.arrays().into_iter().find(is);
+        found.ok_or_else(|| format!("no array called {name} is in use"))
+    }
+
     /// The array that `member` belongs to. A parity disk's name does not say:
     /// that of the first one is meant.
     pub(super) fn of(&self, member: Member) -> Arc<One> {

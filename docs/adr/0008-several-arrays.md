@@ -1,6 +1,6 @@
 # ADR 0008: Several Arrays, and Room for Pools Beside Them
 
-- **Status:** Accepted (2026-12-26); steps 1 and 2 are built, but for what is named under *As Built*
+- **Status:** Accepted (2026-12-26); steps 1 to 3 are built, but for what is named under *As Built*
 - **Date:** 2026-12-25
 
 ## Context
@@ -99,6 +99,16 @@ stand back there. To be decided then, and not now:
 - A parity disk of an array beside the first is called *Parity P of Fast*, in the status, the health readings and the messages.
 - After a crash the devices of all are taken over, or of none.
 - `paritas status` shows them all. `tools/vm-tests/two-arrays-test.sh` serves two, kills the server, takes a disk away.
-- **Not yet:** they start and stop together, not each by itself. Nothing but the file names an array to the server: a second one made by
-  `paritas create` has to be let in by hand. Adding, changing and growing a disk, replacing a parity disk and starting a check mean the first
+- `paritas array` lists the arrays, lets one in (`add`), names it and forgets it. That counts from the next start on.
+- **Not yet:** they start and stop together, not each by itself. Adding, changing and growing a disk, replacing a parity disk and starting a check mean the first
   array.
+
+## As Built: Step 3
+
+- A share has the UUID of its array in `shares.json`; without one it belongs to the first, so what was set before stays as it is.
+- New files go to the disks of its array only, also those that the mover brings from the cache. A share cannot be set to use another array's disks.
+- Files of a folder with its name on another array's disks are seen in the share, and stay where they are. No new ones go there.
+- A share found on the disks belongs to the array it is found in, the first one before the others.
+- While its array is not in use, a share gets no new files on the disks of another.
+- The page asks for the array only where there are several.
+- **Not yet:** moving a share to another array.

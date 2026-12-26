@@ -1309,6 +1309,59 @@ test('a share is renamed', async () => {
   await d.until('/backup/.test(document.getElementById("shares").innerText)');
 });
 
+test('a share uses the disks of its array, by their own numbers', async () => {
+  // Disk 2 was taken out: the second in the list is disk 3.
+  const asked = await d.js(`(async () => {
+    const keep = lastStatus;
+    const send = post;
+    const sent = [];
+    const disks = (...n) => n.map((i) => ({ name: 'disk ' + i }));
+    const shown = () => [...document.querySelectorAll('#share-disks label')].map((l) => l.innerText.trim() + '=' + l.querySelector('input').value).join(' ');
+    const pick = (n) => {
+      document.getElementById('share-all').checked = false;
+      syncDiskPicks();
+      for (const box of document.querySelectorAll('#share-disks input')) box.checked = Number(box.value) === n;
+    };
+    const save = async (name) => {
+      document.getElementById('share-name').value = name;
+      await submitShare(new Event('submit'));
+    };
+    const out = {};
+    try {
+      post = async (url, body) => { sent.push(body); return [false, { error: 'only a test' }]; };
+      const status = { ...keep.status, devices: disks(1, 3, 4) };
+      lastStatus = { ...keep, status };
+      openShare();
+      out.one = [document.getElementById('share-array-field').hidden, shown()];
+      pick(4);
+      await save('films');
+      document.getElementById('share-dialog').close();
+      lastStatus = { ...keep, status: { ...status, name: 'Main', beside: [{ array_uuid: 'b-2', name: 'Fast', devices: disks(6, 7) }] } };
+      openShare();
+      out.two = [document.getElementById('share-array-field').hidden, shown()];
+      document.getElementById('share-array').value = 'b-2';
+      document.getElementById('share-array').dispatchEvent(new Event('change'));
+      out.fast = shown();
+      pick(7);
+      await save('vms');
+      out.words = [shareDisks({ disks: null }), shareDisks({ disks: [7], array: 'b-2' }), shareDisks({ disks: null, array: 'gone' })];
+      document.getElementById('share-dialog').close();
+      out.sent = sent.map((c) => [c.name, c.disks, c.array]);
+    } finally {
+      lastStatus = keep;
+      post = send;
+    }
+    return JSON.stringify(out);
+  })()`);
+  assert.deepEqual(JSON.parse(asked), {
+    one: [true, 'Disk 1=1 Disk 3=3 Disk 4=4'],
+    two: [false, 'Disk 1=1 Disk 3=3 Disk 4=4'],
+    fast: 'Disk 6=6 Disk 7=7',
+    words: ['All disks of Main', 'disk 7 (Fast)', 'All disks of an array that is not in use now'],
+    sent: [['films', [4], null], ['vms', [7], 'b-2']],
+  });
+});
+
 test('a filesystem is checked, and says how it is', async () => {
   await d.go('disk/disk1');
   await d.until('!document.getElementById("fscheck-panel").hidden');
