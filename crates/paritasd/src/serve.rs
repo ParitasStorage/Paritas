@@ -4554,6 +4554,7 @@ pub fn serve(
             ready: AtomicBool::new(false),
             leaving: Mutex::default(),
         };
+        shared.remember_array();
         thread::scope(|s| {
             if let Some(server) = server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
@@ -5422,10 +5423,13 @@ impl Idle<'_> {
         if ours.contains(&disk) {
             return Err(format!("{} is already in the array", disk.display()));
         }
+        let own = array_uuid.as_ref().map(|s| s.array_uuid);
+        let taken = crate::arrays::taken_now(&self.options.shares_file, own, &[])?;
         // By what was read already: the array is not started for a disk
         // that cannot be added.
         if let Some(sb) = &array_uuid {
-            crate::runtime::can_add(sb, &members, &disk, parity).map_err(|e| e.to_string())?;
+            crate::runtime::can_add(sb, &members, &disk, parity, &taken)
+                .map_err(|e| e.to_string())?;
         }
         self.stopped.forget();
         self.disks.forget();
@@ -5444,7 +5448,7 @@ impl Idle<'_> {
                 if parity {
                     array.add_parity_disk(dev)
                 } else {
-                    array.add_data_disk(dev)
+                    array.add_data_disk_beside(dev, &taken)
                 }
                 .map_err(|e| e.to_string())
             });

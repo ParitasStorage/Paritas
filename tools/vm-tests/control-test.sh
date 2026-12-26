@@ -14,6 +14,8 @@
 # (gone at reboot) and removed at the end.
 # Run as root after setup-dm-array.sh.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 DEVS="/dev/mapper/ftp1 /dev/mapper/ftp2 /dev/mapper/ftd1 /dev/mapper/ftd2 /dev/mapper/ftd3"
 NEW="/dev/mapper/ftp1 /dev/mapper/ftp2 /dev/mapper/ftd1 /dev/mapper/ftn2 /dev/mapper/ftd3"

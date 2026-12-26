@@ -5,6 +5,8 @@
 #
 # Run as root on a test machine. Removes any earlier throwaway array.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 sh "$here/teardown-dm-array.sh"
 mkdir -p /dev/shm/ft

@@ -7,6 +7,8 @@
 # $GROW_TEST_DIR) and a server with a socket and folders of its own; writes to
 # no other disk. Run as root.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 dir=${GROW_TEST_DIR:-/dev/shm}/paritas-grow-test
 mnt=/mnt/paritas-grow-test
 export LC_ALL=C

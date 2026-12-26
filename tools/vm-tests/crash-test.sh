@@ -3,6 +3,8 @@
 # the array again (resyncing the dirty regions) and checks all parity.
 # Run as root; builds a fresh throwaway array first.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 DEVS="/dev/mapper/ftp1 /dev/mapper/ftp2 /dev/mapper/ftd1 /dev/mapper/ftd2 /dev/mapper/ftd3"
 sh "$here/setup-dm-array.sh" > /dev/null

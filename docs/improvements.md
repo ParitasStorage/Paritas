@@ -214,30 +214,17 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   (2026-12-25), but only once every other is in use: several new ones wait for each other. A
   parity disk cannot be taken out, and the device of a disk that was stays until another
   gets its place, or the array stops.
-- **Only one array** (roadmap, not the default). Paritas serves one array
-  per machine; `create` is refused while one exists, and the server, the
-  control socket, the web page, the ublk ids (slot numbers) and mount
-  points (`/mnt/disk<N>`) all assume one. One array stays the default and
-  the setup most people want, but several would serve, for example, an
-  SSD array beside a hard disk one, arrays with different parity levels,
-  or a second set of disks kept apart. Needed:
-  - Each array named, as well as identified by its UUID (the on-disk
-    format and `--array` already tell arrays apart).
-  - Start, stop, add, replace and check per array; one array failing to
-    start does not hold up the others.
-  - ublk ids chosen free across arrays, not taken from slot numbers.
-  - Mount points that cannot collide, such as `/mnt/<array>/disk<N>`,
-    with the single-array layout kept when there is only one.
-  - Each share bound to one array, so a share's files keep one array's
-    protection; shares named uniquely across arrays.
-  - One cache for all of them, or one each. It is a disk outside the array, so
-    one could serve several: each share is bound to an array, so the mover knows
-    where its files go.
-  - The web page's Storage section showing an array switcher only when
-    there is more than one, and a create flow that adds a second array
-    without touching the first.
-  - Background work (parity builds, checks) spread across arrays without
-    starving each other, and alerts that name the array.
+- **Only one array is served** (roadmap; ADR 0008 has the plan). A second one can be made
+  (2026-12-26), with disk numbers of its own, but the server, the control socket and the web
+  page know one. Left:
+  - Several served at once: each starts, stops, adds, replaces and checks by itself, and one that
+    waits for a disk does not hold up the others.
+  - Each share bound to one array; the mover, snapshots and checksums go by it.
+  - `--array` for the commands that need it, the names shown, and an array switcher on the page,
+    only where there are two.
+  - Parity checks of different arrays on different days, and alerts that name the array.
+  - Arrays that have a number in common (disks from another server) cannot be served together; numbers cannot be
+    changed yet.
 - **What Mirror Backup cannot do yet** (2026-12-25; called *No Mirror Backup* before). It is there
   ([ADR 0006](adr/0006-mirror-backup.md)): shares are sent to another Paritas server, encrypted here, on days and at a
   time chosen, from a snapshot; files are got back; old versions are removed once a month, with a way back; a new server

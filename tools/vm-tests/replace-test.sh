@@ -5,6 +5,8 @@
 # verify and a full parity check must find no mismatch.
 # Run as root right after failure-test.sh (its server still running).
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 log=/tmp/ft-serve.log
 sums=/tmp/ft.sha256

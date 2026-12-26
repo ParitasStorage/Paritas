@@ -10,6 +10,8 @@
 #
 # Run as root after setup-dm-array.sh. Takes about a minute.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 log=/tmp/cb-serve.log
 check() { if "$@"; then echo "PASS: $what"; else echo "FAIL: $what"; exit 1; fi; }

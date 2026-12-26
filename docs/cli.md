@@ -81,6 +81,9 @@ replaced says so, if a disk of the array as it is now is among those looked at; 
 to take a member's place (`paritas swap`) says how far it is. Disks that look
 like members but cannot be read are listed with the reason. Read-only.
 
+Disks of several arrays are followed by a list of the arrays: UUID, name, the numbers of the data
+disks, and which numbers two of them have in common. Those two cannot be served together.
+
 ### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`
 
 Creates a new array. **Destroys everything on the named disks.**
@@ -97,6 +100,10 @@ Each disk gets a GPT with a 16 MiB metadata partition and a data partition
 (see the design doc, §2). Data partitions are left empty for a file system;
 parity starts in the *rebuilding* state, so run `paritas run` next to build
 it.
+
+Data disks are numbered through the whole machine. With another array on the connected disks, the
+new one's numbers begin after the highest that is in use, and the command says which they are. The
+server serves one array: name it with `paritas serve --array <UUID>` where there are two.
 
 ### `paritas status [--array <UUID>] [DEVICES]...`
 

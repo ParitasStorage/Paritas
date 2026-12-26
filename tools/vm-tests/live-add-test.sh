@@ -7,6 +7,8 @@
 # loop devices in /dev/shm (or in $LIVE_ADD_DIR) and a server with a socket
 # and folders of its own; writes to no other disk. Run as root.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 dir=${LIVE_ADD_DIR:-/dev/shm}/paritas-live-add-test
 mnt=/mnt/paritas-live-add-test
 export LC_ALL=C

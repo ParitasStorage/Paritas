@@ -11,6 +11,8 @@
 # Run as root after setup-dm-array.sh, with nothing else serving it. Needs
 # Samba (for the user) and curl. About a minute.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 log=/tmp/diag-serve.log
 out=/tmp/diag-test.out

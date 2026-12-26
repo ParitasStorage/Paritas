@@ -53,6 +53,12 @@ pub fn write_superblocks(disks: &[(&MemberDisk, Uuid)], sb: &Superblock) -> Resu
 /// disks start `rebuilding` from zero, so the first start computes parity
 /// (design doc §7.6). Until that finishes, the array is unprotected.
 pub fn create(spec: &CreateSpec) -> Result<Superblock> {
+    create_beside(spec, &BTreeSet::new())
+}
+
+/// [`create`], where other arrays have data disks in the slots `taken`: the
+/// new one's get others (see [`crate::arrays::free`]).
+pub fn create_beside(spec: &CreateSpec, taken: &BTreeSet<usize>) -> Result<Superblock> {
     check_region_size(spec.region_size).map_err(|e| Error::Invalid(e.to_string()))?;
     if spec.parity.len() > MAX_PARITY {
         return Err(Error::Invalid(format!("at most {MAX_PARITY} parity disks")));
@@ -62,6 +68,12 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
             "need 1 to {MAX_DATA_SLOTS} data disks"
         )));
     }
+    let slots = crate::arrays::free(taken, spec.data.len()).ok_or_else(|| {
+        Error::Invalid(format!(
+            "all arrays together have at most {MAX_DATA_SLOTS} data disks: {} are in use",
+            taken.len()
+        ))
+    })?;
 
     // Open everything (exclusively) and check sizes before writing anything.
     let mut planned = Vec::new();
@@ -73,10 +85,10 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
         .enumerate()
         .map(|(row, p)| (Member::Parity(row), p))
         .chain(
-            spec.data
+            slots
                 .iter()
-                .enumerate()
-                .map(|(slot, p)| (Member::Data(slot), p)),
+                .zip(&spec.data)
+                .map(|(&slot, p)| (Member::Data(slot), p)),
         );
     for (member, path) in roles {
         let canonical = path
@@ -170,8 +182,9 @@ pub fn create(spec: &CreateSpec) -> Result<Superblock> {
 /// those used. `data` are the data disks in slot order, as given to
 /// [`create`].
 pub fn unused(sb: &Superblock, data: &[PathBuf]) -> Vec<(PathBuf, u64, u64)> {
-    data.iter()
-        .enumerate()
+    crate::arrays::slots(sb)
+        .into_iter()
+        .zip(data)
         .filter_map(|(slot, path)| {
             let used = sb
                 .members
@@ -501,6 +514,39 @@ mod tests {
             inspection.needs_repair,
             vec![(d[1].path.clone(), "superblock copy A".into())]
         );
+    }
+
+    #[test]
+    fn a_second_array_has_numbers_of_its_own() {
+        let d = disks(&[100, 60, 60, 80, 90, 60]);
+        let spec = |parity: usize, data: &[usize]| CreateSpec {
+            parity: vec![d[parity].path.clone()],
+            data: data.iter().map(|&i| d[i].path.clone()).collect(),
+            region_size: MIB,
+        };
+        let first = create(&spec(0, &[1, 2])).unwrap();
+        let taken = crate::arrays::slots(&first);
+        let second = create_beside(&spec(3, &[4, 5]), &taken).unwrap();
+        assert!(crate::arrays::clash(&first, &second).is_empty());
+        assert!(crate::arrays::slots(&second).into_iter().eq([2, 3]));
+        // The one larger than its parity disk, by its own number.
+        let unused = unused(&second, &spec(3, &[4, 5]).data);
+        assert_eq!(unused.len(), 1);
+        assert_eq!(unused[0].0, d[4].path);
+
+        // Each is found, and is assembled from its own disks.
+        let all: Vec<PathBuf> = d.iter().map(|d| d.path.clone()).collect();
+        let probes = probe_all(&all);
+        let found = crate::arrays::found(&probes);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].disks.len(), 3);
+        let (i, _) = inspect(probes, Some(second.array_uuid));
+        let a = i.unwrap().assembly;
+        assert_eq!(a.present[&Member::Data(2)], d[4].path);
+        assert!(a.missing.is_empty());
+
+        let all = (0..MAX_DATA_SLOTS).collect();
+        assert!(create_beside(&spec(3, &[4, 5]), &all).is_err());
     }
 
     #[test]

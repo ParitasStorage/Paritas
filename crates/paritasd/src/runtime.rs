@@ -2210,10 +2210,16 @@ impl Array {
     /// unused (a parity disk must be at least as large as every data
     /// disk). Its logical block size must not exceed the array's.
     pub fn add_data_disk(&self, dev: BlockDevice) -> Result<Added> {
+        self.add_data_disk_beside(dev, &BTreeSet::new())
+    }
+
+    /// [`add_data_disk`](Self::add_data_disk), where other arrays have data
+    /// disks in the slots `taken`: this one gets another.
+    pub fn add_data_disk_beside(&self, dev: BlockDevice, taken: &BTreeSet<usize>) -> Result<Added> {
         let place = {
             let state = self.state();
             Self::not_there_yet(&state, &dev)?;
-            adding::place(&state.sb, self.block_size, &dev, false)?
+            adding::place(&state.sb, self.block_size, &dev, false, taken)?
         };
         let (member, bytes) = (place.member, place.used);
         let Member::Data(slot) = member else {
@@ -2268,7 +2274,7 @@ impl Array {
         let place = {
             let state = self.state();
             Self::not_there_yet(&state, &dev)?;
-            adding::place(&state.sb, self.block_size, &dev, true)?
+            adding::place(&state.sb, self.block_size, &dev, true, &BTreeSet::new())?
         };
         let (member, bytes) = (place.member, place.used);
         let Member::Parity(row) = member else {

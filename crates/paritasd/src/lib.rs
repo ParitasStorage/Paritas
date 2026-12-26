@@ -15,6 +15,7 @@
 
 pub mod announce;
 pub mod array;
+pub mod arrays;
 pub mod cache;
 pub mod catch_up;
 pub mod certificate;

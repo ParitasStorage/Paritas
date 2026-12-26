@@ -9,6 +9,8 @@
 # the data disks. Uses throwaway loop devices in /dev/shm; touches no other
 # disk. Run as root.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 dir=/dev/shm/paritas-add-test
 
 cleanup() { # the server, every loop device on the test's files, then the files

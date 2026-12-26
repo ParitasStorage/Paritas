@@ -18,12 +18,14 @@ pub(super) struct Place {
 
 /// Refuses a disk while a member is not in use, one with larger blocks than
 /// the array's, `block_size`, one that is too small, and one too many.
-/// `dev` is only looked at.
+/// `dev` is only looked at. A data disk gets none of the slots `taken`, which
+/// are those of other arrays.
 pub(super) fn place(
     sb: &Superblock,
     block_size: u32,
     dev: &BlockDevice,
     parity: bool,
+    taken: &BTreeSet<usize>,
 ) -> Result<Place> {
     let path = dev.path().display();
     if let Some(e) = sb.members.iter().find(|e| e.state != MemberState::Active) {
@@ -52,6 +54,7 @@ pub(super) fn place(
         .data_bytes;
     if !parity {
         let slot = (0..MAX_DATA_SLOTS)
+            .filter(|s| !taken.contains(s))
             .find(|s| sb.members.iter().all(|e| e.member != Member::Data(*s)))
             .ok_or_else(|| Error::State("the array has no free data slot".into()))?;
         return Ok(Place {
@@ -93,6 +96,7 @@ pub fn can_add(
     members: &[PathBuf],
     disk: &std::path::Path,
     parity: bool,
+    taken: &BTreeSet<usize>,
 ) -> Result<()> {
     // As a start has it: an array made before it was recorded has that of
     // its disks.
@@ -101,7 +105,14 @@ pub fn can_add(
         Some(dev.logical_block_size())
     });
     let block_size = of_disks.max().unwrap_or(512).max(sb.block_size);
-    place(sb, block_size, &BlockDevice::open(disk, false)?, parity).map(drop)
+    place(
+        sb,
+        block_size,
+        &BlockDevice::open(disk, false)?,
+        parity,
+        taken,
+    )
+    .map(drop)
 }
 
 #[cfg(test)]
@@ -127,7 +138,7 @@ mod tests {
             found.unwrap().assembly.next_superblock()
         };
         let asked = |sb: &Superblock, disk: &TempDisk, parity: bool| {
-            can_add(sb, &rig.paths(&[]), &disk.path, parity)
+            can_add(sb, &rig.paths(&[]), &disk.path, parity, &BTreeSet::new())
         };
         let refused = |sb: &Superblock, disk: &TempDisk, parity: bool, why: &str| {
             let said = asked(sb, disk, parity).unwrap_err().to_string();
@@ -151,7 +162,15 @@ mod tests {
         // As it was read, so it is done.
         let (a, _) = rig.start(&[]);
         let whole = Layout::plan(60 * MIB, 512, Role::Data).unwrap().data_bytes;
-        let place = place(&a.superblock(), 512, &large.open(false), false).unwrap();
+        let none = BTreeSet::new();
+        // Not a number that another array has.
+        let others = BTreeSet::from([2, 3, 5]);
+        let beside = place(&a.superblock(), 512, &large.open(false), false, &others).unwrap();
+        let Member::Data(slot) = beside.member else {
+            panic!("a parity disk")
+        };
+        assert!(!others.contains(&slot));
+        let place = place(&a.superblock(), 512, &large.open(false), false, &none).unwrap();
         let added = a.add_data_disk(large.open(true)).unwrap();
         assert_eq!((place.member, place.used), (added.member, added.data_bytes));
         assert_eq!((place.whole, added.unused), (whole, whole - place.used));
@@ -280,7 +299,7 @@ mod tests {
         let is_parity = |e: &&MemberEntry| matches!(e.member, Member::Parity(_));
         let entry = *sb.members.iter().find(is_parity).unwrap();
         for row in 2..MAX_PARITY {
-            let next = place(&sb, 512, &new.open(false), true).unwrap();
+            let next = place(&sb, 512, &new.open(false), true, &BTreeSet::new()).unwrap();
             assert_eq!(next.member, Member::Parity(row));
             // As far as the largest one there is.
             assert_eq!(next.used, entry.data_region_bytes);
@@ -290,11 +309,11 @@ mod tests {
                 ..entry
             });
         }
-        let said = place(&sb, 512, &new.open(false), true).unwrap_err();
+        let said = place(&sb, 512, &new.open(false), true, &BTreeSet::new()).unwrap_err();
         assert!(said.to_string().contains("the most it can have"));
         // Blocks larger than the array's.
         let dev = new.open(false).with_file_block_size(4096);
-        assert!(place(&a.superblock(), 512, &dev, false).is_err());
-        place(&a.superblock(), 4096, &dev, false).unwrap();
+        assert!(place(&a.superblock(), 512, &dev, false, &BTreeSet::new()).is_err());
+        place(&a.superblock(), 4096, &dev, false, &BTreeSet::new()).unwrap();
     }
 }

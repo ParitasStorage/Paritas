@@ -15,6 +15,8 @@
 #
 # Run as root after setup-dm-array.sh. Uses /mnt/disk1..3.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 log=/tmp/lt-serve.log
 DATA_OFFSET=34816 # sectors: where a member's data region starts (17 MiB)

@@ -22,7 +22,7 @@ use paritas_core::engine::plan::WriteMode;
 use paritas_core::format::Uuid;
 use paritas_core::format::superblock::{CopyStatus, MemberState, Superblock};
 use paritas_core::recovery::Member;
-use paritasd::array::{CreateSpec, check_replacement_disk, create, inspect, is_blank};
+use paritasd::array::{CreateSpec, check_replacement_disk, inspect, is_blank};
 use paritasd::control::{ArrayStatus, DEFAULT_SOCKET, Request, Response};
 use paritasd::device::BlockDevice;
 use paritasd::names::{member_name, parse_member, state_name};
@@ -1481,7 +1481,40 @@ fn scan(devices: Vec<PathBuf>) -> CmdResult {
     if !any {
         println!("no Paritas disks found");
     }
+    let arrays = paritasd::arrays::found(&probes);
+    if arrays.len() > 1 {
+        let config = Path::new(paritasd::shares::DEFAULT_CONFIG);
+        let names = paritasd::arrays::file_beside(config);
+        let names = paritasd::arrays::ArraysFile::load(&names).unwrap_or_default();
+        println!("\n{} arrays:", arrays.len());
+        for (i, a) in arrays.iter().enumerate() {
+            let sb = &a.superblock;
+            let name = names.name(sb.array_uuid).unwrap_or("(no name yet)");
+            println!("  {}  {name}: {}", sb.array_uuid, disk_numbers(sb));
+            for b in &arrays[..i] {
+                let both = paritasd::arrays::clash(sb, &b.superblock);
+                if !both.is_empty() {
+                    let both: Vec<String> = both.iter().map(|n| format!("disk {n}")).collect();
+                    println!(
+                        "    has {} in common with {}: the two cannot be served together",
+                        paritasd::names::list(&both),
+                        b.superblock.array_uuid
+                    );
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// An array's data disks: "disks 6, 7 and 8".
+fn disk_numbers(sb: &Superblock) -> String {
+    let slots = paritasd::arrays::slots(sb);
+    let names: Vec<String> = slots
+        .iter()
+        .map(|s| member_name(Member::Data(*s)))
+        .collect();
+    paritasd::names::list(&names)
 }
 
 /// Whether the disk with `superblock` was replaced: the newest superblock of
@@ -1525,12 +1558,26 @@ fn create_cmd(
             }
         }
     }
-    let sb = create(&CreateSpec {
-        parity,
-        data: data.clone(),
-        region_size,
-    })?;
+    // Other arrays keep their numbers. One whose disks are all taken for this
+    // one is gone.
+    let given: Vec<PathBuf> = parity.iter().chain(&data).cloned().collect();
+    let config = Path::new(paritasd::shares::DEFAULT_CONFIG);
+    let taken = paritasd::arrays::taken_now(config, None, &given)?;
+    let sb = paritasd::array::create_beside(
+        &CreateSpec {
+            parity,
+            data: data.clone(),
+            region_size,
+        },
+        &taken,
+    )?;
     println!("created array {}", sb.array_uuid);
+    if !taken.is_empty() {
+        println!(
+            "its data disks are {}: the numbers before are another array's",
+            disk_numbers(&sb)
+        );
+    }
     for (path, whole, used) in paritasd::array::unused(&sb, &data) {
         println!("{}", paritasd::array::unused_words(&path, whole, used));
     }
@@ -2170,6 +2217,7 @@ fn add(
     }
     // Refused by what the disks say, before the array is started for it.
     let devices = devices_or_scan(devices)?;
+    let mut others = Default::default();
     if let (Ok(found), _) = inspect(probe_all(&devices), parse_array(array.clone())?) {
         let a = found.assembly;
         let members: Vec<PathBuf> = a.present.values().cloned().collect();
@@ -2179,7 +2227,13 @@ fn add(
         for e in sb.members.iter_mut().filter(|e| back.contains(&e.member)) {
             e.state = paritas_core::format::superblock::MemberState::Active;
         }
-        paritasd::runtime::can_add(&sb, &members, &disk, parity)?;
+        let taken = paritasd::arrays::taken_now(
+            Path::new(paritasd::shares::DEFAULT_CONFIG),
+            Some(sb.array_uuid),
+            &[],
+        )?;
+        paritasd::runtime::can_add(&sb, &members, &disk, parity, &taken)?;
+        others = taken;
     }
     let stop = interrupt_flag()?;
     let started = start_array(array, devices)?;
@@ -2187,7 +2241,7 @@ fn add(
         if parity {
             started.add_parity_disk(dev)
         } else {
-            started.add_data_disk(dev)
+            started.add_data_disk_beside(dev, &others)
         }
     });
     let added = match added {

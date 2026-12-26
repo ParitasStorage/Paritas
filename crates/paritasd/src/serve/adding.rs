@@ -86,16 +86,19 @@ impl Shared<'_> {
         }
         let disk = usable_disk(disk, erase, &in_use, &cache)?;
         self.disks.forget();
+        let ours = Some(self.array.superblock().array_uuid);
+        let taken = crate::arrays::taken_now(&self.shares_file, ours, &[])?;
         let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
         let added = if parity {
             self.array.add_parity_disk(dev)
         } else {
-            self.array.add_data_disk(dev)
+            self.array.add_data_disk_beside(dev, &taken)
         }
         .map_err(|e| e.to_string())?;
         self.disks.forget();
         let said = added.words_while_served(&disk);
         eprintln!("paritasd: {said}");
+        self.remember_array();
         if let Member::Data(slot) = added.member {
             self.serve_added(slot).map_err(|e| {
                 format!(
@@ -106,6 +109,15 @@ impl Shared<'_> {
             })?;
         }
         Ok(said)
+    }
+
+    /// Keeps with the settings which numbers the array's disks have, for when
+    /// they are not connected and another array gets a disk.
+    pub(super) fn remember_array(&self) {
+        let sb = self.array.superblock();
+        if let Err(e) = crate::arrays::remember(&self.shares_file, &sb) {
+            eprintln!("paritasd: the array's name and numbers were not kept: {e}");
+        }
     }
 
     /// Makes the device of a slot that is new.

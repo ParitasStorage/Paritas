@@ -14,6 +14,8 @@
 # Run as root after setup-dm-array.sh, with nothing else serving it.
 # Uses a 1.3 GB file in /var/tmp. Takes about two minutes.
 set -e
+# The arrays of the machine it runs on have numbers of their own.
+export PARITAS_TEST_ALONE=1
 here=$(dirname "$0")
 log=/tmp/cache-serve.log
 out=/tmp/cache-test.out

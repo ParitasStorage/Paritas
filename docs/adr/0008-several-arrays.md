@@ -1,6 +1,6 @@
 # ADR 0008: Several Arrays, and Room for Pools Beside Them
 
-- **Status:** Proposed (nothing is built yet)
+- **Status:** Accepted (2026-12-26); step 1 is built
 - **Date:** 2026-12-25
 
 ## Context
@@ -19,7 +19,7 @@ What assumes one array today (read in the code, 2026-12-25):
 What does not: the format on the disks. Each disk knows its array by a UUID. The slots of an array may be any of the 251 there
 are, with gaps: an array whose fourth disk was taken out has disks 1, 2, 3 and 5, and a test makes arrays of any slots.
 
-## Decision Proposed
+## Decision
 
 1. **Disks are numbered through the whole machine.** The second array begins with a number that is free: with disks 1 to 5 in
    the first, it has disks 6, 7 and 8, on `/mnt/disk6` and so on. These *are* its slots. So every name stays unique,
@@ -72,8 +72,18 @@ stand back there. To be decided then, and not now:
 - **Memory.** ZFS takes much of it, on servers that may have 4 GB.
 - **Which shapes:** mirrors and RAID-Z, made and repaired from the page, disks changed and pools grown.
 
-## To Be Decided by the Maintainer
+## Decided by the Maintainer
 
-1. Disks numbered through the whole machine (disks 6, 7, 8 in the second array), rather than from 1 in each?
-2. A share in one array only, rather than spread over several?
-3. One cache for all arrays, or one for each? One is proposed: a second can be added later.
+1. Disks are numbered through the whole machine (disks 6, 7, 8 in the second array).
+2. A share is in one array only.
+3. One cache serves all arrays. A second can be added later.
+
+## As Built: Step 1
+
+- `arrays.rs` finds the arrays apart and gives numbers. A new array's begin after the highest in use, so a gap that a disk left
+  is not filled by another array; a disk added to an array gets the lowest number that no array has.
+- Names, and the numbers of each array, are in `arrays.json` beside `shares.json`: the first is called *Main*, the next *Array 2*. So an
+  array whose disks are not connected keeps its numbers, as long as another one is connected. The only array of a machine begins
+  with disk 1.
+- `paritas create` makes a second array while the server is stopped (`paritas stop --exit`), and `paritas scan` lists the arrays, with those that have a number
+  in common. The server still serves one.
