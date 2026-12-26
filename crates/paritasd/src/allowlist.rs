@@ -388,7 +388,7 @@ fn rules(settings: &AllowlistSettings, here: &[Network], six: bool) -> String {
             // Only what Docker sends to a container from outside: not what
             // the containers and machines ask for themselves.
             add(CONTAINERS, "-m conntrack ! --ctstate NEW -j RETURN");
-            add(CONTAINERS, "-m conntrack ! --ctstatus DNAT -j RETURN");
+            add(CONTAINERS, "-m conntrack ! --ctstate DNAT -j RETURN");
             add(CONTAINERS, "-i tailscale0 -j RETURN");
             for n in &allowed {
                 add(CONTAINERS, &format!("-s {n} -j RETURN"));
@@ -555,6 +555,22 @@ mod tests {
         let mut all = networks_here(ROUTES);
         all.extend(networks_here(ROUTES_V6));
         all
+    }
+
+    /// DNAT is a state of a connection there, and no status: iptables takes none
+    /// of the rules if one is wrong, and nothing is limited anew.
+    #[test]
+    fn containers_are_closed_with_rules_that_iptables_knows() {
+        let settings = AllowlistSettings {
+            open: Vec::new(),
+            ..AllowlistSettings::default()
+        };
+        for six in [false, true] {
+            let text = rules(&settings, &here(), six);
+            assert!(text.contains("-A PARITAS-APPS -m conntrack ! --ctstate DNAT -j RETURN\n"));
+            assert!(!text.contains("ctstatus"));
+            assert!(text.contains("-A PARITAS-APPS -j DROP\n"));
+        }
     }
 
     #[test]
