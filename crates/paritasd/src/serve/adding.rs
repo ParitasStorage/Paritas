@@ -77,7 +77,7 @@ impl Shared<'_> {
                 "a disk is being changed for another: that has to end first, or be ended".into(),
             );
         }
-        let in_use: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
+        let in_use = self.array_disks();
         let mut cache = self.cache_disks();
         cache.extend(configured_cache_disks(&self.shares_file));
         let real = std::fs::canonicalize(disk).unwrap_or_else(|_| disk.to_path_buf());

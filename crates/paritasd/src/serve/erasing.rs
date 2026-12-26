@@ -72,13 +72,8 @@ impl Shared<'_> {
         let done = match Target::parse(disk, confirm)? {
             Target::Slot(slot) => self.erase_filesystem(slot),
             Target::Disk(disk) => {
-                let mut in_use: Vec<PathBuf> =
-                    self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disks());
-                in_use.extend(configured_cache_disks(&self.shares_file));
                 let sb = self.array.superblock();
-                crate::scan::inventory(Some(&sb), &in_use)
-                    .map_err(|e| e.to_string())
+                self.others(&self.disks_to_spare())
                     .and_then(|disks| erase_disk((&disk, seen), &disks, Some(&sb), self.options))
             }
         };

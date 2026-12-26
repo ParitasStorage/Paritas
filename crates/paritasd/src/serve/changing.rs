@@ -131,7 +131,7 @@ impl Shared<'_> {
         erase: bool,
     ) -> std::result::Result<String, String> {
         let member = parse_member(member)?;
-        let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
+        let members = self.array_disks();
         let cache = self.cache_disks();
         let disk = usable_disk(disk, erase, &members, &cache)?;
         if let Member::Data(slot) = member {

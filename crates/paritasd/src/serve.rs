@@ -43,6 +43,7 @@ mod sending;
 mod snapping;
 mod sticking;
 mod takeover;
+mod whose;
 
 use crate::array::check_replacement_disk;
 use crate::control::{
@@ -1601,7 +1602,7 @@ impl Shared<'_> {
         if file.cache.is_some() {
             return Err("there is a cache already: remove it first (paritas cache remove)".into());
         }
-        let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
+        let members = self.array_disks();
         let disk = usable_disk(disk, erase, &members, &[])?;
         let second = match mirror {
             Some(m) => Some(usable_disk(
@@ -2476,26 +2477,17 @@ impl Shared<'_> {
             | Request::OpenZip { .. }
             | Request::FetchUrl { .. } => unreachable!("answered by answer_common"),
             Request::Disks => {
-                let mut in_use: Vec<PathBuf> =
-                    self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disks());
-                let sb = self.array.superblock();
                 let limits = self.options.limits;
                 return match self.disks.get(|| {
-                    crate::scan::inventory(Some(&sb), &in_use)
+                    self.others(&self.disks_in_use())
                         .map(|d| unassigned_health(d, &limits))
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(disks) => Response::Disks(disks),
                     Err(e) => Response::Error(e),
                 };
             }
             Request::MountDisk { disk } => {
-                let mut in_use: Vec<PathBuf> =
-                    self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disks());
-                let sb = self.array.superblock();
-                let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
+                let disks = self.others(&self.disks_in_use());
                 let r = mount_unassigned(self.options, disks, &disk);
                 self.disks.forget();
                 r
@@ -2511,11 +2503,7 @@ impl Shared<'_> {
                 disk,
                 confirm,
             } => {
-                let mut in_use: Vec<PathBuf> =
-                    self.array.devices().into_iter().map(|(_, p)| p).collect();
-                in_use.extend(self.cache_disks());
-                let sb = self.array.superblock();
-                let disks = crate::scan::inventory(Some(&sb), &in_use).map_err(|e| e.to_string());
+                let disks = self.others(&self.disks_in_use());
                 let r = write_image(self.options, disks, &place, &path, &disk, &confirm);
                 self.disks.forget();
                 r
@@ -6291,7 +6279,7 @@ fn watch(shared: &Shared<'_>) {
                 notifier.notify(crate::notify::Level::Warning, subject, body);
             }
         }
-        let counted = shared.array.devices().into_iter().map(|(_, p)| p);
+        let counted = shared.array_disks().into_iter();
         let history = &shared.options.history;
         history.count_disks(counted.chain(shared.cache_disks()));
         for event in shared.options.spin_down.look(&disks) {

@@ -452,7 +452,7 @@ impl Shared<'_> {
         if self.mirror_busy() {
             return Err("the cache is being mirrored already".into());
         }
-        let members: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
+        let members = self.array_disks();
         let mirror = config.mirror.clone();
         let old = instead.map(|i| std::fs::canonicalize(i).unwrap_or(i.into()));
         let disk = usable_disk(disk, erase, &members, &self.cache_disks())?;

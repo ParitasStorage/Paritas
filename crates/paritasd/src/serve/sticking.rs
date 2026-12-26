@@ -88,12 +88,9 @@ impl Shared<'_> {
         &self,
         asked: (&Path, &str, Option<&str>),
     ) -> std::result::Result<String, String> {
-        let mut in_use: Vec<PathBuf> = self.array.devices().into_iter().map(|(_, p)| p).collect();
-        in_use.extend(self.cache_disks());
-        in_use.extend(configured_cache_disks(&self.shares_file));
         let sb = self.array.superblock();
-        let done = crate::scan::inventory(Some(&sb), &in_use)
-            .map_err(|e| e.to_string())
+        let done = self
+            .others(&self.disks_to_spare())
             .and_then(|disks| copy_stick(asked, &disks, Some(&sb), self.options));
         self.disks.forget();
         done
