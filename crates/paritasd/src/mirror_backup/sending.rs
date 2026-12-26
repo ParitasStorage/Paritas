@@ -272,7 +272,7 @@ pub fn answer(
         {
             Response::Error(format!(
                 "share {} is sent to another server, and the copies of others would go with it: \
-                 take them in in a share of their own",
+                 choose a share of their own for them",
                 settings.share.trim()
             ))
         }
@@ -648,7 +648,7 @@ fn versions_in(text: &str) -> Result<Vec<Version>, String> {
 /// each time.
 pub(super) fn copies_of_others(share: &str) -> String {
     format!(
-        "share {share} has the copies of other servers in it, which are not sent on: take those in \
+        "share {share} has the copies of other servers in it, which are not sent on: they belong \
          in a share of their own"
     )
 }
