@@ -499,6 +499,21 @@ mod sys {
         start_mergerfs(&options, &list, point)
     }
 
+    /// How systemd is asked to start a share. At a shutdown it does not end it:
+    /// the server does, which unmounts it. An order between the two
+    /// (`Before=paritas.service`) would do that too, but systemd starts nothing
+    /// that has one with a unit it is stopping. A server that is asked to stop
+    /// while it starts its shares would wait for a share, and the share for it.
+    const SCOPE: [&str; 7] = [
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--property=DefaultDependencies=no",
+        "--description=Paritas: a share",
+        "--",
+        "mergerfs",
+    ];
+
     fn start_mergerfs(options: &str, list: &str, point: &Path) -> Result<(), String> {
         let own: [&std::ffi::OsStr; 4] = [
             "-o".as_ref(),
@@ -507,21 +522,9 @@ mod sys {
             point.as_os_str(),
         ];
         // Out of the server's own unit, with which systemd ends all that is in
-        // it: the share outlives a server that dies. At a shutdown it ends
-        // after the server, which unmounts it.
+        // it: the share outlives a server that dies.
         if std::env::var_os("INVOCATION_ID").is_some() {
-            let mut args: Vec<&std::ffi::OsStr> = [
-                "--scope",
-                "--quiet",
-                "--collect",
-                "--property=Before=paritas.service",
-                "--description=Paritas: a share",
-                "--",
-                "mergerfs",
-            ]
-            .iter()
-            .map(|a| a.as_ref())
-            .collect();
+            let mut args: Vec<&std::ffi::OsStr> = SCOPE.iter().map(|a| a.as_ref()).collect();
             args.extend(own);
             match crate::fs::host_run("systemd-run", &args) {
                 Ok(()) => return Ok(()),
