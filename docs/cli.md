@@ -2085,7 +2085,7 @@ would drop what the newer version put in it.
     internet access. The zip is checked before the stick's system
     changes: every file against the list in it (`paritas/SHA256SUMS`),
     and that list against its signature (`SHA256SUMS.minisig`) with the
-    project's release key built into Paritas; a release changed or
+    project's release keys built into Paritas; a release changed or
     damaged anywhere is refused. The version running is kept on the stick
     to start instead (`paritas.previous/`): if the stick has no room for
     three systems, the older previous version is removed first, and said
@@ -2096,7 +2096,7 @@ would drop what the newer version put in it.
     is ready, or failed.
 
     `--allow-unsigned` (with `--file` only) installs a zip whose signature
-    is missing or does not match the release key, such as a system built
+    is missing or does not match a release key, such as a system built
     by hand: its files are still checked against its `SHA256SUMS`, so a
     damaged zip is still refused. It warns first: such a system comes
     from no one Paritas can vouch for, and could do anything with the
