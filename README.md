@@ -25,7 +25,7 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
 ## What It Does
 
 - **The array**: disks of different sizes, each with a filesystem of its own (XFS, Btrfs or
-  ext4), protected by one or two parity disks. Files of a missing disk are made from the others
+  ext4), protected by one or more parity disks. Files of a missing disk are made from the others
   while it is replaced. Disks can be added, taken out and changed for larger ones.
 - **Crash safety**: what is on the disks is never half-written, writes are tracked so that only
   the affected parts get their parity checked after a crash, and rebuilds and disk changes go on

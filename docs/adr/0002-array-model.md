@@ -11,7 +11,7 @@ The defining feature of Paritas, as of Unraid, is an array that protects many di
 
 The Paritas array follows these rules:
 
-1. **Dedicated parity disks.** One or more disks hold only parity. Parity covers every data disk in the array.
+1. **Dedicated parity disks.** One or more disks hold only parity. Parity covers every data disk in the array. (From 1.1.0 on, an array can begin with none, and get parity later. Until then nothing in it is protected, and earlier versions refuse it.)
 2. **Independent data disks.** Each data disk holds its own complete filesystem. Data is never striped across disks. Any data disk can be read on its own, in another machine, without the array.
 3. **Position-aligned parity.** The parity at byte offset *X* is computed from the bytes at offset *X* on every data disk. A data disk smaller than *X* contributes zeros at that offset.
 4. **Mixed sizes.** A data disk may be any size up to the size of the smallest parity disk. No other size rule applies. (The rule is on the data region: a larger disk is still accepted, with a data region as large as the smallest parity disk's and the rest of it left unused.)

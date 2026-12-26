@@ -14,15 +14,17 @@ meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
 Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25. What was to be done
-before it is done, and what is left of each is in its entry. **For 1.0.0**, of this list, all of it things
-to try, and not to build:
+before it is done, and what is left of each is in its entry. The work for 0.9.10, 1.0.0 and 1.1.0 was listed anew on
+2026-12-25, in tables in the roadmap. **For 1.0.0**, of this list:
 
-1. On hard disks: *Spinning down has not been tried on a real hard disk*, *Detaching has not been tried on
-   real hardware*, *Power cuts were tried on one board only*, *Measuring on real disks*.
-2. *Nobody else has reviewed it*.
-3. What was tried with stand-ins only: *Updating SAS cards has not been tried on a real card*, *The UPS
-   support is a first version*, *USB bridges vary*, and Windows 11 in a virtual machine (*Virtual machines are a first
-   version*).
+1. To build: *Going back a version drops newer settings*, *The server answers on every address it has* (to be
+   decided first), and the health of a disk whose USB enclosure always says that it sleeps (*Spinning down has not
+   been tried on a real hard disk*).
+2. To try on hard disks: that entry, *Detaching has not been tried on real hardware*, *Power cuts were tried on
+   one board only*, *Measuring on real disks*, *The read error budget is simple*.
+3. *Nobody else has reviewed it*.
+4. To try with the real thing: *Updating SAS cards has not been tried on a real card*, *The UPS support is a first
+   version*, *USB bridges vary*, and Windows 11 in a virtual machine (*Virtual machines are a first version*).
 
 ## Performance
 
@@ -48,9 +50,9 @@ to try, and not to build:
   VM, 4 KiB random writes through the array reach about 58 IOPS (a raw
   virtual disk manages 40), so it is not yet the bottleneck there.
 - **Automatic write mode.** The planned default (reconstruct-write when all
-  data disks are spinning, read-modify-write otherwise) needs disk spin state;
-  until then, writes always use read-modify-write unless `--write-mode
-  reconstruct` is given.
+  data disks are spinning, read-modify-write otherwise) is not built. The server
+  knows which disks it spun down (`spindown.rs`), and writes always use read-modify-write
+  unless `--write-mode reconstruct` is given.
 - **Flushes go to every member.** A flush or FUA write flushes every member
   disk, not just the ones written since the last flush.
 - **Thread count.** Each queue has its own pool of 16 worker threads, so five
@@ -88,7 +90,7 @@ to try, and not to build:
   flush to a member with no answer in 60 seconds fails the disk (see
   `crate::deadline`), for every disk alike: not a setting, and not
   learned from how the disk usually answers (a disk behind a port
-  multiplier, or spinning up once spin-down exists, may need longer). To
+  multiplier, or one that spins up, may need longer). To
   give up on a request, each one runs on a worker thread with its own
   copy of the buffer: about 5 µs more per request, which is nothing on
   hard disks but measured 20–40% fewer operations per second on RAM-backed
@@ -98,8 +100,8 @@ to try, and not to build:
   mounting, the stick) has no deadline.
 - **A disk that hung is not taken back when it answers again.** It is
   failed like any other and must be replaced or re-added, with a
-  rebuild, even if it was only a long stall (see *A disk that comes back
-  is taken back only at a start*).
+  rebuild, even if it was only a long stall (see *Only a disk that appears
+  again is taken back*).
 - **The write retry budget is simple.** As for read errors: 10 failed
   writes since the start fail a disk, never forgotten until a stop, and
   the count is not kept with the disk's health history.
@@ -237,59 +239,19 @@ to try, and not to build:
     without touching the first.
   - Background work (parity builds, checks) spread across arrays without
     starving each other, and alerts that name the array.
-- **No Mirror Backup** (roadmap; called "No replication to another server"
-  until 2026-12-23). A parity array survives a failed disk, not a lost
-  server (fire, theft, a power surge, a mistake deleting files), and nothing
-  copies a Paritas server's data to another by itself. Wanted: a share, or a
-  folder of it, kept on another Paritas server on a schedule: one's own at
-  another place, or a friend's, each keeping the other's (HexOS has this as
-  *Buddy Backup*).
-
-  What is there already, and is not it: *File Transfer* copies to any computer with
-  SSH, FTP or SMB, by hand or on a schedule, not encrypted there, and keeps no
-  versions; *Remote Access* (Tailscale) lets two servers in different homes
-  reach each other without opening a router, and Mirror Backup goes over it. All that
-  follows was wanted for it; what is done is said below:
-  - The two servers paired once, from the web page: an invitation that one person gives to the
-    other, and nothing to know of keys or addresses.
-  - **Encrypted before it leaves**, always to a server of someone else's,
-    and by choice to one's own: contents and names. The friend sees how much
-    room it takes and when it last came, and cannot open it. The key is made
-    here, never sent there, and has to be kept somewhere else than this
-    server (printed, or in a password manager): the page insists on it, as a
-    copy without its key is worth nothing once this server is gone.
-  - The friend chooses how much room to give, and may pause or end it.
-  - Each mirror: which share or folder, to which server and share,
-    how often (hourly, nightly, weekly, or a time window so it runs at
-    night), and how much bandwidth it may use.
-  - The first copy, which can take weeks over a home's upload, made with the
-    two side by side or on a disk carried there.
-  - Incremental: only what changed is sent, taken from a share's snapshot
-    so that files in use are whole (*What snapshots of shares cannot do yet*), with
-    deletions either copied or kept on the other side for a chosen time,
-    so a file deleted by mistake, or encrypted by ransomware, is not lost
-    on both at once. Versions kept on the receiving side for a chosen
-    number of days.
-  - A history (when, how much, how long, what failed) and a notification
-    when one fails or has not run for too long; status in `paritas
-    status`, the web page and SNMP.
-  - Restoring: a folder, a file or the whole share, from any kept version,
-    back to the first server or to a new one (with the key).
-  - Checking now and then that what is there can be read back, without
-    fetching all of it.
-  - Either direction, and one server receiving from several.
-
-  **Begun 2026-12-25** ([ADR 0006](adr/0006-mirror-backup.md)): a server takes copies in
-  (`paritas mirror receive`), tried with the real restic (`tools/vm-tests/mirror-test.sh`), and sends its
-  own shares, encrypted, on days and at a time chosen, from a snapshot (`paritas mirror accept`, `key`,
-  `send`, `versions`), and gets files back (`restore`), a new server in the place of a lost one with the key
-  (`receive invite --instead-of`). The web page has all of it (*Tools › Mirror Backup*). Not yet tried between two
-  homes. Not yet:
-  - That much was removed is told to the owner of the server that keeps the copies only. Not tried with terabytes, or over a slow
-    line, where an hour may not be enough: what is not done is done the next month.
-  - The first copy on a disk that is carried over, and a folder instead of a whole share.
-  - Reading back now and then what is there.
-  - A notification where the receiver is full, and following the share the copies are in when that is renamed.
+- **What Mirror Backup cannot do yet** (2026-12-25; called *No Mirror Backup* before). It is there
+  ([ADR 0006](adr/0006-mirror-backup.md)): shares are sent to another Paritas server, encrypted here, on days and at a
+  time chosen, from a snapshot; files are got back; old versions are removed once a month, with a way back; a new server
+  takes the place of a lost one with the key. It is on *Tools › Mirror Backup* and in `paritas mirror`, and was tried with the
+  real restic (`tools/vm-tests/mirror-test.sh`). Left:
+  - **Not tried between two homes,** nor with terabytes, or over a slow line, where an hour may not be enough for removing old
+    versions: what is not done is done the next month. Nor was a whole server got back.
+  - **Nothing is read back** now and then, to be sure that what is there can be used.
+  - **The first copy on a disk that is carried over.** Over a home's upload it can take weeks.
+  - **That much was removed is told to the owner of the server that keeps the copies only,** not to the one whose copies they
+    are. And that the place for them is full is told to neither before a run fails.
+  - **A folder instead of a whole share**, and more often than once a day.
+  - **How it goes is on its page and in `paritas mirror show` only**, not in `paritas status`.
 
   Built on it later: managing several paired servers from one page
   (their health, notifications and checks), and failover, a standby
@@ -342,6 +304,18 @@ to try, and not to build:
     its worst outcome, a list of the single points of failure first, and
     a check that runs when disks or controllers change.
 
+- **Shares are renamed and deleted without a look at Mirror Backup** (read in the code, 2026-12-25).
+  Renaming takes a share's snapshots along, but not its sending: the next run finds no share of the old name, and says
+  so, and what was sent stays there under that name. Deleting a share with its files does not say that the copies of other
+  servers are in it, which may be the last there are. (Whether the program that takes them in happens to
+  hold the share was not tried.) Wanted: sending goes on under the new name, and a share with the copies
+  of others is not deleted before they are.
+- **What is noticed when old copies are removed is coarse** (read in the code, 2026-12-25). The owner of the server that
+  keeps the copies is told if all versions, more than half of the bytes or what the copies cannot be opened without
+  are gone. Less than that is not told, and the state before is removed after 31 days. The receiver does not know
+  the sender's rule, so it cannot tell by itself what should have stayed. Wanted: the number of versions and the
+  bytes before and after each removal on the page, and told when many more versions go than the months before.
+
 ## Usability
 
 - **The boot stick is hidden from the disk lists by its mount at /boot**
@@ -384,8 +358,8 @@ to try, and not to build:
   at the next reading, and nothing reads the disks of a stopped array
   unless asked (`paritas health`), so none are told then.
 - **No settings of one disk's own.** Temperature limits are per kind of disk
-  (hard disk, SSD), the attributes watched are fixed, and the spin-down delay is
-  the same for all; Unraid has each per disk.
+  (hard disk, SSD), and the attributes watched are fixed; Unraid has both per disk. (The
+  spin-down delay can be set for each disk.)
 - **Disks outside the array are watched while it runs only** (since
   2026-12-22, with the array's own): not while it is stopped, and their
   health has no history.
@@ -537,7 +511,7 @@ to try, and not to build:
     it; a share's folder would have to be a subvolume from the beginning.
   - **How much room they take is not said**, only that they do when a disk
     fills up. Deleting one frees what only it has, which nothing counts yet.
-  - **Nothing is put back with one click:** a file or folder is opened and copied. A
+  - **A whole share is not put back at once.** *Put Back* copies files and folders to where they were; a
     whole share as it was has to be copied over it, by hand.
   - **Not on ext4**, which cannot have files share their data; and not for NFS
     clients, nor in the macOS Finder, which looks for them in Time Machine only.
@@ -547,8 +521,8 @@ to try, and not to build:
 - **No recovery of deleted or formatted-over files** (roadmap, added
   2026-12-20). Parity does not help here: deleting a file updates parity
   with it, so the file is gone from the array as from a single disk.
-  Getting files back today means taking the disk out and using tools on
-  another computer. Wanted: data recovery and forensics tools on the
+  Getting files back today means tools on another computer, or on the Console: GNU ddrescue and
+  TestDisk with PhotoRec are optional packages. Nothing leads through it. Wanted: data recovery and forensics tools on the
   server, under a *Recovery* page (and `paritas recover`), working on
   one disk at a time, never on a running array's member while it is in
   use:
@@ -653,7 +627,7 @@ to try, and not to build:
   - Locked after each start: it is not shared, and its folder is empty, until
     someone unlocks it on the Shares page with the passphrase. It can be
     locked again at any time, or after a while unused.
-  - Mirrored as it is, still encrypted (*No Mirror Backup*).
+  - Mirrored as it is, still encrypted (*What Mirror Backup cannot do yet*).
   - How: the kernel's own file encryption (fscrypt) exists for ext4 and not
     for XFS, the default here, so either a layer above the filesystem
     (gocryptfs, tried and slower) or ext4 for the disks such a share uses.
@@ -895,6 +869,12 @@ fixed: guesses of the password sent all at once were not all counted; eight slow
 the whole page; one address could take every connection; permissions were set by a file's name,
 which someone writing to the share could have made a link meanwhile.
 
+- **The server answers on every address it has** (read in the code, 2026-12-25). The web page, the shares over SMB,
+  NFS, SSH and Mirror Backup's two ports listen on all of them, a public IPv6 address too, if the network gives it one. The
+  image has no firewall. Most home routers let nothing in that was not asked for from inside, over IPv6 as well; where one does,
+  only each service's own login is in the way, and a *Public* share has none. (SSH takes keys only.) To be
+  decided: the home network and Tailscale only, unless someone chooses otherwise, for each service. It is hard to make narrower
+  once servers rely on it. Until then the guide says: open no port on the router.
 - **Nobody else has reviewed it.** What the network reaches and the parity engine deserve a second
   reader before 1.0.0.
 - **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random
@@ -1008,7 +988,7 @@ which someone writing to the share could have made a link meanwhile.
 
 ## Cache
 
-- **The cache is a first version** (2026-12-18). One disk, shares set to
+- **The cache is a first version** (2026-12-18). One disk, or two that mirror each other, shares set to
   `no`, `yes`, `only` or `prefer`, and a mover that keeps owners, modes,
   times, extended attributes and hard links and leaves files in use.
   Tried with unit tests, the demo, `tools/vm-tests/cache-test.sh` on a
@@ -1071,9 +1051,7 @@ which someone writing to the share could have made a link meanwhile.
   anew when the server starts, as writing it to the stick would wear it. It could be kept on the cache or
   a data disk that spins anyway, for weeks. A day's values are averages of 4 minutes, so a short peak
   does not show; the most in each could be kept too. The disks are added up: neither each disk's nor each
-  network interface's own is shown, nor a cache's apart from the array's. It, and what containers and
-  machines take, were tried with unit tests and in the demo; the boot test looks at them on the OS, but was
-  not run yet since.
+  network interface's own is shown, nor a cache's apart from the array's.
 - **A disk with another OS on it is only "has data".** The ZimaBoard's
   eMMC holds Home Assistant OS; it is refused as an array disk without
   `--force` like any disk with data, but naming what is on it (an OS, by
@@ -1100,19 +1078,27 @@ which someone writing to the share could have made a link meanwhile.
   used at once (2026-12-23); users, Docker, the network and the rest are put on the stick and used
   at the next start.
 - **A release is held in memory while it is installed.** A download or
-  an upload (about 440 MB) is kept in `/var/cache`, in the RAM that holds
+  an upload (0.9.9: 573 MB) is kept in `/var/cache`, in the RAM that holds
   the whole system, until it is on the stick: a server with 2 GB has room,
   but little to spare. Unpacking straight from the download onto the stick
   would need none, at the cost of checking the signature only after.
 - **Announcing releases is set on the web page only** (added 2026-12-21):
   `paritas system update` has no way to turn the daily look for a new
-  release on or off, or to count development versions.
+  release on or off, or to count development versions. And a server that runs a development version
+  is not told of the next one unless *Show development versions* is ticked, which it is not at first;
+  it is told as *info* then, which mail and push leave out by default. A server with a beta should count them by itself.
 - **Newer settings block every change, not only theirs.** A version that
   finds settings in a newer format (`format.json`) changes none, rather
   than knowing which files changed; and only the server's requests and
   the web password are held back, not the system's own records (health
   history, notifications, parity check records), which are kept apart and
   read leniently.
+- **Going back a version drops newer settings** (read in the code, 2026-12-25). A version leaves out what it does not
+  know when it reads the shares' settings, and writes the file without that at the next change. So whoever goes back
+  to 0.9.9 from a version with snapshots, and changes a share, has no rule for snapshots any more, also after the next
+  update, and nobody says so. The format's number (*Newer settings block every change*) was not raised for
+  them, as that would block every change after going back. Wanted, in 1.0.0 already, as only the older version can
+  do it: what is not known is kept and written back.
 - **The stick's wear is not followed over time.** Bytes written since boot
   are shown (`paritas system stick`), but not kept across boots, so a
   stick written heavily cannot be told from one written little.
@@ -1134,8 +1120,8 @@ the USB stick tool) has its own list, in [ParitasOS](https://github.com/ParitasS
   is first in root's `PATH` (`/usr/local/sbin` there); a copy installed
   elsewhere is silently ignored. The scripts should take the binary as an
   argument, or check its version.
-- **`serve.rs` has no unit tests.** It needs root and the ublk driver, so it
-  is tested on the VM only.
+- **`serve.rs` has hardly any unit tests:** two, for 7,000 lines, and few in its parts (`serve/`). Most of it
+  needs root and the ublk driver, so it is tested on the VM only.
 - **UUID parsing** lives in the CLI; it belongs in `paritas-core` as
   `FromStr` for `Uuid`.
 

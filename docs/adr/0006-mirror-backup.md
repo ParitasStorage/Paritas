@@ -1,7 +1,7 @@
 # ADR 0006: Mirror Backup keeps restic repositories on another Paritas server
 
-- **Status:** Accepted: restic (2026-12-25, by the maintainer). Receiving, sending, restoring and the web page are built;
-  removing old versions (point 5) is not, nor has it been tried between two homes
+- **Status:** Accepted: restic (2026-12-25, by the maintainer). It is built, but for what [As Built](#as-built) says, and
+  not tried between two homes
 - **Date:** 2026-12-25
 
 ## Context
@@ -48,6 +48,20 @@ backup can be read without Paritas, with any restic and the key.
 7. **Being sure:** a small part is read back after each run, all of it over some months. A run that failed twice, or a
    copy older than chosen, is told of on both servers.
 8. **The first copy** can go to a USB drive, which is carried over.
+
+## As Built
+
+Where the program is not as proposed (2026-12-25):
+
+- **Point 2:** it listens on every address the server has, not on the home network and Tailscale only (*The server
+  answers on every address it has* in docs/improvements.md).
+- **Point 4:** each run takes a snapshot of its own, and removes it afterwards. It begins at a time chosen; there is no
+  end to the hours.
+- **Point 5:** a share has a rule of its own for its versions there, apart from the one for its snapshots.
+- **Point 6:** what is got back is copied into a new folder of a share, not mounted beside the snapshots.
+- **Point 7:** nothing is read back yet. A failed run is told of on the server that sends, the first time and each seventh
+  after that; on the other one, only that much was removed.
+- **Point 8:** the first copy cannot go to a USB drive yet.
 
 ## What Trying It Showed
 

@@ -53,5 +53,5 @@ The limit is 251 data slots with no further cap; Unraid allows 28.
 - Arrays with 1 or 2 parity disks pay no extra cost for the option of more.
 - Each additional parity disk costs one disk of the largest data disk's size, plus one extra read and one extra write per small write (read-modify-write).
 - CPU cost per extra parity is one GF(2⁸) multiply-and-add per byte, several GB/s per core with SIMD. Only very low-end CPUs may notice, during multi-failure reconstruction.
-- Adding a parity disk requires reading every data disk once to compute it. Removing one is immediate.
+- Adding a parity disk requires reading every data disk once to compute it. Removing one needs no computing, but is not built: no parity disk can be taken out of an array yet.
 - Recommended parity counts for users (documentation, not enforced): 1 for up to about 6 data disks, 2 for up to about 20, 3 beyond that or with very large disks.
