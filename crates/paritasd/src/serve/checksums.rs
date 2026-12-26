@@ -36,6 +36,7 @@ pub(super) fn run(shared: &Shared<'_>) {
         }
         // A missing disk's files are made from parity: nothing to compare.
         let here: Vec<usize> = shared
+            .main
             .array
             .data_slots()
             .iter()
@@ -96,7 +97,7 @@ impl Shared<'_> {
 
     /// What the comparing gives way to now.
     fn sums_wait(&self) -> Option<String> {
-        if self.array.has_operations() || self.array.catching_up().is_some() {
+        if self.main.array.has_operations() || self.main.array.catching_up().is_some() {
             return Some("a rebuild or fold is running".into());
         }
         let checks = self.options.checks.book();
@@ -143,7 +144,7 @@ impl Shared<'_> {
     fn mend_file(&self, path: &Path) -> std::result::Result<Option<String>, String> {
         use crate::mend::Outcome;
         use crate::sums::{known, stamp, sum_on_disk};
-        if !self.array.superblock().has_parity() {
+        if !self.main.array.superblock().has_parity() {
             return Err(
                 "there is no parity disk to make its old contents from: put it back from a backup"
                     .into(),
@@ -155,7 +156,7 @@ impl Shared<'_> {
             .find(|(_, at)| path.starts_with(at))
             .ok_or("its disk is not mounted")?;
         let present = |i: &SlotInfo| i.slot == *slot && i.present;
-        if !self.array.data_slots().iter().any(present) {
+        if !self.main.array.data_slots().iter().any(present) {
             return Err("its disk is missing: its files are made from parity as it is".into());
         }
         let filesystem = self.filesystems.lock().unwrap().get(slot).cloned();
@@ -174,7 +175,7 @@ impl Shared<'_> {
             return Err("it was written to since its checksum was taken".into());
         }
         let extents = crate::mend::extents(&file)?;
-        let disk = SlotDisk(self.array, *slot);
+        let disk = SlotDisk(self.main.array, *slot);
         let mut go = |_| !self.stopping() && !self.finished.load(Ordering::SeqCst);
         let done = crate::mend::mend(&disk, &extents, was.0, &sum, &mut go, &|| is(&file))?;
         let said = match done {
@@ -242,7 +243,7 @@ impl Shared<'_> {
                     .filter(|d| !known.contains(&d.path))
                     .collect();
                 if !new.is_empty() {
-                    let parity = self.array.superblock().has_parity();
+                    let parity = self.main.array.superblock().has_parity();
                     let (title, body) = crate::sums::told(&name, &new, parity);
                     self.options
                         .notifier

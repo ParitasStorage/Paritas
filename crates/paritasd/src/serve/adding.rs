@@ -66,13 +66,14 @@ impl Shared<'_> {
             return Err("the disks are still being mounted: try again in a moment".into());
         }
         let _one = self
+            .main
             .adding
             .try_lock()
             .map_err(|_| "another disk is being added: wait a moment")?;
         if self.stopping() {
             return Err("the array is stopping".into());
         }
-        if self.array.swapping().is_some() {
+        if self.main.array.swapping().is_some() {
             return Err(
                 "a disk is being changed for another: that has to end first, or be ended".into(),
             );
@@ -86,13 +87,13 @@ impl Shared<'_> {
         }
         let disk = usable_disk(disk, erase, &in_use, &cache)?;
         self.disks.forget();
-        let ours = Some(self.array.superblock().array_uuid);
+        let ours = Some(self.main.array.superblock().array_uuid);
         let taken = crate::arrays::taken_now(&self.shares_file, ours, &[])?;
         let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
         let added = if parity {
-            self.array.add_parity_disk(dev)
+            self.main.array.add_parity_disk(dev)
         } else {
-            self.array.add_data_disk_beside(dev, &taken)
+            self.main.array.add_data_disk_beside(dev, &taken)
         }
         .map_err(|e| e.to_string())?;
         self.disks.forget();
@@ -114,7 +115,7 @@ impl Shared<'_> {
     /// Keeps with the settings which numbers the array's disks have, for when
     /// they are not connected and another array gets a disk.
     pub(super) fn remember_array(&self) {
-        let sb = self.array.superblock();
+        let sb = self.main.array.superblock();
         if let Err(e) = crate::arrays::remember(&self.shares_file, &sb) {
             eprintln!("paritasd: the array's name and numbers were not kept: {e}");
         }
@@ -124,18 +125,19 @@ impl Shared<'_> {
     fn serve_added(&self, slot: usize) -> std::result::Result<(), String> {
         // That of a disk taken out before, which had the number.
         if self.devices().iter().any(|(s, _)| *s == slot) {
-            self.serving.end(slot);
+            self.main.serving.end(slot);
             self.devices.write().unwrap().retain(|(s, _)| *s != slot);
         }
         self.filesystems.lock().unwrap().remove(&slot);
         self.fs_checks.lock().unwrap().remove(&slot);
-        let slots = self.array.data_slots();
+        let slots = self.main.array.data_slots();
         let info = *slots
             .iter()
             .find(|i| i.slot == slot)
             .ok_or("it is not in the array")?;
         let (ready, is_ready) = mpsc::channel();
-        self.serving
+        self.main
+            .serving
             .serve(info, false, ready)
             .map_err(|e| e.to_string())?;
         match is_ready.recv() {
@@ -154,7 +156,7 @@ impl Shared<'_> {
         drop(all);
         // From now on it is one of the array's.
         self.leaving.lock().unwrap().remove(&slot);
-        takeover::note(self.array, &served);
+        takeover::note(self.main.array, &served);
         if let Err(e) = self.probe_and_mount(slot, &path) {
             eprintln!("paritasd: {}: {e}", member_name(Member::Data(slot)));
         }

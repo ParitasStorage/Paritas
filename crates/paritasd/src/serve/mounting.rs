@@ -58,7 +58,7 @@ pub(super) fn run(shared: &Shared<'_>) {
         looked = Instant::now();
         // The shares do without a disk that went missing for good: once, and
         // not again as it comes back, which brings it into them.
-        let now = shared.array.cut_off().len();
+        let now = shared.main.array.cut_off().len();
         if now > away {
             shared.sync_shares_quietly();
         }
@@ -87,7 +87,7 @@ impl Shared<'_> {
     /// stand in for them, and are back. They took nothing more since, and may
     /// miss what their disks were given last.
     fn mount_anew(&self, held_up: &mut BTreeMap<usize, Waiting>, now: Instant) {
-        let cut_off = self.array.cut_off();
+        let cut_off = self.main.array.cut_off();
         held_up.retain(|slot, _| cut_off.iter().any(|(s, _)| s == slot));
         for slot in cut_off.into_iter().filter(|c| c.1).map(|c| c.0) {
             if held_up.get(&slot).is_some_and(|w| now < w.next)
@@ -140,7 +140,7 @@ impl Shared<'_> {
         let points = crate::fs::mount_points(&device_name(path));
         if points.is_empty() {
             // Not used by anything of ours: what comes is new.
-            self.array.reconnect(slot);
+            self.main.array.reconnect(slot);
             return Ok(false);
         }
         let _waiting = self.snapshots_wait();
@@ -161,7 +161,7 @@ impl Shared<'_> {
         self.sync_shares_quietly();
         let free = points.iter().try_for_each(|p| unmount_busy(p));
         if free.is_ok() {
-            self.array.reconnect(slot);
+            self.main.array.reconnect(slot);
         }
         self.back_in_use(slot, path);
         free?;
@@ -172,7 +172,7 @@ impl Shared<'_> {
         let without = self.not_mounted();
         // Mounted since, by a repair or a format, or taken out.
         waiting.retain(|slot, _| without.contains_key(slot));
-        let returning = self.array.returning_members();
+        let returning = self.main.array.returning_members();
         for (slot, why) in without {
             let w = waiting.entry(slot).or_insert_with(|| Waiting::new(now));
             if returning.contains(&Member::Data(slot)) {

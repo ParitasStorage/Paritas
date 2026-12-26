@@ -88,7 +88,7 @@ impl Shared<'_> {
         &self,
         asked: (&Path, &str, Option<&str>),
     ) -> std::result::Result<String, String> {
-        let sb = self.array.superblock();
+        let sb = self.main.array.superblock();
         let done = self
             .others(&self.disks_to_spare())
             .and_then(|disks| copy_stick(asked, &disks, Some(&sb), self.options));

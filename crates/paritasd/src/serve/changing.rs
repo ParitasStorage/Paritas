@@ -13,7 +13,7 @@ const BUSY_FACTOR: u32 = 2;
 
 /// Copies as asked, until the array stops.
 pub(super) fn run(shared: &Shared<'_>) {
-    let array = shared.array;
+    let array = shared.main.array;
     // First it is seen whether the old disk was written to elsewhere.
     while !shared.ready.load(Ordering::SeqCst) {
         if shared.finished.load(Ordering::SeqCst) {
@@ -70,7 +70,7 @@ impl Shared<'_> {
     fn take_up_change(&self) {
         let changes = &self.options.changes;
         let kept = changes.current();
-        if let Some(swap) = self.array.swapping() {
+        if let Some(swap) = self.main.array.swapping() {
             eprintln!(
                 "paritasd: {} is copied to {} from where it was: {} of {} are there",
                 member_name(swap.member),
@@ -79,7 +79,7 @@ impl Shared<'_> {
                 human_bytes(swap.total)
             );
             self.change_goes_on(&swap);
-        } else if let Some(change) = kept.filter(|c| c.array == self.array.uuid()) {
+        } else if let Some(change) = kept.filter(|c| c.array == self.main.array.uuid()) {
             changes.set(None);
             let has = parse_member(&change.member)
                 .ok()
@@ -104,18 +104,18 @@ impl Shared<'_> {
 
     /// The UUID of the disk that `member` has.
     fn disk_uuid(&self, member: Member) -> Option<String> {
-        let sb = self.array.superblock();
+        let sb = self.main.array.superblock();
         let entry = sb.members.iter().find(|e| e.member == member)?;
         Some(entry.uuid.to_string())
     }
 
     /// Notes that `swap` is under way, from now on.
     fn change_goes_on(&self, swap: &crate::runtime::Swap) {
-        *self.change_began.lock().unwrap() = Some((Instant::now(), swap.done));
-        let filling = self.array.swap_uuid().map(|u| u.to_string());
+        *self.main.change_began.lock().unwrap() = Some((Instant::now(), swap.done));
+        let filling = self.main.array.swap_uuid().map(|u| u.to_string());
         let old = self.disk_uuid(swap.member).unwrap_or_default();
         self.options.changes.set(filling.map(|filling| Change {
-            array: self.array.uuid(),
+            array: self.main.array.uuid(),
             member: member_name(swap.member),
             old,
             disk: swap.disk.clone(),
@@ -144,6 +144,7 @@ impl Shared<'_> {
         }
         let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
         let swap = self
+            .main
             .array
             .start_swap(member, dev)
             .map_err(|e| e.to_string())?;
@@ -161,7 +162,7 @@ impl Shared<'_> {
             "{} is being copied to {}; the old disk is used{} until that is done{more}",
             member_name(member),
             disk.display(),
-            if self.array.superblock().has_parity() {
+            if self.main.array.superblock().has_parity() {
                 ", and the array protected,"
             } else {
                 ""
@@ -172,7 +173,11 @@ impl Shared<'_> {
     }
 
     pub(super) fn cancel_change(&self) -> std::result::Result<String, String> {
-        let swap = self.array.cancel_swap().ok_or("no disk is being changed")?;
+        let swap = self
+            .main
+            .array
+            .cancel_swap()
+            .ok_or("no disk is being changed")?;
         self.options.changes.set(None);
         Ok(format!(
             "cancelled: {} keeps its old disk, and {} is blank",
@@ -183,8 +188,8 @@ impl Shared<'_> {
 
     /// The change under way, for the status.
     pub(super) fn change_status(&self) -> Option<ChangeStatus> {
-        let swap = self.array.swapping()?;
-        let began = *self.change_began.lock().unwrap();
+        let swap = self.main.array.swapping()?;
+        let began = *self.main.change_began.lock().unwrap();
         let seconds_left = began
             .map(|(at, from)| (at.elapsed(), swap.done.saturating_sub(from)))
             .filter(|(t, copied)| t.as_secs() >= 30 && *copied > 0)
@@ -223,6 +228,7 @@ impl Shared<'_> {
                     Member::Parity(_) => {
                         // A data disk is no larger than the smallest of them.
                         let most = self
+                            .main
                             .array
                             .superblock()
                             .members
@@ -238,8 +244,13 @@ impl Shared<'_> {
                                 human_bytes(most)
                             )
                         } else {
-                            let room: Vec<String> =
-                                self.array.growable().into_keys().map(member_name).collect();
+                            let room: Vec<String> = self
+                                .main
+                                .array
+                                .growable()
+                                .into_keys()
+                                .map(member_name)
+                                .collect();
                             let grow = match room.len() {
                                 0 => String::new(),
                                 1 => format!(
