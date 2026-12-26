@@ -119,8 +119,9 @@ back after everything else was deleted. (The server never changes a file in plac
 1. The receiver's owner allows it for each server, as it is invited or later. Once a month, right after a copy of that server has
    come, the receiver opens the second server on port 8481, for this one login and at most an hour. Nobody has to ask: a sender
    looks for it after each copy, once its last removal is a month old.
-2. Before that, each file gets a second name in the folder `.before`, on each disk of the share. It stays for 31 days, until the
-   next time.
+2. Before that, each file gets a second name in the folder `.before`, on each disk of the share. It stays for 31 days. With
+   terabytes that takes minutes: the second server runs meanwhile with no login at all, so that the sender sees that it is worth
+   waiting, and waits for an hour at most.
 3. The sender runs `unlock`, then `forget --group-by=tags` with `--keep-within-daily`, `-weekly` and `-monthly` for each share
    that has a rule, and `prune`. Not with `--keep-daily`: ten versions with false dates to come pushed all the true ones out of
    that. The last version stays whatever its age.

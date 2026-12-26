@@ -372,12 +372,20 @@ fn stick() {
         403,
         "a restore needs the CSRF token"
     );
-    let r = app.respond(&HttpRequest {
-        cookie: Some(&cookie),
-        csrf: Some(&csrf),
-        ..post("/api/system/restart", "{}")
-    });
-    assert_eq!(r.status, 200, "{:?}", json(&r));
+    for path in ["/api/system/restart", "/api/system/off"] {
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            ..post(path, "{}")
+        });
+        assert_eq!(r.status, 403, "{path} needs the CSRF token");
+        assert_eq!(app.respond(&post(path, "{}")).status, 401, "{path}");
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, "{}")
+        });
+        assert_eq!(r.status, 200, "{:?}", json(&r));
+    }
 }
 
 /// The page's preferences are kept by the backend, and checked.

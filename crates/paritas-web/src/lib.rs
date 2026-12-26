@@ -2001,6 +2001,7 @@ impl<'a> App<'a> {
                 | "/api/stick/backup"
                 | "/api/stick/restore"
                 | "/api/system/restart"
+                | "/api/system/off"
                 | "/api/update/install"
                 | "/api/update/rollback"
                 | "/api/spindown"
@@ -2547,6 +2548,10 @@ impl<'a> App<'a> {
             "/api/system/restart" => {
                 log(req, "restart the system");
                 Reply::done(self.backend.restart())
+            }
+            "/api/system/off" => {
+                log(req, "turn the system off");
+                Reply::done(self.backend.turn_off())
             }
             "/api/update/install" => {
                 let Some(version) = body["version"].as_str() else {

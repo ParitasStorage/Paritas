@@ -555,6 +555,17 @@ test('a transfer is done on a schedule, and so are the settings', async () => {
   await d.js(act('Media', 'Run Now'));
   await d.until('/of 480/.test(document.getElementById("tf-jobs").innerText)', 'its progress');
 });
+test('the server is turned off and restarted, asked first', async () => {
+  await d.go('settings/system');
+  await d.until('!document.getElementById("system-power").hidden');
+  await d.js('window.asked = []; window.confirm = (q) => { asked.push(q); return false; }; document.getElementById("system-off").click()');
+  assert.match(await d.js('asked[0]'), /Turn the server off now\?/);
+  assert.doesNotMatch(await d.js('document.body.innerText'), /The system is turning off/);
+  await d.js('window.confirm = () => true; document.getElementById("system-off").click()');
+  await d.until('/The system is turning off/.test(document.body.innerText)');
+  await d.js('document.getElementById("system-restart").click()');
+  await d.until('/The system is restarting/.test(document.body.innerText)');
+});
 test('kernel options are kept, and words are hidden from the report', async () => {
   await d.go('settings/system');
   await d.until('!document.getElementById("system-panel").hidden && document.getElementById("system-kernel").value === ""');

@@ -2855,6 +2855,10 @@ impl Backend for Demo {
         Ok("the system is restarting (demo: it is not)".into())
     }
 
+    fn turn_off(&self) -> Result<String, String> {
+        Ok("the system is turning off (demo: it is not)".into())
+    }
+
     fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {
         let next = self.next.lock().unwrap().clone();
         Ok(paritasd::update::UpdateStatus {

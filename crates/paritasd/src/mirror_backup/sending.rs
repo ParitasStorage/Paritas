@@ -1063,6 +1063,11 @@ impl Sending {
             let at = crate::cache::parse_time(&copy.at)?;
             let known = past.entry(name_of(&copy.share, &copy.to)).or_default();
             known.day = if now.time >= at { now.day } else { now.day - 1 };
+            // Nothing there is a month old before then: a look at the other
+            // server's second door would take a minute each time.
+            if known.removed == 0 {
+                known.removed = crate::record::now();
+            }
             self.keep_past(&past);
         }
         let words = format!("share {} is sent to {label} at {}", copy.share, copy.at);
@@ -1457,6 +1462,10 @@ mod tests {
             ..Copy::default()
         };
         rig.s.plan(copy, &["media".into()], NOW).unwrap();
+        // The first weeks nothing is to be removed there, and it does not wait
+        // for that after each copy.
+        let past = rig.s.past.lock().unwrap().values().next().cloned();
+        assert!(past.unwrap().removed > 0);
         let why = rig.s.make_ready(i.clone(), &key).unwrap_err();
         assert!(why.contains("accepted already"), "{why}");
         let new = Invitation {

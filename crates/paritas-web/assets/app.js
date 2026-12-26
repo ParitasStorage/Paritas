@@ -3829,13 +3829,7 @@ $('update-rollback').addEventListener('click', async () => {
   refreshUpdate(false);
 });
 
-$('update-restart-now').addEventListener('click', async () => {
-  if (!window.confirm('Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.')) return;
-  $('update-restart-now').disabled = true;
-  const [ok, body] = await post('/api/system/restart', {});
-  $('update-restart-now').disabled = false;
-  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The system could not be restarted.'));
-});
+$('update-restart-now').addEventListener('click', restartSystem);
 
 // ----- The USB stick: its state, and backups of its settings -----
 
@@ -3980,13 +3974,7 @@ async function sendBackup(file, parts) {
   }
 }
 
-$('stick-restart').addEventListener('click', async () => {
-  if (!window.confirm('Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.')) return;
-  $('stick-restart').disabled = true;
-  const [ok, body] = await post('/api/system/restart', {});
-  $('stick-restart').disabled = false;
-  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || 'The system could not be restarted.'));
-});
+$('stick-restart').addEventListener('click', restartSystem);
 
 $('stick-backup').addEventListener('click', async () => {
   $('stick-backup').disabled = true;
@@ -3995,6 +3983,26 @@ $('stick-backup').addEventListener('click', async () => {
   showNotice(ok ? 'ok' : 'crit', ok ? capitalise(body.done) : body.error || 'The backup failed.');
   refreshStick();
 });
+
+// Asks first, then turns the server off or restarts it.
+async function power(button, path, question, failed) {
+  if (!window.confirm(question)) return;
+  button.disabled = true;
+  const [ok, body] = await post(path, {});
+  button.disabled = false;
+  showNotice(ok ? 'ok' : 'crit', capitalise(ok ? body.done : body.error || failed));
+}
+
+function restartSystem(event) {
+  power(event.currentTarget, '/api/system/restart', 'Restart the system now? The array stops, and the shares and this page are away until it is back, in a few minutes.', 'The system could not be restarted.');
+}
+
+$('system-restart').addEventListener('click', restartSystem);
+$('system-off').addEventListener('click', (event) => power(
+  event.currentTarget, '/api/system/off',
+  'Turn the server off now? The shares and this page are away until someone turns it on again, at its power button.',
+  'The system could not be turned off.',
+));
 
 function renderSystem(info) {
   // A read that was under way when the session ended shows nothing.
@@ -4010,6 +4018,7 @@ function renderSystem(info) {
   $('system-root-warning').hidden = !info.managed || info.root_password_set;
   $('system-note').hidden = !info.managed;
   $('system-actions').hidden = !info.managed;
+  $('system-power').hidden = !info.managed;
   for (const f of systemFields()) f.disabled = !info.managed;
   $('system-version-label').hidden = $('system-version').hidden = !info.version;
   $('system-version').textContent = info.version || '';

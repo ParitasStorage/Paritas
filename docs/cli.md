@@ -762,6 +762,9 @@ Logged in, it can also:
     installed the first time.
 - **Keep copies on another Paritas server** (logged in), on Mirror Backup, as `paritas mirror`: invitations
   are entered and made, the key is shown, printed and typed back, shares are sent and files got back.
+- **Turn the server off, or restart it** (logged in), on Settings › System: *Shut Down…* and *Restart…*, asked first. As
+  `systemctl poweroff` and `systemctl reboot` do, that stops containers, virtual machines and the array first. On the
+  Paritas OS only.
 - **Change the system's settings** (logged in), on Settings › System, as
   `paritas system` does: host name and time zone, root's SSH keys and
   root's console password. When the server's clock is more than 2 minutes from

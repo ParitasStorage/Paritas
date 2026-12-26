@@ -156,6 +156,12 @@ pub struct Receiving {
     error: Mutex<Option<String>>,
     /// When it was last tidied.
     tidied: std::sync::atomic::AtomicU64,
+    /// Held during what takes long with the copies; before `error`, if both.
+    work: Mutex<()>,
+    /// Whether the shares are to be unmounted, or are.
+    stopped: std::sync::atomic::AtomicBool,
+    /// How many wait for that work to end.
+    hurry: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Receiving {
@@ -297,6 +303,9 @@ impl Receiving {
             programs,
             error: Mutex::new(None),
             tidied: Default::default(),
+            work: Default::default(),
+            stopped: Default::default(),
+            hurry: Default::default(),
         }
     }
 
@@ -469,6 +478,8 @@ impl Receiving {
     /// Returns what to tell the user, if it does not work.
     pub fn start(&self, shares: &Path) -> Option<String> {
         self.config.as_ref()?;
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let mut error = self.error.lock().unwrap();
         let kept = self.kept();
         if !kept.settings.enabled {
@@ -480,10 +491,17 @@ impl Receiving {
 
     /// Before the shares are unmounted.
     pub fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _work = self.work.lock().unwrap();
         let _held = self.error.lock().unwrap();
-        if self.config.is_some() && self.active() {
+        if self.config.is_none() {
+            return;
+        }
+        if self.active() {
             let _ = self.programs.run("systemctl", &["stop", UNIT]);
         }
+        self.shut();
     }
 
     /// Changes what is chosen, and turns it on or off.
@@ -513,6 +531,7 @@ impl Receiving {
             kept.settings = settings;
             self.save(&kept)?;
             *error = None;
+            self.shut();
             if self.active() {
                 self.programs.run("systemctl", &["stop", UNIT])?;
             }
@@ -571,6 +590,9 @@ impl Receiving {
             let old = kept.senders.iter().position(|s| s.name == name);
             // What there is to be said of its copies stays with them.
             door = old.map(|n| kept.senders.remove(n).door).unwrap_or_default();
+            if door.open {
+                self.shut();
+            }
         }
         if kept.senders.len() >= MOST {
             return Err(format!("at most {MOST} servers can send here"));
@@ -592,12 +614,15 @@ impl Receiving {
     /// Lets a server send no more. What it sent stays, unless `delete`.
     pub fn end(&self, name: &str, delete: bool, shares: &Path) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
-        let _held = self.error.lock().unwrap();
+        let held = self.error.lock().unwrap();
         let mut kept = self.kept();
         let label = match kept.senders.iter().position(|s| s.name == name) {
             Some(at) => {
                 let sender = kept.senders.remove(at);
                 self.save(&kept)?;
+                if sender.door.open {
+                    self.shut();
+                }
                 self.give_logins(&kept)?;
                 sender.label
             }
@@ -605,7 +630,10 @@ impl Receiving {
             None if delete && self.left(&kept, shares).iter().any(|l| l == name) => name.into(),
             None => return Err("there is no such server".into()),
         };
+        // It sends no more from here on; what takes long is waited for only now.
+        drop(held);
         if delete {
+            let _work = self.hold_off();
             let folder = Receiving::folder(&kept.settings, shares);
             for folder in [folder.join(name), folder.join(".before").join(name)] {
                 match std::fs::remove_dir_all(self.programs.host(&folder)) {
@@ -673,7 +701,8 @@ mod tests {
             let ran = &mut *self.ran.lock().unwrap();
             let last = |w: &str| ran.iter().rposition(|l| l.contains(w));
             if line.contains("is-active") {
-                let on = last("systemd-run") > last(&format!("stop {UNIT}"));
+                let unit = args[args.len() - 1];
+                let on = last(&format!("--unit={unit}")) > last(&format!("stop {unit}"));
                 return on.then(String::new).ok_or_else(|| "inactive".into());
             }
             ran.push(line);
@@ -966,7 +995,8 @@ mod tests {
         assert!(!rig.r.kept().senders[0].door.open);
         // Not again before a month is over.
         assert_eq!(rig.r.make_room(shares, &tops, now + 310), None);
-        assert_eq!(door(&rig).len(), 1);
+        // Opened for nobody first, as long as the state was not kept.
+        assert_eq!(door(&rig).len(), 2);
 
         // The next time someone else has its login, and removes nearly all.
         let mut kept = rig.r.kept();
@@ -1007,6 +1037,63 @@ mod tests {
         assert!(!s.alarm && !s.removes);
         // Its folder is none of a server that sends no more.
         assert!(rig.r.info(shares).left.is_empty());
+
+        // What was kept goes after its month, though nothing is removed.
+        let state = disk.join("safe").join(FOLDER).join(".before").join(&i.name);
+        assert!(state.join("config").is_file());
+        assert_eq!(rig.r.make_room(shares, &tops, now + 3600), None);
+        assert!(state.is_dir());
+        assert_eq!(rig.r.make_room(shares, &tops, now + MONTH), None);
+        assert!(!state.exists() && at.join("config").is_file());
+    }
+
+    /// It is closed at once when its sender is ended, may not any more, or the
+    /// shares go; and what was done there is still looked at.
+    #[test]
+    fn the_door_is_closed_with_the_rest() {
+        const MONTH: u64 = 31 * 24 * 3600;
+        let rig = rig("door");
+        let shares = Path::new(SHARES);
+        rig.r.start(shares);
+        let now = crate::record::now();
+        let i = rig.invite("Ann's", now - MONTH - 60);
+        let at = rig.begins(&i);
+        std::fs::create_dir_all(at.join("snapshots")).unwrap();
+        std::fs::write(at.join("snapshots/1"), "x").unwrap();
+        let open = || {
+            let mut kept = rig.r.kept();
+            kept.senders[0].door.opened = 0;
+            kept.senders[0].door.open = false;
+            kept.senders[0].removes = true;
+            rig.r.save(&kept).unwrap();
+            assert_eq!(rig.r.make_room(shares, &[], now), None);
+            assert!(rig.r.kept().senders[0].door.open);
+        };
+        let closed = || {
+            let ran = rig.ran.lock().unwrap();
+            let last = |words: &str| ran.iter().rposition(|l| l.contains(words));
+            last("stop paritas-mirror-removing") > last("--unit=paritas-mirror-removing")
+        };
+        open();
+        assert!(!closed());
+        rig.r.let_remove(&i.name, false).unwrap();
+        assert!(closed());
+        open();
+        rig.r.stop();
+        assert!(closed());
+        // Nothing is begun without the shares, and it goes on after them.
+        std::fs::remove_file(at.join("snapshots/1")).unwrap();
+        assert_eq!(rig.r.make_room(shares, &[], now + 3600), None);
+        assert!(rig.r.kept().senders[0].door.open);
+        rig.r.start(shares);
+        let told = rig.r.make_room(shares, &[], now + 3600).unwrap();
+        assert!(told.1.contains("all of its versions are gone"), "{told:?}");
+        std::fs::write(at.join("snapshots/1"), "x").unwrap();
+        rig.r.settle(&i.name, false, &[]).unwrap();
+        open();
+        rig.r.end(&i.name, true, shares).unwrap();
+        assert!(closed() && !at.exists());
+        assert_eq!(rig.r.make_room(shares, &[], now + MONTH), None);
     }
 
     /// For tools/vm-tests/mirror-test.sh: what the real programs are given.

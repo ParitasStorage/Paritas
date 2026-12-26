@@ -353,7 +353,9 @@ impl Sending {
         id: u64,
         stop: &AtomicBool,
     ) -> Option<Result<String, String>> {
-        const MONTH: u64 = 30 * 24 * 3600;
+        // Less than its month: a sender that was set up some days after it was
+        // invited would come too late for the first time otherwise.
+        const SOON: u64 = 21 * 24 * 3600;
         let kept = self.kept();
         let to_it = |c: &&Copy| c.to == copy.to;
         let shares: Vec<&Copy> = kept.copies.iter().filter(to_it).collect();
@@ -365,23 +367,26 @@ impl Sending {
             let past = self.past.lock().unwrap();
             let last = |c: &&Copy| past.get(&name_of(&c.share, &c.to)).map(|p| p.removed);
             let last = shares.iter().filter_map(last).max().unwrap_or(0);
-            if (last..last.saturating_add(MONTH)).contains(&now) {
+            if (last..last.saturating_add(SOON)).contains(&now) {
                 return None;
             }
         }
         let mut server = kept.servers.iter().find(|s| s.name == copy.to)?.clone();
         server.port = super::receiving::REMOVING_PORT;
         // It sees within some seconds that a copy came, if it is time there.
-        let since = Instant::now();
-        let at = loop {
-            if stop.load(Ordering::SeqCst) || since.elapsed() > Duration::from_secs(60) {
-                return None;
+        let wait = || {
+            let since = Instant::now();
+            loop {
+                if stop.load(Ordering::SeqCst) || since.elapsed() > Duration::from_secs(60) {
+                    return None;
+                }
+                if let Ok(at) = self.reach(&server) {
+                    return Some(at);
+                }
+                std::thread::sleep(Duration::from_secs(5));
             }
-            if let Ok(at) = self.reach(&server) {
-                break at;
-            }
-            std::thread::sleep(Duration::from_secs(5));
         };
+        let at = wait()?;
         let key = kept.key.as_deref()?;
         let run = || -> Result<String, String> {
             let given = self.give(&server, at, key)?;
@@ -394,8 +399,21 @@ impl Sending {
                 "--property=TimeoutStopSec=10".into(),
                 "--setenv=RESTIC_CACHE_DIR=/tmp/cache".into(),
             ];
-            let mut asked = vec![unlock(&server)];
-            asked.extend(shares.iter().filter_map(|c| forget(&server, c)));
+            // It lets nobody in until the state before is kept there, which
+            // takes minutes with terabytes.
+            let since = Instant::now();
+            loop {
+                let args = [Sending::unit(&given, "", &more), unlock(&server)];
+                let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
+                if ran.code == Some(0) {
+                    break;
+                }
+                if since.elapsed() > Duration::from_secs(3600) || wait().is_none() {
+                    return Err(ran.why());
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            let mut asked: Vec<_> = shares.iter().filter_map(|c| forget(&server, c)).collect();
             asked.push(prune(&server));
             for what in asked {
                 let args = [Sending::unit(&given, "", &more), what];

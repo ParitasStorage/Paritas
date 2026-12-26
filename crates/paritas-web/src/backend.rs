@@ -694,6 +694,10 @@ pub trait Backend: Send + Sync {
     fn restart(&self) -> Result<String, String> {
         Err("needs Linux".into())
     }
+    /// Turns the system off (the Paritas OS only).
+    fn turn_off(&self) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Where updating Paritas OS stands.
     fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {
         Err("needs Linux".into())
@@ -872,6 +876,23 @@ mod socket {
 
     fn unexpected(r: &Response) -> String {
         format!("unexpected answer from paritas serve: {r:?}")
+    }
+
+    /// Has systemd do `what`, which stops the containers, the machines and the
+    /// array cleanly first. Without waiting for it: the answer still has to go
+    /// out.
+    fn power(what: &str, done: &str) -> Result<String, String> {
+        if !std::path::Path::new(paritasd::system::RELEASE).exists() {
+            return Err("only the Paritas OS is turned off or restarted from here".into());
+        }
+        let status = std::process::Command::new("systemctl")
+            .args(["--no-block", what])
+            .status()
+            .map_err(|e| format!("systemctl {what}: {e}"))?;
+        if !status.success() {
+            return Err(format!("systemctl {what}: {status}"));
+        }
+        Ok(done.into())
     }
 
     impl Backend for SocketBackend {
@@ -1945,21 +1966,14 @@ mod socket {
         }
 
         fn restart(&self) -> Result<String, String> {
-            if !std::path::Path::new(paritasd::system::RELEASE).exists() {
-                return Err("only the Paritas OS is restarted from here".into());
-            }
-            // systemd stops the array cleanly first.
-            std::process::Command::new("systemctl")
-                .arg("reboot")
-                .status()
-                .map_err(|e| format!("systemctl reboot: {e}"))
-                .and_then(|s| {
-                    if s.success() {
-                        Ok("the system is restarting".into())
-                    } else {
-                        Err(format!("systemctl reboot: {s}"))
-                    }
-                })
+            power("reboot", "the system is restarting")
+        }
+
+        fn turn_off(&self) -> Result<String, String> {
+            power(
+                "poweroff",
+                "the system is turning off: wait until its light is out before you unplug it",
+            )
         }
 
         fn update(&self) -> Result<paritasd::update::UpdateStatus, String> {

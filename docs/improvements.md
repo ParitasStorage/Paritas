@@ -287,8 +287,6 @@ to try, and not to build:
   homes. Not yet:
   - That much was removed is told to the owner of the server that keeps the copies only. Not tried with terabytes, or over a slow
     line, where an hour may not be enough: what is not done is done the next month.
-  - The state before a removal goes only when the next one begins. If the owner has all copies stay after
-    one (*Keep All Its Copies*), what was removed takes room for good (read in the code, 2026-12-25).
   - The first copy on a disk that is carried over, and a folder instead of a whole share.
   - Reading back now and then what is there.
   - A notification where the receiver is full, and following the share the copies are in when that is renamed.
@@ -346,10 +344,6 @@ to try, and not to build:
 
 ## Usability
 
-- **The web page cannot turn the server off** (seen 2026-12-25). It restarts it after an update or a restore, and
-  no more; the guide has to send people to the Console, to type `poweroff`. Whoever finds no button takes the
-  switch, which is what storage survives worst. Wanted: *Shut Down…* and *Restart…*, asked first, on *Settings ›
-  System* or in the header.
 - **The boot stick is hidden from the disk lists by its mount at /boot**
   (added 2026-12-21). On the Paritas OS that is the stick; on a Debian
   system with a separate `/boot` partition, the system disk is hidden

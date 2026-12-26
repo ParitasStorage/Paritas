@@ -149,7 +149,7 @@
     <li class="group" data-group="settings">
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
-        <li><a href="#/settings/system" data-route="settings/system" data-keywords="host name time zone clock ssh keys root password two-step 2fa totp authenticator kernel options boot parameters quirks log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
+        <li><a href="#/settings/system" data-route="settings/system" data-keywords="shut down turn off power poweroff switch restart reboot host name time zone clock ssh keys root password two-step 2fa totp authenticator kernel options boot parameters quirks log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
@@ -2686,6 +2686,15 @@
     <form id="system-panel" class="stack settings-form" hidden novalidate>
       <p class="callout info" id="system-unmanaged" hidden>This system is not running the
         Paritas OS: its settings are shown here, but are changed with its own tools.</p>
+      <section class="panel" id="system-power" hidden>
+        <h2>Turn Off or Restart</h2>
+        <p class="muted">Containers and virtual machines are stopped first, then the array: that can take
+          some minutes. Do not use the power switch while the server works.</p>
+        <div class="form-actions">
+          <button type="button" class="button small danger-outline" id="system-off">Shut Down…</button>
+          <button type="button" class="button small secondary" id="system-restart">Restart…</button>
+        </div>
+      </section>
       <section class="panel">
         <h2>General</h2>
         <div class="field-grid">

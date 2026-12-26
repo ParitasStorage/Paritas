@@ -4560,6 +4560,28 @@ pub fn serve(
                     }
                 });
                 s.spawn(move || {
+                    // Old copies of other servers: takes minutes at times.
+                    while !shared.finished.load(Ordering::SeqCst) {
+                        let ready = shared.ready.load(Ordering::SeqCst);
+                        if let Some(shares) = shared.user_root().filter(|_| ready) {
+                            let receiving = &shared.options.receiving;
+                            let tops = receiving.tops(shared.mount_root.as_deref());
+                            let now = crate::record::now();
+                            if let Some((subject, text)) = receiving.make_room(&shares, &tops, now)
+                            {
+                                let level = crate::notify::Level::Warning;
+                                shared.options.notifier.notify(level, subject, text);
+                            }
+                        }
+                        for _ in 0..20 {
+                            if shared.finished.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                });
+                s.spawn(move || {
                     // Soon after a device is plugged in, a machine has it.
                     let mut on_cache = false;
                     while !shared.finished.load(Ordering::SeqCst) {
@@ -4576,15 +4598,7 @@ pub fn serve(
                         shared.options.vms.return_pci();
                         shared.options.tailscale.keep();
                         if let Some(shares) = shared.user_root() {
-                            let receiving = &shared.options.receiving;
-                            receiving.tidy(&shares, crate::record::now());
-                            let tops = receiving.tops(shared.mount_root.as_deref());
-                            let now = crate::record::now();
-                            if let Some((subject, text)) = receiving.make_room(&shares, &tops, now)
-                            {
-                                let level = crate::notify::Level::Warning;
-                                shared.options.notifier.notify(level, subject, text);
-                            }
+                            shared.options.receiving.tidy(&shares, crate::record::now());
                         }
                         for _ in 0..8 {
                             if shared.finished.load(Ordering::SeqCst) {

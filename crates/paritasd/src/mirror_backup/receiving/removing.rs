@@ -6,7 +6,7 @@
 //! looks whether it is open, and removes what its rule does not keep.
 //!
 //! Whoever broke into the sender could remove everything then. So the state
-//! before is kept until the next time: each file has a second name, on the same
+//! before is kept for a month: each file has a second name, on the same
 //! disk, in a folder no login opens. That takes no room but for what was
 //! removed. It holds as restic's server never writes into a file that is there
 //! (measured 2026-12-25), and whoever has a login has nothing but that server. Afterwards what is left is looked at, without reading it: if much is
@@ -41,6 +41,9 @@ pub(super) struct Door {
     pub(super) open: bool,
     /// What was there before.
     before: Seen,
+    /// Whether the state before is kept, or a part of it.
+    #[serde(default)]
+    saved: bool,
     /// Whether it looks as if someone removed what should have stayed.
     #[serde(default)]
     pub(super) alarm: bool,
@@ -65,10 +68,11 @@ fn modified(path: &Path) -> Option<u64> {
     Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-/// Looks at the repository in the folder `at`.
-fn look(at: &Path) -> Seen {
+/// Looks at the repository in the folder `at`, for as long as `on` holds.
+fn look(at: &Path, on: &dyn Fn() -> bool) -> Seen {
     let data = files(&at.join("data"));
     let bytes = data
+        .take_while(|_| on())
         .filter(|(_, m)| m.is_dir())
         .flat_map(|(name, _)| files(&at.join("data").join(name)))
         .map(|(_, m)| m.len())
@@ -104,14 +108,17 @@ fn wrong(before: &Seen, now: &Seen) -> Option<String> {
     None
 }
 
-/// Gives each file in `from` a second name in `to`.
-fn link_all(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Gives each file in `from` a second name in `to`, for as long as `on` holds.
+fn link_all(from: &Path, to: &Path, on: &dyn Fn() -> bool) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
+        if !on() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let there = to.join(e.file_name());
         if e.file_type()?.is_dir() {
-            link_all(&e.path(), &there)?;
+            link_all(&e.path(), &there, on)?;
         } else {
             std::fs::hard_link(e.path(), there)?;
         }
@@ -119,11 +126,25 @@ fn link_all(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn remove_all(at: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(at) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+/// Removes the folder `at`, for as long as `on` holds: of all the work here,
+/// this takes longest.
+fn remove_all(at: &Path, on: &dyn Fn() -> bool) -> std::io::Result<()> {
+    let there = match std::fs::read_dir(at) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        there => there?,
+    };
+    for e in there {
+        let e = e?;
+        if !on() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if e.file_type()?.is_dir() {
+            remove_all(&e.path(), on)?;
+        } else {
+            std::fs::remove_file(e.path())?;
+        }
     }
+    std::fs::remove_dir(at)
 }
 
 impl Receiving {
@@ -160,17 +181,20 @@ impl Receiving {
         for top in tops {
             let folder = Receiving::on_disk(kept, top);
             let (from, to) = (folder.join(name), folder.join(BEFORE).join(name));
-            remove_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+            remove_all(&to, &|| self.goes_on()).map_err(|e| format!("{}: {e}", to.display()))?;
             if from.is_dir() {
-                link_all(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                link_all(&from, &to, &|| self.goes_on())
+                    .map_err(|e| format!("{}: {e}", to.display()))?;
             }
         }
         Ok(())
     }
 
-    /// Opens the second server for `sender` alone.
-    fn open(&self, kept: &Kept, sender: &Sender, shares: &Path) -> Result<(), String> {
-        self.give("removing-login", sender.login.as_bytes())?;
+    /// Opens the second server, for who has the `login`; for nobody if it is
+    /// empty.
+    fn open(&self, kept: &Kept, login: &str, shares: &Path) -> Result<(), String> {
+        self.shut();
+        self.give("removing-login", login.as_bytes())?;
         let folder = Receiving::folder(&kept.settings, shares);
         let _ = self.programs.run("systemctl", &["reset-failed", DOOR]);
         let mut args = Receiving::unit(DOOR, &folder);
@@ -182,63 +206,150 @@ impl Receiving {
         self.programs.run("systemd-run", &args).map(drop)
     }
 
-    /// Lets old versions be removed, if it is time for a sender's; to be called
-    /// every so often. `tops` are the disks, and the cache, as this process
-    /// sees them. Returns what the owner has to be told, if anything.
-    pub fn make_room(&self, shares: &Path, tops: &[PathBuf], now: u64) -> Option<(String, String)> {
-        self.config.as_ref()?;
+    /// Ends the second server. What was done there is looked at by
+    /// [`Receiving::make_room`], if it was open for someone.
+    pub(super) fn shut(&self) {
+        if self.open_now() {
+            let _ = self.programs.run("systemctl", &["stop", DOOR]);
+        }
+    }
+
+    /// Whether what takes long may go on: not once the shares are to be
+    /// unmounted, or something else has to be done first.
+    fn goes_on(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        !self.stopped.load(SeqCst) && self.hurry.load(SeqCst) == 0
+    }
+
+    /// Has the work that takes long end early, and holds it off.
+    pub(super) fn hold_off(&self) -> std::sync::MutexGuard<'_, ()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.hurry.fetch_add(1, SeqCst);
+        let held = self.work.lock().unwrap();
+        self.hurry.fetch_sub(1, SeqCst);
+        held
+    }
+
+    /// Changes what is known of the sender `name`, if it still sends here.
+    /// Returns what is kept then.
+    fn note(&self, name: &str, change: &dyn Fn(&mut Sender)) -> Option<Kept> {
         let _held = self.error.lock().unwrap();
         let mut kept = self.kept();
-        if !kept.settings.enabled {
+        change(kept.senders.iter_mut().find(|s| s.name == name)?);
+        if let Err(e) = self.save(&kept) {
+            eprintln!("paritasd: Mirror Backup: {e}");
+            return None;
+        }
+        Some(kept)
+    }
+
+    /// Lets old versions be removed, if it is time for a sender's; to be called
+    /// every few seconds, on a thread of its own, as it can take minutes.
+    /// `tops` are the disks, and the cache, as this process sees them. Returns
+    /// what the owner has to be told, if anything.
+    pub fn make_room(&self, shares: &Path, tops: &[PathBuf], now: u64) -> Option<(String, String)> {
+        self.config.as_ref()?;
+        let _work = self.work.lock().unwrap();
+        let since = std::time::Instant::now();
+        let kept = self.kept();
+        if !kept.settings.enabled || !self.goes_on() {
             return None;
         }
         let at = |s: &Sender| {
             let folder = Receiving::folder(&kept.settings, shares).join(&s.name);
             self.programs.host(&folder)
         };
-        if let Some(n) = kept.senders.iter().position(|s| s.door.open) {
-            let sender = &kept.senders[n];
+        if let Some(sender) = kept.senders.iter().find(|s| s.door.open) {
             let here = at(sender);
             let still = |d: &str| modified(&here.join(d)).is_none_or(|t| now >= t + QUIET);
-            let done = files(&here.join("locks")).next().is_none()
-                && still("locks")
-                && still("snapshots")
-                && files(&here.join("snapshots")).count() as u64 != sender.door.before.versions;
+            let done = || {
+                files(&here.join("locks")).next().is_none()
+                    && still("locks")
+                    && still("snapshots")
+                    && files(&here.join("snapshots")).count() as u64 != sender.door.before.versions
+            };
             let late = now >= sender.door.opened + OPEN || now < sender.door.opened;
-            if !done && !late && self.open_now() {
+            if !late && self.open_now() && !done() {
                 return None;
             }
-            return self.close(&mut kept, n, &here, shares);
+            return self.close(sender, &here, shares);
         }
-        let ready = |s: &Sender| {
+        // A state that was kept for its month goes, also where nothing is
+        // removed any more; not while the owner still has to look at it.
+        for s in kept.senders.iter().filter(|s| s.door.saved) {
+            if s.door.alarm || now < s.door.opened.saturating_add(PERIOD) {
+                continue;
+            }
+            let states = tops
+                .iter()
+                .map(|top| Receiving::on_disk(&kept, top).join(BEFORE).join(&s.name));
+            for state in states {
+                if let Err(e) = remove_all(&state, &|| self.goes_on()) {
+                    eprintln!("paritasd: Mirror Backup: {}: {e}", state.display());
+                }
+                if !self.goes_on() {
+                    return None;
+                }
+            }
+            self.note(&s.name, &|s| s.door.saved = false);
+        }
+        // The disks are looked at last: they may be asleep.
+        let ready = |s: &&Sender| {
             let since = s.door.opened.max(s.invited);
-            let here = at(s);
-            let fresh = modified(&here.join("snapshots")).is_some_and(|t| now < t + FRESH);
-            s.removes
-                && !s.door.alarm
-                && now >= since + PERIOD
-                && fresh
-                && files(&here.join("locks")).next().is_none()
+            s.removes && !s.door.alarm && now >= since + PERIOD && {
+                let here = at(s);
+                modified(&here.join("snapshots")).is_some_and(|t| now < t + FRESH)
+                    && files(&here.join("locks")).next().is_none()
+            }
         };
-        let n = kept.senders.iter().position(ready)?;
+        let sender = kept.senders.iter().find(ready)?;
         if !self.active() {
             return None;
         }
-        let before = look(&at(&kept.senders[n]));
-        let (name, label) = (kept.senders[n].name.clone(), kept.senders[n].label.clone());
-        let opened = self
-            .keep_state(&kept, &name, tops)
-            .and_then(|()| self.open(&kept, &kept.senders[n], shares));
-        // Not again at once, if it could not be opened.
-        kept.senders[n].door = Door {
-            opened: now,
-            open: opened.is_ok(),
+        // Open for nobody yet: so its sender sees that it is worth waiting.
+        // With terabytes, the second names take minutes.
+        self.note(&sender.name, &|s| s.door.saved = true)?;
+        let made = self
+            .open(&kept, "", shares)
+            .and_then(|()| self.keep_state(&kept, &sender.name, tops));
+        let before = look(&at(sender), &|| self.goes_on());
+        if !self.goes_on() {
+            // Another time: nothing was opened for anyone.
+            self.shut();
+            return None;
+        }
+        let opened = now + since.elapsed().as_secs();
+        // Noted first, and looked at again: it may have been told to end, or
+        // its owner may have thought better of it.
+        let _held = self.error.lock().unwrap();
+        let mut newer = self.kept();
+        let known = newer.settings.enabled;
+        let known = newer
+            .senders
+            .iter_mut()
+            .find(|s| known && s.removes && s.login == sender.login);
+        let Some(known) = known else {
+            self.shut();
+            return None;
+        };
+        known.door = Door {
+            opened,
+            open: made.is_ok(),
             before,
+            saved: true,
             alarm: false,
         };
-        let noted = self.save(&kept);
-        if let Err(why) = opened.and(noted) {
-            let _ = self.programs.run("systemctl", &["stop", DOOR]);
+        let opened = made
+            .and_then(|()| self.save(&newer))
+            .and_then(|()| self.open(&newer, &sender.login, shares));
+        let label = &sender.label;
+        if let Err(why) = opened {
+            self.shut();
+            // Not again at once.
+            for s in newer.senders.iter_mut().filter(|s| s.name == sender.name) {
+                s.door.open = false;
+            }
+            let _ = self.save(&newer);
             return Some((
                 format!("Old copies of {label} were not removed"),
                 format!("{why}. It is tried again in a month."),
@@ -248,35 +359,34 @@ impl Receiving {
         None
     }
 
-    /// Closes the second server, and looks at what is left for the `n`th
-    /// sender, whose copies are at `here`.
-    fn close(
-        &self,
-        kept: &mut Kept,
-        n: usize,
-        here: &Path,
-        shares: &Path,
-    ) -> Option<(String, String)> {
-        let _ = self.programs.run("systemctl", &["stop", DOOR]);
-        let now = look(here);
-        let sender = &mut kept.senders[n];
+    /// Closes the second server, and looks at what is left for `sender`, whose
+    /// copies are at `here`.
+    fn close(&self, sender: &Sender, here: &Path, shares: &Path) -> Option<(String, String)> {
+        self.shut();
+        let now = look(here, &|| self.goes_on());
+        if !self.goes_on() {
+            // Looked at once the shares are back: it is still noted as open.
+            return None;
+        }
         let why = wrong(&sender.door.before, &now);
-        sender.door.open = false;
-        sender.door.alarm = why.is_some();
-        let label = sender.label.clone();
+        let label = &sender.label;
         eprintln!(
             "paritasd: Mirror Backup: {label} had {} versions, and has {}",
             sender.door.before.versions, now.versions
         );
-        if let Err(e) = self.save(kept) {
-            eprintln!("paritasd: Mirror Backup: {e}");
-        }
+        let kept = self.note(&sender.name, &|s| {
+            s.door.open = false;
+            s.door.alarm = why.is_some();
+        })?;
         // It counts what it has at its start: what was removed is room for it
         // only then.
-        if kept.settings.room.is_some()
-            && let Err(e) = self.run(kept, shares)
-        {
-            eprintln!("paritasd: Mirror Backup: {e}");
+        if kept.settings.room.is_some() && kept.settings.enabled {
+            let _held = self.error.lock().unwrap();
+            if self.goes_on()
+                && let Err(e) = self.run(&kept, shares)
+            {
+                eprintln!("paritasd: Mirror Backup: {e}");
+            }
         }
         let why = why?;
         Some((
@@ -298,8 +408,11 @@ impl Receiving {
         let sender = kept.senders.iter_mut().find(|s| s.name == name);
         let sender = sender.ok_or("there is no such server")?;
         sender.removes = removes;
-        let label = sender.label.clone();
+        let (label, open) = (sender.label.clone(), sender.door.open);
         self.save(&kept)?;
+        if open && !removes {
+            self.shut();
+        }
         Ok(if removes {
             format!("{label} may remove its old copies, once a month")
         } else {
@@ -311,17 +424,17 @@ impl Receiving {
     /// brought back as it was before.
     pub fn settle(&self, name: &str, bring_back: bool, tops: &[PathBuf]) -> Result<String, String> {
         self.config.as_ref().ok_or(NOT_MANAGED)?;
-        let _held = self.error.lock().unwrap();
-        let mut kept = self.kept();
-        let n = kept.senders.iter().position(|s| s.name == name);
-        let n = n.ok_or("there is no such server")?;
-        if kept.senders[n].door.open {
+        let _work = self.hold_off();
+        let kept = self.kept();
+        let sender = kept.senders.iter().find(|s| s.name == name);
+        let sender = sender.ok_or("there is no such server")?;
+        if sender.door.open {
             return Err("it is removing old copies now: that ends within the hour".into());
         }
-        let label = kept.senders[n].label.clone();
+        let label = &sender.label;
         if !bring_back {
-            kept.senders[n].door.alarm = false;
-            self.save(&kept)?;
+            self.note(name, &|s| s.door.alarm = false)
+                .ok_or("that could not be noted")?;
             return Ok(format!("noted: what {label} removed was meant to go"));
         }
         let states: Vec<(PathBuf, PathBuf)> = tops
@@ -340,9 +453,11 @@ impl Receiving {
             }
         }
         // Not again before the owner allows it anew.
-        kept.senders[n].removes = false;
-        kept.senders[n].door.alarm = false;
-        self.save(&kept)?;
+        self.note(name, &|s| {
+            s.removes = false;
+            s.door.alarm = false;
+        })
+        .ok_or("they are back, but that could not be noted")?;
         Ok(format!(
             "the copies of {label} are as they were before, with what came since. It removes \
              nothing any more until you allow it again"
