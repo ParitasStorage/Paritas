@@ -667,7 +667,7 @@ fn trusting(
 }
 
 /// Whether TLS failed, as it does with a certificate that is not trusted.
-fn not_trusted(e: &ureq::Error) -> bool {
+pub(crate) fn not_trusted(e: &ureq::Error) -> bool {
     match e {
         ureq::Error::Tls(_) | ureq::Error::Rustls(_) => true,
         // Rustls's own, come up through a read or a write.

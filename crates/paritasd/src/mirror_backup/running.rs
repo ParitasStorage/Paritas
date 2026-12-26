@@ -2,7 +2,7 @@
 //! progress, and how it went kept.
 
 use super::sending::{
-    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, busy,
+    Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, busy, copies_of_others,
     list_what_is_there, name_of, plainer, restore, unlock,
 };
 use super::{Said, said};
@@ -222,7 +222,10 @@ impl Sending {
         let server = kept.servers.iter().find(|s| s.name == copy.to);
         let server = server.ok_or("there is no such server")?;
         let key = kept.key.as_deref().ok_or("there is no key")?;
-        let given = self.give(server, Sending::reach(server)?, key)?;
+        if self.holds_copies(source) {
+            return Err(copies_of_others(&copy.share));
+        }
+        let given = self.give(server, self.reach(server)?, key)?;
         self.programs.make_owned(cache, 0, 0)?;
         let unit = format!("paritas-mirror-sending-{id}.service");
         let share = Path::new(SHARE);
@@ -357,7 +360,7 @@ impl Sending {
         let server = kept.servers.iter().find(|s| s.name == to);
         let server = server.ok_or("there is no such server")?;
         let key = kept.key.as_deref().ok_or("there is no key")?;
-        let given = self.give(server, Sending::reach(server)?, key)?;
+        let given = self.give(server, self.reach(server)?, key)?;
         let unit = format!("paritas-mirror-restoring-{id}.service");
         let more = [
             format!("--unit={unit}"),

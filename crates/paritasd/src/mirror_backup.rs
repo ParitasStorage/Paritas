@@ -14,6 +14,7 @@
 //! - What `restic` is asked for, and what it says ([`Said`]).
 
 #[cfg(target_os = "linux")]
+mod finding;
 mod parts;
 pub mod receiving;
 #[cfg(target_os = "linux")]

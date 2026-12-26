@@ -12,6 +12,8 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 export MIRROR_TEST_DIR=$work
 cargo test -q -p paritasd --lib -- --ignored files_for_the_real_programs > /dev/null
+tests=$(cargo test --no-run -p paritasd --lib 2>&1 | sed -n 's/.*(\(.*\)).*/\1/p' | tail -1)
+export tests=$(realpath "$tests")
 { cat /etc/hosts; echo "127.0.0.1 mirror.paritas.internal"; } > "$work/hosts"
 port=$((30000 + RANDOM % 9000))
 export work port
@@ -36,6 +38,9 @@ no() { ! "$@"; }
 # Nothing that follows says anything without this.
 to one init || { cat "$work/out" "$work/log"; exit 1; }
 echo "PASS: a repository is made, with the certificate, the login and the key"
+known() { MIRROR_TEST_AT=127.0.0.1:$port MIRROR_TEST_CERTIFICATE=$work/certificate.pem "$tests" -q --ignored --exact \
+  mirror_backup::finding::tests::the_real_server_is_known_by_its_certificate > "$work/known" 2>&1 || { cat "$work/known"; false; }; }
+check "it is known by its certificate, and not taken for another" known
 check "a copy is sent" to one backup --json "$work/share"
 check "what it says is JSON with a summary" grep -q "\"message_type\":\"summary\"" "$work/out"
 check "the receiver cannot read it" no grep -rq hello "$work/copies"

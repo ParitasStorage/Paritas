@@ -19,7 +19,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// Where what is set is kept by default. It has the key and the logins, and is
 /// for root only, as the whole boot stick is.
@@ -233,6 +232,9 @@ pub fn answer(
             let root = mount_root.unwrap_or(Path::new(crate::fs::DEFAULT_MOUNT_ROOT));
             // Where they are mounted: this process has mounts of its own.
             let there = root.join(crate::shares::USER_DIR);
+            if sending.holds_copies(&there.join(&copy.share)) {
+                return Ok(Response::Error(copies_of_others(&copy.share)));
+            }
             let shares = std::fs::read_dir(sending.programs.host(&there));
             let shares: Vec<String> = shares
                 .into_iter()
@@ -259,6 +261,21 @@ pub fn answer(
             Ok(v) => Response::MirrorVersions(v),
             Err(e) => Response::Error(e),
         },
+        // The other way round: see `copies_of_others`.
+        Request::SetMirrorReceiving { settings }
+            if settings.enabled
+                && sending
+                    .kept()
+                    .copies
+                    .iter()
+                    .any(|c| c.share == settings.share.trim()) =>
+        {
+            Response::Error(format!(
+                "share {} is sent to another server, and the copies of others would go with it: \
+                 take them in in a share of their own",
+                settings.share.trim()
+            ))
+        }
         // Its program stays while it is needed.
         Request::RemovePackage { name }
             if name == PACKAGE && !sending.kept().servers.is_empty() =>
@@ -356,6 +373,8 @@ pub struct Sending {
     pub(super) running: Mutex<Vec<String>>,
     /// The copies someone wants to be sent now.
     asked: Mutex<Vec<Copy>>,
+    /// Whether a server is at an address.
+    pub(super) knows: super::finding::Knows,
 }
 
 impl std::fmt::Debug for Sending {
@@ -614,7 +633,24 @@ fn versions_in(text: &str) -> Result<Vec<Version>, String> {
     Ok(found)
 }
 
+/// Said of a share that the copies of other servers are kept in. Two servers that
+/// send to each other would send each other's copies of their own copies, more
+/// each time.
+pub(super) fn copies_of_others(share: &str) -> String {
+    format!(
+        "share {share} has the copies of other servers in it, which are not sent on: take those in \
+         in a share of their own"
+    )
+}
+
 impl Sending {
+    /// Whether the copies of other servers are kept in the share at `top`.
+    pub(super) fn holds_copies(&self, top: &Path) -> bool {
+        self.programs
+            .host(&top.join(super::receiving::FOLDER))
+            .exists()
+    }
+
     /// With what is set kept in `config` (`None`: not managed), and how it
     /// went in `past`.
     pub fn new(config: Option<PathBuf>, past: Option<PathBuf>) -> Sending {
@@ -636,6 +672,7 @@ impl Sending {
             past: Mutex::new(past.unwrap_or_default()),
             running: Mutex::default(),
             asked: Mutex::default(),
+            knows: super::finding::is_there,
         }
     }
 
@@ -779,30 +816,9 @@ impl Sending {
         })
     }
 
-    /// The other server's address that answers, as a number.
-    pub(super) fn reach(server: &Invitation) -> Result<std::net::IpAddr, String> {
-        use std::net::ToSocketAddrs;
-        let mut why = String::from("it has none");
-        for a in &server.addresses {
-            let found = match (a.as_str(), server.port).to_socket_addrs() {
-                Ok(found) => found,
-                Err(e) => {
-                    why = format!("{a}: {e}");
-                    continue;
-                }
-            };
-            for at in found {
-                match std::net::TcpStream::connect_timeout(&at, Duration::from_secs(4)) {
-                    Ok(_) => return Ok(at.ip()),
-                    Err(e) => why = format!("{}: {e}", at.ip()),
-                }
-            }
-        }
-        Err(format!(
-            "{} is not reached on any of its addresses ({why}). Is it on, and are both servers in \
-             the same network, or in the same Tailscale network?",
-            server.server
-        ))
+    /// The address the other server is really at, as a number.
+    pub(super) fn reach(&self, server: &Invitation) -> Result<std::net::IpAddr, String> {
+        super::finding::find(server, self.knows)
     }
 
     /// Puts what a unit needs for `server` in a folder of its own.
@@ -918,13 +934,16 @@ impl Sending {
         let _one = self.change.lock().unwrap();
         let mut kept = self.kept();
         let label = server.server.clone();
-        if kept.servers.iter().any(|s| s.name == server.name) {
+        // One made again for the same place has a new password: what is sent
+        // there stays planned.
+        let known = kept.servers.iter().position(|s| s.name == server.name);
+        if known.is_some_and(|n| kept.servers[n].password == server.password) {
             return Err(format!("this invitation of {label} was accepted already"));
         }
-        if kept.servers.len() >= MOST {
+        if known.is_none() && kept.servers.len() >= MOST {
             return Err(format!("at most {MOST} servers can take copies"));
         }
-        let given = self.give(&server, Sending::reach(&server)?, key)?;
+        let given = self.give(&server, self.reach(&server)?, key)?;
         let done = match self.ask(&given, &server, &["cat", "config"]) {
             Ok(_) => "it has copies made with this key already",
             Err(e) if code_in(&e) == Some(NOTHING_THERE) => {
@@ -939,7 +958,10 @@ impl Sending {
             }
             Err(e) => return Err(format!("{label}: {}", plainer(&e))),
         };
-        kept.servers.push(server);
+        match known {
+            Some(n) => kept.servers[n] = server,
+            None => kept.servers.push(server),
+        }
         self.save(&kept)?;
         Ok(format!("{label}: {done}"))
     }
@@ -1038,7 +1060,7 @@ impl Sending {
         let server = kept.servers.iter().find(|s| s.name == to);
         let server = server.ok_or("there is no such server")?;
         let key = kept.key.as_deref().ok_or("there is no key")?;
-        let given = self.give(server, Sending::reach(server)?, key)?;
+        let given = self.give(server, self.reach(server)?, key)?;
         let text = self.ask(&given, server, &["snapshots", "--no-lock"]);
         let mut all = versions_in(&text.map_err(|e| plainer(&e))?)?;
         all.retain(|v| share.is_none_or(|s| v.share == s));
@@ -1140,8 +1162,14 @@ mod tests {
             seen: seen.clone(),
         };
         let (config, past) = (root.join("stick/sending.json"), root.join("past.json"));
+        let mut s = Sending::with_programs(Some(config), Some(past), Box::new(fake));
+        // What answers there is no server with a certificate.
+        s.knows = |_, at| {
+            let there = std::net::TcpStream::connect(at);
+            there.map(drop).map_err(|e| e.to_string())
+        };
         Rig {
-            s: Sending::with_programs(Some(config), Some(past), Box::new(fake)),
+            s,
             seen,
             root,
             answers: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
@@ -1312,6 +1340,30 @@ mod tests {
         };
         assert!(matches!(plan("my films"), Response::Done(_)));
         assert!(matches!(plan("music"), Response::Error(e) if e == "there is no share music"));
+        // The one with the copies of others is not sent on, and what is sent
+        // takes none in.
+        std::fs::create_dir_all(s.programs.host(Path::new("/mnt/user/kept/Mirror Backups")))
+            .unwrap();
+        assert!(matches!(plan("kept"), Response::Error(e) if e.contains("of their own")));
+        let take_in = |share: &str| {
+            let settings = super::super::receiving::ReceivingSettings {
+                enabled: true,
+                share: share.into(),
+                room: None,
+            };
+            let req = Request::SetMirrorReceiving { settings };
+            answer(
+                &s,
+                &Packages::default(),
+                &Default::default(),
+                &notifier,
+                None,
+                req,
+            )
+        };
+        assert!(matches!(take_in("my films"), Ok(Response::Error(e)) if e.contains("their own")));
+        // Another share is not this one's to answer.
+        assert!(take_in("kept").is_err());
     }
 
     /// Settings that were sent to another computer come back without the key.
@@ -1335,6 +1387,32 @@ mod tests {
         assert!(!new.s.info(NOW).key);
         rig.s.forget_new_key();
         assert!(rig.s.info(NOW).key);
+    }
+
+    /// The login ended there, and was made again.
+    #[test]
+    fn a_new_invitation_for_the_same_place_keeps_what_is_planned() {
+        let rig = rig("again");
+        let i = rig.invitation();
+        let key = rig.s.key().unwrap();
+        rig.s.make_ready(i.clone(), &key).unwrap();
+        rig.s.enter_key(&key).unwrap();
+        let copy = Copy {
+            share: "media".into(),
+            to: i.name.clone(),
+            at: "02:00".into(),
+            ..Copy::default()
+        };
+        rig.s.plan(copy, &["media".into()], NOW).unwrap();
+        let why = rig.s.make_ready(i.clone(), &key).unwrap_err();
+        assert!(why.contains("accepted already"), "{why}");
+        let new = Invitation {
+            password: "another".into(),
+            ..i
+        };
+        rig.s.make_ready(new.clone(), &key).unwrap();
+        assert_eq!(rig.s.kept().servers, [new]);
+        assert_eq!(rig.s.info(NOW).copies.len(), 1);
     }
 
     #[test]
