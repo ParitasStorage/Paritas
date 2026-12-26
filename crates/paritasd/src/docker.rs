@@ -1628,23 +1628,24 @@ impl Docker {
 
     /// The engine ends its containers, but not if it was itself ended for
     /// taking too long: one that is left would hold the disk, which could then
-    /// not be unmounted, nor the array be stopped.
+    /// not be unmounted, nor the array be stopped. So would the filesystem of
+    /// one that ended, if the engine gave up before it unmounted that.
     fn end_containers(&self, data: &Path) {
         const SCOPES: &str = "docker-*.scope";
         let left = ["list-units", "--no-legend", "--plain", SCOPES];
         let left = self.programs.run("systemctl", &left).unwrap_or_default();
-        if !left.contains("docker-") {
-            return;
+        if left.contains("docker-") {
+            // Not a job, which systemd refuses while the system goes down.
+            let _ = self
+                .programs
+                .run("systemctl", &["kill", "--signal=SIGKILL", SCOPES]);
+            eprintln!("paritasd: containers that Docker left running were ended");
+            std::thread::sleep(self.programs.patience(std::time::Duration::from_secs(1)));
         }
-        // Not a job, which systemd refuses while the system goes down.
-        let _ = self
-            .programs
-            .run("systemctl", &["kill", "--signal=SIGKILL", SCOPES]);
-        eprintln!("paritasd: containers that Docker left running were ended");
-        std::thread::sleep(self.programs.patience(std::time::Duration::from_secs(1)));
         let mounts = self.programs.host(Path::new("/proc/1/mountinfo"));
         let mounts = std::fs::read_to_string(mounts).unwrap_or_default();
         for point in crate::fs::mounted_below(&mounts, data) {
+            eprintln!("paritasd: {}, which Docker left mounted", point.display());
             let _ = self
                 .programs
                 .run("umount", &["-l", &point.display().to_string()]);
@@ -1930,7 +1931,8 @@ mod tests {
             Ok(())
         }
         fn host(&self, path: &Path) -> PathBuf {
-            if path.starts_with(STICK_ROOT) || path.starts_with("/run") {
+            let here = [STICK_ROOT, "/run", "/proc"];
+            if here.iter().any(|p| path.starts_with(p)) {
                 self.root.join(path.strip_prefix("/").unwrap())
             } else {
                 path.to_path_buf()
@@ -2034,6 +2036,56 @@ mod tests {
 
     /// Found on 2026-12-24: moved in the seconds in which the array started
     /// it, Docker stayed where it was, but was said to have moved.
+    /// The engine gave up on a container, whose program ended: only what was
+    /// mounted for it is left, which holds the disk.
+    #[test]
+    fn what_a_container_leaves_mounted() {
+        let dir = std::env::temp_dir().join(format!("paritas-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mount_root = dir.join("mnt");
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let at = crate::fs::mount_point(&mount_root, 0);
+        fake.mounts.lock().unwrap().insert(at.clone(), 1 << 40);
+        let ran = fake.ran.clone();
+        let docker = Arc::new(Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        ));
+        docker.set(Some(true), Some("disk1"), None).unwrap();
+        docker.array_started(&mount_root);
+        let data = at.join(".paritas").join("docker");
+        let merged = data.join("overlay2").join("a").join("merged");
+        std::fs::create_dir_all(dir.join("proc/1")).unwrap();
+        std::fs::write(
+            dir.join("proc/1/mountinfo"),
+            format!(
+                "40 22 259:0 / {} rw - xfs /dev/ublkb0 rw\n\
+                 50 40 0:66 / {} rw - overlay overlay rw\n",
+                at.display(),
+                merged.display()
+            ),
+        )
+        .unwrap();
+        docker.array_stopping().unwrap();
+        let ran = ran.lock().unwrap();
+        let stopped = ran
+            .iter()
+            .position(|r| r == "systemctl stop docker.service");
+        let line = format!("umount -l {}", merged.display());
+        let released = ran.iter().position(|r| *r == line);
+        assert!(stopped.is_some() && stopped < released, "{ran:?}");
+        assert!(!ran.iter().any(|r| r.contains(" kill ")), "{ran:?}");
+        // Not the disk itself: that is the array's to unmount.
+        let disk = format!(" {}", at.display());
+        assert!(!ran.iter().any(|r| r.ends_with(&disk)), "{ran:?}");
+        drop(ran);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn moved_while_it_starts() {
         let dir = std::env::temp_dir().join(format!("paritas-moved-{}", std::process::id()));
@@ -2184,7 +2236,8 @@ mod tests {
     /// An update removes the images it replaced; nothing else does.
     #[test]
     fn an_update_clears_what_it_replaced() {
-        let dir = std::env::temp_dir().join(format!("paritas-docker-update-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("paritas-docker-update-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("web")).unwrap();
         let fake = Fake {
             root: dir.clone(),

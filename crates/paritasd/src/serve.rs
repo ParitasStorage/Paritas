@@ -4334,7 +4334,15 @@ fn in_use(name: &str, ours: Option<&Path>) -> Option<String> {
 fn unmount_busy(point: &Path) -> std::result::Result<(), String> {
     crate::fs::unmount(point).map_err(|e| {
         let users = crate::fs::users_of(point);
-        if users.is_empty() {
+        let inside = crate::fs::mounts_inside(point);
+        if users.is_empty() && !inside.is_empty() {
+            let inside: Vec<String> = inside.iter().map(|p| p.display().to_string()).collect();
+            format!(
+                "{} cannot be unmounted, as something is mounted in it: {}",
+                point.display(),
+                inside.join(", ")
+            )
+        } else if users.is_empty() {
             format!("{} cannot be unmounted: {e}", point.display())
         } else {
             format!(
@@ -6752,6 +6760,18 @@ fn maintain(shared: &Shared<'_>, events: &mut impl FnMut(Event)) {
                                 ended.join(", "),
                                 point.display()
                             );
+                        }
+                    }
+                    // What is mounted in a disk holds it as well, with no
+                    // program to end.
+                    let disks = shared.disk_mounts().into_iter().map(|(_, at)| at);
+                    for point in disks.chain(shared.cache_point()).filter(|_| now) {
+                        for inside in crate::fs::mounts_inside(&point) {
+                            eprintln!(
+                                "paritasd: the system goes down: releasing {}",
+                                inside.display()
+                            );
+                            let _ = crate::fs::unmount_lazy(&inside);
                         }
                     }
                 }

@@ -418,6 +418,13 @@ mod sys {
         run(&mut cmd, "umount").map(drop)
     }
 
+    /// What is mounted in folders below `point` in the system's mount
+    /// namespace, the innermost first: `point` cannot be unmounted before.
+    pub fn mounts_inside(point: &Path) -> Vec<PathBuf> {
+        let mounts = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+        super::mounted_below(&mounts, point)
+    }
+
     /// Unmounts `point` in the system's mount namespace at once, even if
     /// in use (`umount -l`): for a disk that is gone.
     pub fn unmount_lazy(point: &Path) -> Result<(), String> {

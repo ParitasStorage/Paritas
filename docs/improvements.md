@@ -889,6 +889,10 @@ which someone writing to the share could have made a link meanwhile.
   - A project's variables (`.env`, added 2026-12-23), the passwords the templates make up
     among them, are on the stick and in its backups as they are, for root only. Compose's own
     `env_file: .env` and `secrets:` need files in the project's folder.
+  - In 0.9.9 and 0.9.10 a shutdown or a restart could take five minutes, and leave the array unclean: the engine gave up
+    on a container and left its filesystem mounted on the disk (seen on the ZimaBoard, 2026-12-26). Fixed on
+    `development`: what it leaves is released. Why it gives up on a container that ended seconds before is Docker's own
+    fault, and not looked into.
   - Changing Docker's place (a disk, auto's choice, the boot stick)
     starts afresh: images, containers and volumes are not moved, and auto
     moves by itself when its disk is gone.
