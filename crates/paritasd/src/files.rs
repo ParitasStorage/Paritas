@@ -476,8 +476,7 @@ impl FileJobs {
     pub fn new(file: Option<PathBuf>) -> FileJobs {
         let saved: Saved = file
             .as_deref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(crate::record::load)
             .unwrap_or_default();
         let mut jobs = saved.jobs;
         for j in &mut jobs {
@@ -504,7 +503,7 @@ impl FileJobs {
         }
     }
 
-    /// Writes the file, if there is one (whole, then renamed over).
+    /// Writes the file, if there is one.
     fn save(&self) {
         let Some(file) = &self.file else { return };
         let saved = Saved {
@@ -515,13 +514,7 @@ impl FileJobs {
         let Ok(text) = serde_json::to_string_pretty(&saved) else {
             return;
         };
-        let temp = file.with_extension("json.new");
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, file);
-        }
+        let _ = crate::record::save(file, text.as_bytes());
     }
 
     /// Every job, newest first.

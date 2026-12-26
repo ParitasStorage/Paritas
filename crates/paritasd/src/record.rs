@@ -34,14 +34,50 @@ pub fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = dir {
         std::fs::create_dir_all(dir)?;
     }
-    write_synced(&tmp_of(path), bytes)?;
     // A new file's folder entry is on the disk only once the folder is
     // flushed. Windows cannot open a folder to flush it.
-    #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir.unwrap_or(Path::new("."))) {
-        let _ = d.sync_all();
+    let flush_folder = || {
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(dir.unwrap_or(Path::new("."))) {
+            let _ = d.sync_all();
+        }
+    };
+    write_synced(&tmp_of(path), bytes)?;
+    flush_folder();
+    let old = std::fs::read(path).ok();
+    let done = write_synced(path, bytes);
+    if done.is_err() {
+        // No room for more, as a rule: there was for the old one, which stays
+        // what counts, as the caller says that nothing was changed.
+        let _ = match &old {
+            Some(old) => write_synced(path, old),
+            None => std::fs::remove_file(path),
+        };
     }
-    write_synced(path, bytes)
+    if old.is_none() {
+        flush_folder();
+    }
+    done
+}
+
+/// Renames `from` to `to`, a file or a folder in the same folder, and returns
+/// once that is on the disk. It is for what is too large to be written twice.
+///
+/// On FAT, a new name is at first one without contents: where they are is
+/// written with the file or folder itself, up to half a minute later. Flushing
+/// only the folder that both names are in leaves a power cut that long to lose
+/// everything in it.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    #[cfg(unix)]
+    {
+        let folder = to.parent().filter(|d| !d.as_os_str().is_empty());
+        // The old name goes first: two for the same contents are taken for
+        // damage by a repair.
+        std::fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
+        std::fs::File::open(to)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Removes the record at `path`, and its copy before it: whether it was there.
@@ -105,6 +141,28 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert!(!remove(&file).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Needs a small file system that can be filled: `PARITAS_SMALL_DISK` is a
+    /// folder on one.
+    #[test]
+    #[ignore = "needs a small disk to fill"]
+    fn a_full_disk_keeps_the_old_one() {
+        let dir = PathBuf::from(std::env::var_os("PARITAS_SMALL_DISK").unwrap());
+        let (file, new) = (dir.join("passwd"), dir.join("new"));
+        let old = vec![b'a'; 4000];
+        save(&file, &old).unwrap();
+        // All room but for a copy of the next one is taken.
+        let next = vec![b'b'; 400_000];
+        std::fs::write(dir.join("room"), &next).unwrap();
+        let mut fill = std::fs::File::create(dir.join("fill")).unwrap();
+        while fill.write_all(&[0; 512]).is_ok() {}
+        drop(fill);
+        std::fs::remove_file(dir.join("room")).unwrap();
+        assert!(save(&file, &next).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        std::fs::remove_file(tmp_of(&file)).unwrap();
+        assert!(save(&new, &next).is_err() && !new.exists());
     }
 
     #[test]

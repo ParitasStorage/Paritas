@@ -457,7 +457,7 @@ mod tests {
         // Two wait for the same other disk: one of them has it come up.
         std::thread::scope(|s| {
             let both = [0, 1].map(|_| s.spawn(|| gate.wait(&disk(3), true).is_some()));
-            while gate.info().waiting == 0 {
+            while gate.state.lock().unwrap().queue.len() < 2 {
                 std::thread::yield_now();
             }
             assert_eq!(gate.info().starting, 1);

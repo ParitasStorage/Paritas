@@ -182,6 +182,7 @@ fn on_day(days: &[u8], day: i64) -> bool {
 /// missed.
 pub(crate) fn due(days: &[u8], at: &str, last: i64, now: Local) -> Option<i64> {
     let at = crate::cache::parse_time(at).ok()?;
+    let last = taken(last, now);
     // More than a week back is the same as a week: once is enough.
     (last.max(now.day - 7) + 1..=now.day)
         .rev()
@@ -193,7 +194,7 @@ pub(crate) fn due(days: &[u8], at: &str, last: i64, now: Local) -> Option<i64> {
 /// one that was due then. One that was started by hand takes none that is still
 /// to come.
 pub(crate) fn turn(days: &[u8], at: &str, last: i64, began: Local) -> i64 {
-    due(days, at, last, began).unwrap_or(last)
+    due(days, at, last, began).unwrap_or(taken(last, began))
 }
 
 /// Days from `now` to its next turn.
@@ -202,10 +203,22 @@ pub(crate) fn next(days: &[u8], at: &str, last: i64, now: Local) -> Option<u32> 
         return Some(0);
     }
     let time = crate::cache::parse_time(at).ok()?;
+    let last = taken(last, now);
     (0..=7).find(|n| {
         let day = now.day + i64::from(*n);
         on_day(days, day) && day > last && (*n > 0 || now.time < time)
     })
+}
+
+/// The last day whose turn is taken, of `last`, which was kept: one well in the
+/// future was taken while the clock was wrong, and is yesterday instead. By a
+/// day it can be after a change of the time zone.
+fn taken(last: i64, now: Local) -> i64 {
+    if last > now.day + 1 {
+        now.day - 1
+    } else {
+        last
+    }
 }
 
 /// The name a backup of the settings is sent by on day `day`: one for each
@@ -551,10 +564,17 @@ mod tests {
         assert_eq!(daily.due(MONDAY - 5, at(MONDAY, 1, 0)), Some(MONDAY - 1));
         assert_eq!(daily.due(0, at(MONDAY, 1, 0)), Some(MONDAY - 1));
         assert_eq!(
-            daily.due(MONDAY + 9, at(MONDAY, 3, 0)),
+            daily.due(MONDAY + 1, at(MONDAY, 3, 0)),
             None,
             "the clock went back"
         );
+        // It was a year ahead: not a year without a turn, nor one too many.
+        let ahead = turn(&daily.days, &daily.at, MONDAY, at(MONDAY + 365, 2, 30));
+        assert_eq!(daily.due(ahead, at(MONDAY + 1, 1, 0)), None);
+        assert_eq!(daily.next(ahead, at(MONDAY + 1, 1, 0)), Some(0));
+        assert_eq!(daily.due(ahead, at(MONDAY + 1, 2, 30)), Some(MONDAY + 1));
+        let by_hand = turn(&daily.days, &daily.at, ahead, at(MONDAY + 1, 1, 0));
+        assert_eq!(daily.due(by_hand, at(MONDAY + 1, 2, 30)), Some(MONDAY + 1));
         let two = plan("x", &[0, 4]);
         assert_eq!(two.due(MONDAY, at(MONDAY + 3, 12, 0)), None);
         assert_eq!(two.due(MONDAY, at(MONDAY + 4, 2, 30)), Some(MONDAY + 4));

@@ -89,12 +89,16 @@ pub fn refill(config: &Path, dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .into_iter()
         .map(|(name, path, dir)| (name.replace('\\', "/"), path, dir))
         .filter(|(name, path, dir)| {
-            !dir && never_empty(name)
-                && fs::metadata(path).is_ok_and(|m| m.len() == 0)
-                && !fs::metadata(crate::record::tmp_of(path)).is_ok_and(|m| m.len() > 0)
+            !dir && never_empty(name) && fs::metadata(path).is_ok_and(|m| m.len() == 0)
         })
         .map(|(name, path, _)| (name, path))
         .collect();
+    // The start takes the copy beside one, but only after a repair of the
+    // stick: another computer may have done that already.
+    empty.retain(|(_, path)| match fs::read(crate::record::tmp_of(path)) {
+        Ok(copy) if !copy.is_empty() => crate::record::save(path, &copy).is_err(),
+        _ => true,
+    });
     let mut filled = Vec::new();
     if empty.is_empty() {
         return filled;
@@ -1376,13 +1380,14 @@ mod tests {
             fs::write(file(f), "").unwrap();
         }
         back_up(&config, &dir, 3000).unwrap().unwrap();
-        // One has a whole copy beside it, which is newer: it is read by itself.
+        // One has a whole copy beside it, which is newer.
         fs::write(crate::record::tmp_of(&docker), "{\"on\":true}").unwrap();
         let filled = refill(&config, &dirs);
         let from = dir.join("stick-2000.tar");
         assert_eq!(filled, [("config/paritas/shares.json".to_string(), from)]);
         assert!(fs::read_to_string(&shares).unwrap().contains("media"));
-        for f in others.iter().chain(&["paritas/docker.json"]) {
+        assert_eq!(fs::read(&docker).unwrap(), b"{\"on\":true}");
+        for f in &others {
             assert_eq!(fs::read(file(f)).unwrap(), b"", "{f}");
         }
         fs::remove_dir_all(&root).unwrap();

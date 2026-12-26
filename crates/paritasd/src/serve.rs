@@ -2965,6 +2965,8 @@ impl Shared<'_> {
                 ))),
             }
         }
+        // The cache is named in the shares' file, which may be one of those.
+        self.refill_settings();
         self.mount_cache(events);
     }
 

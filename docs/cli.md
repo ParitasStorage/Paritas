@@ -2373,8 +2373,9 @@ would drop what the newer version put in it.
   the system from the stick).
 
   - **`update install [VERSION]`** downloads a release (the newest
-    release that is newer than the one running, if no version is given; a test release is
-    installed only by its name, and if only such a one is newer, it is named) and puts it on the stick, showing how it
+    release that is newer than the one running, if no version is given;
+    test releases are left out, unless one is running and no finished one
+    is newer) and puts it on the stick, showing how it
     goes; with `--file <ZIP>`, installs a release zip
     (`paritas-<version>.zip`) downloaded by hand, for a server without
     internet access. The zip is checked before the stick's system
@@ -2409,7 +2410,9 @@ would drop what the newer version put in it.
   menu marks **Update** with *New* until it is installed. Only the list is
   asked for: nothing about the server is sent. *Look for a new version every
   day* turns that off, and *Show development versions* counts test releases
-  too; both are kept on the server. Its *Allow unsigned update files*
+  too; both are kept on the server. While a test release runs, as all are
+  before 1.0.0, the next one is told of and listed in any case, until a
+  finished version is newer. Its *Allow unsigned update files*
   box does what `--allow-unsigned` does, for the upload, after a warning.
 
 ### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--hours <FROM-TO>] [--array <UUID>] [DEVICES]...`

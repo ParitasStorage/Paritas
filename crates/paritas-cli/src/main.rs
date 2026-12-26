@@ -4386,7 +4386,8 @@ fn web(
         certs = Some(own.clone());
         if https { Some(own.config()?) } else { None }
     } else if https {
-        let create = cert.is_none();
+        // Never over a key someone named.
+        let create = cert.is_none() && key.is_none();
         let (cert, key) = paritas_web::tls::paths(cert, key);
         let loaded = paritas_web::tls::load(&cert, &key, create)?;
         if loaded.created {
@@ -5041,13 +5042,14 @@ fn parse_uuid(s: &str) -> Option<paritas_core::format::Uuid> {
     Some(paritas_core::format::Uuid(b))
 }
 
-/// The release to install where none was named: the newest, but never a test
-/// release unasked. Why there is none, if so.
+/// The release to install where none was named: the newest, but a test release
+/// only where one is running. Why there is none, if so.
 fn newest_of(list: &[paritasd::update::Release], running: &str) -> Result<String, String> {
     let mut newer = list.iter().filter(|r| r.newer && r.zip_url.is_some());
     let test = newer.clone().next();
     match (newer.find(|r| !r.prerelease), test) {
         (Some(r), _) => Ok(r.version.clone()),
+        (None, Some(r)) if paritasd::update::is_beta(running) => Ok(r.version.clone()),
         (None, Some(r)) => Err(format!(
             "{0} is newer than {running}, but a test release, which is installed only by its name: \
              `paritas system update install {0}`",
@@ -5068,19 +5070,22 @@ mod tests {
             zip_url: Some("https://example.com/x.zip".into()),
             ..Default::default()
         };
-        let old = release("0.8.0", false, true);
-        let test = release("0.9.9", true, true);
+        // Where one is running, the next one is what is wanted.
+        let next = [release("0.9.10", true, true)];
+        assert_eq!(newest_of(&next, "0.9.9"), Ok("0.9.10".into()));
+        let old = release("1.0.0", false, true);
+        let test = release("1.1.0-rc.1", true, true);
         let list = [test.clone(), old.clone()];
-        let why = newest_of(&list, "0.8.0").unwrap_err();
-        assert!(why.contains("install 0.9.9`"), "{why}");
+        let why = newest_of(&list, "1.0.0").unwrap_err();
+        assert!(why.contains("install 1.1.0-rc.1`"), "{why}");
         let list = [
             release("1.1.0-rc.1", true, true),
-            release("1.0.0", true, false),
+            release("1.1.0", true, false),
             test,
         ];
-        assert_eq!(newest_of(&list, "0.8.0"), Ok("1.0.0".into()));
-        let why = newest_of(&[old], "0.8.0").unwrap_err();
-        assert_eq!(why, "0.8.0 is the newest release");
+        assert_eq!(newest_of(&list, "1.0.0"), Ok("1.1.0".into()));
+        let why = newest_of(&[old], "1.0.0").unwrap_err();
+        assert_eq!(why, "1.0.0 is the newest release");
     }
 
     use super::*;

@@ -1226,6 +1226,19 @@ test('development versions are listed only when asked for, and that is kept', as
   assert.doesNotMatch(await d.js(listed), /-rc/);
   assert.equal(await d.js('document.getElementById("update-announce").checked'), true);
   assert.equal(await d.text('#mark-update'), 'New');
+  // Where a beta runs and nothing finished is newer, the next beta is offered.
+  assert.deepEqual(await d.js(`(() => {
+    const kept = releases, r = (version, prerelease, newer) => ({ version, prerelease, newer, zip_url: 'x' });
+    const shown = () => [...document.querySelectorAll('#update-releases strong')].map((x) => x.textContent).join();
+    const out = [];
+    releases = [r('0.9.11', true, true), r('0.9.10', true, true), r('0.9.9', true, false)];
+    runsBeta = true; drawReleases(); out.push(shown());
+    runsBeta = false; drawReleases(); out.push(shown());
+    releases = [r('1.1.0-rc.1', true, true), r('1.0.0', false, true)];
+    runsBeta = true; drawReleases(); out.push(shown());
+    releases = kept; drawReleases();
+    return out;
+  })()`), ['0.9.11', '', '1.0.0']);
   await d.set('update-development', true);
   assert.match(await d.js(listed), /-rc/);
   await sleep(400);

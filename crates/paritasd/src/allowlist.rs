@@ -434,6 +434,11 @@ fn rules(
                 "-p udp --dport 68 -j RETURN"
             },
         );
+        // A virtual machine that asks the server for its first address has none
+        // yet. Nobody is reached over the internet with that.
+        if !six {
+            add(HERE, "-s 0.0.0.0/32 -p udp --dport 67 -j RETURN");
+        }
         // Tailscale's own packets, straight from another device of the user's:
         // it answers none it does not know the key of.
         add(HERE, "-p udp --dport 41641 -j RETURN");
@@ -671,6 +676,9 @@ mod tests {
             let text = rules(&settings, &here(), &BTreeSet::new(), six);
             assert!(text.contains("-A PARITAS-APPS -m conntrack ! --ctstate DNAT -j RETURN\n"));
             assert!(!text.contains("ctstatus"));
+            // The virtual machines get their addresses from the server.
+            let asks = "-A PARITAS-HERE -s 0.0.0.0/32 -p udp --dport 67 -j RETURN\n";
+            assert_eq!(text.contains(asks), !six);
             assert!(text.contains("-A PARITAS-APPS -j DROP\n"));
         }
     }

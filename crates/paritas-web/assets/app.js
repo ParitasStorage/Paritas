@@ -3672,8 +3672,11 @@ let releasesRead = false;
 // The mark in the menu, on every page: read now and then.
 let updateMarkReadAt = 0;
 const UPDATE_MARK_EVERY_MS = 10 * 60000;
+let runsBeta = false;
 function markUpdate(u) {
   updateMarkReadAt = Date.now();
+  // Until 1.0.0 every version is a beta: whoever runs one is offered the next.
+  runsBeta = /-/.test(u.running || '') || /^v?0\./.test(u.running || '');
   if (u.restart_needed) setMark('update', 'Restart', 'warn');
   else setMark('update', u.newer ? 'New' : '', 'busy');
 }
@@ -3786,12 +3789,15 @@ async function loadReleases() {
 let releases = [];
 
 function drawReleases() {
-  const list = releases.filter((r) => !r.prerelease || $('update-development').checked);
-  const newer = releases.filter((r) => r.newer && !r.prerelease);
+  const finished = releases.filter((r) => r.newer && !r.prerelease);
+  const newer = finished.length || !runsBeta ? finished : releases.filter((r) => r.newer).slice(0, 1);
+  const list = releases.filter((r) => !r.prerelease || newer.includes(r) || $('update-development').checked);
   $('update-releases-note').textContent = !releases.length
     ? 'No release is published yet.'
     : !releases.some((r) => !r.prerelease)
-      ? 'No finished release is published yet, only development versions.'
+      ? newer.length
+        ? `${newer[0].version} is newer than the beta running. Tick “Show development versions” to see all of them.`
+        : 'No finished release is published yet, only development versions.'
     : newer.length
       ? `${newer[0].version} is newer than the version running.`
       : 'The version running is the newest.';

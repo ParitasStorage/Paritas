@@ -43,6 +43,11 @@ ExecStart=/usr/local/sbin/paritas serve --wait 120 --if-disks-missing hold
 # shell), this finds none and fails; that must not count as the service
 # failing, or Restart= below would start it again.
 ExecStop=-/usr/local/sbin/paritas stop --exit
+# While the system shuts down, no next server comes: if this one died, or was
+# killed as below, its devices would wait for it for ever, and the machine with
+# them, which would not go off. What was not written yet is lost with them, as
+# in a power cut.
+ExecStopPost=-/bin/sh -c 'test "$$(systemctl is-system-running)" != stopping || exec /usr/local/sbin/paritas release-devices'
 # Stopping waits for the array to be marked clean. If it is still refused
 # (a device in use) after this long, systemd kills the server: the array is
 # then left unclean, and resynced at the next start.

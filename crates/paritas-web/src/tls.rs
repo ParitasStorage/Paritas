@@ -123,11 +123,28 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> Result<(), String> {
     paritasd::record::save(path, contents.as_bytes()).map_err(|e| fail(path, "write", e))
 }
 
-/// Loads the certificate and key at `cert` and `key`. If neither exists
-/// and `create` is set, makes a self-signed pair there first.
+/// Whether there is no whole pair at `cert` and `key`, and nothing of worth: a
+/// power cut while the first pair was made can leave one of them, or empty
+/// files. A certificate an authority signed is somebody's, also without its key.
+fn no_pair(cert: &Path, key: &Path) -> bool {
+    let none = |p: &Path| {
+        std::fs::metadata(p).map_or_else(
+            |e| e.kind() == std::io::ErrorKind::NotFound,
+            |m| m.len() == 0,
+        )
+    };
+    if none(cert) {
+        return true;
+    }
+    none(key)
+        && CertificateDer::from_pem_file(cert).is_ok_and(|c| self_signed(c.as_ref()) == Some(true))
+}
+
+/// Loads the certificate and key at `cert` and `key`. If there is no pair
+/// and `create` is set, makes a self-signed one there first.
 pub fn load(cert: &Path, key: &Path, create: bool) -> Result<Tls, String> {
     let mut created = false;
-    if create && !cert.exists() && !key.exists() {
+    if create && no_pair(cert, key) {
         let (cert_pem, key_pem) = make_certificate()?;
         write_private(key, &key_pem)?;
         write_private(cert, &cert_pem)?;
@@ -238,6 +255,14 @@ mod tests {
         let (_, other_key) = make_certificate().unwrap();
         std::fs::write(&key, other_key).unwrap();
         assert!(load(&cert, &key, true).is_err());
+        // A power cut while the first pair was made: another is made.
+        for (gone, emptied) in [(&cert, &key), (&key, &cert)] {
+            std::fs::remove_file(gone).unwrap();
+            assert!(load(&cert, &key, true).unwrap().created);
+            std::fs::write(emptied, "").unwrap();
+            assert!(load(&cert, &key, false).is_err());
+            assert!(load(&cert, &key, true).unwrap().created);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
