@@ -1398,6 +1398,8 @@ mod tests {
         assert_eq!(compare_versions("1.0-rc.1", "1.0-rc"), Ordering::Greater);
         assert_eq!(compare_versions("1.0-2", "1.0-beta"), Ordering::Less);
         assert_eq!(compare_versions("0.10.0", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.9.10", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.9.10", "0.10.0"), Ordering::Less);
         assert_eq!(compare_versions("v1.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
         assert_eq!(

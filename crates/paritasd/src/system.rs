@@ -578,7 +578,11 @@ fn check_vlans(network: &mut Networks) -> Result<(), String> {
 /// Whether a file in systemd-networkd's folder is written by Paritas.
 #[cfg(any(test, target_os = "linux"))]
 fn is_ours(file: &str) -> bool {
-    file == NETWORK_FILE || file.starts_with("11-paritas-") || file.starts_with("12-paritas-")
+    // On the stick, each has a copy beside it (see [`crate::record`]).
+    !file.ends_with(".tmp")
+        && (file == NETWORK_FILE
+            || file.starts_with("11-paritas-")
+            || file.starts_with("12-paritas-"))
 }
 
 /// The metric of the routes over VLANs: above that of systemd-networkd's
@@ -1682,6 +1686,7 @@ mod tests {
             ]
         );
         assert!(names.iter().all(|n| is_ours(n)) && !is_ours("80-wired.network"));
+        assert!(!is_ours("10-paritas.network.tmp"), "the copy beside it");
         // Each interface's file names its VLANs, in its [Network] part.
         assert!(files["10-paritas.network"].ends_with("VLAN=enp2s0.20\nVLAN=enp2s0.30\n"));
         let dhcp = &files["11-paritas-enp3s0.network"];
