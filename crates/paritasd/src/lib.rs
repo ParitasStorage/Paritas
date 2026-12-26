@@ -91,6 +91,7 @@ pub mod vms;
 
 pub mod acme;
 mod aligned;
+pub mod allowlist;
 mod chunkio;
 mod fault;
 #[cfg(test)]

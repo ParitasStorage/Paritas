@@ -708,6 +708,13 @@ enum Command {
         #[command(subcommand)]
         action: mirror::MirrorCommand,
     },
+    /// Who may reach the server: the networks it is in and Tailscale, unless
+    /// more is allowed. Shows it, or changes what is given. The Paritas OS
+    /// only; needs paritas serve.
+    Allowlist {
+        #[command(flatten)]
+        change: remote::AllowlistChange,
+    },
     /// Tailscale: reach the server from anywhere, over a private network of
     /// your own devices. The Paritas OS only; needs paritas serve.
     Tailscale {
@@ -959,6 +966,7 @@ fn main() -> ExitCode {
         Command::Transfers { action } => remote::transfers_cmd(action),
         Command::Mirror { action } => mirror::mirror_cmd(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
+        Command::Allowlist { change } => remote::allowlist_cmd(change),
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
         Command::ReleaseDevices => release_devices(),
@@ -1186,6 +1194,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Vms(_)
         | Response::VmImages(_)
         | Response::ContainerDetail(_)
+        | Response::Allowlist(_)
         | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -2336,6 +2345,9 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        allowlist: Arc::new(paritasd::allowlist::Allowlist::new(
+            machines::managed().then(|| paritasd::allowlist::DEFAULT_CONFIG.into()),
+        )),
         receiving: Arc::new(mirror::serve_receiving()),
         sending: Arc::new(mirror::serve_sending(state_dir.join("mirror-runs.json"))),
         acme: Arc::new(paritasd::acme::Acme::new(
@@ -2376,6 +2388,26 @@ fn serve(
     options.vms.set_tell(warn());
     if let Some(why) = paritasd::update::started_from_another() {
         warn()("The system came from another drive", &why);
+    }
+    {
+        // Before anything is there to be reached, and for as long as the
+        // program runs: the server's networks can change.
+        let tell = |why: String| {
+            warn()(
+                "The allowlists are not in use",
+                &format!("Who may reach the server is not limited as chosen: {why}"),
+            );
+        };
+        options.allowlist.keep(true).map(tell);
+        let (allowlist, tell) = (Arc::clone(&options.allowlist), warn());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                if let Some(why) = allowlist.keep(false) {
+                    tell("The allowlists are not in use", &why);
+                }
+            }
+        });
     }
     // The installed packages, before anything waits for disks.
     if let Some(why) = options.packages.start() {

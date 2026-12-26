@@ -672,7 +672,12 @@ impl Receiving {
         let stays: Vec<Sender> = kept
             .senders
             .iter()
-            .filter(|s| now < s.invited.saturating_add(WAITS) || self.used(&kept, s, shares))
+            // One whose old copies were removed was used, even if all of it is
+            // gone now: then it is needed to bring that back.
+            .filter(|s| {
+                let new = now < s.invited.saturating_add(WAITS);
+                new || s.door.opened > 0 || self.used(&kept, s, shares)
+            })
             .cloned()
             .collect();
         if stays.len() < kept.senders.len() {
@@ -1020,6 +1025,10 @@ mod tests {
             "{subject}"
         );
         assert!(text.contains("cannot be opened without"), "{text}");
+        assert!(rig.r.info(shares).senders[0].alarm);
+        // A thief who took everything does not have the sender forgotten.
+        std::fs::remove_file(at.join("config")).unwrap();
+        rig.r.tidy(shares, now + 3600);
         assert!(rig.r.info(shares).senders[0].alarm);
         rig.r.settle(&i.name, true, &tops).unwrap();
         let names = |d: &str| {

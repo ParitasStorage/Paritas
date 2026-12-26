@@ -151,7 +151,7 @@
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="shut down turn off power poweroff switch restart reboot host name time zone clock ssh keys root password two-step 2fa totp authenticator kernel options boot parameters quirks log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
         <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
-        <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
+        <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="allowlist firewall whitelist block open port ipv6 public network who may reach tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
         <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk quiet hours night digest daily summary"><span class="side-text">Notification Delivery</span></a></li>
@@ -2472,7 +2472,7 @@
       </div>
     </div>
     <section class="panel locked" data-locked hidden>
-      <p>Log in to see and change how the server is reached from elsewhere.</p>
+      <p>Log in to see and change who reaches the server, and how it is reached from elsewhere.</p>
     </section>
     <div class="stack" id="remote-page" hidden>
       <p class="callout info" id="ts-unavailable" hidden></p>
@@ -2546,6 +2546,37 @@
           </table>
         </div>
       </section>
+      <form id="allow-form" class="stack settings-form" novalidate hidden>
+        <section class="panel">
+          <div class="panel-head"><h2>Allowlists</h2><span id="allow-badge"></span></div>
+          <p class="note">Who may reach this server. Your own networks and Tailscale always may. What comes from anywhere
+            else is dropped, also where your router does not keep the internet out.</p>
+          <p class="callout crit" id="allow-error-now" hidden></p>
+          <label class="confirm"><input type="checkbox" id="allow-on"> <span>Use the allowlists</span></label>
+          <p class="callout warn" id="allow-off-note" hidden>Everyone who finds this server can try to log in, and use
+            its public shares.</p>
+          <div class="field-grid" id="allow-more">
+            <span class="field-label">Always allowed</span>
+            <div><span class="mono" id="allow-here"></span>
+              <p class="field-note">The networks the server is in, every private network, and Tailscale.</p></div>
+            <label for="allow-networks">Also allowed</label>
+            <div>
+              <textarea id="allow-networks" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="203.0.113.7&#10;2001:db8:12::/48"></textarea>
+              <p class="field-note">Networks or addresses, one on each line: a friend’s, or your other networks if they have
+                public IPv6 addresses.</p>
+            </div>
+            <span class="field-label">Open to everyone</span>
+            <div id="allow-open"></div>
+          </div>
+          <p class="note" id="allow-refused"></p>
+        </section>
+        <div class="apply-bar" id="allow-actions">
+          <p class="form-error" id="allow-form-error" role="alert"></p>
+          <span class="apply-state muted" id="allow-state">No changes</span>
+          <button type="button" class="button secondary" id="allow-reset" disabled>Reset</button>
+          <button type="submit" class="button primary" id="allow-submit" disabled>Apply</button>
+        </div>
+      </form>
     </div>
   </div>
 

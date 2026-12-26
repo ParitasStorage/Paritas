@@ -869,12 +869,13 @@ fixed: guesses of the password sent all at once were not all counted; eight slow
 the whole page; one address could take every connection; permissions were set by a file's name,
 which someone writing to the share could have made a link meanwhile.
 
-- **The server answers on every address it has** (read in the code, 2026-12-25). The web page, the shares over SMB,
-  NFS, SSH and Mirror Backup's two ports listen on all of them, a public IPv6 address too, if the network gives it one. The
-  image has no firewall. Most home routers let nothing in that was not asked for from inside, over IPv6 as well; where one does,
-  only each service's own login is in the way, and a *Public* share has none. (SSH takes keys only.) To be
-  decided: the home network and Tailscale only, unless someone chooses otherwise, for each service. It is hard to make narrower
-  once servers rely on it. Until then the guide says: open no port on the router.
+- **What the allowlists do not do** (built 2026-12-25). Only the networks the server is in, private ones and Tailscale reach it,
+  unless more is allowed (*Settings › Remote Access*). Not yet:
+  - Containers that are open to everyone are so over IPv4 only: over IPv6, Docker mostly has a program on the server pass the
+    connection on, which is closed to public addresses like the server itself.
+  - Each service has the same networks; there is no list of its own for one.
+  - What a container in the server's own network, or one with an address of its own in the home's, offers is not covered by
+    *Docker Containers*: the first counts as the server, and the second as a device of its own.
 - **Nobody else has reviewed it.** What the network reaches and the parity engine deserve a second
   reader before 1.0.0.
 - **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random

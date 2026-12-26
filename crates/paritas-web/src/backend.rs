@@ -384,6 +384,17 @@ pub trait Backend: Send + Sync {
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
     }
+    /// Who may reach the server.
+    fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {
+        Err(paritasd::allowlist::NOT_MANAGED.into())
+    }
+    /// Changes who may reach the server.
+    fn set_allowlist(
+        &self,
+        _settings: paritasd::allowlist::AllowlistSettings,
+    ) -> Result<String, String> {
+        Err(paritasd::allowlist::NOT_MANAGED.into())
+    }
     /// Turns Tailscale on or off, or changes what it does.
     fn set_tailscale(
         &self,
@@ -1632,6 +1643,22 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+
+        fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {
+            match self.ask(&Request::Allowlist)? {
+                Some(Response::Allowlist(a)) => Ok(*a),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_allowlist(
+            &self,
+            settings: paritasd::allowlist::AllowlistSettings,
+        ) -> Result<String, String> {
+            self.done(&Request::SetAllowlist { settings })
         }
 
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

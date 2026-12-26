@@ -202,3 +202,96 @@
 
   window.paritasRemote = { show, clear };
 })();
+
+// Settings › Remote Access: the allowlists, who may reach the server.
+(() => {
+  const NAMES = { web: 'This Web Page', shares: 'Shares', ssh: 'SSH', mirror: 'Mirror Backup, for copies of other servers', containers: 'Docker Containers with published ports' };
+  let info = null;
+  let saved = null;
+
+  function form() {
+    const open = [...$('allow-open').querySelectorAll('input:checked')].map((b) => b.value);
+    const networks = $('allow-networks').value.split(/[\s,]+/).filter(Boolean);
+    return { enabled: $('allow-on').checked, open, networks };
+  }
+  const changed = () => saved !== null && JSON.stringify(form()) !== saved;
+
+  function fill() {
+    const s = info.settings;
+    $('allow-on').checked = s.enabled;
+    $('allow-networks').value = s.networks.join('\n');
+    $('allow-open').replaceChildren(...Object.entries(NAMES).map(([value, words]) => el('label', { className: 'confirm' }, el('input', { type: 'checkbox', value, checked: s.open.includes(value) }), ' ', el('span', {}, words))));
+    $('allow-form-error').textContent = '';
+    saved = JSON.stringify(form());
+  }
+
+  function sync() {
+    const c = changed();
+    const on = $('allow-on').checked;
+    $('allow-more').hidden = !on;
+    $('allow-off-note').hidden = on;
+    $('allow-submit').disabled = $('allow-reset').disabled = !c;
+    $('allow-state').textContent = c ? 'Not applied yet' : 'No changes';
+    $('allow-state').className = `apply-state ${c ? 'warn-text' : 'muted'}`;
+    $('allow-actions').classList.toggle('changed', c);
+  }
+
+  async function refresh() {
+    if (!session.logged_in || route !== 'settings/remote') return;
+    let now = null;
+    try {
+      const response = await fetch('/api/allowlist', { cache: 'no-store', headers: { 'X-Paritas-Background': '1' } });
+      if (response.ok) now = (await response.json()).allowlist;
+    } catch {
+      // The status poll reports a lost connection.
+    }
+    $('allow-form').hidden = !now || Boolean(now.unavailable);
+    if ($('allow-form').hidden) return;
+    const other = !info || JSON.stringify(info.settings) !== JSON.stringify(now.settings);
+    info = now;
+    const on = info.settings.enabled;
+    $('allow-badge').replaceChildren(el('span', { className: `badge ${info.error ? 'crit' : on ? 'ok' : 'warn'}` }, info.error ? 'Not in use' : on ? 'On' : 'Off'));
+    $('allow-error-now').hidden = !info.error;
+    $('allow-error-now').textContent = info.error ? `Who may reach the server is not limited as chosen: ${info.error}` : '';
+    $('allow-here').textContent = info.here.join(', ');
+    $('allow-refused').textContent = on ? `${info.refused.toLocaleString()} ${info.refused === 1 ? 'attempt' : 'attempts'} from elsewhere dropped since this was last changed.` : '';
+    if (other) fill();
+    sync();
+  }
+
+  for (const event of ['input', 'change']) $('allow-form').addEventListener(event, sync);
+  $('allow-reset').addEventListener('click', () => {
+    fill();
+    sync();
+  });
+  $('allow-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!changed()) return;
+    const settings = form();
+    if (!settings.enabled && info.settings.enabled && !window.confirm('Turn the allowlists off? Everyone who finds this server can then try to log in, and use its public shares.')) return;
+    $('allow-submit').disabled = true;
+    $('allow-form-error').textContent = '';
+    const [ok, res] = await post('/api/allowlist', settings);
+    if (!ok) {
+      $('allow-form-error').textContent = capitalise(res.error || 'That did not work.');
+      sync();
+      return;
+    }
+    showNotice('ok', capitalise(res.done));
+    info = null;
+    await refresh();
+  });
+  setInterval(refresh, 5000);
+  const page = window.paritasRemote;
+  window.paritasRemote = {
+    show() {
+      page.show();
+      refresh();
+    },
+    clear() {
+      page.clear();
+      info = saved = null;
+      $('allow-form').hidden = true;
+    },
+  };
+})();

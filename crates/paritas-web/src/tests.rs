@@ -2853,3 +2853,35 @@ fn file_transfers() {
     assert_eq!(jobs["jobs"][0]["kind"], "transfer");
     assert_eq!(send("/api/transfers/forget", r#"{"name":"Old"}"#).0, 200);
 }
+
+/// Nobody shuts themselves out with the allowlists.
+#[test]
+fn the_allowlists_keep_who_sets_them() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let (cookie, csrf) = login(&app);
+    let send = |from: &str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            remote: Some(format!("{from}:40000").parse().unwrap()),
+            ..post("/api/allowlist", body)
+        })
+    };
+    let on = r#"{"enabled":true,"open":[],"networks":[]}"#;
+    assert_eq!(send("192.168.1.9", on).status, 200);
+    // Through the network the server is in, with a public address.
+    assert_eq!(send("[2001:db8:12:34::9]", on).status, 200);
+    let r = send("[::ffff:203.0.113.9]", on);
+    assert_eq!(r.status, 409);
+    assert!(json(&r)["error"].as_str().unwrap().contains("203.0.113.9"));
+    for body in [
+        r#"{"enabled":true,"open":["web"],"networks":[]}"#,
+        r#"{"enabled":true,"open":[],"networks":["203.0.113.0/24"]}"#,
+        r#"{"enabled":false,"open":[],"networks":[]}"#,
+    ] {
+        assert_eq!(send("203.0.113.9", body).status, 200, "{body}");
+    }
+    let bad = r#"{"enabled":true,"open":[],"networks":["0.0.0.0/0"]}"#;
+    assert_eq!(send("192.168.1.9", bad).status, 400);
+}

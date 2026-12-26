@@ -607,6 +607,25 @@ test('remote access: on, logged in, and a network shared', async () => {
   await d.until('!document.getElementById("ts-on").hidden');
 });
 
+test('allowlists: who may reach the server, and off again', async () => {
+  await d.go('settings/remote');
+  await d.until('!document.getElementById("allow-form").hidden && /2001:db8/.test(document.getElementById("allow-here").textContent)');
+  assert.equal(await d.text('#allow-badge'), 'On');
+  assert.deepEqual(await d.js('[...document.querySelectorAll("#allow-open input:checked")].map((b) => b.value)'), ['containers']);
+  assert.equal(await d.js('document.getElementById("allow-submit").disabled'), true);
+  await d.set('allow-networks', 'everywhere');
+  await d.press('#allow-actions', 'Apply');
+  await d.until('/no network/.test(document.getElementById("allow-form-error").textContent)');
+  await d.set('allow-networks', '203.0.113.7, 2001:db8:5::1/48');
+  await d.js('document.querySelector("#allow-open input[value=ssh]").click()');
+  await d.press('#allow-actions', 'Apply');
+  await d.until('document.getElementById("allow-state").textContent === "No changes" && /203.0.113.7.32\\n2001:db8:5::.48/.test(document.getElementById("allow-networks").value)');
+  await d.js('window.confirm = () => true; document.getElementById("allow-on").click()');
+  assert.equal(await d.js('document.getElementById("allow-off-note").hidden'), false);
+  await d.press('#allow-actions', 'Apply');
+  await d.until('document.getElementById("allow-badge").textContent === "Off"');
+});
+
 test('mirror backup: a share is sent, a server invited, files got back', async () => {
   await d.go('mirror');
   await d.until('document.querySelectorAll("#mirror-copies > li").length === 2');

@@ -687,6 +687,13 @@ pub enum Request {
         /// The package.
         name: String,
     },
+    /// Who may reach the server (see [`crate::allowlist`]).
+    Allowlist,
+    /// Change who may reach the server.
+    SetAllowlist {
+        /// All that is chosen.
+        settings: crate::allowlist::AllowlistSettings,
+    },
     /// Tailscale (see [`crate::tailscale`]).
     Tailscale,
     /// Turn Tailscale on or off, or change what it does.
@@ -1129,6 +1136,7 @@ impl Request {
                 | Request::InstallPackage { .. }
                 | Request::RemovePackage { .. }
                 | Request::SetTailscale { .. }
+                | Request::SetAllowlist { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
                 | Request::SetMirrorReceiving { .. }
@@ -1192,6 +1200,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::Allowlist
                 | Request::MirrorReceiving
                 | Request::MirrorSending
                 | Request::MirrorKey
@@ -1306,6 +1315,8 @@ pub enum Response {
     Acme(crate::acme::AcmeInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::Allowlist`].
+    Allowlist(Box<crate::allowlist::AllowlistInfo>),
     /// The answer to [`Request::MirrorReceiving`].
     MirrorReceiving(crate::mirror_backup::receiving::ReceivingInfo),
     /// The answer to [`Request::InviteMirror`]: the text to carry over. It is

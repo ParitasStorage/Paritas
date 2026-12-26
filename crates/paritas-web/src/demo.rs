@@ -574,6 +574,7 @@ pub struct Demo {
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
+    allowlist: Mutex<paritasd::allowlist::AllowlistSettings>,
     mirror: crate::demo_mirror::DemoMirror,
     ups: crate::demo_ups::DemoUps,
     sas: crate::demo_sas::DemoSas,
@@ -1596,6 +1597,7 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
+            allowlist: Default::default(),
             mirror: Default::default(),
             ups: Default::default(),
             sas: Default::default(),
@@ -2406,6 +2408,28 @@ impl Backend for Demo {
     fn mirror(&self, ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
         let shares: Vec<String> = self.share_names().into_iter().collect();
         self.mirror.answer(ask, &shares)
+    }
+
+    fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {
+        Ok(paritasd::allowlist::AllowlistInfo {
+            settings: self.allowlist.lock().unwrap().clone(),
+            here: vec!["192.168.1.0/24".into(), "2001:db8:12:34::/64".into()],
+            refused: 17,
+            ..Default::default()
+        })
+    }
+
+    fn set_allowlist(
+        &self,
+        settings: paritasd::allowlist::AllowlistSettings,
+    ) -> Result<String, String> {
+        let on = settings.enabled;
+        *self.allowlist.lock().unwrap() = settings;
+        Ok(if on {
+            "the allowlists are in use".into()
+        } else {
+            "the allowlists are off: everyone who finds the server can reach it".into()
+        })
     }
 
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {

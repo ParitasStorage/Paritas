@@ -43,6 +43,78 @@ pub enum TailscaleCommand {
     Logout,
 }
 
+/// What `paritas allowlist` changes.
+#[derive(clap::Args)]
+pub struct AllowlistChange {
+    /// Use the allowlists (true), or let everyone reach everything (false).
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    enabled: Option<bool>,
+    /// The services everyone may reach, comma separated: web, shares, ssh,
+    /// mirror, containers; "none" for none. Those given replace the ones
+    /// there were.
+    #[arg(long, value_name = "SERVICES", value_delimiter = ',')]
+    open: Vec<String>,
+    /// Networks and addresses that may reach the server too, comma separated,
+    /// such as 203.0.113.0/24 or 2001:db8::/48; "none" for none. Those given
+    /// replace the ones there were.
+    #[arg(long, value_name = "NETWORKS", value_delimiter = ',')]
+    networks: Vec<String>,
+}
+
+/// `paritas allowlist`.
+pub fn allowlist_cmd(change: AllowlistChange) -> CmdResult {
+    use paritasd::allowlist::Service;
+    let info = match ask(Request::Allowlist)? {
+        Response::Allowlist(info) => *info,
+        Response::Error(e) => return Err(e.into()),
+        _ => return Err("unexpected answer from paritas serve".into()),
+    };
+    if let Some(why) = info.unavailable {
+        return Err(why.into());
+    }
+    let mut settings = info.settings.clone();
+    settings.enabled = change.enabled.unwrap_or(settings.enabled);
+    if !change.open.is_empty() {
+        let names = change.open.iter().filter(|n| *n != "none");
+        settings.open = names
+            .map(|n| Service::parse(n.trim()))
+            .collect::<Result<_, _>>()?;
+    }
+    if !change.networks.is_empty() {
+        settings.networks = change.networks;
+        settings.networks.retain(|n| n != "none");
+    }
+    settings.check()?;
+    if settings != info.settings {
+        return done(ask(Request::SetAllowlist { settings })?);
+    }
+    if let Some(e) = &info.error {
+        println!("PROBLEM    not in use as chosen: {e}");
+    }
+    if !settings.enabled {
+        println!("allowlists off: everyone who finds the server can reach it");
+        return Ok(());
+    }
+    println!("allowlists on");
+    println!(
+        "always     private networks, Tailscale, {}",
+        info.here.join(", ")
+    );
+    if !settings.networks.is_empty() {
+        println!("also       {}", settings.networks.join(", "));
+    }
+    for s in Service::ALL {
+        let who = if settings.open.contains(&s) {
+            "everyone"
+        } else {
+            "these only"
+        };
+        println!("{:<10} {who}", s.name());
+    }
+    println!("refused    {} attempt(s) from elsewhere", info.refused);
+    Ok(())
+}
+
 fn info() -> Result<TailscaleInfo, Box<dyn std::error::Error>> {
     match ask(Request::Tailscale)? {
         Response::Tailscale(info) => Ok(*info),

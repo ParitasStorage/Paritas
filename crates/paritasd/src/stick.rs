@@ -549,6 +549,7 @@ impl Part {
                     "kernel-options",
                     "users/root",
                     "ssh/authorized_keys",
+                    "paritas/allowlists.json",
                 ]
                 .contains(&name)
                     || name.starts_with("network/")

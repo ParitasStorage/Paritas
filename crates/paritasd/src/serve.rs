@@ -160,6 +160,8 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// Who may reach the server.
+    pub allowlist: Arc<crate::allowlist::Allowlist>,
     /// Takes in the copies of other servers.
     pub receiving: Arc<crate::mirror_backup::receiving::Receiving>,
     /// Sends copies to other servers.
@@ -225,6 +227,7 @@ impl Default for ServeOptions {
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            allowlist: Arc::default(),
             receiving: Arc::default(),
             sending: Arc::default(),
             acme: Arc::default(),
@@ -909,6 +912,10 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::allowlist::answer(&options.allowlist, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2367,6 +2374,8 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Allowlist
+            | Request::SetAllowlist { .. }
             | Request::MirrorReceiving
             | Request::MirrorSending
             | Request::MirrorKey
@@ -5133,6 +5142,8 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Allowlist
+            | Request::SetAllowlist { .. }
             | Request::MirrorReceiving
             | Request::MirrorSending
             | Request::MirrorKey

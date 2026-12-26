@@ -110,6 +110,8 @@
 //! | `GET /api/packages` | `{"packages":{…}}` ([`PackagesInfo`](paritasd::packages::PackagesInfo)): the optional packages, and which are installed. Logged in. |
 //! | `GET /api/mirror` | `{"sending":{…},"receiving":{…}}` ([`SendingInfo`](paritasd::mirror_backup::sending::SendingInfo), [`ReceivingInfo`](paritasd::mirror_backup::receiving::ReceivingInfo)), or `{"unavailable":"…"}`. Logged in. |
 //! | `POST /api/mirror/…` | `key`, `enter`, `accept`, `forget`, `copy`, `copy/forget`, `copy/run`, `versions`, `restore`, `receiving`, `invite`, `end`: the requests of Mirror Backup (see [`Request`](paritasd::control::Request)). Logged in. |
+//! | `GET /api/allowlist` | `{"allowlist":{…}}` ([`AllowlistInfo`](paritasd::allowlist::AllowlistInfo)): who may reach the server. Logged in. |
+//! | `POST /api/allowlist` | An [`AllowlistSettings`](paritasd::allowlist::AllowlistSettings), all of it. 409 if it would shut out who asks. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
@@ -982,15 +984,16 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
-            "/api/packages" | "/api/tailscale" | "/api/transfers" | "/api/checksums"
-            | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images"
-            | "/api/mirror" => {
+            "/api/packages" | "/api/tailscale" | "/api/allowlist" | "/api/transfers"
+            | "/api/checksums" | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms"
+            | "/api/vms/images" | "/api/mirror" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/allowlist" => self.backend.allowlist().map(|a| json!({ "allowlist": a })),
                     "/api/checksums" => self.backend.checksums().map(|c| json!({ "checksums": c })),
                     "/api/sas" => self.backend.sas().map(|s| json!({ "sas": s })),
                     "/api/mirror" => Ok(self.mirror()),
@@ -1952,6 +1955,7 @@ impl<'a> App<'a> {
                 | "/api/packages/install"
                 | "/api/packages/remove"
                 | "/api/tailscale"
+                | "/api/allowlist"
                 | "/api/ups"
                 | "/api/checksums"
                 | "/api/change"
@@ -2892,6 +2896,35 @@ impl<'a> App<'a> {
                     }
                     Err(e) => Reply::error(400, &format!("settings: {e}")),
                 }
+            }
+            "/api/allowlist" => {
+                use paritasd::allowlist::{AllowlistSettings, Service};
+                let mut settings = match serde_json::from_value::<AllowlistSettings>(body.clone()) {
+                    Ok(s) => s,
+                    Err(e) => return Reply::error(400, &format!("settings: {e}")),
+                };
+                if let Err(e) = settings.check() {
+                    return Reply::error(400, &e);
+                }
+                // Not so that whoever asks for it is shut out by it.
+                let here = self.backend.allowlist().map(|a| a.here).unwrap_or_default();
+                if let Some(from) = req.remote.map(|r| r.ip().to_canonical())
+                    && !settings.lets_in(Service::Web, from, &here)
+                {
+                    return Reply::error(
+                        409,
+                        &format!(
+                            "you are at {from}, which this would shut out: add it to the networks, \
+                             or leave the web page open to everyone"
+                        ),
+                    );
+                }
+                let on = if settings.enabled { "on" } else { "off" };
+                log(
+                    req,
+                    &format!("change who may reach the server: allowlists {on}"),
+                );
+                Reply::done(self.backend.set_allowlist(settings))
             }
             "/api/tailscale" => {
                 match serde_json::from_value::<paritasd::tailscale::TailscaleSettings>(body.clone())
