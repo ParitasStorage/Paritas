@@ -1338,7 +1338,7 @@ mod tests {
 
     #[test]
     fn history_is_trimmed() {
-        let dir = std::env::temp_dir().join(format!("paritas-trim-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("paritas-health-trim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("d.jsonl");
         for i in 0..20 {
