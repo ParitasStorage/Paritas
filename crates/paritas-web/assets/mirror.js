@@ -185,6 +185,7 @@
       $('mirror-key-error').textContent = fail(body);
       return;
     }
+    $('mirror-key-text').textContent = '';
     $('mirror-key-dialog').close();
     showNotice('ok', capitalise(body.done));
     drawn = '';

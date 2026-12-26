@@ -607,6 +607,25 @@ test('remote access: on, logged in, and a network shared', async () => {
   await d.until('!document.getElementById("ts-on").hidden');
 });
 
+test('disks spin up in turn, under a limit', async () => {
+  await d.go('storage/settings');
+  await d.until('!document.getElementById("up-form").hidden && document.getElementById("up-base").value === "40"');
+  assert.match(await d.text('#up-now'), /Now 64 W, reckoned/);
+  await d.set('up-at-once', '2');
+  await d.set('up-limit', '60');
+  assert.match(await d.text('#up-limit-note'), /more than this at times/);
+  await d.js('{ document.getElementById("up-details").open = true; }');
+  await d.set('up-starting', '4');
+  await d.press('#up-form', 'Apply');
+  await d.until('/while it comes up/.test(document.getElementById("up-error").textContent)');
+  await d.set('up-starting', '24');
+  await d.js('document.getElementById("up-ups").click()');
+  await d.press('#up-form', 'Apply');
+  await d.until('document.getElementById("up-submit").disabled && /Now 113 W$/.test(document.getElementById("up-now").textContent)');
+  await d.load('storage/settings');
+  await d.until('document.getElementById("up-limit").value === "60" && document.getElementById("up-at-once").value === "2"');
+});
+
 test('allowlists: who may reach the server, and off again', async () => {
   await d.go('settings/remote');
   await d.until('!document.getElementById("allow-form").hidden && /2001:db8/.test(document.getElementById("allow-here").textContent)');

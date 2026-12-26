@@ -575,6 +575,7 @@ pub struct Demo {
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
     allowlist: Mutex<paritasd::allowlist::AllowlistSettings>,
+    spin_up: Mutex<paritasd::spinup::SpinUpSettings>,
     mirror: crate::demo_mirror::DemoMirror,
     ups: crate::demo_ups::DemoUps,
     sas: crate::demo_sas::DemoSas,
@@ -1598,6 +1599,7 @@ impl Backend for Demo {
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
             allowlist: Default::default(),
+            spin_up: Default::default(),
             mirror: Default::default(),
             ups: Default::default(),
             sas: Default::default(),
@@ -2408,6 +2410,27 @@ impl Backend for Demo {
     fn mirror(&self, ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
         let shares: Vec<String> = self.share_names().into_iter().collect();
         self.mirror.answer(ask, &shares)
+    }
+
+    fn spin_up(&self) -> Result<paritasd::spinup::SpinUpInfo, String> {
+        let settings = self.spin_up.lock().unwrap().clone();
+        let measured = settings.ups.then_some(113);
+        let reckoned = settings.base + 3 * settings.spinning;
+        Ok(paritasd::spinup::SpinUpInfo {
+            spinning: 3,
+            starting: 0,
+            waiting: 0,
+            watts: measured.unwrap_or(0).max(reckoned),
+            most: settings.base + 5 * settings.spinning + settings.starting,
+            measured,
+            settings,
+        })
+    }
+
+    fn set_spin_up(&self, settings: paritasd::spinup::SpinUpSettings) -> Result<String, String> {
+        settings.check()?;
+        *self.spin_up.lock().unwrap() = settings;
+        Ok("saved: disks spin up as chosen".into())
     }
 
     fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {

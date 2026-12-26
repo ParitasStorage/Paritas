@@ -31,6 +31,37 @@ pub(crate) fn scsi_command(file: &std::fs::File, cdb: &[u8]) -> std::result::Res
     sys::scsi(file, cdb)
 }
 
+/// Whether the disk open as `file` sleeps, which does not wake it: `None` if
+/// it does not say (ATA CHECK POWER MODE, which SAS disks do not know).
+#[cfg(target_os = "linux")]
+pub(crate) fn sleeps(file: &std::fs::File) -> Option<bool> {
+    // ATA PASS-THROUGH (16), non-data, with the registers handed back.
+    let mut ata = [0u8; 16];
+    ata[0] = 0x85;
+    ata[1] = 3 << 1;
+    ata[2] = 0x20;
+    ata[14] = 0xe5;
+    let (_, sense) = sys::send(file, &ata, 5_000).ok()?;
+    power_mode(&sense)
+}
+
+/// What the sense data of CHECK POWER MODE says: whether the disk sleeps.
+#[cfg(any(test, target_os = "linux"))]
+fn power_mode(sense: &[u8]) -> Option<bool> {
+    let (status, count) = match sense.first()? & 0x7f {
+        // Descriptors, the first of them the ATA status one.
+        0x72 if sense.get(8..10)? == [0x09, 0x0c] => (*sense.get(21)?, *sense.get(13)?),
+        0x70 => (*sense.get(4)?, *sense.get(6)?),
+        _ => return None,
+    };
+    // Ready, and without an error.
+    if status & 0x41 != 0x40 {
+        return None;
+    }
+    // Standby (also by a timer of its own), or spun down with a cache in use.
+    Some(matches!(count, 0x00 | 0x01 | 0x40))
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
@@ -48,7 +79,7 @@ mod sys {
 
     /// `struct sg_io_hdr` from <scsi/sg.h>.
     #[repr(C)]
-    struct SgIoHdr {
+    pub(super) struct SgIoHdr {
         interface_id: libc::c_int,
         dxfer_direction: libc::c_int,
         cmd_len: libc::c_uchar,
@@ -75,6 +106,28 @@ mod sys {
 
     /// Sends a SCSI command that moves no data.
     pub(super) fn scsi(file: &std::fs::File, cdb: &[u8]) -> std::result::Result<(), String> {
+        let (hdr, sense) = send(file, cdb, TIMEOUT_MS)?;
+        if hdr.status != 0 || hdr.host_status != 0 || (hdr.driver_status & !0x08) != 0 {
+            let sense_key = if hdr.sb_len_wr > 2 {
+                sense[2] & 0x0f
+            } else {
+                0
+            };
+            return Err(format!(
+                "status {:#x}, host status {:#x}, driver status {:#x}, sense key {sense_key:#x}",
+                hdr.status, hdr.host_status, hdr.driver_status
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sends a SCSI command that moves no data: what came of it, and the sense
+    /// data.
+    pub(super) fn send(
+        file: &std::fs::File,
+        cdb: &[u8],
+        timeout: libc::c_uint,
+    ) -> std::result::Result<(SgIoHdr, [u8; 32]), String> {
         let mut sense = [0u8; 32];
         let mut hdr = SgIoHdr {
             interface_id: b'S' as libc::c_int,
@@ -86,7 +139,7 @@ mod sys {
             dxferp: std::ptr::null_mut(),
             cmdp: cdb.as_ptr(),
             sbp: sense.as_mut_ptr(),
-            timeout: TIMEOUT_MS,
+            timeout,
             flags: 0,
             pack_id: 0,
             usr_ptr: std::ptr::null_mut(),
@@ -106,18 +159,7 @@ mod sys {
         if r < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        if hdr.status != 0 || hdr.host_status != 0 || (hdr.driver_status & !0x08) != 0 {
-            let sense_key = if hdr.sb_len_wr > 2 {
-                sense[2] & 0x0f
-            } else {
-                0
-            };
-            return Err(format!(
-                "status {:#x}, host status {:#x}, driver status {:#x}, sense key {sense_key:#x}",
-                hdr.status, hdr.host_status, hdr.driver_status
-            ));
-        }
-        Ok(())
+        Ok((hdr, sense))
     }
 
     /// The kernel name of a whole disk (`sdb` for `/dev/sdb` or a link to
@@ -225,5 +267,44 @@ mod sys {
         Err(Error::Invalid(
             "rescanning for disks is only supported on Linux".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_disk_says_of_its_sleep() {
+        let mut sense = [0u8; 32];
+        sense[..10].copy_from_slice(&[0x72, 1, 0, 0x1d, 0, 0, 0, 14, 0x09, 0x0c]);
+        sense[21] = 0x50;
+        for (count, sleeps) in [
+            (0, true),
+            (1, true),
+            (0x40, true),
+            (0x80, false),
+            (0xff, false),
+        ] {
+            sense[13] = count;
+            assert_eq!(power_mode(&sense), Some(sleeps), "{count:#x}");
+        }
+        // The command failed, or this is another kind of answer.
+        sense[21] = 0x51;
+        assert_eq!(power_mode(&sense), None);
+        let mut fixed = [0u8; 18];
+        fixed[0] = 0x70;
+        fixed[4] = 0x50;
+        assert_eq!(power_mode(&fixed), Some(true));
+        fixed[6] = 0xff;
+        assert_eq!(power_mode(&fixed), Some(false));
+        // Two USB bridges that do not take the command, as they said so.
+        for why in [0x24, 0x20] {
+            let mut refused = [0u8; 18];
+            refused[..13].copy_from_slice(&[0x70, 0, 5, 0, 0, 0, 0, 10, 0, 0, 0, 0, why]);
+            assert_eq!(power_mode(&refused), None);
+        }
+        assert_eq!(power_mode(&[]), None);
+        assert_eq!(power_mode(&[0; 32]), None);
     }
 }

@@ -40,6 +40,14 @@ pub struct BlockDevice {
     deadline_ms: AtomicU64,
     /// A delay before every I/O, in milliseconds, to simulate a hang in tests.
     stall_ms: Arc<AtomicU64>,
+    /// When it was last used, in milliseconds since [`began`]; 0 if never.
+    used_ms: AtomicU64,
+}
+
+/// The time that [`BlockDevice`] counts from.
+fn began() -> std::time::Instant {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *BEGAN.get_or_init(std::time::Instant::now)
 }
 
 impl BlockDevice {
@@ -78,6 +86,7 @@ impl BlockDevice {
             is_block_device,
             deadline_ms: AtomicU64::new(crate::deadline::IO_DEADLINE.as_millis() as u64),
             stall_ms: Arc::new(AtomicU64::new(0)),
+            used_ms: AtomicU64::new(0),
         })
     }
 
@@ -135,6 +144,26 @@ impl BlockDevice {
             .store(deadline.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// Before a disk that may sleep is used: waits for its turn to spin up,
+    /// if disks have to do so in turn (see [`crate::spinup`]). This is not
+    /// counted as the disk hanging.
+    fn come_up(&self) -> Option<crate::spinup::Starting<'static>> {
+        let gate = crate::spinup::gate();
+        if !self.is_block_device || !gate.limits() {
+            return None;
+        }
+        let used = self.used_ms.load(Ordering::Relaxed);
+        let now = began().elapsed().as_millis() as u64;
+        if used > 0 && now.saturating_sub(used) < crate::spinup::AWAKE_FOR.as_millis() as u64 {
+            return None;
+        }
+        let file = self.file.clone();
+        let says = crate::deadline::within(Duration::from_secs(10), move || sys::sleeps(&file));
+        // One that does not say: as the server had it last.
+        let sleeps = says.flatten().unwrap_or_else(|| gate.slept(&self.path));
+        gate.wait(&self.path, sleeps)
+    }
+
     /// Runs `op` with the file on a worker thread, waiting for it up to the
     /// deadline: past that, fails with a timeout (see [`Error::is_hung`]).
     fn within<T: Send + 'static>(
@@ -145,6 +174,7 @@ impl BlockDevice {
         let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst));
         let file = self.file.clone();
         let stall = self.stall_ms.clone();
+        let coming_up = self.come_up();
         let r = crate::deadline::within(deadline, move || {
             let stall = stall.load(Ordering::SeqCst);
             if stall > 0 {
@@ -152,6 +182,9 @@ impl BlockDevice {
             }
             op(&file)
         });
+        let now = began().elapsed().as_millis() as u64;
+        self.used_ms.store(now.max(1), Ordering::Relaxed);
+        drop(coming_up);
         match r {
             Some(r) => r.map_err(Error::io(&self.path, action)),
             None => Err(Error::Io {
@@ -260,6 +293,17 @@ mod sys {
         std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
     }
 
+    /// Whether the disk sleeps, as far as it says. A solid-state one never does.
+    pub(super) fn sleeps(file: &File) -> Option<bool> {
+        let number = file.metadata().ok()?.rdev();
+        let (major, minor) = (libc::major(number), libc::minor(number));
+        let queue = format!("/sys/dev/block/{major}:{minor}/queue/rotational");
+        if std::fs::read_to_string(queue).is_ok_and(|t| t.trim() == "0") {
+            return Some(false);
+        }
+        crate::hotplug::sleeps(file)
+    }
+
     pub(super) fn set_flags(options: &mut OpenOptions, block_device: bool, writable: bool) {
         let mut flags = libc::O_CLOEXEC;
         if block_device {
@@ -344,6 +388,10 @@ mod sys {
 
     pub(super) fn is_block_device(_path: &Path) -> bool {
         false
+    }
+
+    pub(super) fn sleeps(_file: &File) -> Option<bool> {
+        None
     }
 
     pub(super) fn set_flags(_options: &mut OpenOptions, _block_device: bool, _writable: bool) {}

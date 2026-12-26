@@ -139,6 +139,8 @@ pub struct ServeOptions {
     pub stick_copy: Arc<crate::stick_copy::Copier>,
     /// Spins idle disks down (see [`crate::spindown`]).
     pub spin_down: Arc<crate::spindown::SpinDown>,
+    /// How disks spin up (see [`crate::spinup`]).
+    pub spin_up: Arc<crate::spinup::SpinUp>,
     /// Where the release list is fetched from.
     pub releases_url: String,
     /// The file browser's copies, moves and deletions.
@@ -217,6 +219,7 @@ impl Default for ServeOptions {
             announcer: Arc::default(),
             stick_copy: Arc::default(),
             spin_down: Arc::default(),
+            spin_up: Arc::default(),
             releases_url: crate::update::RELEASES_URL.into(),
             files: Arc::default(),
             suspects: Arc::default(),
@@ -1026,6 +1029,11 @@ fn answer_common(
         Ok((member_name(m), path))
     };
     Ok(match req {
+        Request::SpinUp => Response::SpinUp(Box::new(crate::spinup::gate().info())),
+        Request::SetSpinUp { settings } => match options.spin_up.set(settings) {
+            Ok(m) => Response::Done(m),
+            Err(e) => Response::Error(e),
+        },
         Request::SetSpinDown { disks, minutes } => {
             let names: std::result::Result<Vec<String>, String> = disks
                 .iter()
@@ -2448,6 +2456,8 @@ impl Shared<'_> {
             | Request::InstallUpdate { .. }
             | Request::RollBackUpdate
             | Request::SetSpinDown { .. }
+            | Request::SpinUp
+            | Request::SetSpinUp { .. }
             | Request::SetWebPrefs { .. }
             | Request::FileRoots
             | Request::ListFiles { .. }
@@ -5216,6 +5226,8 @@ impl Idle<'_> {
             | Request::InstallUpdate { .. }
             | Request::RollBackUpdate
             | Request::SetSpinDown { .. }
+            | Request::SpinUp
+            | Request::SetSpinUp { .. }
             | Request::SetWebPrefs { .. }
             | Request::FileRoots
             | Request::ListFiles { .. }
@@ -6261,6 +6273,18 @@ fn watch(shared: &Shared<'_>) {
             .into_iter()
             .filter(|(_, p)| !testing.contains(p))
             .collect();
+        let gate = crate::spinup::gate();
+        if gate.info().settings != crate::spinup::SpinUpSettings::default() {
+            let spin_down = &shared.options.spin_down;
+            let sleep = |m| spin_down.state(&member_name(m)).down_since.is_some();
+            let known = shared.array.devices().into_iter();
+            let known: Vec<(PathBuf, bool)> = known.map(|(m, p)| (p, sleep(m))).collect();
+            let measured = shared.options.ups.watts();
+            gate.know(&known, measured);
+            if let Some((subject, body)) = shared.options.spin_up.tell(&gate.info()) {
+                notifier.notify(crate::notify::Level::Warning, subject, body);
+            }
+        }
         let counted = shared.array.devices().into_iter().map(|(_, p)| p);
         let history = &shared.options.history;
         history.count_disks(counted.chain(shared.cache_disks()));

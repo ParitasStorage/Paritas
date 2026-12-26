@@ -384,6 +384,14 @@ pub trait Backend: Send + Sync {
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
     }
+    /// How disks spin up.
+    fn spin_up(&self) -> Result<paritasd::spinup::SpinUpInfo, String> {
+        Err("needs Linux".into())
+    }
+    /// Changes how disks spin up.
+    fn set_spin_up(&self, _settings: paritasd::spinup::SpinUpSettings) -> Result<String, String> {
+        Err("needs Linux".into())
+    }
     /// Who may reach the server.
     fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {
         Err(paritasd::allowlist::NOT_MANAGED.into())
@@ -1643,6 +1651,22 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+
+        fn spin_up(&self) -> Result<paritasd::spinup::SpinUpInfo, String> {
+            match self.ask(&Request::SpinUp)? {
+                Some(Response::SpinUp(s)) => Ok(*s),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn set_spin_up(
+            &self,
+            settings: paritasd::spinup::SpinUpSettings,
+        ) -> Result<String, String> {
+            self.done(&Request::SetSpinUp { settings })
         }
 
         fn allowlist(&self) -> Result<paritasd::allowlist::AllowlistInfo, String> {

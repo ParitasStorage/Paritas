@@ -69,6 +69,7 @@ pub mod shares;
 pub mod sizes;
 pub mod snapshots;
 pub mod spindown;
+pub mod spinup;
 pub mod stick;
 pub mod stick_copy;
 pub mod sums;

@@ -821,6 +821,12 @@ enum Command {
     /// Look for disks put in since (rescans every SCSI and SATA
     /// controller). Linux only.
     Rescan,
+    /// Spin disks up in turn, for a power supply that many at once are too
+    /// much for. Shows how that is set, or changes what is given.
+    SpinUp {
+        #[command(flatten)]
+        change: SpinUpChange,
+    },
     /// Spinning idle disks down: show each disk's delay and whether it is
     /// spun down (without an action), set the delays, or spin disks down
     /// now. Needs paritas serve.
@@ -987,6 +993,7 @@ fn main() -> ExitCode {
         Command::Detach { disk } => detach(&disk),
         Command::Rescan => rescan(),
         Command::SpinDown { action } => spin_down(action),
+        Command::SpinUp { change } => spin_up(change),
         Command::Startup {
             automatic,
             wait,
@@ -1195,6 +1202,7 @@ fn done(response: Response) -> CmdResult {
         | Response::VmImages(_)
         | Response::ContainerDetail(_)
         | Response::Allowlist(_)
+        | Response::SpinUp(_)
         | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -2322,6 +2330,9 @@ fn serve(
         ))),
         spin_down: Arc::new(paritasd::spindown::SpinDown::new(Some(
             state_dir.join("spin-down.json"),
+        ))),
+        spin_up: Arc::new(paritasd::spinup::SpinUp::new(Some(
+            state_dir.join("spin-up.json"),
         ))),
         files: Arc::new(paritasd::files::FileJobs::new(Some(
             state_dir.join("file-browser.json"),
@@ -4115,6 +4126,89 @@ fn system_local(request: Request) -> CmdResult {
 #[cfg(not(target_os = "linux"))]
 fn system_local(_: Request) -> CmdResult {
     Err("system settings need Linux".into())
+}
+
+/// What `paritas spin-up` changes.
+#[derive(clap::Args)]
+struct SpinUpChange {
+    /// How many disks may spin up at a time (1: one after another), or "all".
+    #[arg(long, value_name = "N")]
+    at_once: Option<String>,
+    /// Disks wait for each other while the server would take more than this
+    /// many watts, or "none". It never keeps a disk from being used: with no
+    /// other coming up, the next one always goes ahead.
+    #[arg(long, value_name = "WATTS")]
+    limit: Option<String>,
+    /// Be told once the server takes this many watts, or "none".
+    #[arg(long, value_name = "WATTS")]
+    warn: Option<String>,
+    /// What the server takes without its disks, in watts (40).
+    #[arg(long, value_name = "WATTS")]
+    server: Option<u32>,
+    /// What a disk takes that spins, in watts (8).
+    #[arg(long, value_name = "WATTS")]
+    spinning: Option<u32>,
+    /// What a disk takes while it spins up, in watts (25): the amperes at 12 V
+    /// on its data sheet, times 12.
+    #[arg(long, value_name = "WATTS")]
+    starting: Option<u32>,
+    /// The UPS feeds this server alone: what it measures counts too.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    ups: Option<bool>,
+}
+
+fn spin_up(change: SpinUpChange) -> CmdResult {
+    let info = match ask_server(&Request::SpinUp)? {
+        Some(Response::SpinUp(info)) => *info,
+        Some(Response::Error(e)) => return Err(e.into()),
+        Some(_) => return Err("unexpected answer from paritas serve".into()),
+        None => return Err("paritas serve is not running".into()),
+    };
+    let number = |text: &str, none: &str| -> Result<Option<u32>, String> {
+        if text == none {
+            return Ok(None);
+        }
+        let bad = |_| format!("{text}: give a whole number, or {none:?}");
+        text.parse().map(Some).map_err(bad)
+    };
+    let mut s = info.settings.clone();
+    if let Some(n) = &change.at_once {
+        s.at_once = number(n, "all")?.unwrap_or(0);
+    }
+    if let Some(w) = &change.limit {
+        s.limit = number(w, "none")?;
+    }
+    if let Some(w) = &change.warn {
+        s.warn = number(w, "none")?;
+    }
+    s.base = change.server.unwrap_or(s.base);
+    s.spinning = change.spinning.unwrap_or(s.spinning);
+    s.starting = change.starting.unwrap_or(s.starting);
+    s.ups = change.ups.unwrap_or(s.ups);
+    s.check()?;
+    if s != info.settings {
+        let answer = ask_server(&Request::SetSpinUp { settings: s })?;
+        return done(answer.ok_or("paritas serve is not running")?);
+    }
+    let watts = |w: Option<u32>| w.map_or("none".to_string(), |w| format!("{w} W"));
+    match s.at_once {
+        0 => println!("at a time   all that are used"),
+        n => println!("at a time   {n}"),
+    }
+    println!("limit       {}", watts(s.limit));
+    println!("told from   {}", watts(s.warn));
+    println!(
+        "reckoned    {} W for the server, {} W for a disk that spins, {} W for one that comes up",
+        s.base, s.spinning, s.starting
+    );
+    if let Some(w) = info.measured {
+        println!("measured    {w} W, by the UPS");
+    }
+    println!(
+        "now         {} W: {} spinning, {} coming up, {} waiting",
+        info.watts, info.spinning, info.starting, info.waiting
+    );
+    Ok(())
 }
 
 /// What `paritas spin-down` does.

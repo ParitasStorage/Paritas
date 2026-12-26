@@ -108,7 +108,7 @@
         <li><a href="#/storage" data-route="storage" data-keywords="status disks parity start stop format members boot startup automatic autostart wait missing assign assignment roles slots create cache ssd nvme mover pool mirror trim"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/actions" data-route="storage/actions" data-keywords="guide wizard walk through help how to replace failing failed broken disk drive add new grow expand larger bigger upgrade capacity shrink remove take out second parity cache"><span class="side-text">Actions</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
-        <li><a href="#/storage/settings" data-route="storage/settings" data-keywords="parity check checksums silent damage bit rot bitrot corruption hash sha-256 scrub verify schedule mismatch smart self-test extended spin down standby sleep idle power noise"><span class="side-text">Settings</span><span class="mark" id="mark-check" hidden></span></a></li>
+        <li><a href="#/storage/settings" data-route="storage/settings" data-keywords="spin up staggered sequential power watts limit supply psu parity check checksums silent damage bit rot bitrot corruption hash sha-256 scrub verify schedule mismatch smart self-test extended spin down standby sleep idle power noise"><span class="side-text">Settings</span><span class="mark" id="mark-check" hidden></span></a></li>
       </ul>
     </li>
     <li><a href="#/shares" data-route="shares" title="Shares" data-keywords="smb nfs folders network size used space count files recycle bin trash deleted restore undelete"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="side-text">Shares</span><span class="mark" id="mark-shares" hidden></span></a></li>
@@ -675,6 +675,51 @@
         </table></div>
       </div>
     </section>
+    <form class="panel settings-form" id="up-form" novalidate hidden>
+      <div class="panel-head"><h2>Spin Up</h2><span id="up-now" class="muted"></span></div>
+      <p class="muted">A disk takes about three times its usual power while it spins up. With many disks and a small power supply, have them do it in turn. Files on the last ones then take longer to open.</p>
+      <div class="field-grid">
+        <label for="up-at-once">At a time</label>
+        <select id="up-at-once">
+          <option value="0">All that are used</option>
+          <option value="1">One after another</option>
+          <option value="2">Two disks</option>
+          <option value="3">Three disks</option>
+          <option value="4">Four disks</option>
+          <option value="6">Six disks</option>
+          <option value="8">Eight disks</option>
+        </select>
+        <label for="up-limit">Power limit</label>
+        <div>
+          <span class="with-unit"><input type="number" id="up-limit" min="1" max="5000" step="1" placeholder="None"> W</span>
+          <p class="field-note">For the whole server. Disks wait for each other rather than pass it. It never keeps a file from
+            being read: if nothing else is spinning up, the next disk goes ahead. <span id="up-limit-note" class="warn-text"></span></p>
+        </div>
+        <label for="up-warn">Tell me from</label>
+        <div><span class="with-unit"><input type="number" id="up-warn" min="1" max="5000" step="1" placeholder="Never"> W</span></div>
+      </div>
+      <details id="up-details">
+        <summary>How the Power Is Reckoned</summary>
+        <div class="field-grid">
+          <label for="up-base">Server without disks</label>
+          <span class="with-unit"><input type="number" id="up-base" min="0" max="5000" step="1" required> W</span>
+          <label for="up-spinning">Disk that spins</label>
+          <span class="with-unit"><input type="number" id="up-spinning" min="1" max="100" step="1" required> W</span>
+          <label for="up-starting">Disk that spins up</label>
+          <div><span class="with-unit"><input type="number" id="up-starting" min="1" max="100" step="1" required> W</span>
+            <p class="field-note">On a disk’s data sheet as the startup current at 12 V: 2 A are 24 W.</p></div>
+          <span class="field-label">UPS</span>
+          <label class="confirm"><input type="checkbox" id="up-ups"> <span>My UPS feeds this server alone: use what it measures,
+            where that is more</span></label>
+        </div>
+      </details>
+      <p class="note">When the server is switched on, its disks spin up before Paritas runs. Only the disk controller, or a
+        setting of the disks (<em>power-up in standby</em>), can have them take turns then.</p>
+      <p class="form-error" id="up-error" role="alert"></p>
+      <div class="form-actions">
+        <button type="submit" class="button small primary" id="up-submit" disabled>Apply</button>
+      </div>
+    </form>
   </div>
 
   <!-- Storage › Array › Cache -->

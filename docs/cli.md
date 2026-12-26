@@ -1068,6 +1068,28 @@ reading leaves a spun-down disk alone. `paritas status` marks a spun-down
 disk `spun down`; the web page's **Storage › Settings** shows the same and
 sets the delays.
 
+### `paritas spin-up [--at-once <N>] [--limit <WATTS>] [--warn <WATTS>] [--server <WATTS>] [--spinning <WATTS>] [--starting <WATTS>] [--ups <BOOL>]`
+
+Has the array's disks spin up in turn. A disk takes about three times its usual power while it comes up to speed, and
+many at once, as for a parity check after a quiet night, can be too much for a power supply. Without options it
+shows how that is set, and what the server takes now. Also on **Storage › Settings**, under *Spin Up*.
+
+| Option | Description |
+| --- | --- |
+| `--at-once` | How many may come up at a time: `1` for one after another, `all` (the default) for all that are used. |
+| `--limit` | Disks wait for each other while the server would take more than this. `none` by default. |
+| `--warn` | Tell of it once the server takes this much. `none` by default. |
+| `--server`, `--spinning`, `--starting` | What is reckoned with: 40 W for the server without its disks, 8 W for a disk that spins, 25 W for one that comes up (the startup current on its data sheet, in amperes, times 12). |
+| `--ups` | The UPS feeds this server alone: what it measures counts, where it is more. |
+
+- **A limit never keeps a file from being read.** If no other disk is coming up, the next one goes ahead, whatever the
+  limit says. So a limit that is too low has them come up one after another, and is passed all the same.
+- A file on a disk that waits opens later: with one at a time, the last of eight disks takes a minute or more.
+- A disk that has not been used for 30 seconds is asked whether it sleeps (ATA CHECK POWER MODE), which does not wake it. One that
+  does not say, as many USB enclosures and SAS disks, counts as asleep if Paritas spun it down.
+- It is for the array's disks, not for the cache, and not for the moment the server is switched on: Paritas does not run yet
+  then. The disk controller can do it there (*staggered spin-up*), or a setting of the disks (*power-up in standby*).
+
 ### `paritas stop [--exit]`
 
 Asks `paritas serve` to stop the array, and waits until it is stopped

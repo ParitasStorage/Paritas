@@ -602,6 +602,11 @@ impl Ups {
         crate::record::save(file, &text).map_err(|e| format!("{}: {e}", file.display()))
     }
 
+    /// What it carries now, in watts, if it says so.
+    pub fn watts(&self) -> Option<u32> {
+        self.info().reading?.watts
+    }
+
     /// The UPS as it is.
     pub fn info(&self) -> UpsInfo {
         let base = UpsInfo {

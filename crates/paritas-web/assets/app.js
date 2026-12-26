@@ -1518,6 +1518,76 @@ function renderSpin(force) {
   );
 }
 
+// ----- Storage › Settings: disks spin up in turn -----
+
+let upSaved = null;
+let upBase = {};
+
+function upForm() {
+  const watts = (id) => ($(id).value.trim() === '' ? null : Number($(id).value));
+  const s = { at_once: Number($('up-at-once').value), base: watts('up-base'), spinning: watts('up-spinning'), starting: watts('up-starting'), ups: $('up-ups').checked };
+  if (watts('up-limit') !== null) s.limit = watts('up-limit');
+  if (watts('up-warn') !== null) s.warn = watts('up-warn');
+  return s;
+}
+
+function syncUp() {
+  $('up-submit').disabled = JSON.stringify(upForm()) === upSaved;
+  const { limit, base, spinning, starting } = upForm();
+  const most = base + (upBase.disks - 1) * spinning + starting;
+  $('up-limit-note').textContent = limit && upBase.disks > 0 && limit < most ? `With all ${upBase.disks} disks spinning, the server takes up to ${most} W: more than this at times.` : '';
+}
+
+async function refreshSpinUp() {
+  if (!session.logged_in || route !== 'storage/settings') return;
+  let info = null;
+  try {
+    const response = await fetch('/api/spinup', { cache: 'no-store', headers: { 'X-Paritas-Background': '1' } });
+    if (response.ok) info = (await response.json()).spinup;
+  } catch {
+    // The status poll reports a lost connection.
+  }
+  $('up-form').hidden = !info;
+  if (!info) return;
+  const s = info.settings;
+  const disks = lastStatus && lastStatus.running ? lastStatus.status.members.filter((m) => m.disk).length : 0;
+  upBase = { disks };
+  $('up-now').textContent = `Now ${info.watts} W${info.measured ? '' : ', reckoned'}${info.waiting ? ` · ${plural(info.waiting, 'disk waits', 'disks wait')}` : ''}`;
+  if (upSaved === null || JSON.stringify(upForm()) === upSaved) {
+    if (![...$('up-at-once').options].some((o) => o.value === String(s.at_once))) $('up-at-once').append(el('option', { value: String(s.at_once) }, `${s.at_once} disks`));
+    $('up-at-once').value = String(s.at_once);
+    $('up-limit').value = s.limit || '';
+    $('up-warn').value = s.warn || '';
+    $('up-base').value = s.base;
+    $('up-spinning').value = s.spinning;
+    $('up-starting').value = s.starting;
+    $('up-ups').checked = s.ups;
+    upSaved = JSON.stringify(upForm());
+  }
+  syncUp();
+}
+
+for (const event of ['input', 'change']) $('up-form').addEventListener(event, syncUp);
+$('up-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('up-error').textContent = '';
+  const form = upForm();
+  if (![form.base, form.spinning, form.starting, form.limit ?? 0, form.warn ?? 0].every(Number.isInteger)) {
+    $('up-error').textContent = 'Give whole numbers of watts.';
+    return;
+  }
+  const [ok, body] = await post('/api/spinup', form);
+  if (!ok) {
+    $('up-error').textContent = capitalise(body.error || 'Not saved.');
+    return;
+  }
+  upSaved = null;
+  showNotice('ok', capitalise(body.done || 'Saved.'));
+  refreshSpinUp();
+});
+setInterval(refreshSpinUp, 5000);
+window.addEventListener('hashchange', () => setTimeout(refreshSpinUp));
+
 async function post(path, payload) {
   let response;
   try {

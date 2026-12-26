@@ -687,6 +687,13 @@ pub enum Request {
         /// The package.
         name: String,
     },
+    /// How disks spin up (see [`crate::spinup`]).
+    SpinUp,
+    /// Change how disks spin up.
+    SetSpinUp {
+        /// All that is chosen.
+        settings: crate::spinup::SpinUpSettings,
+    },
     /// Who may reach the server (see [`crate::allowlist`]).
     Allowlist,
     /// Change who may reach the server.
@@ -1137,6 +1144,7 @@ impl Request {
                 | Request::RemovePackage { .. }
                 | Request::SetTailscale { .. }
                 | Request::SetAllowlist { .. }
+                | Request::SetSpinUp { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
                 | Request::SetMirrorReceiving { .. }
@@ -1201,6 +1209,7 @@ impl Request {
                 | Request::Packages
                 | Request::Tailscale
                 | Request::Allowlist
+                | Request::SpinUp
                 | Request::MirrorReceiving
                 | Request::MirrorSending
                 | Request::MirrorKey
@@ -1315,6 +1324,8 @@ pub enum Response {
     Acme(crate::acme::AcmeInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
+    /// The answer to [`Request::SpinUp`].
+    SpinUp(Box<crate::spinup::SpinUpInfo>),
     /// The answer to [`Request::Allowlist`].
     Allowlist(Box<crate::allowlist::AllowlistInfo>),
     /// The answer to [`Request::MirrorReceiving`].
