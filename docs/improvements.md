@@ -875,11 +875,9 @@ which someone writing to the share could have made a link meanwhile.
   processor's part in the power.
 - **What the allowlists do not do** (built 2026-12-25). Only the networks the server is in, private ones and Tailscale reach it,
   unless more is allowed (*Settings › Remote Access*). Not yet:
-  - Containers that are open to everyone are so over IPv4 only: over IPv6, Docker mostly has a program on the server pass the
-    connection on, which is closed to public addresses like the server itself.
   - Each service has the same networks; there is no list of its own for one.
-  - What a container in the server's own network, or one with an address of its own in the home's, offers is not covered by
-    *Docker Containers*: the first counts as the server, and the second as a device of its own.
+  - A container with an address of its own in the home's network counts as a device of its own: the lists do not cover it.
+  - Tried in virtual machines (2026-12-25), not with Tailscale on, and not with a public address of a real provider.
 - **Nobody else has reviewed it.** What the network reaches and the parity engine deserve a second
   reader before 1.0.0.
 - **Hostile input is made up from a seed, not guided.** `hostile.rs` changes valid input at random

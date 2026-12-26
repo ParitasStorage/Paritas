@@ -18,6 +18,7 @@
 
 use crate::docker::Programs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -328,8 +329,72 @@ fn networks_here(routes: &str) -> Vec<Network> {
     found
 }
 
+/// The ports that containers have open on the server itself, from what
+/// `ss -Hltunp` says: Docker has a program there that passes on what comes
+/// over IPv6, and a container may be in the server's own network. `contained`
+/// says whether a process is in a container.
+///
+/// Not a port that another program has open too, as mDNS is, nor one that a
+/// program got for a question of its own.
+fn container_ports(sockets: &str, contained: &dyn Fn(u32) -> bool) -> BTreeSet<(bool, u16)> {
+    let (mut theirs, mut others) = (BTreeSet::new(), BTreeSet::new());
+    for line in sockets.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (Some(kind), Some(at)) = (words.first(), words.get(4)) else {
+            continue;
+        };
+        let Some(port) = at.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) else {
+            continue;
+        };
+        let udp = *kind == "udp";
+        let by: Vec<&str> = line.split("(\"").skip(1).collect();
+        let contains = |p: &&str| {
+            let pid = p.split("pid=").nth(1).map(|r| r.split(',').next());
+            let pid = pid.flatten().and_then(|n| n.parse().ok());
+            p.starts_with("docker-proxy\"") || pid.is_some_and(contained)
+        };
+        if !by.is_empty() && by.iter().all(contains) {
+            if !udp || port < 32768 {
+                theirs.insert((udp, port));
+            }
+        } else {
+            others.insert((udp, port));
+        }
+    }
+    theirs.difference(&others).copied().collect()
+}
+
+/// Whether process `pid` is in one of Docker's containers.
+fn in_container(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| c.contains("docker"))
+}
+
+/// Whether the kernel has the `rules`, as far as what `iptables-save` says
+/// shows: as many of them, and entered from where they have to be.
+fn in_use(rules: &str, saved: &str) -> bool {
+    let entered = |from: &str, chain: &str| {
+        let jump = format!("-A {from} -j {chain}");
+        saved.lines().any(|l| l.trim_end() == jump)
+    };
+    let many = |text: &str, chain: &str| {
+        let begins = format!("-A {chain} ");
+        text.lines().filter(|l| l.starts_with(&begins)).count()
+    };
+    entered("INPUT", HERE)
+        && entered("FORWARD", CONTAINERS)
+        && [HERE, CONTAINERS]
+            .iter()
+            .all(|c| many(rules, c) == many(saved, c))
+}
+
 /// The rules for `iptables-restore`, or for `ip6tables-restore` with `six`.
-fn rules(settings: &AllowlistSettings, here: &[Network], six: bool) -> String {
+/// `theirs` are the ports that containers have on the server itself.
+fn rules(
+    settings: &AllowlistSettings,
+    here: &[Network],
+    theirs: &BTreeSet<(bool, u16)>,
+    six: bool,
+) -> String {
     let mut text = format!("*mangle\n:{HERE} - [0:0]\n:{CONTAINERS} - [0:0]\n");
     let mut add = |chain: &str, rule: &str| {
         text.push_str(&format!("-A {chain} {rule}\n"));
@@ -381,6 +446,22 @@ fn rules(settings: &AllowlistSettings, here: &[Network], six: bool) -> String {
                     HERE,
                     &format!("-p tcp -m multiport --dports {} -j RETURN", s.ports()),
                 );
+            }
+        }
+        if open(Service::Containers) {
+            for (udp, name) in [(false, "tcp"), (true, "udp")] {
+                let ports = theirs.iter().filter(|(u, _)| *u == udp);
+                let ports: Vec<String> = ports.map(|(_, p)| p.to_string()).collect();
+                // A rule takes 15 at most.
+                for some in ports.chunks(15) {
+                    add(
+                        HERE,
+                        &format!(
+                            "-p {name} -m multiport --dports {} -j RETURN",
+                            some.join(",")
+                        ),
+                    );
+                }
             }
         }
         add(HERE, "-j DROP");
@@ -478,7 +559,14 @@ impl Allowlist {
             let restore = format!("{program}-restore");
             // The chains named in the file are written anew at once, and no
             // others are touched.
-            self.programs.run(&restore, &["-w", "--noflush", &file])?;
+            // Its own words end in where to find help.
+            self.programs
+                .run(&restore, &["-w", "--noflush", &file])
+                .map_err(|e| {
+                    let useless = |l: &&str| !l.contains("--help") && !l.contains("-h'");
+                    let lines: Vec<&str> = e.lines().filter(useless).collect();
+                    lines.join("; ")
+                })?;
             for (from, chain) in [("INPUT", HERE), ("FORWARD", CONTAINERS)] {
                 let rule = |what| ["-w", "-t", "mangle", what, from, "-j", chain];
                 if self.programs.run(program, &rule("-C")).is_err() {
@@ -495,13 +583,26 @@ impl Allowlist {
         self.config.as_ref()?;
         let mut state = self.state.lock().unwrap();
         let settings = self.settings();
+        let mut theirs = BTreeSet::new();
+        if settings.enabled && settings.open.contains(&Service::Containers) {
+            let sockets = self.programs.run("ss", &["-Hltunp"]).unwrap_or_default();
+            theirs = container_ports(&sockets, &in_container);
+        }
         let done = self.here().and_then(|here| {
             let wanted = [
-                rules(&settings, &here, false),
-                rules(&settings, &here, true),
+                rules(&settings, &here, &theirs, false),
+                rules(&settings, &here, &theirs, true),
             ];
             state.here = here.iter().map(Network::to_string).collect();
-            if again || state.rules.as_ref() != Some(&wanted) {
+            // Somebody may have emptied the kernel's tables.
+            let there = || {
+                let save = ["iptables-save", "ip6tables-save"];
+                save.iter().zip(&wanted).all(|(program, rules)| {
+                    let saved = self.programs.run(program, &["-t", "mangle"]);
+                    saved.is_ok_and(|s| in_use(rules, &s))
+                })
+            };
+            if again || state.rules.as_ref() != Some(&wanted) || !there() {
                 state.rules = None;
                 self.write(&wanted)?;
                 state.rules = Some(wanted);
@@ -536,6 +637,7 @@ impl Allowlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -566,7 +668,7 @@ mod tests {
             ..AllowlistSettings::default()
         };
         for six in [false, true] {
-            let text = rules(&settings, &here(), six);
+            let text = rules(&settings, &here(), &BTreeSet::new(), six);
             assert!(text.contains("-A PARITAS-APPS -m conntrack ! --ctstate DNAT -j RETURN\n"));
             assert!(!text.contains("ctstatus"));
             assert!(text.contains("-A PARITAS-APPS -j DROP\n"));
@@ -647,20 +749,20 @@ mod tests {
             networks: vec!["203.0.113.0/24".into(), "2001:db8:5::/48".into()],
             ..AllowlistSettings::default()
         };
-        let four = rules(&s, &here(), false);
+        let four = rules(&s, &here(), &BTreeSet::new(), false);
         assert!(four.contains("-A PARITAS-HERE -s 198.51.100.0/24 -j RETURN\n"));
         assert!(four.contains("-s 203.0.113.0/24 ") && !four.contains("2001:"));
         assert!(!four.contains("--dports") && !four.contains("-A PARITAS-APPS"));
         assert!(four.ends_with("-A PARITAS-HERE -j DROP\nCOMMIT\n"));
-        let six = rules(&s, &here(), true);
+        let six = rules(&s, &here(), &BTreeSet::new(), true);
         assert!(six.contains("-s 2001:db8:1:2::/64 ") && six.contains("-p ipv6-icmp "));
         assert!(!six.contains("198.51"));
         s.open = vec![Service::Ssh];
-        let four = rules(&s, &here(), false);
+        let four = rules(&s, &here(), &BTreeSet::new(), false);
         assert!(four.contains("--dports 22 -j RETURN"));
         assert!(four.contains("-A PARITAS-APPS -j DROP"));
         s.enabled = false;
-        let off = rules(&s, &here(), false);
+        let off = rules(&s, &here(), &BTreeSet::new(), false);
         assert_eq!(
             off,
             "*mangle\n:PARITAS-HERE - [0:0]\n:PARITAS-APPS - [0:0]\nCOMMIT\n"
@@ -669,9 +771,45 @@ mod tests {
         assert_eq!(dropped(listing), 12);
     }
 
+    #[test]
+    fn what_containers_have_open() {
+        let sockets = r#"tcp LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("docker-proxy",pid=70,fd=7))
+tcp LISTEN 0 4096 [::]:8443 [::]:* users:(("docker-proxy",pid=71,fd=7))
+tcp LISTEN 0 128 *:8123 *:* users:(("python3",pid=500,fd=9))
+tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=9,fd=3))
+udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("python3",pid=500,fd=11))
+udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=8,fd=12))
+udp UNCONN 0 0 0.0.0.0:1900 0.0.0.0:* users:(("python3",pid=500,fd=13))
+udp UNCONN 0 0 0.0.0.0:49512 0.0.0.0:* users:(("python3",pid=500,fd=14))
+tcp LISTEN 0 64 0.0.0.0:2049 0.0.0.0:*
+"#;
+        let found = container_ports(sockets, &|pid| pid == 500);
+        let ports: Vec<_> = found.iter().copied().collect();
+        assert_eq!(ports, [(false, 8123), (false, 8443), (true, 1900)]);
+        let mut s = AllowlistSettings::default();
+        let six = rules(&s, &here(), &found, true);
+        assert!(six.contains("-p tcp -m multiport --dports 8123,8443 -j RETURN"));
+        assert!(six.contains("-p udp -m multiport --dports 1900 -j RETURN"));
+        s.open.clear();
+        assert!(!rules(&s, &here(), &found, true).contains("8443"));
+        let many: BTreeSet<(bool, u16)> = (1..=31).map(|p| (false, p)).collect();
+        let open = rules(&AllowlistSettings::default(), &[], &many, false);
+        assert_eq!(open.matches("--dports").count(), 3);
+        // The kernel has them, or somebody emptied or left them.
+        let saved = format!("-A INPUT -j PARITAS-HERE\n-A FORWARD -j PARITAS-APPS\n{open}");
+        assert!(in_use(&open, &saved));
+        assert!(!in_use(
+            &open,
+            &saved.replace("-A PARITAS-HERE -j DROP\n", "")
+        ));
+        assert!(!in_use(&open, &open) && !in_use(&open, ""));
+    }
+
     struct Fake {
         ran: Arc<Mutex<Vec<String>>>,
         fails: Arc<Mutex<bool>>,
+        /// The rules in the kernel, by the program that writes them.
+        kernel: Arc<Mutex<BTreeMap<String, String>>>,
     }
 
     impl Programs for Fake {
@@ -679,7 +817,15 @@ mod tests {
             match (program, args.contains(&"-6")) {
                 ("ip", false) => return Ok(ROUTES.into()),
                 ("ip", true) => return Ok(ROUTES_V6.into()),
+                ("ss", _) => return Ok(String::new()),
                 _ => {}
+            }
+            if let Some(of) = program.strip_suffix("-save") {
+                let rules = self.kernel.lock().unwrap().get(of).cloned();
+                let rules = rules.unwrap_or_default();
+                return Ok(format!(
+                    "-A INPUT -j PARITAS-HERE\n-A FORWARD -j PARITAS-APPS\n{rules}"
+                ));
             }
             let line = format!("{program} {}", args.join(" "));
             let mut ran = self.ran.lock().unwrap();
@@ -694,6 +840,8 @@ mod tests {
             Ok(String::new())
         }
         fn write(&self, path: &Path, text: &str) -> Result<(), String> {
+            let of = path.file_stem().unwrap().to_string_lossy().into_owned();
+            self.kernel.lock().unwrap().insert(of, text.into());
             let line = format!("write {} {}", path.display(), text.len());
             self.ran.lock().unwrap().push(line);
             Ok(())
@@ -711,9 +859,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("paritas-allow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (ran, fails) = (Arc::<Mutex<Vec<String>>>::default(), Arc::default());
+        let kernel = Arc::<Mutex<BTreeMap<String, String>>>::default();
         let fake = Fake {
             ran: Arc::clone(&ran),
             fails: Arc::clone(&fails),
+            kernel: Arc::clone(&kernel),
         };
         let a = Allowlist::with_programs(Some(dir.join("allowlists.json")), Box::new(fake));
         assert_eq!(a.keep(false), None);
@@ -732,6 +882,17 @@ mod tests {
                 .count(),
             4
         );
+        // Somebody empties the kernel's: they are put back.
+        let restored = || {
+            let ran = ran.lock().unwrap();
+            ran.iter().filter(|l| l.contains("-restore")).count()
+        };
+        let before = restored();
+        kernel.lock().unwrap().clear();
+        a.keep(false);
+        assert_eq!(restored(), before + 2);
+        a.keep(false);
+        assert_eq!(restored(), before + 2);
         let mut settings = a.info().settings;
         settings.enabled = false;
         assert!(a.set(settings.clone()).unwrap().contains("off"));

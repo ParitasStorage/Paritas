@@ -205,7 +205,7 @@
 
 // Settings › Remote Access: the allowlists, who may reach the server.
 (() => {
-  const NAMES = { web: 'This Web Page', shares: 'Shares', ssh: 'SSH', mirror: 'Mirror Backup, for copies of other servers', containers: 'Docker Containers with published ports' };
+  const NAMES = { web: 'This Web Page', shares: 'Shares', ssh: 'SSH', mirror: 'Mirror Backup, for copies of other servers', containers: 'Docker Containers, those in the server’s network too' };
   let info = null;
   let saved = null;
 
