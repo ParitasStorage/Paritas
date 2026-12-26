@@ -13,7 +13,7 @@ files first, then what cannot be changed once others run it, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
-Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25. What was to be done
+Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.10 since 2026-12-26. What was to be done
 before it is done, and what is left of each is in its entry. **For 1.0.0**, of this list, all of it things
 to try, and not to build:
 
