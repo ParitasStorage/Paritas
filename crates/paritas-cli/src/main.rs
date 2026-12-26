@@ -3299,9 +3299,15 @@ fn update(action: Option<UpdateCommand>) -> CmdResult {
                         Some(Response::Error(e)) => return Err(e.into()),
                         _ => return Err("unexpected answer from paritas serve".into()),
                     };
-                    let newest = list
-                        .into_iter()
-                        .find(|r| r.newer && !r.prerelease && r.zip_url.is_some())
+                    let newer = |beta: bool| {
+                        list.iter()
+                            .find(|r| r.newer && r.prerelease == beta && r.zip_url.is_some())
+                    };
+                    // Where a beta runs, the next one if none is finished.
+                    let beta = paritasd::update::is_beta(&s.running);
+                    let newest = newer(false)
+                        .or_else(|| newer(true).filter(|_| beta))
+                        .cloned()
                         .ok_or(format!("{} is the newest release", s.running))?;
                     Some(newest.version)
                 }
@@ -4006,7 +4012,8 @@ fn web(
         certs = Some(own.clone());
         if https { Some(own.config()?) } else { None }
     } else if https {
-        let create = cert.is_none();
+        // Never over a key someone named.
+        let create = cert.is_none() && key.is_none();
         let (cert, key) = paritas_web::tls::paths(cert, key);
         let loaded = paritas_web::tls::load(&cert, &key, create)?;
         if loaded.created {

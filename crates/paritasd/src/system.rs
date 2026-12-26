@@ -578,7 +578,11 @@ fn check_vlans(network: &mut Networks) -> Result<(), String> {
 /// Whether a file in systemd-networkd's folder is written by Paritas.
 #[cfg(any(test, target_os = "linux"))]
 fn is_ours(file: &str) -> bool {
-    file == NETWORK_FILE || file.starts_with("11-paritas-") || file.starts_with("12-paritas-")
+    // On the stick, each has a copy beside it (see [`crate::record`]).
+    !file.ends_with(".tmp")
+        && (file == NETWORK_FILE
+            || file.starts_with("11-paritas-")
+            || file.starts_with("12-paritas-"))
 }
 
 /// The metric of the routes over VLANs: above that of systemd-networkd's
@@ -864,26 +868,27 @@ mod sys {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
+    /// Writes a file of the system's, or a setting on the stick, which a power
+    /// cut must not lose (see [`crate::record`]).
     fn write(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if path.starts_with(stick("")) {
+            return crate::record::save(path, text.as_bytes()).map_err(fail);
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
         let tmp = path.with_extension("paritas-new");
         std::fs::write(&tmp, text).map_err(fail)?;
-        // FAT has no modes: there this quietly does nothing.
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
         std::fs::rename(&tmp, path).map_err(fail)
     }
 
     fn remove(path: &Path) -> Result<(), String> {
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", path.display()))
-            }
-            _ => Ok(()),
-        }
+        let done = crate::record::remove(path);
+        done.map(drop)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Runs a program in the host's mount namespace.
@@ -1681,6 +1686,7 @@ mod tests {
             ]
         );
         assert!(names.iter().all(|n| is_ours(n)) && !is_ours("80-wired.network"));
+        assert!(!is_ours("10-paritas.network.tmp"), "the copy beside it");
         // Each interface's file names its VLANs, in its [Network] part.
         assert!(files["10-paritas.network"].ends_with("VLAN=enp2s0.20\nVLAN=enp2s0.30\n"));
         let dhcp = &files["11-paritas-enp3s0.network"];

@@ -230,29 +230,20 @@ impl SharesFile {
     /// Reads the shares file at `path`; an empty one if it does not exist.
     pub fn load(path: &Path) -> Result<SharesFile, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            // Broken by a power cut: its copy, or nobody would find a share.
+            Ok(text) => serde_json::from_str(&text).or_else(|e| {
+                crate::record::load(path).ok_or_else(|| format!("{}: {e}", path.display()))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SharesFile::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
     }
 
-    /// Writes it to `path`, replacing the file whole.
+    /// Writes it to `path`, with a copy beside it (see [`crate::record`]).
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(fail)?;
-        }
-        let tmp = path.with_extension("new");
         let mut text = serde_json::to_string_pretty(self).expect("serialises");
         text.push('\n');
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp).map_err(fail)?;
-            file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(fail)?;
-        }
-        std::fs::rename(&tmp, path).map_err(fail)
+        crate::record::save(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The settings of share `name`, if it has any.
@@ -577,7 +568,7 @@ mod tests {
     #[test]
     fn shares_file() {
         let path = std::env::temp_dir().join(format!("paritas-shares-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = crate::record::remove(&path);
         let mut file = SharesFile::load(&path).unwrap();
         assert!(file.shares.is_empty());
         file.put(ShareConfig {
@@ -599,6 +590,11 @@ mod tests {
                 .unwrap()
                 .contains("\"fill-up\"")
         );
+        // Emptied, as the repair after a power cut leaves it: its copy is read.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(SharesFile::load(&path).unwrap(), file);
+        std::fs::write(crate::record::tmp_of(&path), "{").unwrap();
+        assert!(SharesFile::load(&path).is_err(), "not taken for none");
         // Missing fields take their defaults.
         std::fs::write(&path, r#"{"shares":[{"name":"x"}]}"#).unwrap();
         assert_eq!(
@@ -609,6 +605,6 @@ mod tests {
                 .allocation,
             Allocation::MostFree
         );
-        std::fs::remove_file(&path).unwrap();
+        crate::record::remove(&path).unwrap();
     }
 }

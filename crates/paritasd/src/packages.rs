@@ -245,7 +245,10 @@ impl Packages {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{}: its file changed while it was read", p.title));
         }
-        std::fs::rename(&tmp, &to).map_err(fail)
+        std::fs::File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| crate::record::rename(&tmp, &to))
+            .map_err(fail)
     }
 
     /// Lays the installed packages over the system, and takes off others.

@@ -212,12 +212,9 @@ impl Certs {
 }
 
 fn remove_file(file: &std::path::Path) -> Result<(), String> {
-    match std::fs::remove_file(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{}: {e}", file.display()))
-        }
-        _ => Ok(()),
-    }
+    let done = paritasd::record::remove(file);
+    done.map(drop)
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// Refuses what cannot be used, or not any more.

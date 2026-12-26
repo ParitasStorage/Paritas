@@ -316,12 +316,9 @@ impl Acme {
     /// removed, or ends.
     pub fn forget(&self) -> Result<String, String> {
         let file = self.config.as_deref().ok_or(NOT_MANAGED)?;
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err("no certificate is gotten".into());
-            }
-            Err(e) => return Err(format!("{}: {e}", file.display())),
-            Ok(()) => {}
+        // With its copy: there are keys in both.
+        if !crate::record::remove(file).map_err(|e| format!("{}: {e}", file.display()))? {
+            return Err("no certificate is gotten".into());
         }
         self.state.lock().unwrap().last = None;
         Ok("the certificate is not renewed any more: it can be used until it ends".into())

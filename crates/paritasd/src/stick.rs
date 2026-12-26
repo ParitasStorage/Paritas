@@ -70,6 +70,61 @@ pub fn recover(config: &Path, dirs: &[PathBuf]) -> Recovery {
     Recovery::Failed(why)
 }
 
+/// Whether the setting `name` is never empty: it is JSON, or the hash of the
+/// web page's password.
+fn never_empty(name: &str) -> bool {
+    let own = name.strip_prefix("config/paritas/");
+    own.is_some_and(|n| n == "web-password" || (n.ends_with(".json") && !n.contains('/')))
+}
+
+/// Fills the settings in `config` that are empty and never should be from the
+/// newest backup in `dirs` that has them. A power cut just after a change could
+/// empty one up to 0.9.9, which kept no copy beside it; since then its copy is
+/// taken before this looks. Returns the names of those filled, and the backups
+/// they are from.
+pub fn refill(config: &Path, dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let _ = walk(config, Path::new("config"), &mut found);
+    let mut empty: Vec<(String, PathBuf)> = found
+        .into_iter()
+        .map(|(name, path, dir)| (name.replace('\\', "/"), path, dir))
+        .filter(|(name, path, dir)| {
+            !dir && never_empty(name) && fs::metadata(path).is_ok_and(|m| m.len() == 0)
+        })
+        .map(|(name, path, _)| (name, path))
+        .collect();
+    // The start takes the copy beside one, but only after a repair of the
+    // stick: another computer may have done that already.
+    empty.retain(|(_, path)| match fs::read(crate::record::tmp_of(path)) {
+        Ok(copy) if !copy.is_empty() => crate::record::save(path, &copy).is_err(),
+        _ => true,
+    });
+    let mut filled = Vec::new();
+    if empty.is_empty() {
+        return filled;
+    }
+    for b in backups_in(dirs) {
+        for from in std::iter::once(&b.path).chain(&b.copies) {
+            let Ok(tar) = fs::read(from) else { continue };
+            let Ok(entries) = read_backup(&tar) else {
+                continue;
+            };
+            empty.retain(|(name, path)| {
+                let then = entries.iter().find(|e| !e.dir && e.name == *name);
+                let Some(then) = then.filter(|e| !e.data.is_empty()) else {
+                    return true;
+                };
+                let done = crate::record::save(path, then.data).is_ok();
+                if done {
+                    filled.push((name.clone(), from.clone()));
+                }
+                !done
+            });
+        }
+    }
+    filled
+}
+
 /// How many backups are kept.
 pub const KEEP: usize = 10;
 
@@ -662,22 +717,11 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
             fs::create_dir_all(&path).map_err(|x| err(&path, x))?;
             continue;
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|x| err(parent, x))?;
-        }
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        let tmp = path.with_file_name(format!(".{file_name}.restore"));
-        {
-            use io::Write;
-            let mut f = fs::File::create(&tmp).map_err(|x| err(&tmp, x))?;
-            let data = match &shares {
-                Some(merged) if Part::Shares.covers(&e.name) => merged.as_slice(),
-                _ => e.data,
-            };
-            f.write_all(data).map_err(|x| err(&tmp, x))?;
-            f.sync_all().map_err(|x| err(&tmp, x))?;
-        }
-        fs::rename(&tmp, &path).map_err(|x| err(&path, x))?;
+        let data = match &shares {
+            Some(merged) if Part::Shares.covers(&e.name) => merged.as_slice(),
+            _ => e.data,
+        };
+        crate::record::save(&path, data).map_err(|x| err(&path, x))?;
         done.written += 1;
     }
     let kept: std::collections::BTreeSet<&str> = entries
@@ -689,6 +733,13 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
     walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
     for (name, path, dir) in found {
         let name = name.replace('\\', "/");
+        // The copies kept beside files stay, or go, with them.
+        if !dir && let Some(of) = name.strip_suffix(".tmp") {
+            if wanted(of) && !kept.contains(of) && !is_record(of) && of != "config/users/numbers" {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
         // Written anew below.
         if name == "config/users/numbers" {
             continue;
@@ -702,7 +753,8 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
         }
     }
     if given > 0 && wanted("config/users/numbers") {
-        fs::write(&numbers, format!("{given}\n")).map_err(|x| err(&numbers, x))?;
+        crate::record::save(&numbers, format!("{given}\n").as_bytes())
+            .map_err(|x| err(&numbers, x))?;
     }
     Ok(done)
 }
@@ -1267,6 +1319,46 @@ mod tests {
         let mut h = Vec::new();
         header(&mut h, name, size as u64, 0, kind, 0o600).unwrap();
         h
+    }
+
+    #[test]
+    fn an_empty_setting_is_filled_from_the_newest_backup_that_has_it() {
+        let root = temp("refill");
+        let (config, dir) = (root.join("config"), root.join("backups"));
+        fs::create_dir_all(config.join("paritas/compose/web")).unwrap();
+        let file = |name: &str| config.join(name);
+        let (shares, docker) = (file("paritas/shares.json"), file("paritas/docker.json"));
+        let others = ["timeservers", "paritas/compose/web/x.json"];
+        fs::write(&shares, r#"{"shares":[]}"#).unwrap();
+        for f in others {
+            fs::write(file(f), "192.0.2.1").unwrap();
+        }
+        back_up(&config, &dir, 1000).unwrap().unwrap();
+        fs::write(&shares, r#"{"shares":[{"name":"media"}]}"#).unwrap();
+        fs::write(&docker, "{}").unwrap();
+        back_up(&config, &dir, 2000).unwrap().unwrap();
+        let dirs = [dir.clone()];
+        assert_eq!(refill(&config, &dirs), []);
+        // A power cut empties them, and that is backed up as well. What may be
+        // empty is left so.
+        for f in ["paritas/shares.json", "paritas/docker.json"]
+            .iter()
+            .chain(&others)
+        {
+            fs::write(file(f), "").unwrap();
+        }
+        back_up(&config, &dir, 3000).unwrap().unwrap();
+        // One has a whole copy beside it, which is newer.
+        fs::write(crate::record::tmp_of(&docker), "{\"on\":true}").unwrap();
+        let filled = refill(&config, &dirs);
+        let from = dir.join("stick-2000.tar");
+        assert_eq!(filled, [("config/paritas/shares.json".to_string(), from)]);
+        assert!(fs::read_to_string(&shares).unwrap().contains("media"));
+        assert_eq!(fs::read(&docker).unwrap(), b"{\"on\":true}");
+        for f in &others {
+            assert_eq!(fs::read(file(f)).unwrap(), b"", "{f}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

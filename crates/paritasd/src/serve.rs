@@ -2706,6 +2706,37 @@ impl Shared<'_> {
         }
     }
 
+    /// Settings that a power cut emptied, before the server kept copies of
+    /// them, are taken from the backups on the array: the list of the shares
+    /// above all, without which none is there.
+    fn refill_settings(&self) {
+        use crate::stick::in_system;
+        let Some(root) = &self.mount_root else {
+            return;
+        };
+        if !Path::new(crate::system::RELEASE).exists() {
+            return;
+        }
+        let mounts = std::fs::read_to_string(crate::stick::SYSTEM_MOUNTS).unwrap_or_default();
+        let dirs: Vec<PathBuf> = crate::stick::backup_dirs(&mounts, root)
+            .iter()
+            .map(|d| in_system(d))
+            .collect();
+        for (name, from) in crate::stick::refill(&in_system(Path::new(crate::system::STICK)), &dirs)
+        {
+            let from = from.file_name().unwrap_or_default().to_string_lossy();
+            self.options.notifier.notify(
+                crate::notify::Level::Warning,
+                "A setting was lost, and is back",
+                format!(
+                    "{name} on the boot drive was empty, as a power cut just after a change can \
+                     leave it. It was taken from the backup {from} on the array. Look whether what \
+                     you changed last is right."
+                ),
+            );
+        }
+    }
+
     /// Starts Docker and the virtual machines, those that are on, once the
     /// disks are mounted.
     ///
@@ -2757,6 +2788,8 @@ impl Shared<'_> {
                 ))),
             }
         }
+        // The cache is named in the shares' file, which may be one of those.
+        self.refill_settings();
         self.mount_cache(events);
     }
 
@@ -3002,6 +3035,7 @@ impl Shared<'_> {
     /// Mounts every share not mounted yet, brings mounted ones up to date,
     /// and shares them over the network as set.
     fn sync_shares(&self, events: &mut impl FnMut(Event)) {
+        self.refill_settings();
         self.mount_shares(events);
         if let Err(e) = self.apply_exports(true) {
             events(Event::Error(format!("network sharing: {e}")));

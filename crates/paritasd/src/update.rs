@@ -172,6 +172,12 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     })
 }
 
+/// Whether `version` is a beta: whoever runs one is to hear of the next one, as
+/// that has the corrections. Until 1.0.0, all are.
+pub fn is_beta(version: &str) -> bool {
+    version.contains('-') || compare_versions(version, "1.0.0").is_lt()
+}
+
 /// Compares what follows a version's `-` part by part: `rc.10` is after
 /// `rc.9`, and a number before a word.
 fn compare_parts(a: &str, b: &str) -> Ordering {
@@ -1089,10 +1095,8 @@ mod stick_ops {
             fs::remove_dir_all(&previous).map_err(err(&previous))?;
             sync_dir(root);
         }
-        fs::rename(root.join(SYSTEM), &previous).map_err(err(&previous))?;
-        sync_dir(root);
-        fs::rename(&new, root.join(SYSTEM)).map_err(err(&new))?;
-        sync_dir(root);
+        crate::record::rename(&root.join(SYSTEM), &previous).map_err(err(&previous))?;
+        crate::record::rename(&new, &root.join(SYSTEM)).map_err(err(&new))?;
         set_trial(root, Some("1"))?;
         if let Some(dir) = Path::new(INSTALLED_MARK).parent() {
             let _ = fs::create_dir_all(dir);
@@ -1130,10 +1134,7 @@ mod stick_ops {
             let tmp = to.with_extension("paritas-new");
             let mut src = fs::File::open(&from).map_err(err(&from))?;
             write_through(&tmp, &mut src, &mut |_| {})?;
-            fs::rename(&tmp, &to).map_err(err(&to))?;
-            if let Some(d) = to.parent() {
-                sync_dir(d);
-            }
+            crate::record::rename(&tmp, &to).map_err(err(&to))?;
             replaced.push(Path::new("EFI").join(rel));
         }
         Ok(replaced)
@@ -1209,15 +1210,10 @@ mod stick_ops {
     pub fn set_kernel_options(root: &Path, options: &str) -> Result<(), String> {
         let file = options_file(root);
         if options.is_empty() {
-            match fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(&file)(e)),
-                _ => {}
-            }
+            crate::record::remove(&file).map_err(err(&file))?;
         } else {
-            let tmp = file.with_extension("new");
             let text = format!("{options}\n");
-            write_through(&tmp, &mut text.as_bytes(), &mut |_| {})?;
-            fs::rename(&tmp, &file).map_err(err(&file))?;
+            crate::record::save(&file, text.as_bytes()).map_err(err(&file))?;
         }
         if let Some(d) = file.parent() {
             sync_dir(d);
@@ -1245,10 +1241,8 @@ mod stick_ops {
         if machine.is_none() {
             let now = read(&crate::stick::in_system(Path::new("/etc/machine-id")));
             if is_machine_id(&now) {
-                let tmp = file.with_extension("new");
-                let kept = write_through(&tmp, &mut format!("{now}\n").as_bytes(), &mut |_| {})
-                    .and_then(|_| fs::rename(&tmp, &file).map_err(err(&file)));
-                match kept {
+                let kept = crate::record::save(&file, format!("{now}\n").as_bytes());
+                match kept.map_err(err(&file)) {
                     Ok(()) => machine = Some(now),
                     Err(e) => eprintln!("paritasd: keeping the machine's ID: {e}"),
                 }
@@ -1288,12 +1282,9 @@ mod stick_ops {
         if new.exists() {
             fs::remove_dir_all(&new).map_err(err(&new))?;
         }
-        fs::rename(&current, &new).map_err(err(&current))?;
-        sync_dir(root);
-        fs::rename(&previous, &current).map_err(err(&previous))?;
-        sync_dir(root);
-        fs::rename(&new, &previous).map_err(err(&new))?;
-        sync_dir(root);
+        crate::record::rename(&current, &new).map_err(err(&current))?;
+        crate::record::rename(&previous, &current).map_err(err(&previous))?;
+        crate::record::rename(&new, &previous).map_err(err(&new))?;
         set_trial(root, None)?;
         if let Some(dir) = Path::new(INSTALLED_MARK).parent() {
             let _ = fs::create_dir_all(dir);
@@ -1330,7 +1321,7 @@ mod stick_ops {
             }
             AfterBoot::Started | AfterBoot::FinishSwap => {
                 if action == AfterBoot::FinishSwap {
-                    if let Err(e) = fs::rename(root.join(NEW), root.join(SYSTEM)) {
+                    if let Err(e) = crate::record::rename(&root.join(NEW), &root.join(SYSTEM)) {
                         return fail("finish the update", e.to_string());
                     }
                     sync_dir(root);
@@ -1359,7 +1350,7 @@ mod stick_ops {
                     return fail("go back to the previous version", e.to_string());
                 }
                 sync_dir(root);
-                if let Err(e) = fs::rename(root.join(PREVIOUS), &current) {
+                if let Err(e) = crate::record::rename(&root.join(PREVIOUS), &current) {
                     return fail("go back to the previous version", e.to_string());
                 }
                 sync_dir(root);
@@ -1405,12 +1396,20 @@ mod tests {
         assert_eq!(compare_versions("1.0-rc.1", "1.0-rc"), Ordering::Greater);
         assert_eq!(compare_versions("1.0-2", "1.0-beta"), Ordering::Less);
         assert_eq!(compare_versions("0.10.0", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.9.10", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.9.10", "0.10.0"), Ordering::Less);
         assert_eq!(compare_versions("v1.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
         assert_eq!(
             compare_versions("1.0.0-rc.2", "1.0.0-rc.1"),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn betas() {
+        assert!(is_beta("0.9.9") && is_beta("v0.10.0") && is_beta("1.1.0-rc.1"));
+        assert!(!is_beta("1.0.0") && !is_beta("1.10.0"));
     }
 
     #[test]

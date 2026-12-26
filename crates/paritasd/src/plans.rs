@@ -165,11 +165,19 @@ impl Plan {
     /// today's from its time on, or one missed.
     fn due(&self, last: i64, now: Local) -> Option<i64> {
         let at = crate::cache::parse_time(&self.at).ok()?;
+        let last = taken(last, now);
         // More than a week back is the same as a week: once is enough.
         (last.max(now.day - 7) + 1..=now.day)
             .rev()
             .filter(|d| *d < now.day || now.time >= at)
             .find(|d| self.on_day(*d))
+    }
+
+    /// The last day whose turn is taken, once what began at `began` is done: the
+    /// one that was due then. One that was started by hand takes none that is
+    /// still to come.
+    fn turn(&self, last: i64, began: Local) -> i64 {
+        self.due(last, began).unwrap_or(taken(last, began))
     }
 
     /// Days from `now` to its next turn.
@@ -181,10 +189,22 @@ impl Plan {
             return Some(0);
         }
         let at = crate::cache::parse_time(&self.at).ok()?;
+        let last = taken(last, now);
         (0..=7).find(|n| {
             let day = now.day + i64::from(*n);
             self.on_day(day) && day > last && (*n > 0 || now.time < at)
         })
+    }
+}
+
+/// The last day whose turn is taken, of `last`, which was kept: one well in the
+/// future was taken while the clock was wrong, and is yesterday instead. By a
+/// day it can be after a change of the time zone.
+fn taken(last: i64, now: Local) -> i64 {
+    if last > now.day + 1 {
+        now.day - 1
+    } else {
+        last
     }
 }
 
@@ -364,11 +384,12 @@ impl Plans {
     }
 
     /// Notes how `name` went, and says what to tell of it, if anything:
-    /// whether it is bad news, a subject and the text.
-    pub fn end(&self, name: &str, run: Run, now: Local) -> Option<(bool, String, String)> {
+    /// whether it is bad news, a subject and the text. `began` is when it did:
+    /// one that goes on past midnight has not had the next day's turn.
+    pub fn end(&self, name: &str, run: Run, began: Local) -> Option<(bool, String, String)> {
         self.running.lock().unwrap().retain(|r| r != name);
         // Forgotten meanwhile.
-        self.get(name).ok()?;
+        let plan = self.get(name).ok()?;
         let mut past = self.past.lock().unwrap();
         let known = past.entry(name.to_string()).or_default();
         let failed_before = known
@@ -377,7 +398,7 @@ impl Plans {
             .find(|r| matches!(r.result, Ended::Done | Ended::Failed))
             .is_some_and(|r| r.result == Ended::Failed);
         if run.result != Ended::CutShort {
-            known.day = now.day;
+            known.day = plan.turn(known.day, began);
         }
         let told = match run.result {
             Ended::Failed => Some((
@@ -492,6 +513,27 @@ mod tests {
         }
     }
 
+    /// One of ten in the evening that ends after midnight is done again the next
+    /// evening, and one that was missed does not take the coming one's turn.
+    #[test]
+    fn each_night_has_its_own_turn() {
+        let mut night = plan("x", &[]);
+        night.at = "22:00".into();
+        assert_eq!(night.due(MONDAY - 1, at(MONDAY, 22, 0)), Some(MONDAY));
+        // It began at ten on Monday, however long it took.
+        let last = night.turn(MONDAY - 1, at(MONDAY, 22, 0));
+        assert_eq!(last, MONDAY);
+        assert_eq!(night.due(last, at(MONDAY + 1, 1, 0)), None);
+        assert_eq!(night.due(last, at(MONDAY + 1, 22, 0)), Some(MONDAY + 1));
+        // The server was off that evening: done the next morning, and again in
+        // the evening.
+        let last = night.turn(last, at(MONDAY + 2, 8, 0));
+        assert_eq!(last, MONDAY + 1);
+        assert_eq!(night.due(last, at(MONDAY + 2, 22, 0)), Some(MONDAY + 2));
+        // Started by hand at noon: the evening's is still to come.
+        assert_eq!(night.turn(last, at(MONDAY + 2, 12, 0)), last);
+    }
+
     #[test]
     fn whose_turn_it_is() {
         assert_eq!(Local::weekday(MONDAY), 0);
@@ -504,10 +546,17 @@ mod tests {
         assert_eq!(daily.due(MONDAY - 5, at(MONDAY, 1, 0)), Some(MONDAY - 1));
         assert_eq!(daily.due(0, at(MONDAY, 1, 0)), Some(MONDAY - 1));
         assert_eq!(
-            daily.due(MONDAY + 9, at(MONDAY, 3, 0)),
+            daily.due(MONDAY + 1, at(MONDAY, 3, 0)),
             None,
             "the clock went back"
         );
+        // It was a year ahead: not a year without a turn, nor one too many.
+        let ahead = daily.turn(MONDAY, at(MONDAY + 365, 2, 30));
+        assert_eq!(daily.due(ahead, at(MONDAY + 1, 1, 0)), None);
+        assert_eq!(daily.next(ahead, at(MONDAY + 1, 1, 0)), Some(0));
+        assert_eq!(daily.due(ahead, at(MONDAY + 1, 2, 30)), Some(MONDAY + 1));
+        let by_hand = daily.turn(ahead, at(MONDAY + 1, 1, 0));
+        assert_eq!(daily.due(by_hand, at(MONDAY + 1, 2, 30)), Some(MONDAY + 1));
         let two = plan("x", &[0, 4]);
         assert_eq!(two.due(MONDAY, at(MONDAY + 3, 12, 0)), None);
         assert_eq!(two.due(MONDAY, at(MONDAY + 4, 2, 30)), Some(MONDAY + 4));

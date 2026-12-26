@@ -1186,7 +1186,7 @@ mod sys {
             if !self.plans.begin(&name) {
                 return Err(format!("{name} is under way already"));
             }
-            let started = crate::notify::now();
+            let (started, began) = (crate::notify::now(), local_now());
             let settings = plan.what == What::Settings;
             let mut t = plan.transfer;
             if settings {
@@ -1206,7 +1206,7 @@ mod sys {
                     message: message.to_string(),
                     bytes,
                 };
-                let told = me.plans.end(&name, run, local_now());
+                let told = me.plans.end(&name, run, began);
                 if let Some((bad, subject, body)) = told
                     && let Some(notifier) = me.notifier.get()
                 {

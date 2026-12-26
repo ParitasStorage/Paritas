@@ -4,9 +4,9 @@
 //! Only the list is asked for, as the update page does when it is opened:
 //! nothing about the server is sent. It can be turned off, and development
 //! versions are told of only when they are asked for (both in
-//! [`crate::prefs`]).
+//! [`crate::prefs`]), or where one is running and no finished version is newer.
 
-use crate::update::{Release, compare_versions};
+use crate::update::{Release, compare_versions, is_beta};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -58,14 +58,12 @@ impl Announcer {
     /// The version to offer in place of `running`, as far as is known.
     pub fn newer(&self, running: &str, development: bool) -> Option<String> {
         let f = self.found.lock().unwrap();
-        let newest = if development {
-            &f.newest_development
-        } else {
-            &f.newest
-        };
-        newest
-            .clone()
-            .filter(|n| compare_versions(n, running).is_gt())
+        let newer = |v: &Option<String>| v.clone().filter(|n| compare_versions(n, running).is_gt());
+        if development {
+            return newer(&f.newest_development);
+        }
+        let next_beta = || newer(&f.newest_development).filter(|_| is_beta(running));
+        newer(&f.newest).or_else(next_beta)
     }
 
     /// Whether the list should be read, `now`.
@@ -164,7 +162,21 @@ mod tests {
         // Development versions, and one without a zip, are not offered.
         assert_eq!(a.newer("0.1.0", false).as_deref(), Some("0.2.0"));
         assert_eq!(a.newer("0.1.0", true).as_deref(), Some("0.3.0-rc.1"));
-        assert_eq!(a.newer("0.2.0", false), None);
+        // But where a beta runs, as all are before 1.0.0, so is the next one.
+        assert_eq!(a.newer("0.2.0", false).as_deref(), Some("0.3.0-rc.1"));
+        assert_eq!(a.newer("0.3.0-rc.1", false), None);
+        let later = Announcer::new(None);
+        let list = [
+            release("1.1.0-rc.2", true, true),
+            release("1.0.0", false, true),
+        ];
+        later.read(&list, 100_000);
+        assert_eq!(later.newer("1.0.0", false), None);
+        assert_eq!(
+            later.newer("1.1.0-rc.1", false).as_deref(),
+            Some("1.1.0-rc.2")
+        );
+        assert_eq!(later.newer("0.9.10", false).as_deref(), Some("1.0.0"));
         assert_eq!(a.to_tell("0.1.0", Some("0.2.0"), false), None, "installed");
         assert_eq!(a.to_tell("0.1.0", None, false).as_deref(), Some("0.2.0"));
         assert_eq!(a.to_tell("0.1.0", None, false), None, "told");

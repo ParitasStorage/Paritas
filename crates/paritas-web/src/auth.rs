@@ -110,11 +110,7 @@ impl TwoStep {
 /// was on.
 pub fn two_step_off(password_file: &Path) -> Result<bool, String> {
     let file = two_step_file(password_file);
-    match std::fs::remove_file(&file) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{}: {e}", file.display())),
-    }
+    paritasd::record::remove(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// Where failed logins come from, as counted (see [`MAX_FAILURES`]).
@@ -206,11 +202,8 @@ pub fn write_password_file(path: &Path, hash: &str) -> Result<(), String> {
 
 fn remove_setup_code(password_file: &Path) {
     let code = setup_code_file(password_file);
-    match std::fs::remove_file(&code) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("{}: remove: {e}", code.display());
-        }
-        _ => {}
+    if let Err(e) = paritasd::record::remove(&code) {
+        eprintln!("{}: remove: {e}", code.display());
     }
 }
 
@@ -218,29 +211,8 @@ fn remove_setup_code(password_file: &Path) {
 fn write_secret(path: &Path, line: &str) -> Result<(), String> {
     // Not over settings a newer version wrote (see its module).
     paritasd::settings_format::check(Path::new(paritasd::system::STICK))?;
-    let fail = |what: &str, e: std::io::Error| format!("{}: {what}: {e}", path.display());
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| fail("create its directory", e))?;
-    }
-    // Named after the whole file: the setup code's is no password being
-    // written, which would be a setting (see `paritasd::stick::configured`).
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
-    let tmp = path.with_file_name(name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        use std::io::Write;
-        let mut file = options.open(&tmp).map_err(|e| fail("create", e))?;
-        writeln!(file, "{line}").map_err(|e| fail("write", e))?;
-        file.sync_all().map_err(|e| fail("write", e))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| fail("replace", e))
+    paritasd::record::save(path, format!("{line}\n").as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A random token, as 64 hex digits.
@@ -843,11 +815,11 @@ mod tests {
         let a = Auth::new(PasswordSource::File(path.clone()));
         let code = a.setup_code().unwrap().unwrap();
         assert_eq!(plain_code(&code).len(), CODE_LEN, "{code}");
-        // Written by way of a name that is its own: a drive without settings
-        // is one still.
-        std::fs::remove_file(&file).unwrap();
+        // Its copy has a name that is its own: a drive without settings is one
+        // still.
+        paritasd::record::remove(&file).unwrap();
         let mut tmp = file.clone().into_os_string();
-        tmp.push(".new");
+        tmp.push(".tmp");
         std::fs::create_dir_all(&tmp).unwrap();
         a.setup_code().unwrap().unwrap();
         assert!(!file.exists(), "it went through {tmp:?}");

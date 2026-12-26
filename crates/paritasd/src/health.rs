@@ -732,9 +732,10 @@ fn append_capped(file: &std::path::Path, record: &HealthRecord, cap: usize) -> R
             text.push_str(&serde_json::to_string(r).expect("serialises"));
             text.push('\n');
         }
-        let tmp = file.with_extension("new");
-        std::fs::write(&tmp, text).map_err(fail)?;
-        return std::fs::rename(&tmp, file).map_err(fail);
+        crate::record::save(file, text.as_bytes()).map_err(fail)?;
+        // The file is added to from here on: its copy would be an old one.
+        let _ = std::fs::remove_file(crate::record::tmp_of(file));
+        return Ok(());
     }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
