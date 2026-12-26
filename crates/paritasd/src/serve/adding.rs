@@ -156,7 +156,7 @@ impl Shared<'_> {
         drop(all);
         // From now on it is one of the array's.
         self.leaving.lock().unwrap().remove(&slot);
-        takeover::note(self.main.array, &served);
+        takeover::note(&self.main.array, &served);
         if let Err(e) = self.probe_and_mount(slot, &path) {
             eprintln!("paritasd: {}: {e}", member_name(Member::Data(slot)));
         }

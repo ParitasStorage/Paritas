@@ -89,7 +89,7 @@ impl Shared<'_> {
     /// and is as a disk just added after that.
     fn erase_filesystem(&self, slot: usize) -> std::result::Result<String, String> {
         let (path, name) = self.free_data_disk(slot)?;
-        let sb = self.main.array.superblock();
+        let sb = self.whose(slot).array.superblock();
         let entry = sb.members.iter().find(|e| e.member == Member::Data(slot));
         if entry.is_some_and(|e| e.state.is_missing()) {
             return Err(format!(

@@ -1204,8 +1204,10 @@ fn watch_self_test(options: &ServeOptions, name: String, disk: PathBuf) {
 
 /// What the maintenance loop and the control requests share.
 struct Shared<'a> {
-    /// The array that is served.
-    main: whose::One<'a>,
+    /// The array that is served, or the first of several.
+    main: Arc<whose::One>,
+    /// The others that are served beside it.
+    beside: std::sync::RwLock<Vec<Arc<whose::One>>>,
     /// The disks not in the array, as last found.
     disks: DiskCache<std::result::Result<Vec<crate::control::DiskInfo>, String>>,
     /// How the server was started; also what lasts across starts.
@@ -2196,7 +2198,7 @@ impl Shared<'_> {
             &req,
             Request::RestoreStick { parts, .. } if parts.contains(&crate::stick::Part::Shares)
         );
-        let req = match answer_common(self.options, &|| self.main.array.devices(), req) {
+        let req = match answer_common(self.options, &|| self.members(), req) {
             Ok(answer) => {
                 if shares_back {
                     self.sync_shares_quietly();
@@ -2316,7 +2318,7 @@ impl Shared<'_> {
                 parity,
             } => self.add_disk(&disk, erase, parity),
             Request::CheckHealth => {
-                read_health(&self.main.array.devices(), self.options);
+                read_health(&self.members(), self.options);
                 return Response::Status(self.status());
             }
             Request::Detach { disk } => self.detach(&disk),
@@ -2551,7 +2553,7 @@ impl Shared<'_> {
 
     fn status(&self) -> ArrayStatus {
         let devices = self.devices();
-        let mut status = ArrayStatus::of(self.main.array, &devices);
+        let mut status = ArrayStatus::of(&self.main.array, &devices);
         status.cache = self.cache_status().map(Box::new);
         status.changing = self.change_status();
         status.growing = self.growing_status();
@@ -2632,7 +2634,7 @@ impl Shared<'_> {
         // nothing there: with bytes lost, an empty answer is not one.
         if !matches!(found, Contents::Nothing | Contents::Unknown)
             || !self
-                .main
+                .whose(slot)
                 .array
                 .lost()
                 .get(&slot)
@@ -3051,7 +3053,7 @@ impl Shared<'_> {
     /// Says so if data disk `slot` is missing with nothing to stand in for it:
     /// nothing of it can be read or written now.
     fn away(&self, slot: usize) -> Option<String> {
-        let slots = self.main.array.data_slots();
+        let slots = self.data_slots();
         let away = slots.iter().any(|i| i.slot == slot && !i.readable);
         let name = member_name(Member::Data(slot));
         away.then(|| format!("{name} is missing, and nothing stands in for it"))
@@ -3070,7 +3072,7 @@ impl Shared<'_> {
     fn mounted_disks(&self) -> Vec<(usize, PathBuf)> {
         // One that went missing with nothing to stand in for it still has its
         // mount, and gives errors: new files would go there, and be lost.
-        let cut_off = self.main.array.cut_off();
+        let cut_off = self.cut_off();
         let mut disks = self.disk_mounts();
         disks.retain(|(slot, _)| !cut_off.iter().any(|(s, _)| s == slot));
         disks
@@ -3859,8 +3861,9 @@ impl Shared<'_> {
         force: bool,
     ) -> std::result::Result<String, String> {
         let member = parse_member(member)?;
+        let one = self.of(member);
         if !force {
-            check_replacement_disk(disk, self.main.array.superblock().array_uuid, member)
+            check_replacement_disk(disk, one.array.superblock().array_uuid, member)
                 .map_err(|e| e.to_string())?;
         }
         // Named by its device from now on, as after a start, however it was
@@ -3871,9 +3874,8 @@ impl Shared<'_> {
         // crate::suspect), as nothing could tell later.
         let doubted = match member {
             Member::Data(_) => crate::suspect::within(
-                &self.main.array.doubted_ranges(),
-                self.main
-                    .array
+                &one.array.doubted_ranges(),
+                one.array
                     .superblock()
                     .members
                     .iter()
@@ -3882,10 +3884,7 @@ impl Shared<'_> {
             ),
             Member::Parity(_) => Vec::new(),
         };
-        self.main
-            .array
-            .replace(member, dev)
-            .map_err(|e| e.to_string())?;
+        one.array.replace(member, dev).map_err(|e| e.to_string())?;
         // The old disk's health is not the new one's: drop it, and read the
         // new disk now rather than at the next reading.
         self.options
@@ -3898,7 +3897,7 @@ impl Shared<'_> {
             "{} replaced by {}; {}",
             member_name(member),
             disk.display(),
-            if self.main.array.superblock().has_parity() {
+            if one.array.superblock().has_parity() {
                 "rebuilding in the background"
             } else {
                 "there is no parity disk to make its files from, so it is empty: format it to \
@@ -3932,7 +3931,7 @@ impl Shared<'_> {
 
     fn detach(&self, disk: &Path) -> std::result::Result<String, String> {
         let real = std::fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
-        for (member, path) in self.main.array.devices() {
+        for (member, path) in self.members() {
             if std::fs::canonicalize(&path).is_ok_and(|p| p == real) {
                 return Err(format!(
                     "{} is {} of the running array; it cannot be detached",
@@ -4465,9 +4464,11 @@ pub fn serve(
         }
     }
 
+    let main = Arc::new(whose::One::new(array, serving));
     if failure.is_none() {
         let shared = Shared {
-            main: whose::One::new(&array, &serving),
+            main: Arc::clone(&main),
+            beside: Default::default(),
             disks: DiskCache::new(),
             options,
             stop,
@@ -4516,7 +4517,7 @@ pub fn serve(
                 let shared = &shared;
                 s.spawn(move || {
                     while !shared.finished.load(Ordering::SeqCst) {
-                        let devices = shared.main.array.devices();
+                        let devices = shared.members();
                         read_health(&devices, options);
                         let mut in_use: Vec<PathBuf> =
                             devices.into_iter().map(|(_, p)| p).collect();
@@ -4627,8 +4628,11 @@ pub fn serve(
         });
     }
 
-    serving.end_all();
-    drop(serving);
+    let one = Arc::into_inner(main)
+        .ok_or_else(|| Error::State("the array is still in use by the server".into()))?;
+    one.serving.end_all();
+    let array = Arc::clone(&one.array);
+    drop(one);
     takeover::forget();
     // A check's progress is saved only now and then while it runs.
     options.checks.save_now();
@@ -6218,7 +6222,7 @@ fn watch(shared: &Shared<'_>) {
             .devices()
             .into_iter()
             .filter(|(m, _)| {
-                shared.main.array.data_slots().iter().all(|s| match m {
+                shared.data_slots().iter().all(|s| match m {
                     Member::Data(slot) => s.slot != *slot || s.present,
                     Member::Parity(_) => true,
                 })
@@ -6237,7 +6241,7 @@ fn watch(shared: &Shared<'_>) {
         if gate.info().settings != crate::spinup::SpinUpSettings::default() {
             let spin_down = &shared.options.spin_down;
             let sleep = |m| spin_down.state(&member_name(m)).down_since.is_some();
-            let known = shared.main.array.devices().into_iter();
+            let known = shared.members().into_iter();
             let known: Vec<(PathBuf, bool)> = known.map(|(m, p)| (p, sleep(m))).collect();
             let measured = shared.options.ups.watts();
             gate.know(&known, measured);
@@ -6344,10 +6348,10 @@ const CHECK_BUSY_PAUSE: Duration = Duration::from_secs(1);
 /// Runs one region of the parity check in progress, if any (or starts a
 /// scheduled one), and ends it at the end of the array. Returns whether
 /// it did any checking.
-fn check_step(shared: &Shared<'_>, one: &whose::One<'_>) -> bool {
+fn check_step(shared: &Shared<'_>, one: &whose::One) -> bool {
     use crate::check::{Outcome, Policy};
     use crate::notify::Level;
-    let array = one.array;
+    let array = &one.array;
     let checks = &shared.options.checks;
     let notifier = &shared.options.notifier;
     let sb = array.superblock();
@@ -6496,7 +6500,7 @@ fn system_stopping() -> bool {
 
 /// Keeps and tells of data put right from parity that was in doubt after a
 /// crash (see [`Array::take_doubtful`]).
-fn tell_doubtful(shared: &Shared<'_>, one: &whose::One<'_>) {
+fn tell_doubtful(shared: &Shared<'_>, one: &whose::One) {
     for (member, ranges) in one.array.take_doubtful() {
         let name = member_name(member);
         let ranges: Vec<[u64; 2]> = ranges.iter().map(|r| [r.start, r.end]).collect();
@@ -6547,11 +6551,11 @@ impl Default for Kept {
 /// not, it can be left alone for a moment.
 fn look_after(
     shared: &Shared<'_>,
-    one: &whose::One<'_>,
+    one: &whose::One,
     kept: &mut Kept,
     events: &mut impl FnMut(Event),
 ) -> bool {
-    let array = one.array;
+    let array = &one.array;
     let mut worked = false;
     // Missing disks found again are taken back as soon as they appear.
     take_back_found(shared, one, &mut kept.seen, events);
@@ -6800,8 +6804,8 @@ fn tell_brought_back(
 }
 
 /// Does a piece of what the array catches up on, and tells when it is done.
-fn catch_up_step(shared: &Shared<'_>, one: &whose::One<'_>, events: &mut impl FnMut(Event)) {
-    let array = one.array;
+fn catch_up_step(shared: &Shared<'_>, one: &whose::One, events: &mut impl FnMut(Event)) {
+    let array = &one.array;
     let notifier = &shared.options.notifier;
     match array.catch_up() {
         Ok(Some(crate::runtime::CatchUpEvent::BroughtBack(done))) => {
@@ -6874,11 +6878,11 @@ fn appeared_disks(before: &mut Option<Vec<(PathBuf, String)>>) -> Vec<PathBuf> {
 #[allow(clippy::type_complexity)]
 fn take_back_found(
     shared: &Shared<'_>,
-    one: &whose::One<'_>,
+    one: &whose::One,
     last_seen: &mut (Option<u64>, Option<Vec<(PathBuf, String)>>),
     events: &mut impl FnMut(Event),
 ) {
-    let array = one.array;
+    let array = &one.array;
     let sb = array.superblock();
     let present = array.devices();
     let missing: Vec<paritas_core::format::Uuid> = sb

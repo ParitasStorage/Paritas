@@ -69,12 +69,16 @@ pub(super) fn run(shared: &Shared<'_>) {
 impl Shared<'_> {
     /// The emptying of a disk of this array, if there is one.
     pub(super) fn emptying(&self) -> Option<EmptyStatus> {
-        self.options.emptying.status(&self.main.array.uuid())
+        let all = self.arrays();
+        all.iter()
+            .find_map(|one| self.options.emptying.status(&one.array.uuid()))
     }
 
     /// The slot of the disk that gets no new files, being emptied.
     pub(super) fn closed_slot(&self) -> Option<usize> {
-        self.options.emptying.closed(&self.main.array.uuid())
+        let all = self.arrays();
+        all.iter()
+            .find_map(|one| self.options.emptying.closed(&one.array.uuid()))
     }
 
     fn emptying_waiting(&self, why: Option<String>) {
@@ -123,7 +127,7 @@ impl Shared<'_> {
         if let Some(why) = self.away(slot) {
             return Err(format!(
                 "{why}, so its files cannot be moved: put it back first{}",
-                if self.main.array.superblock().has_parity() {
+                if self.whose(slot).array.superblock().has_parity() {
                     ""
                 } else {
                     ", or take it out of the array as it is (paritas remove)"
@@ -138,7 +142,7 @@ impl Shared<'_> {
             return Err("still ending the last one: try again in a moment".into());
         }
         let was_closed = self.closed_slot().is_some();
-        let new = EmptyStatus::new(self.main.array.uuid(), slot, to, order);
+        let new = EmptyStatus::new(self.whose(slot).array.uuid(), slot, to, order);
         let said = format!("looking at the files on {}", new.disk);
         self.options.emptying.set(Some(new))?;
         if was_closed {
@@ -213,7 +217,7 @@ impl Shared<'_> {
         if !self.ready.load(Ordering::SeqCst) {
             return Some("the disks are being mounted".into());
         }
-        if self.main.array.has_operations() {
+        if self.has_operations() {
             return Some("a rebuild or fold is running".into());
         }
         (self.options.mover.is_running() || self.mover_wanted.load(Ordering::SeqCst))
@@ -227,7 +231,7 @@ impl Shared<'_> {
     fn emptying_disks(&self, s: &EmptyStatus) -> (Option<PathBuf>, Vec<(usize, PathBuf)>) {
         let mounted = self.mounted_disks();
         let present: Vec<usize> = self
-            .main
+            .whose(s.slot)
             .array
             .data_slots()
             .iter()
@@ -652,7 +656,7 @@ impl Shared<'_> {
         if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
             return Err("the array is stopping".into());
         }
-        self.main
+        self.whose(slot)
             .array
             .can_take_out(member)
             .map_err(|e| e.to_string())?;
@@ -679,7 +683,8 @@ impl Shared<'_> {
                 .is_some_and(|s| s.slot == slot && s.phase == Phase::Empty);
             // Without parity the files of a missing disk are on that alone,
             // and stay there: nothing is lost with it.
-            let away = !self.main.array.superblock().has_parity() && self.away(slot).is_some();
+            let away =
+                !self.whose(slot).array.superblock().has_parity() && self.away(slot).is_some();
             if !empty && !with_files && !away {
                 return Err(format!(
                     "{name} was not emptied: empty it first, or its files leave the shares with \
@@ -717,7 +722,10 @@ impl Shared<'_> {
             if held_exclusively(&path) {
                 return Err(format!("{name} ({}) is held open", path.display()));
             }
-            self.main.array.take_out(member).map_err(|e| e.to_string())
+            self.whose(slot)
+                .array
+                .take_out(member)
+                .map_err(|e| e.to_string())
         })();
         if let Err(e) = gone {
             self.leaving.lock().unwrap().remove(&slot);

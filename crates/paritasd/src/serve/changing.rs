@@ -13,7 +13,7 @@ const BUSY_FACTOR: u32 = 2;
 
 /// Copies as asked, until the array stops.
 pub(super) fn run(shared: &Shared<'_>) {
-    let array = shared.main.array;
+    let array = &shared.main.array;
     // First it is seen whether the old disk was written to elsewhere.
     while !shared.ready.load(Ordering::SeqCst) {
         if shared.finished.load(Ordering::SeqCst) {

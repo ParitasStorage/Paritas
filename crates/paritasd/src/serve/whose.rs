@@ -8,10 +8,10 @@ use crate::control::DiskInfo;
 
 /// What one array has for itself. What goes by a disk's number is not here:
 /// that is the disk's alone on the whole machine.
-pub(super) struct One<'a> {
-    pub(super) array: &'a Array,
+pub(super) struct One {
+    pub(super) array: Arc<Array>,
     /// What serves its devices.
-    pub(super) serving: &'a adding::Serving,
+    pub(super) serving: adding::Serving,
     /// Held while a disk is added.
     pub(super) adding: Mutex<()>,
     /// While the shares are busy, the parity check's next step waits until
@@ -32,8 +32,8 @@ pub(super) struct One<'a> {
     >,
 }
 
-impl<'a> One<'a> {
-    pub(super) fn new(array: &'a Array, serving: &'a adding::Serving) -> One<'a> {
+impl One {
+    pub(super) fn new(array: Arc<Array>, serving: adding::Serving) -> One {
         One {
             array,
             serving,
@@ -66,14 +66,61 @@ impl<'a> One<'a> {
 }
 
 impl Shared<'_> {
+    /// Every array that is served, the first one first.
+    pub(super) fn arrays(&self) -> Vec<Arc<One>> {
+        let mut all = vec![Arc::clone(&self.main)];
+        all.extend(self.beside.read().unwrap().iter().cloned());
+        all
+    }
+
+    /// The array that has the data disk `slot`: no two have the same number.
+    /// The first one if none has it.
+    pub(super) fn whose(&self, slot: usize) -> Arc<One> {
+        let has = |one: &Arc<One>| {
+            let sb = one.array.superblock();
+            sb.members.iter().any(|e| e.member == Member::Data(slot))
+        };
+        let beside = self.beside.read().unwrap();
+        let one = beside.iter().find(|one| has(one));
+        Arc::clone(one.unwrap_or(&self.main))
+    }
+
+    /// The array that `member` belongs to. A parity disk's name does not say:
+    /// that of the first one is meant.
+    pub(super) fn of(&self, member: Member) -> Arc<One> {
+        match member {
+            Member::Data(slot) => self.whose(slot),
+            Member::Parity(_) => Arc::clone(&self.main),
+        }
+    }
+
+    /// The data disks of all of them.
+    pub(super) fn data_slots(&self) -> Vec<SlotInfo> {
+        let all = self.arrays();
+        all.iter().flat_map(|one| one.array.data_slots()).collect()
+    }
+
+    /// The data disks that went missing with nothing to stand in for them, and
+    /// whether each is back (see [`Array::cut_off`]).
+    pub(super) fn cut_off(&self) -> Vec<(usize, bool)> {
+        let all = self.arrays();
+        all.iter().flat_map(|one| one.array.cut_off()).collect()
+    }
+
+    /// Whether a rebuild, a fold or the like is running in any of them.
+    pub(super) fn has_operations(&self) -> bool {
+        self.arrays().iter().any(|one| one.array.has_operations())
+    }
+
+    /// The disks of what is served, with what they are.
+    pub(super) fn members(&self) -> Vec<(Member, PathBuf)> {
+        let all = self.arrays();
+        all.iter().flat_map(|one| one.array.devices()).collect()
+    }
+
     /// The disks of what is served.
     pub(super) fn array_disks(&self) -> Vec<PathBuf> {
-        self.main
-            .array
-            .devices()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect()
+        self.members().into_iter().map(|(_, p)| p).collect()
     }
 
     /// Those, and the cache's as it is mounted.
