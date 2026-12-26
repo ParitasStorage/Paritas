@@ -37,7 +37,9 @@ repository as its `runtime` submodule and an `AGENTS.md` of its own.
   secrets: private keys, passwords (including test passwords for real
   machines), tokens, and local or link-local addresses.
 - The release signing key's **private** half never enters any repository;
-  only the public key (`crates/paritasd/release-key.pub`) does.
+  only the public keys (`crates/paritasd/release-key.pub`) do. The same file
+  is in Paritas-Installer; when they change is in ParitasOS, `docs/os.md`,
+  "The release keys".
 
 ## Keep these up to date with every change
 

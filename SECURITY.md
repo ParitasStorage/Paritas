@@ -63,7 +63,8 @@ affected, and we will make a release with the fix.
 ## Checking a release
 
 Releases are signed with [minisign](https://jedisct1.github.io/minisign/),
-with the key in [`crates/paritasd/release-key.pub`](crates/paritasd/release-key.pub)
-(ID `36277244B9519B1D`); the updater refuses a release whose files do not
-match a signature by it. See the ParitasOS security policy for checking a
-download by hand.
+with a key in [`crates/paritasd/release-key.pub`](crates/paritasd/release-key.pub)
+(at present one, ID `36277244B9519B1D`); the updater refuses a release whose
+files do not match a signature by one of them. See the ParitasOS
+[security policy](https://github.com/ParitasStorage/ParitasOS/blob/main/SECURITY.md#checking-a-release)
+for checking a download by hand, and for what changes about the keys.

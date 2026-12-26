@@ -36,8 +36,11 @@ use std::path::{Component, Path, PathBuf};
 /// The project's releases (GitHub's API).
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ParitasStorage/ParitasOS/releases";
 
-/// The public keys releases are signed with (minisign's format; one or
-/// more).
+/// The public keys releases are signed with, as minisign writes them: one or
+/// more, in any order. A release signed with any of them is taken. Paritas
+/// Installer has the same file (`src/release-key.pub` there): change both.
+/// What to do when a key is added, lost or leaked is in ParitasOS,
+/// `docs/os.md`, "The release keys".
 pub const RELEASE_KEYS: &str = include_str!("../release-key.pub");
 
 /// A test build's extra key: the public key (minisign's base64 line) that
@@ -1433,13 +1436,15 @@ mod tests {
         assert!(parse_releases(b"{}", "0.1.0").is_err());
     }
 
-    /// A minisign key pair and signature made with ring, as minisign makes
-    /// them (legacy Ed25519).
+    /// A new minisign key pair's public file, and a signature by it, made with
+    /// ring as minisign makes them (legacy Ed25519).
     fn sign(data: &[u8], key_id: [u8; 8], comment: &str) -> (String, String) {
         use base64::Engine;
         use ring::signature::KeyPair;
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let made =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new());
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(made.unwrap().as_ref()).unwrap();
         let mut public = b"Ed".to_vec();
         public.extend_from_slice(&key_id);
         public.extend_from_slice(pair.public_key().as_ref());
@@ -1482,14 +1487,59 @@ mod tests {
                 .contains("does not know")
         );
         assert!(verify_signature(b"hello", "nonsense", &key).is_err());
-        // The key built in parses, and is always trusted.
-        assert!(
-            RELEASE_KEYS
-                .lines()
-                .any(|l| !l.starts_with("untrusted comment:") && l.len() > 40)
-        );
+        // The keys built in are always trusted.
         assert!(trusted_keys().starts_with(RELEASE_KEYS));
         assert_eq!(trusted_keys() == RELEASE_KEYS, TEST_RELEASE_KEY.is_none());
+    }
+
+    /// With a second key, a release signed with either is taken: should one be
+    /// lost, the other still brings updates.
+    #[test]
+    fn any_of_several_keys() {
+        let (first, by_first) = sign(b"hello", [1; 8], "x");
+        let (second, by_second) = sign(b"hello", [2; 8], "x");
+        let (third, by_third) = sign(b"hello", [3; 8], "x");
+        let (_, by_false_second) = sign(b"hello", [2; 8], "x");
+        let check = |sig: &str, keys: &str| verify_signature(b"hello", sig, keys);
+        let both = format!("{first}{second}");
+        let turned = format!("{second}{first}");
+        for keys in [&both, &turned, &both.replace('\n', "\r\n\r\n")] {
+            check(&by_first, keys).unwrap();
+            check(&by_second, keys).unwrap();
+            assert!(verify_signature(b"hellO", &by_second, keys).is_err());
+            let e = check(&by_third, keys).unwrap_err();
+            assert!(e.contains("does not know"), "{e}");
+            let e = check(&by_false_second, keys).unwrap_err();
+            assert!(e.contains("does not match"), "{e}");
+        }
+        // The first one dropped, and a third added.
+        let later = format!("{second}{third}");
+        check(&by_second, &later).unwrap();
+        check(&by_third, &later).unwrap();
+        assert!(check(&by_first, &later).is_err());
+    }
+
+    /// Every key built in can be used: a line that is not a key would be
+    /// passed over without a word, and be missed on the day it is needed.
+    #[test]
+    fn the_keys_built_in() {
+        use base64::Engine;
+        let lines: Vec<&str> = RELEASE_KEYS.lines().collect();
+        assert!(!lines.is_empty() && lines.len() % 2 == 0);
+        let mut ids = std::collections::BTreeSet::new();
+        for pair in lines.chunks(2) {
+            let key = base64::engine::general_purpose::STANDARD.decode(pair[1]);
+            let key = key.unwrap();
+            assert!(key.len() == 42 && key.starts_with(b"Ed"), "{}", pair[1]);
+            let id: String = key[2..10]
+                .iter()
+                .rev()
+                .map(|b| format!("{b:02X}"))
+                .collect();
+            let comment = format!("untrusted comment: minisign public key {id}");
+            assert_eq!(pair[0], comment);
+            assert!(ids.insert(id), "a key is there twice");
+        }
     }
 
     #[test]
