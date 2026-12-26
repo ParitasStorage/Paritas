@@ -1187,6 +1187,8 @@ impl<'a> App<'a> {
             | "/api/mirror/restore"
             | "/api/mirror/receiving"
             | "/api/mirror/invite"
+            | "/api/mirror/removes"
+            | "/api/mirror/settle"
             | "/api/mirror/end"
             | "/api/tailscale/login"
             | "/api/tailscale/logout"
@@ -1365,8 +1367,24 @@ impl<'a> App<'a> {
                 "/api/mirror/invite" => {
                     let label = given("label")?;
                     let what = format!("invite the server {label:?}");
-                    let again = text("again");
-                    (Request::InviteMirror { label, again }, what)
+                    let invite = Request::InviteMirror {
+                        label,
+                        again: text("again"),
+                        removes: body["removes"] == true,
+                    };
+                    (invite, what)
+                }
+                "/api/mirror/removes" => {
+                    let (name, removes) = (given("name")?, body["removes"] == true);
+                    let may = if removes { "may" } else { "may not" };
+                    let what = format!("{name} {may} remove its old copies");
+                    (Request::LetMirrorRemove { name, removes }, what)
+                }
+                "/api/mirror/settle" => {
+                    let (name, bring_back) = (given("name")?, body["bring_back"] == true);
+                    let how = if bring_back { "bring back" } else { "agree to" };
+                    let what = format!("{how} what was removed of {name}");
+                    (Request::SettleMirror { name, bring_back }, what)
                 }
                 _ => {
                     let (name, delete) = (given("name")?, body["delete"] == true);
@@ -1955,6 +1973,8 @@ impl<'a> App<'a> {
                 | "/api/mirror/restore"
                 | "/api/mirror/receiving"
                 | "/api/mirror/invite"
+                | "/api/mirror/removes"
+                | "/api/mirror/settle"
                 | "/api/mirror/end"
                 | "/api/tailscale/login"
                 | "/api/tailscale/logout"
@@ -2899,6 +2919,8 @@ impl<'a> App<'a> {
             | "/api/mirror/restore"
             | "/api/mirror/receiving"
             | "/api/mirror/invite"
+            | "/api/mirror/removes"
+            | "/api/mirror/settle"
             | "/api/mirror/end" => self.mirror_post(path, req, body),
             "/api/tailscale/login" | "/api/tailscale/logout" => {
                 let login = path.ends_with("login");

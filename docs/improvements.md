@@ -285,7 +285,8 @@ to try, and not to build:
   `send`, `versions`), and gets files back (`restore`), a new server in the place of a lost one with the key
   (`receive invite --instead-of`). The web page has all of it (*Tools › Mirror Backup*). Not yet tried between two
   homes. Not yet:
-  - Removing old versions: the copies only grow.
+  - That much was removed is told to the owner of the server that keeps the copies only. Not tried with terabytes, or over a slow
+    line, where an hour may not be enough: what is not done is done the next month.
   - The first copy on a disk that is carried over, and a folder instead of a whole share.
   - Reading back now and then what is there.
   - A notification where the receiver is full, and following the share the copies are in when that is renamed.

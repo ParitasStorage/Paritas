@@ -14,6 +14,7 @@ use super::{Invitation, Key, PACKAGE, Said, said};
 use crate::docker::Programs;
 use crate::packages::Packages;
 use crate::plans::{Ended, Local};
+use crate::snapshots::Keep;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -87,6 +88,11 @@ pub struct Copy {
     /// Whether it waits: nothing is sent until it goes on.
     #[serde(default)]
     pub paused: bool,
+    /// Which versions stay there, where the other server lets old ones be
+    /// removed: one for each of the last so many hours, days, weeks and months.
+    /// All, if none is said.
+    #[serde(default)]
+    pub keep: Keep,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -140,6 +146,9 @@ pub(super) struct Past {
     pub(super) whole: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) upto: Option<String>,
+    /// When old versions were last removed after it, in seconds since 1970.
+    #[serde(default)]
+    pub(super) removed: u64,
     /// The newest first.
     pub(super) runs: Vec<Sent>,
 }
@@ -484,6 +493,7 @@ impl Copy {
         if self.days.len() == 7 {
             self.days.clear();
         }
+        self.keep.check()?;
         if self.limit.is_some_and(|l| l < 16) {
             return Err("at less than 16 KiB a second no copy would ever be done".into());
         }
@@ -519,6 +529,39 @@ pub(super) fn list_what_is_there(server: &Invitation) -> Vec<String> {
 pub(super) fn unlock(server: &Invitation) -> Vec<String> {
     let mut args = restic(server);
     args.push("unlock".into());
+    args
+}
+
+/// What is asked of restic to remove the old versions of a share. It goes by
+/// their age, and not by their number: someone who had this server for a
+/// while could make many with a time to come, and push the true ones out.
+pub(super) fn forget(server: &Invitation, copy: &Copy) -> Option<Vec<String>> {
+    let k = &copy.keep;
+    if !k.any() {
+        return None;
+    }
+    let mut args = restic(server);
+    args.extend(["forget", "--group-by=tags"].map(String::from));
+    args.push(format!("--tag=share={}", copy.share));
+    for (kind, n) in [
+        ("hourly", format!("{}h", k.hourly)),
+        ("daily", format!("{}d", k.daily)),
+        ("weekly", format!("{}d", k.weekly * 7)),
+        ("monthly", format!("{}m", k.monthly)),
+    ] {
+        if !n.starts_with('0') {
+            args.push(format!("--keep-within-{kind}={n}"));
+        }
+    }
+    // The last one stays, whatever its age: nothing may have come since.
+    args.push("--keep-last=1".into());
+    Some(args)
+}
+
+/// What is asked of restic to give back the room of what was removed.
+pub(super) fn prune(server: &Invitation) -> Vec<String> {
+    let mut args = restic(server);
+    args.push("prune".into());
     args
 }
 
@@ -1431,6 +1474,33 @@ mod tests {
         assert!(busy(&running, "m1") && busy(&running, "m3"));
         // A share may be called as a server's login is.
         assert!(!busy(&running, "m2") && !busy(&[], "m1"));
+    }
+
+    #[test]
+    fn old_versions_go_by_their_age() {
+        let i = super::super::tests::invitation();
+        let mut copy = Copy {
+            share: "my films".into(),
+            ..Copy::default()
+        };
+        assert_eq!(forget(&i, &copy), None, "all stay if nothing is said");
+        copy.keep = Keep {
+            daily: 30,
+            weekly: 12,
+            monthly: 24,
+            ..Keep::default()
+        };
+        let args = forget(&i, &copy).unwrap();
+        let rest = [
+            "forget",
+            "--group-by=tags",
+            "--tag=share=my films",
+            "--keep-within-daily=30d",
+            "--keep-within-weekly=84d",
+            "--keep-within-monthly=24m",
+            "--keep-last=1",
+        ];
+        assert_eq!(args[3..], rest);
     }
 
     #[test]

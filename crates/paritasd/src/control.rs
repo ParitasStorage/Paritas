@@ -720,6 +720,24 @@ pub enum Request {
         /// can read what that one sent, with its key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         again: Option<String>,
+        /// Whether its old copies may be removed, once a month.
+        #[serde(default)]
+        removes: bool,
+    },
+    /// Say whether old copies of a server may be removed, once a month.
+    LetMirrorRemove {
+        /// Its login.
+        name: String,
+        /// Whether they may.
+        removes: bool,
+    },
+    /// Much of a server's copies was removed: say that it was right, or bring
+    /// it back.
+    SettleMirror {
+        /// Its login.
+        name: String,
+        /// Bring all back as it was before.
+        bring_back: bool,
     },
     /// The copies of shares that are sent to other servers (see
     /// [`crate::mirror_backup::sending`]).
@@ -1117,6 +1135,8 @@ impl Request {
                 | Request::InviteMirror { .. }
                 | Request::EndMirror { .. }
                 | Request::EnterMirrorKey { .. }
+                | Request::LetMirrorRemove { .. }
+                | Request::SettleMirror { .. }
                 | Request::AcceptMirror { .. }
                 | Request::ForgetMirror { .. }
                 | Request::SaveMirrorCopy { .. }

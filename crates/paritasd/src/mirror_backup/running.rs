@@ -3,7 +3,7 @@
 
 use super::sending::{
     Copy, Kept, Past, READS, SHARE, Sending, Sent, TARGET, WRITES, backup, busy, copies_of_others,
-    list_what_is_there, name_of, plainer, restore, unlock,
+    forget, list_what_is_there, name_of, plainer, prune, restore, unlock,
 };
 use super::{Said, said};
 use crate::files::{FileJobs, JobState};
@@ -341,6 +341,79 @@ impl Sending {
             part_bytes(copy.limit),
         )
         .map_err(|e| format!("share {}: {e}", copy.share))
+    }
+
+    /// After a copy came to its end: removes the old versions of all shares at
+    /// that server, if it is open for that, which it is once a month if its
+    /// owner allows it. Whether it did, and what there is to say of it.
+    pub fn remove_old(
+        &self,
+        copy: &Copy,
+        jobs: &FileJobs,
+        id: u64,
+        stop: &AtomicBool,
+    ) -> Option<Result<String, String>> {
+        const MONTH: u64 = 30 * 24 * 3600;
+        let kept = self.kept();
+        let to_it = |c: &&Copy| c.to == copy.to;
+        let shares: Vec<&Copy> = kept.copies.iter().filter(to_it).collect();
+        if !shares.iter().any(|c| c.keep.any()) {
+            return None;
+        }
+        let now = crate::record::now();
+        {
+            let past = self.past.lock().unwrap();
+            let last = |c: &&Copy| past.get(&name_of(&c.share, &c.to)).map(|p| p.removed);
+            let last = shares.iter().filter_map(last).max().unwrap_or(0);
+            if (last..last.saturating_add(MONTH)).contains(&now) {
+                return None;
+            }
+        }
+        let mut server = kept.servers.iter().find(|s| s.name == copy.to)?.clone();
+        server.port = super::receiving::REMOVING_PORT;
+        // It sees within some seconds that a copy came, if it is time there.
+        let since = Instant::now();
+        let at = loop {
+            if stop.load(Ordering::SeqCst) || since.elapsed() > Duration::from_secs(60) {
+                return None;
+            }
+            if let Ok(at) = self.reach(&server) {
+                break at;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        };
+        let key = kept.key.as_deref()?;
+        let run = || -> Result<String, String> {
+            let given = self.give(&server, at, key)?;
+            let unit = format!("paritas-mirror-sending-{id}.service");
+            let more = [
+                format!("--unit={unit}"),
+                "--description=Paritas: Mirror Backup, removing old copies".into(),
+                "--property=SystemCallFilter=~kill pidfd_send_signal".into(),
+                "--property=SystemCallErrorNumber=EPERM".into(),
+                "--property=TimeoutStopSec=10".into(),
+                "--setenv=RESTIC_CACHE_DIR=/tmp/cache".into(),
+            ];
+            let mut asked = vec![unlock(&server)];
+            asked.extend(shares.iter().filter_map(|c| forget(&server, c)));
+            asked.push(prune(&server));
+            for what in asked {
+                let args = [Sending::unit(&given, "", &more), what];
+                let ran = self.run_to_end(&unit, &args.concat(), jobs, id, stop)?;
+                if ran.code != Some(0) {
+                    return Err(ran.why());
+                }
+            }
+            Ok("old versions were removed there".into())
+        };
+        let done = run();
+        if done.is_ok() {
+            let mut past = self.past.lock().unwrap();
+            let known = past.entry(name_of(&copy.share, &copy.to)).or_default();
+            known.removed = now;
+            self.keep_past(&past);
+        }
+        Some(done)
     }
 
     /// Gets a version of `share` back from a server, all of it or what is at
