@@ -120,25 +120,7 @@ pub fn make_certificate_for(host: Option<String>) -> Result<(String, String), St
 
 /// Writes `contents` to `path`, readable by its owner only.
 pub(crate) fn write_private(path: &Path, contents: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| fail(dir, "create", e))?;
-    }
-    let tmp = path.with_extension("new");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        use std::io::Write;
-        let mut file = options.open(&tmp).map_err(|e| fail(&tmp, "create", e))?;
-        file.write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| fail(&tmp, "write", e))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| fail(path, "replace", e))
+    paritasd::record::save(path, contents.as_bytes()).map_err(|e| fail(path, "write", e))
 }
 
 /// Loads the certificate and key at `cert` and `key`. If neither exists

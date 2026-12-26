@@ -11,6 +11,11 @@
 //! the other is whole; [`load`] reads `NAME`, or `NAME.tmp` if `NAME` is
 //! broken. A record that is gone is gone: removing `NAME` (to start
 //! afresh) does not bring back the copy left beside it.
+//!
+//! Every setting on the stick is kept so, also what other programs read, which
+//! know of no copy: at a start after a power cut, the Paritas OS puts the copy in
+//! the place of a file that was cut, before anything reads it
+//! (`os/overlay/usr/local/lib/paritas/flash` in ParitasOS).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +42,21 @@ pub fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = d.sync_all();
     }
     write_synced(path, bytes)
+}
+
+/// Removes the record at `path`, and its copy before it: whether it was there.
+pub fn remove(path: &Path) -> std::io::Result<bool> {
+    for file in [tmp_of(path), path.to_path_buf()] {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if file == path {
+                    return Ok(false);
+                }
+            }
+            done => done?,
+        }
+    }
+    Ok(true)
 }
 
 /// Replaces the contents of `path` with `bytes` in place and flushes them.
@@ -75,6 +95,17 @@ pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_is_removed_with_its_copy() {
+        let dir = std::env::temp_dir().join(format!("paritas-remove-{}", std::process::id()));
+        let file = dir.join("key.pem");
+        save(&file, b"secret").unwrap();
+        assert!(remove(&file).unwrap());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!remove(&file).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_record_survives_a_cut_replace() {

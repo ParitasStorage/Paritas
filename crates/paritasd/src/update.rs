@@ -1209,15 +1209,10 @@ mod stick_ops {
     pub fn set_kernel_options(root: &Path, options: &str) -> Result<(), String> {
         let file = options_file(root);
         if options.is_empty() {
-            match fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(&file)(e)),
-                _ => {}
-            }
+            crate::record::remove(&file).map_err(err(&file))?;
         } else {
-            let tmp = file.with_extension("new");
             let text = format!("{options}\n");
-            write_through(&tmp, &mut text.as_bytes(), &mut |_| {})?;
-            fs::rename(&tmp, &file).map_err(err(&file))?;
+            crate::record::save(&file, text.as_bytes()).map_err(err(&file))?;
         }
         if let Some(d) = file.parent() {
             sync_dir(d);
@@ -1245,10 +1240,8 @@ mod stick_ops {
         if machine.is_none() {
             let now = read(&crate::stick::in_system(Path::new("/etc/machine-id")));
             if is_machine_id(&now) {
-                let tmp = file.with_extension("new");
-                let kept = write_through(&tmp, &mut format!("{now}\n").as_bytes(), &mut |_| {})
-                    .and_then(|_| fs::rename(&tmp, &file).map_err(err(&file)));
-                match kept {
+                let kept = crate::record::save(&file, format!("{now}\n").as_bytes());
+                match kept.map_err(err(&file)) {
                     Ok(()) => machine = Some(now),
                     Err(e) => eprintln!("paritasd: keeping the machine's ID: {e}"),
                 }

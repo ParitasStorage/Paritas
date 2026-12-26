@@ -864,26 +864,27 @@ mod sys {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
+    /// Writes a file of the system's, or a setting on the stick, which a power
+    /// cut must not lose (see [`crate::record`]).
     fn write(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if path.starts_with(stick("")) {
+            return crate::record::save(path, text.as_bytes()).map_err(fail);
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
         let tmp = path.with_extension("paritas-new");
         std::fs::write(&tmp, text).map_err(fail)?;
-        // FAT has no modes: there this quietly does nothing.
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
         std::fs::rename(&tmp, path).map_err(fail)
     }
 
     fn remove(path: &Path) -> Result<(), String> {
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", path.display()))
-            }
-            _ => Ok(()),
-        }
+        let done = crate::record::remove(path);
+        done.map(drop)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Runs a program in the host's mount namespace.
