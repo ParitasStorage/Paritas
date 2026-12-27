@@ -3091,7 +3091,7 @@ function shareDisks(c) {
   const status = lastStatus?.status;
   const disks = c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks';
   if (!c.array && !status?.beside?.length) return disks;
-  const array = c.array ? (status?.beside || []).find((a) => a.array_uuid === c.array) : status;
+  const array = c.array ? arraysOf(status).find((a) => a.array_uuid === c.array) : status;
   const name = array ? array.name || 'Main' : 'an array that is not in use now';
   return c.disks ? `${disks} (${name})` : `All disks of ${name}`;
 }
@@ -3157,7 +3157,7 @@ function openShare(name) {
     picks.push(el('option', { value: c.array }, 'An array that is not in use now'));
   }
   $('share-array').replaceChildren(...picks);
-  $('share-array').value = c.array || '';
+  $('share-array').value = c.array && c.array !== lastStatus?.status?.array_uuid ? c.array : '';
   $('share-array-field').hidden = picks.length < 2;
   fillDiskPicks(c.disks);
   $('share-error').textContent = '';

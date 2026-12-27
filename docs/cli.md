@@ -1106,8 +1106,13 @@ of the data disks.
 
 - `add` lets an array be served beside the others, if none of its disks has a number of theirs. Disks from another
   server are never used by themselves.
-- `forget` ends that. Its disks keep what is on them. The first array cannot be forgotten.
+- `forget` ends that. Its disks keep what is on them. The first array can be forgotten only while its disks are not connected: the
+  next one is the first then, and gets what has no array of its own, such as a share.
 - `rename` gives it another name (1 to 32 characters).
+
+The first one in the list starts with the server, and the others beside it. If its disks are not there, **none of the others takes its
+place**, as the shares would then write to the wrong disks: the server waits for them, and says so. At the boot it waits for the
+disks of all of them, but no longer than 20 seconds for an array of which nothing is there, unless it is the first.
 
 `add` and `forget` count from the next start of the array on (`paritas stop`, `paritas start`). An array that lacks a
 disk it had when it was last stopped is not started; the others are, and that is told. Needs `paritas serve`.

@@ -1412,6 +1412,7 @@ fn health_local(array: Option<String>, disks: Vec<PathBuf>) -> CmdResult {
         return Ok(());
     }
     let find = paritasd::serve::Find {
+        shares_file: None,
         array: parse_array(array)?,
         devices: Vec::new(),
     };
@@ -1818,8 +1819,7 @@ fn start_array(
 /// The new disk of a change under way (`changes`) is waited for too: without
 /// it, what was copied is of no more use.
 fn wait_for_members(
-    array: Option<Uuid>,
-    devices: &[PathBuf],
+    find: &paritasd::serve::Find,
     wait: Duration,
     changes: Option<&paritasd::change::Changes>,
 ) -> CmdResult {
@@ -1827,19 +1827,42 @@ fn wait_for_members(
     let deadline = started + wait;
     let mut told = false;
     loop {
-        let probes = probe_all(&devices_or_scan(devices.to_vec())?);
+        let probes = probe_all(&devices_or_scan(find.devices.clone())?);
         let awaited = changes.and_then(|c| c.awaited(&probes));
-        let (inspection, _) = inspect(probes, array);
+        // One of which there is nothing may have been taken out: not waited for
+        // as long, but for the first one, in whose place no other starts.
+        let mut others = find.awaited(&probes);
+        let chosen = find.choose(&probes);
+        let soon = started.elapsed() < NO_ARRAY_WAIT;
+        if !soon {
+            others.arrays.clear();
+        }
+        others.arrays.extend(others.first.take());
+        let others = others.disks.into_iter().chain(
+            others
+                .arrays
+                .into_iter()
+                .map(|name| format!("the disks of {name}")),
+        );
+        let others: Vec<String> = others.collect();
+        let inspection = match chosen {
+            Ok(array) => inspect(probes, array).0.map_err(|_| false),
+            Err(_) => Err(true),
+        };
         let missing: Vec<String> = match &inspection {
             // Disks already missing at the last stop (dead, or taken out)
             // are not waited for.
-            Ok(i) if i.newly_missing().is_empty() && awaited.is_none() => return Ok(()),
+            Ok(i) if i.newly_missing().is_empty() && awaited.is_none() && others.is_empty() => {
+                return Ok(());
+            }
             Ok(i) => i
                 .newly_missing()
                 .iter()
                 .map(|&m| member_name(m))
                 .chain(awaited.map(|m| format!("the new disk of {m}")))
+                .chain(others)
                 .collect(),
+            Err(true) => others,
             // No disk of any array after a while: there is probably none
             // (a new system), so do not wait it out.
             Err(_) if started.elapsed() >= NO_ARRAY_WAIT => {
@@ -1951,7 +1974,12 @@ fn start_found(
         allow_lost,
     };
     if !wait.is_zero() {
-        wait_for_members(options.array, &devices, wait, None)?;
+        let find = paritasd::serve::Find {
+            array: options.array,
+            devices: devices.clone(),
+            shares_file: None,
+        };
+        wait_for_members(&find, wait, None)?;
     }
     let (started, report) = Array::start(probe_all(&devices_or_scan(devices)?), &options)?;
     let sb = started.superblock();
@@ -2392,7 +2420,12 @@ fn serve(
     }
     let exit = interrupt_flag()?;
     let array = parse_array(array)?;
-    let find = Find { array, devices };
+    let find = Find {
+        array,
+        devices,
+        shares_file: Some(shares_file.clone()),
+    };
+    let names_file = shares_file.clone();
     let prefs = Arc::new(paritasd::prefs::Prefs::new(Some(
         state_dir.join("web-ui.json"),
     )));
@@ -2645,33 +2678,31 @@ fn serve(
         // Not after a crash: what uses the array waits for this.
         #[cfg(target_os = "linux")]
         let first = first && !paritasd::serve::devices_left();
+        let find = Find {
+            array,
+            devices: devices.to_vec(),
+            shares_file: Some(names_file.clone()),
+        };
         if first && !wait.is_zero() {
-            wait_for_members(array, devices, wait, Some(&changes)).map_err(|e| e.to_string())?;
+            wait_for_members(&find, wait, Some(&changes)).map_err(|e| e.to_string())?;
         }
         #[cfg(target_os = "linux")]
-        if first {
-            let find = Find {
-                array,
-                devices: devices.to_vec(),
-            };
-            if paritasd::serve::recover_before_start(&find) {
-                // The system restarts: nothing is started before it does.
-                let asked = std::time::Instant::now();
-                while !exit.load(std::sync::atomic::Ordering::SeqCst)
-                    && asked.elapsed() < Duration::from_secs(120)
-                {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                return Err("the system restarts, to use the settings restored"
-                    .to_string()
-                    .into());
+        if first && paritasd::serve::recover_before_start(&find) {
+            // The system restarts: nothing is started before it does.
+            let asked = std::time::Instant::now();
+            while !exit.load(std::sync::atomic::Ordering::SeqCst)
+                && asked.elapsed() < Duration::from_secs(120)
+            {
+                std::thread::sleep(Duration::from_millis(200));
             }
+            return Err("the system restarts, to use the settings restored"
+                .to_string()
+                .into());
         }
         if first && hold {
-            let (inspection, _) = inspect(
-                probe_all(&devices_or_scan(devices.to_vec()).map_err(|e| e.to_string())?),
-                array,
-            );
+            let probes = probe_all(&devices_or_scan(devices.to_vec()).map_err(|e| e.to_string())?);
+            let array = find.choose(&probes)?;
+            let (inspection, _) = inspect(probes, array);
             let (gone, parity) = inspection
                 .map(|i| (i.newly_missing(), i.assembly.superblock.has_parity()))
                 .unwrap_or_default();
@@ -2680,9 +2711,16 @@ fn serve(
                 return Err(paritasd::serve::StartFailure::Held(why));
             }
         }
+        let probes = probe_all(&devices_or_scan(devices.to_vec()).map_err(|e| e.to_string())?);
+        let chosen = find.choose(&probes)?;
         let (started, notices) =
-            start_found(array, devices.to_vec(), mode, Duration::ZERO, force, true)
+            start_found(chosen, devices.to_vec(), mode, Duration::ZERO, force, true)
                 .map_err(|e| e.to_string())?;
+        if chosen.is_none()
+            && let Err(e) = paritasd::arrays::is_first(&names_file, &started.superblock())
+        {
+            eprintln!("the array's name was not kept: {e}");
+        }
         for (level, subject, body) in notices {
             notifier.notify(level, subject, body);
         }

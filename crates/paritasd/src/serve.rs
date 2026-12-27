@@ -4797,9 +4797,91 @@ pub struct Find {
     pub array: Option<paritas_core::format::Uuid>,
     /// The disks to look at; every disk if empty.
     pub devices: Vec<PathBuf>,
+    /// Where the shares' settings are: the arrays' names beside them say which
+    /// is the first, if none is asked for.
+    pub shares_file: Option<PathBuf>,
+}
+
+/// What is waited for at the boot, beside the disks of the first array.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Awaited {
+    /// Disks that are to come: the others of their array are there.
+    pub disks: Vec<String>,
+    /// The first array, if nothing of it is there.
+    pub first: Option<String>,
+    /// Others of which nothing is there: they may have been taken out.
+    pub arrays: Vec<String>,
 }
 
 impl Find {
+    fn known(&self) -> crate::arrays::ArraysFile {
+        let file = self.shares_file.as_deref().map(crate::arrays::file_beside);
+        match file.map(|f| crate::arrays::ArraysFile::load(&f)) {
+            Some(Ok(known)) => known,
+            Some(Err(e)) => {
+                eprintln!("paritasd: which array is the first is not known: {e}");
+                Default::default()
+            }
+            None => Default::default(),
+        }
+    }
+
+    /// Which array is meant, among those on the disks: `None` for the only one.
+    pub fn choose(
+        &self,
+        probes: &[(PathBuf, crate::scan::Probe)],
+    ) -> std::result::Result<Option<paritas_core::format::Uuid>, String> {
+        match self.array {
+            Some(array) => Ok(Some(array)),
+            None => self.known().first(&crate::arrays::found(probes)).choose(),
+        }
+    }
+
+    /// The known arrays that are not all there, but for the first one if its
+    /// disks are: those are looked for by themselves.
+    pub fn awaited(&self, probes: &[(PathBuf, crate::scan::Probe)]) -> Awaited {
+        let mut awaited = Awaited::default();
+        if self.array.is_some() {
+            return awaited;
+        }
+        let known = self.known();
+        let found = crate::arrays::found(probes);
+        for (i, known) in known.arrays.iter().enumerate() {
+            let is =
+                |a: &&crate::arrays::FoundArray| a.superblock.array_uuid.to_string() == known.uuid;
+            let Some(array) = found.iter().find(is) else {
+                match i {
+                    0 => awaited.first = Some(known.name.clone()),
+                    _ => awaited.arrays.push(known.name.clone()),
+                }
+                continue;
+            };
+            if i == 0 {
+                continue;
+            }
+            let uuid = array.superblock.array_uuid;
+            let its = crate::scan::probe_all(&array.disks);
+            if let Ok(i) = crate::array::inspect(its, Some(uuid)).0 {
+                let gone = i.newly_missing().into_iter();
+                let name = |m| format!("{} of {}", member_name(m), known.name);
+                awaited.disks.extend(gone.map(name));
+            }
+        }
+        awaited
+    }
+
+    /// The array as it is on the disks at `devices`.
+    fn inspect(
+        &self,
+        devices: &[PathBuf],
+    ) -> std::result::Result<crate::array::Inspection, String> {
+        let probes = crate::scan::probe_all(devices);
+        let array = self.choose(&probes)?;
+        crate::array::inspect(probes, array)
+            .0
+            .map_err(|e| e.to_string())
+    }
+
     /// The array as found on the disks now, while stopped.
     pub fn stopped_status(&self) -> StoppedStatus {
         let mut status = StoppedStatus {
@@ -4817,11 +4899,10 @@ impl Find {
         } else {
             self.devices.clone()
         };
-        let (inspection, _) = crate::array::inspect(crate::scan::probe_all(&devices), self.array);
-        let inspection = match inspection {
+        let inspection = match self.inspect(&devices) {
             Ok(i) => i,
             Err(e) => {
-                status.problem = Some(e.to_string());
+                status.problem = Some(e);
                 return status;
             }
         };
@@ -4922,7 +5003,7 @@ impl Find {
         } else {
             self.devices.clone()
         };
-        match crate::array::inspect(crate::scan::probe_all(&devices), self.array).0 {
+        match self.inspect(&devices) {
             Ok(i) => i.assembly.present.into_iter().collect(),
             Err(_) => Vec::new(),
         }
@@ -4940,7 +5021,7 @@ impl Find {
         } else {
             self.devices.clone()
         };
-        match crate::array::inspect(crate::scan::probe_all(&devices), self.array).0 {
+        match self.inspect(&devices) {
             Ok(i) => {
                 let a = i.assembly;
                 (
@@ -5403,6 +5484,12 @@ impl Idle<'_> {
         unprotected: bool,
     ) -> std::result::Result<String, String> {
         let find = self.find.lock().unwrap().clone();
+        let devices = match find.devices.as_slice() {
+            [] => crate::scan::candidates().unwrap_or_default(),
+            some => some.to_vec(),
+        };
+        // Not beside others whose first one is away.
+        find.choose(&crate::scan::probe_all(&devices))?;
         if let Some(uuid) = find.stopped_status().array_uuid {
             return Err(format!(
                 "an array ({uuid}) is already on the disks: start it, or remove its disks first"
@@ -5481,8 +5568,9 @@ impl Idle<'_> {
         };
         self.stopped.forget();
         self.disks.forget();
-        crate::array::trust(crate::scan::probe_all(&devices), find.array, &members)
-            .map_err(|e| e.to_string())?;
+        let probes = crate::scan::probe_all(&devices);
+        let array = find.choose(&probes)?;
+        crate::array::trust(probes, array, &members).map_err(|e| e.to_string())?;
         self.stopped.forget();
         self.disks.forget();
         let names: Vec<String> = members.iter().map(|&m| member_name(m)).collect();

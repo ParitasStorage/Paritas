@@ -57,6 +57,30 @@ pub fn report_at(backend: &dyn Backend, made: u64, words: &[String]) -> String {
         Err(why) => Err(why),
     };
     r.server("Users", users);
+    // Shares of other computers: how many, and how they are.
+    if let Ok(remotes) = backend.remotes() {
+        let mut states = Vec::new();
+        for s in &remotes.shares {
+            let of = &s.settings;
+            // As a list of mounts has a name with a space in it, too.
+            for name in [&of.name, &of.share] {
+                r.know("name", name);
+                r.know("name", &name.replace(' ', "\\x20"));
+                r.know("name", &name.replace(' ', "\\040"));
+            }
+            for folder in of.folder.split('/').filter(|f| !f.is_empty()) {
+                r.know("name", folder);
+            }
+            r.know("host", &of.host);
+            r.know("user", &of.user);
+            r.know("user", &of.domain);
+            states.push(json!({
+                "state": s.state, "read_only": of.read_only, "automatic": of.automatic,
+                "encrypt": of.encrypt, "version": of.version, "error": s.error,
+            }));
+        }
+        r.server("Shares of other computers", Ok(json!(states)));
+    }
     r.server("System settings", value!(backend.system()));
     r.server("Update", value!(backend.update()));
     r.server("USB stick", value!(backend.stick()));

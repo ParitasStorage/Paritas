@@ -123,4 +123,6 @@ stand back there. To be decided then, and not now:
 - What was told of an array is kept for each, so a restart does not tell it again.
 - The page has a choice of the array on *Array*, *Assignment*, *Actions* and with the parity check in *Settings*; the Dashboard shows every array in an outline of its own, and
   what can fail in the one that is worst off.
+- Which array is the first is what `arrays.json` lists first. With its disks away nothing starts in its place (`First`, `Find::choose`). The
+  Paritas OS starts the server without `--array`, and with two arrays connected none started before this.
 - **Not yet:** starting and stopping one by itself, making and letting in a second one on the page, moving a share.

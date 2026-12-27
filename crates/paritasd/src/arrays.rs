@@ -109,6 +109,41 @@ pub struct ArraysFile {
     pub arrays: Vec<Known>,
 }
 
+/// Which of the arrays on the connected disks is the first one, that is served
+/// with whatever has no array of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum First {
+    /// Nothing is known that would say: the only one there is.
+    Any,
+    /// This one.
+    This(Uuid),
+    /// It is not there, though others that are served beside it are: none of
+    /// them takes its place, as its shares would go to them.
+    Away {
+        /// What it is called.
+        name: String,
+        /// What those that are there are called.
+        others: Vec<String>,
+    },
+}
+
+impl First {
+    /// The array to start, `None` for the only one there is; or why none is.
+    pub fn choose(self) -> Result<Option<Uuid>, String> {
+        match self {
+            First::Any => Ok(None),
+            First::This(uuid) => Ok(Some(uuid)),
+            First::Away { name, others } => Err(format!(
+                "the disks of {name}, the first array, are not there. Those of {} are, which starts \
+                 only beside it: connect the disks of {name}. If it is gone for good, forget it \
+                 (paritas array forget \"{name}\"), and {} is the first",
+                crate::names::list(&others),
+                others.first().map_or("the next one", String::as_str),
+            )),
+        }
+    }
+}
+
 /// Where `arrays.json` is, given where `shares.json` is.
 pub fn file_beside(shares_file: &Path) -> PathBuf {
     shares_file.with_file_name("arrays.json")
@@ -159,6 +194,42 @@ impl ArraysFile {
             .find(|n| !self.has_name(n))
             .unwrap_or_default();
         self.arrays.push(Known { uuid, name, disks });
+        true
+    }
+
+    /// Which of those `found` is the first one.
+    pub fn first(&self, found: &[FoundArray]) -> First {
+        let here = |k: &&Known| {
+            let of = |a: &&FoundArray| a.superblock.array_uuid.to_string() == k.uuid;
+            found.iter().find(of).map(|a| a.superblock.array_uuid)
+        };
+        let Some(first) = self.arrays.first() else {
+            return First::Any;
+        };
+        if let Some(uuid) = here(&first) {
+            return First::This(uuid);
+        }
+        let others = self.arrays.iter().filter(|k| here(k).is_some());
+        let others: Vec<String> = others.map(|k| k.name.clone()).collect();
+        // One that is not known was put in its place, or made anew.
+        if others.is_empty() {
+            return First::Any;
+        }
+        First::Away {
+            name: first.name.clone(),
+            others,
+        }
+    }
+
+    /// Makes an array the first one. Whether it was not.
+    pub fn put_first(&mut self, uuid: Uuid) -> bool {
+        let uuid = uuid.to_string();
+        let at = self.arrays.iter().position(|a| a.uuid == uuid);
+        let Some(at) = at.filter(|at| *at > 0) else {
+            return false;
+        };
+        let known = self.arrays.remove(at);
+        self.arrays.insert(0, known);
         true
     }
 
@@ -233,10 +304,24 @@ impl ArraysFile {
             }
             "forget" => {
                 let known = known.ok_or_else(none)?;
-                if self.arrays.first() == Some(&known) {
-                    return Err(format!("{} is the first array: it stays", known.name));
+                let here = found
+                    .iter()
+                    .any(|a| a.superblock.array_uuid.to_string() == known.uuid);
+                let first = self.arrays.first() == Some(&known);
+                if first && here {
+                    return Err(format!(
+                        "{} is the first array, and its disks are there: it stays",
+                        known.name
+                    ));
                 }
                 self.arrays.retain(|a| *a != known);
+                if let Some(next) = self.arrays.first().filter(|_| first) {
+                    return Ok(format!(
+                        "{} is forgotten, and {} is the first array now: what has no array of its \
+                         own, such as a share, is that one's",
+                        known.name, next.name
+                    ));
+                }
                 Ok(format!(
                     "{} is not served any more from the next start on; its disks keep what is on \
                      them",
@@ -289,6 +374,17 @@ pub fn remember(shares_file: &Path, sb: &Superblock) -> Result<(), String> {
     let path = file_beside(shares_file);
     let mut file = ArraysFile::load(&path)?;
     if file.remember(sb) {
+        file.save(&path)?;
+    }
+    Ok(())
+}
+
+/// Notes that the array `sb` is the first one from now on.
+pub fn is_first(shares_file: &Path, sb: &Superblock) -> Result<(), String> {
+    let path = file_beside(shares_file);
+    let mut file = ArraysFile::load(&path)?;
+    let changed = file.remember(sb);
+    if file.put_first(sb.array_uuid) || changed {
         file.save(&path)?;
     }
     Ok(())
@@ -551,6 +647,46 @@ mod tests {
         assert_eq!(file.name(anew.array_uuid), Some("Main"));
         let here = found(&[probe("/dev/a", anew.clone())]);
         assert!(file.taken(&here, Some(anew.array_uuid)).is_empty());
+    }
+
+    #[test]
+    fn which_is_the_first() {
+        let (main, fast, new) = (
+            sb(0x90, 1, &[0, 1]),
+            sb(0x10, 1, &[2, 3]),
+            sb(0x50, 1, &[7]),
+        );
+        let on = |sbs: &[&Superblock]| {
+            let probes = sbs.iter().enumerate();
+            let probes = probes.map(|(i, sb)| probe(&format!("/dev/{i}"), (*sb).clone()));
+            found(&probes.collect::<Vec<_>>())
+        };
+        let mut file = ArraysFile::default();
+        // Nothing is known: the only one, whichever that is.
+        assert_eq!(file.first(&on(&[&fast])), First::Any);
+        file.remember(&main);
+        file.remember(&fast);
+        // The first by the settings, not by the disks' numbers or UUIDs.
+        let both = on(&[&fast, &main]);
+        assert_eq!(file.first(&both).choose(), Ok(Some(main.array_uuid)));
+        // One let in, or not, starts nothing in its place.
+        let why = file.first(&on(&[&fast, &new])).choose().unwrap_err();
+        assert!(
+            why.contains("Main, the first array") && why.contains("Array 2"),
+            "{why}"
+        );
+        // Nothing of it is there, but one that nobody knows: made anew, say.
+        assert_eq!(file.first(&on(&[&new])), First::Any);
+        assert_eq!(file.first(&[]), First::Any);
+        file.remember(&new);
+        assert!(file.put_first(new.array_uuid) && !file.put_first(new.array_uuid));
+        assert_eq!(file.arrays[0].name, "Array 3");
+        // Gone for good: the next one is the first, once that is said.
+        assert!(file.put_first(main.array_uuid));
+        assert!(file.act(&both, "forget", "main", None).is_err());
+        let said = file.act(&on(&[&fast]), "forget", "main", None).unwrap();
+        assert!(said.contains("Array 3 is the first array now"), "{said}");
+        assert_eq!(file.first(&on(&[&new])), First::This(new.array_uuid));
     }
 
     #[test]

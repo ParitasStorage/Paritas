@@ -36,7 +36,7 @@ until_status() { # pattern, how often
   fail "the status never said: $1"
 }
 serve() { # the first array's disks and the others'
-  paritas --socket "$dir/run/control.sock" serve --array "$a" --health-interval 0 --mount-root "$mnt" \
+  paritas --socket "$dir/run/control.sock" serve ${asked---array "$a"} --health-interval 0 --mount-root "$mnt" \
     --shares-file "$dir/shares.json" --smb-conf "$dir/smb.conf" --exports "$dir/exports" \
     --notify-file "$dir/notify.json" --state-dir "$dir/state" "$@" >> "$dir/log" 2>&1 &
   server=$!
@@ -161,5 +161,20 @@ serve $one $two
 until_status "on $mnt/disk$((n4 + 1))"
 right
 stopped
+# As the Paritas OS starts it: nobody says which array is the first.
+asked=
+serve $two $one
+until_status "on $mnt/disk$((n4 + 1))"; until_status "on $mnt/disk2"
+[ "$(ours status | sed -n 's/^array *//p' | head -1)" = "$a" ] || fail "another array is taken for the first"
+right
+stopped
+paritas --socket "$dir/run/control.sock" serve --health-interval 0 --mount-root "$mnt" --shares-file "$dir/shares.json" \
+  --smb-conf "$dir/smb.conf" --exports "$dir/exports" --notify-file "$dir/notify.json" --state-dir "$dir/state" $two >> "$dir/log" 2>&1 &
+server=$!
+for i in $(seq 1 100); do ours status 2> /dev/null | grep -q 'the disks of Main, the first array, are not there' && break; sleep 0.2; done
+ours status | grep -q 'the disks of Main, the first array, are not there' || fail "nothing is said of the first array: $(ours status)"
+! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "the second array is taken for the first"
+stopped
+unset asked
 pass "disks are changed in both at the same time, and a parity disk of the second"
 echo "two arrays test passed"
