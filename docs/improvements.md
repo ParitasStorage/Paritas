@@ -914,6 +914,9 @@ which someone writing to the share could have made a link meanwhile.
     on a container and left its filesystem mounted on the disk (seen on the ZimaBoard, 2026-12-26). Fixed in
     0.9.11: what it leaves is released. Why it gives up on a container that ended seconds before is Docker's own
     fault, and not looked into.
+  - A stop of the service that was refused as a disk was in use could start Docker before its disk was mounted: it came
+    up empty, and the containers were missing until the next restart (seen 2026-12-26 in a build for 0.9.11; by the
+    code 0.9.10 does it too). Fixed in 0.9.11: the stop is tried again, and nothing is started in between.
   - Changing Docker's place (a disk, auto's choice, the boot stick)
     starts afresh: images, containers and volumes are not moved, and auto
     moves by itself when its disk is gone.
