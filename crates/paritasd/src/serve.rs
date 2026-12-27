@@ -163,6 +163,8 @@ pub struct ServeOptions {
     pub packages: Arc<crate::packages::Packages>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
+    /// The shares of other computers that are mounted here.
+    pub remotes: Arc<crate::remotes::Remotes>,
     /// Who may reach the server.
     pub allowlist: Arc<crate::allowlist::Allowlist>,
     /// Takes in the copies of other servers.
@@ -231,6 +233,7 @@ impl Default for ServeOptions {
             guests: Arc::default(),
             packages: Arc::default(),
             tailscale: Arc::default(),
+            remotes: Arc::default(),
             allowlist: Arc::default(),
             receiving: Arc::default(),
             sending: Arc::default(),
@@ -920,6 +923,10 @@ fn answer_common(
         Err(req) => *req,
     };
     let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
+    let req = match crate::remotes::answer(&options.remotes, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
@@ -2172,12 +2179,12 @@ impl Shared<'_> {
         if disks.is_empty() {
             return Err("name the disks to spin down".into());
         }
-        let present = self.main.array.devices();
+        let present = self.named();
         let mut done = Vec::new();
         for d in disks {
-            let member = crate::names::parse_member(d)?;
-            let name = member_name(member);
-            let Some((_, path)) = present.iter().find(|(m, _)| *m == member) else {
+            let (one, member) = self.member(d)?;
+            let name = one.name_of(member);
+            let Some((_, path)) = present.iter().find(|(m, _)| *m == name) else {
                 return Err(format!("{name} is not present"));
             };
             self.options
@@ -2226,9 +2233,12 @@ impl Shared<'_> {
                 policy,
                 every_days,
                 hours,
+                array,
             } => match action.as_str() {
                 "schedule" => schedule_checks(&self.options.checks, every_days, hours),
-                _ => self.parity_check(&self.main, &action, policy.as_deref()),
+                _ => self
+                    .array_called(array.as_deref())
+                    .and_then(|one| self.parity_check(&one, &action, policy.as_deref())),
             },
             Request::Shares => return Response::Shares(self.shares()),
             Request::SaveShare { config } => self.save_share(config),
@@ -2295,7 +2305,7 @@ impl Shared<'_> {
                 disk,
                 erase,
             } => self.change_disk(&member, &disk, erase),
-            Request::CancelChange => self.cancel_change(),
+            Request::CancelChange { array } => self.cancel_change(array.as_deref()),
             Request::Grow { member, cancel } => self.grow(&member, cancel),
             Request::Erase {
                 disk,
@@ -2320,7 +2330,8 @@ impl Shared<'_> {
                 disk,
                 erase,
                 parity,
-            } => self.add_disk(&disk, erase, parity),
+                array,
+            } => self.add_disk(&disk, erase, parity, array.as_deref()),
             Request::CheckHealth => {
                 read_health(&self.named(), self.options);
                 return Response::Status(Box::new(self.status()));
@@ -2370,6 +2381,9 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Remotes
+            | Request::SaveRemote { .. }
+            | Request::ActOnRemote { .. }
             | Request::Allowlist
             | Request::SetAllowlist { .. }
             | Request::Arrays
@@ -2584,10 +2598,10 @@ impl Shared<'_> {
         }
         if one.beside.is_none() {
             status.cache = self.cache_status().map(Box::new);
-            status.changing = self.change_status();
-            status.growing = self.growing_status();
-            status.room = self.room_status();
         }
+        status.changing = self.change_status(one);
+        status.growing = Self::growing_status(one);
+        status.room = Self::room_status(one);
         status.emptying = self
             .options
             .emptying
@@ -3926,8 +3940,7 @@ impl Shared<'_> {
         disk: &Path,
         force: bool,
     ) -> std::result::Result<String, String> {
-        let member = parse_member(member)?;
-        let one = self.of(member);
+        let (one, member) = self.member(member)?;
         if !force {
             check_replacement_disk(disk, one.array.superblock().array_uuid, member)
                 .map_err(|e| e.to_string())?;
@@ -3957,11 +3970,11 @@ impl Shared<'_> {
             .health
             .lock()
             .unwrap()
-            .remove(&member_name(member));
+            .remove(&one.name_of(member));
         read_health(&[(one.name_of(member), disk.to_path_buf())], self.options);
         let mut message = format!(
             "{} replaced by {}; {}",
-            member_name(member),
+            one.name_of(member),
             disk.display(),
             if one.array.superblock().has_parity() {
                 "rebuilding in the background"
@@ -4610,7 +4623,9 @@ pub fn serve(
             ready: AtomicBool::new(false),
             leaving: Mutex::default(),
         };
-        shared.remember_array();
+        for one in shared.arrays() {
+            shared.remember_array(&one);
+        }
         thread::scope(|s| {
             if let Some(server) = server {
                 s.spawn(|| server.run(&shared.finished, |req| shared.handle(req)));
@@ -4653,7 +4668,9 @@ pub fn serve(
                 s.spawn(move || fsck::run(shared));
                 s.spawn(move || recycling::run(shared));
                 s.spawn(move || snapping::run(shared));
-                s.spawn(move || changing::run(shared));
+                for one in shared.arrays() {
+                    s.spawn(move || changing::run(shared, &one));
+                }
                 s.spawn(move || {
                     // Newer container images: a registry may take its time.
                     let began = Instant::now();
@@ -5082,7 +5099,14 @@ impl Idle<'_> {
                 disk,
                 erase,
                 parity,
-            } => self.add_disk(disk, erase, parity),
+                array,
+            } => match array {
+                // Which one is meant cannot be told apart here.
+                Some(name) if !self.is_first(&name) => Err(format!(
+                    "{name} gets a disk while it is in use: start the arrays first"
+                )),
+                _ => self.add_disk(disk, erase, parity),
+            },
             Request::Trust { members } => self.trust(&members),
             Request::Stop { exit: true } => {
                 self.exit.store(true, Ordering::SeqCst);
@@ -5239,6 +5263,9 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Remotes
+            | Request::SaveRemote { .. }
+            | Request::ActOnRemote { .. }
             | Request::Allowlist
             | Request::SetAllowlist { .. }
             | Request::Arrays
@@ -5346,7 +5373,7 @@ impl Idle<'_> {
                 .into()),
             Request::Replace { .. }
             | Request::ChangeDisk { .. }
-            | Request::CancelChange
+            | Request::CancelChange { .. }
             | Request::Grow { .. }
             | Request::Format { .. }
             | Request::Shares
@@ -5472,6 +5499,21 @@ impl Idle<'_> {
             ),
             Err(e) => format!("{names} accepted as {as_is}, but the array did not start: {e}"),
         })
+    }
+
+    /// Whether `name` is that of the first array, or its UUID.
+    fn is_first(&self, name: &str) -> bool {
+        let find = self.find.lock().unwrap().clone();
+        let Some(uuid) = find.stopped_status().array_uuid else {
+            return false;
+        };
+        let file = crate::arrays::file_beside(&self.options.shares_file);
+        let known = crate::arrays::ArraysFile::load(&file).unwrap_or_default();
+        let called = known.arrays.iter().find(|a| a.uuid == uuid);
+        uuid == name
+            || called
+                .map_or("Main", |a| &a.name)
+                .eq_ignore_ascii_case(name)
     }
 
     /// Adds a disk to the stopped array as a new data or parity disk, then
@@ -6351,8 +6393,12 @@ fn watch(shared: &Shared<'_>) {
         notifier.told(&status.array_uuid, &snap, &settings);
         last = Some(snap);
         for other in &status.beside {
+            let uuid = &other.array_uuid;
             let snap = Snapshot::of(other);
-            let last = lasts.insert(other.array_uuid.clone(), snap.clone());
+            let last = lasts
+                .insert(uuid.clone(), snap.clone())
+                .or_else(|| notifier.last_told(uuid));
+            notifier.told(uuid, &snap, &settings);
             for (level, subject, body) in changes(last.as_ref(), &snap, &settings) {
                 let name = other.name.as_deref().unwrap_or_default();
                 notifier.notify(level, format!("{name}: {subject}"), body);

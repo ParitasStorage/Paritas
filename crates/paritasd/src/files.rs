@@ -63,8 +63,8 @@ pub const MOUNTABLE: [(&str, &str); 8] = [
 /// A place files are browsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRoot {
-    /// How requests name it: `share/<name>`, `disk/<n>`, or
-    /// `unassigned/<name>`.
+    /// How requests name it: `share/<name>`, `disk/<n>`, `unassigned/<name>`, or
+    /// `remote/<name>`.
     pub place: String,
     /// What it is called: the share's name, `Disk 2`, or the disk's label.
     pub label: String,
@@ -82,6 +82,9 @@ pub struct FileRoot {
     pub bytes: u64,
     /// Its free space, in bytes.
     pub free: u64,
+    /// Whether nothing can be changed in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// What a folder entry is.
@@ -318,6 +321,8 @@ pub fn roots_in(mountinfo: &str, mount_root: &Path) -> Vec<FileRoot> {
         let Some(point) = left.split(' ').nth(4).map(unescape) else {
             continue;
         };
+        let options = left.split(' ').nth(5).unwrap_or_default();
+        let read_only = options.split(',').any(|o| o == "ro");
         let mut right = right.split(' ');
         let fs = right.next().unwrap_or("").to_string();
         let source = right.next().map(unescape).unwrap_or_default();
@@ -334,6 +339,7 @@ pub fn roots_in(mountinfo: &str, mount_root: &Path) -> Vec<FileRoot> {
             disk: None,
             bytes: 0,
             free: 0,
+            read_only,
         };
         match parts.as_slice() {
             [crate::shares::USER_DIR, name] if fs.starts_with("fuse") => {
@@ -349,6 +355,9 @@ pub fn roots_in(mountinfo: &str, mount_root: &Path) -> Vec<FileRoot> {
                 format!("{name}: Snapshots"),
                 None,
             )),
+            [crate::remotes::REMOTES_DIR, name] if fs == "cifs" => {
+                out.push(root(format!("remote/{name}"), (*name).to_string(), None));
+            }
             [UNASSIGNED_DIR, name] => out.push(root(
                 format!("unassigned/{name}"),
                 (*name).to_string(),
@@ -1027,6 +1036,11 @@ mod sys {
         let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
         let mut roots = roots_in(&info, mount_root);
         for r in &mut roots {
+            // Another computer that is gone would hold all up: its size is asked
+            // elsewhere (see `crate::remotes`).
+            if r.place.starts_with("remote/") {
+                continue;
+            }
             if let Some((free, bytes)) = crate::update::space(&crate::shares::host_path(&r.path)) {
                 r.free = free;
                 r.bytes = bytes;

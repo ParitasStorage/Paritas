@@ -30,8 +30,7 @@ pub(super) fn erase_disk(
             )
         });
     };
-    let why = another_disk(info, seen)
-        .or_else(|| refusal(info, ours, options.changes.current().is_some()));
+    let why = another_disk(info, seen).or_else(|| refusal(info, ours, options.changes.any()));
     if let Some(why) = why {
         return Err(why);
     }

@@ -49,7 +49,7 @@
   const count = (n) => n.toLocaleString();
 
   function draw() {
-    const members = ((lastStatus && lastStatus.status) || {}).members || [];
+    const members = (disksNow() || {}).members || [];
     const parity = members.some((m) => m.name.startsWith('parity'));
     const key = JSON.stringify([info, parity]);
     if (key === drawn) return;

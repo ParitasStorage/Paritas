@@ -39,7 +39,9 @@ impl DemoSas {
                 address: "500605b001234567".into(),
                 assembly: "H3-25250-02B".into(),
                 serial: "SP00000001".into(),
-                disks: vec!["sdb".into(), "sdc".into()],
+                disks: ["sdb", "sdc", "sdd", "sdf", "sdg", "sdn"]
+                    .map(str::to_owned)
+                    .into(),
             }],
             files: s.files.clone(),
             saved: if over {

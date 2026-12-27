@@ -46,13 +46,21 @@ pub trait Backend: Send + Sync {
         _policy: Option<String>,
         _every_days: Option<u32>,
         _hours: Option<String>,
+        _array: Option<String>,
     ) -> Result<String, String> {
         Err("parity checks are not possible here".into())
     }
     /// Adds a disk to the stopped array as a new data disk, or a new
     /// parity disk if `parity`, and starts the array, erasing the disk if
     /// it is not blank and `erase`.
-    fn add_disk(&self, _disk: &Path, _erase: bool, _parity: bool) -> Result<String, String> {
+    /// To the array called `array`, if there are several.
+    fn add_disk(
+        &self,
+        _disk: &Path,
+        _erase: bool,
+        _parity: bool,
+        _array: Option<String>,
+    ) -> Result<String, String> {
         Err("adding a disk is not possible here".into())
     }
     /// Creates an array on unassigned disks and starts it, erasing disks
@@ -380,6 +388,26 @@ pub trait Backend: Send + Sync {
     fn mirror(&self, _ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
         Err(paritasd::mirror_backup::receiving::NOT_MANAGED.into())
     }
+    /// The shares of other computers mounted here.
+    fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {
+        Err(paritasd::remotes::NOT_MANAGED.into())
+    }
+    /// Keeps one, new or the one called `was`, and mounts it.
+    fn save_remote(
+        &self,
+        _share: paritasd::remotes::RemoteShare,
+        _was: Option<String>,
+    ) -> Result<String, String> {
+        Err(paritasd::remotes::NOT_MANAGED.into())
+    }
+    /// Connects, disconnects or forgets one.
+    fn act_on_remote(
+        &self,
+        _name: &str,
+        _action: paritasd::remotes::RemoteAction,
+    ) -> Result<String, String> {
+        Err(paritasd::remotes::NOT_MANAGED.into())
+    }
     /// Tailscale, as it is.
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
@@ -418,8 +446,9 @@ pub trait Backend: Send + Sync {
     fn change_disk(&self, _member: &str, _disk: &Path, _erase: bool) -> Result<String, String> {
         Err("this server cannot change disks".into())
     }
-    /// Ends that before it is done.
-    fn cancel_change(&self) -> Result<String, String> {
+    /// Ends that before it is done, in the array called `array` if there are
+    /// several.
+    fn cancel_change(&self, _array: Option<String>) -> Result<String, String> {
         Err("this server cannot change disks".into())
     }
     /// Erases an unassigned disk (the one with that serial number, if one is
@@ -797,6 +826,10 @@ pub trait Backend: Send + Sync {
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Err(HARDWARE_HERE.into())
     }
+    /// What each disk is attached to (Storage › Array).
+    fn drives(&self) -> Result<paritasd::topology::Topology, String> {
+        Err(HARDWARE_HERE.into())
+    }
     /// The kernel's messages (Tools › Hardware › Kernel Log).
     fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
         Err(HARDWARE_HERE.into())
@@ -956,20 +989,29 @@ mod socket {
             policy: Option<String>,
             every_days: Option<u32>,
             hours: Option<String>,
+            array: Option<String>,
         ) -> Result<String, String> {
             self.done(&Request::ParityCheck {
                 action: action.into(),
                 policy,
                 every_days,
                 hours,
+                array,
             })
         }
 
-        fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
+        fn add_disk(
+            &self,
+            disk: &Path,
+            erase: bool,
+            parity: bool,
+            array: Option<String>,
+        ) -> Result<String, String> {
             self.done(&Request::AddDisk {
                 disk: disk.into(),
                 erase,
                 parity,
+                array,
             })
         }
 
@@ -1476,8 +1518,8 @@ mod socket {
             })
         }
 
-        fn cancel_change(&self) -> Result<String, String> {
-            self.done(&Request::CancelChange)
+        fn cancel_change(&self, array: Option<String>) -> Result<String, String> {
+            self.done(&Request::CancelChange { array })
         }
 
         fn erase(&self, disk: &str, confirm: &str, serial: Option<&str>) -> Result<String, String> {
@@ -1683,6 +1725,32 @@ mod socket {
             settings: paritasd::allowlist::AllowlistSettings,
         ) -> Result<String, String> {
             self.done(&Request::SetAllowlist { settings })
+        }
+
+        fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {
+            match self.ask(&Request::Remotes)? {
+                Some(Response::Remotes(r)) => Ok(*r),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn save_remote(
+            &self,
+            share: paritasd::remotes::RemoteShare,
+            was: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::SaveRemote { share, was })
+        }
+
+        fn act_on_remote(
+            &self,
+            name: &str,
+            action: paritasd::remotes::RemoteAction,
+        ) -> Result<String, String> {
+            let name = name.to_owned();
+            self.done(&Request::ActOnRemote { name, action })
         }
 
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
@@ -2109,6 +2177,10 @@ mod socket {
 
         fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
             Ok(paritasd::hardware::read())
+        }
+
+        fn drives(&self) -> Result<paritasd::topology::Topology, String> {
+            Ok(paritasd::topology::read())
         }
 
         fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {

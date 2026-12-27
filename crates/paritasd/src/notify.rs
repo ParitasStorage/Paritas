@@ -1017,7 +1017,7 @@ pub struct Notifier {
     state: Mutex<State>,
     queue: Mutex<Option<mpsc::Sender<Message>>>,
     /// What was last told of the array, as kept (see [`Notifier::told`]).
-    told: Mutex<Option<Told>>,
+    told: Mutex<Option<Vec<Told>>>,
     /// Whether temperatures are told in Fahrenheit.
     fahrenheit: std::sync::atomic::AtomicBool,
 }
@@ -1036,6 +1036,20 @@ enum Message {
 struct Told {
     array: String,
     snapshot: Snapshot,
+}
+
+/// Of how many arrays that is kept.
+const TOLD_ARRAYS: usize = 16;
+
+/// What the file of them holds: one alone has no list around it.
+fn read_told(kept: serde_json::Value) -> Vec<Told> {
+    match kept {
+        serde_json::Value::Array(all) => all
+            .into_iter()
+            .filter_map(|t| serde_json::from_value(t).ok())
+            .collect(),
+        one => serde_json::from_value(one).into_iter().collect(),
+    }
 }
 
 /// A destination that failed: tried again at `at`.
@@ -1513,11 +1527,13 @@ impl Notifier {
     /// for another array. Its counts since start are zero, as a new
     /// server's are.
     pub fn last_told(&self, array: &str) -> Option<Snapshot> {
-        let path = self.told_path()?;
-        let told: Told = crate::record::load(&path)?;
-        let out = (told.array == array).then(|| told.snapshot.clone());
-        *self.told.lock().unwrap() = Some(told);
-        out
+        let mut told = self.told.lock().unwrap();
+        if told.is_none() {
+            let kept = crate::record::load::<serde_json::Value>(&self.told_path()?)?;
+            *told = Some(read_told(kept));
+        }
+        let of = told.as_ref()?.iter().find(|t| t.array == array);
+        of.map(|t| t.snapshot.clone())
     }
 
     /// Keeps `snap` as what was told of array `array`, if it says something
@@ -1530,17 +1546,27 @@ impl Notifier {
             snapshot: snap.as_kept(),
         };
         let mut told = self.told.lock().unwrap();
-        let same = told.as_ref().is_some_and(|t| {
-            t.array == new.array && t.snapshot.same_story(&new.snapshot, settings)
-        });
-        if same {
-            return;
+        let all = told.get_or_insert_default();
+        match all.iter_mut().find(|t| t.array == new.array) {
+            Some(t) if t.snapshot.same_story(&new.snapshot, settings) => return,
+            Some(t) => *t = new,
+            None => {
+                // Of arrays long gone nothing need be kept.
+                if all.len() >= TOLD_ARRAYS {
+                    all.remove(0);
+                }
+                all.push(new);
+            }
         }
-        let bytes = serde_json::to_vec(&new).expect("serialises");
+        let bytes = match all.as_slice() {
+            // As it always was, for a version that knows of one array.
+            [one] => serde_json::to_vec(one),
+            all => serde_json::to_vec(all),
+        }
+        .expect("serialises");
         if let Err(e) = crate::record::save(&path, &bytes) {
             eprintln!("paritasd: cannot keep what was told of the array: {e}");
         }
-        *told = Some(new);
     }
 
     fn told_path(&self) -> Option<PathBuf> {
@@ -3051,6 +3077,11 @@ mod tests {
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             before
         );
+        // Another array's is kept beside it.
+        n.told("b2", &snap(), &settings);
+        let n = Notifier::new(dir.join("notify.json"), dir.join("history.json"));
+        assert_eq!(n.last_told("b2").unwrap().redundancy, snap().redundancy);
+        assert_eq!(n.last_told("a1").unwrap().redundancy, Some(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

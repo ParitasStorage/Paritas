@@ -574,6 +574,7 @@ pub struct Demo {
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
+    remotes: crate::demo_remotes::DemoRemotes,
     allowlist: Mutex<paritasd::allowlist::AllowlistSettings>,
     spin_up: Mutex<paritasd::spinup::SpinUpSettings>,
     mirror: crate::demo_mirror::DemoMirror,
@@ -939,6 +940,7 @@ impl Backend for Demo {
         policy: Option<String>,
         every_days: Option<u32>,
         hours: Option<String>,
+        _array: Option<String>,
     ) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -1380,7 +1382,13 @@ impl Backend for Demo {
         Ok(spares)
     }
 
-    fn add_disk(&self, disk: &Path, erase: bool, parity: bool) -> Result<String, String> {
+    fn add_disk(
+        &self,
+        disk: &Path,
+        erase: bool,
+        parity: bool,
+        _array: Option<String>,
+    ) -> Result<String, String> {
         let spares = self.disks()?;
         let mut state = self.state.lock().unwrap();
         if parity {
@@ -1558,7 +1566,7 @@ impl Backend for Demo {
         self.growing.act(member, cancel)
     }
 
-    fn cancel_change(&self) -> Result<String, String> {
+    fn cancel_change(&self, _array: Option<String>) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         let (name, disk, ..) = state.changing.take().ok_or("no disk is being changed")?;
         Ok(format!(
@@ -1600,6 +1608,7 @@ impl Backend for Demo {
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
+            remotes: Default::default(),
             allowlist: Default::default(),
             spin_up: Default::default(),
             mirror: Default::default(),
@@ -2457,6 +2466,26 @@ impl Backend for Demo {
         })
     }
 
+    fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {
+        Ok(self.remotes.info())
+    }
+
+    fn save_remote(
+        &self,
+        share: paritasd::remotes::RemoteShare,
+        was: Option<String>,
+    ) -> Result<String, String> {
+        self.remotes.save(share, was.as_deref())
+    }
+
+    fn act_on_remote(
+        &self,
+        name: &str,
+        action: paritasd::remotes::RemoteAction,
+    ) -> Result<String, String> {
+        self.remotes.act(name, &action)
+    }
+
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Ok(self.tailscale.info())
     }
@@ -3039,6 +3068,28 @@ impl Backend for Demo {
 
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Ok(crate::demo_hardware::hardware())
+    }
+
+    fn drives(&self) -> Result<paritasd::topology::Topology, String> {
+        let about = |m: &MemberStatus| {
+            let model = m.health.as_ref().and_then(|h| h.model.clone());
+            Some((m.disk.clone()?, m.bytes, model))
+        };
+        let mut disks = Vec::new();
+        if let Ok(Some(status)) = self.status() {
+            disks.extend(status.members.iter().filter_map(about));
+            let cache = status.cache.and_then(|c| c.disk);
+            disks.extend(cache.map(|d| (d, TB / 2, Some("Demo SSD 500GB".into()))));
+        }
+        let others = self.disks()?.into_iter();
+        disks.extend(others.map(|d| (d.path, d.bytes, d.model)));
+        let stick = self.stick()?;
+        disks.extend(
+            stick
+                .disk
+                .map(|d| (d.into(), stick.disk_bytes, stick.model)),
+        );
+        Ok(crate::demo_hardware::drives(disks))
     }
 
     fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {

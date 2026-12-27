@@ -216,14 +216,13 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   gets its place, or the array stops.
 - **Several arrays are half built** (roadmap; ADR 0008 has the plan). A second one can be made
   (2026-12-26), with disk numbers of its own, and is served beside the first if it was let in (`paritas array add`), and a share belongs to
-  one of them. The web page and most commands know the first only. Left:
-  - Each started and stopped by itself; disks added, changed and grown, and a check started, in each; a new one let in
-    from the page, and at once (`paritas array add` counts from the next start on).
+  one of them. Disks are added, changed, replaced and grown, and parity is checked, in each by itself (2026-12-27), with a
+  choice of the array on the page, only where there are two. Left:
+  - Each started and stopped by itself; a second one made on the page, let in from there, and at once (`paritas array
+    add` counts from the next start on).
   - A share moved to another array.
-  - What was told of an array beside the first is told again after the server starts anew.
-  - `--array` for the commands that need it, the names shown, and an array switcher on the page,
-    only where there are two.
-  - Parity checks of different arrays on different days, and alerts that name the array.
+  - The page's guides (*Storage › Actions*) keep one set of choices, not one for each array.
+  - Parity checks of different arrays on different days.
   - Arrays that have a number in common (disks from another server) cannot be served together; numbers cannot be
     changed yet.
 - **What Mirror Backup cannot do yet** (2026-12-25; called *No Mirror Backup* before). It is there
@@ -259,6 +258,19 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   parity check under way went on where it was. Not tried: SATA disks with
   their write caches on, and a VM with its host's caches off. The test
   USB sticks may not honour flushes as disks do.
+- **What shares of other computers cannot do yet** (2026-12-27: `paritas remote-share`, *Shares › Remote Shares*). Left:
+  - SMB only, no NFS.
+  - The shares that the other computer has are not listed to choose from: the name has to be typed.
+  - Docker and virtual machines do not wait for one at the start: a container without `:rslave` finds an empty folder until it is
+    started again.
+  - They are not offered on over SMB or NFS from here, and Kerberos is not spoken.
+  - The File Explorer shows no free space for them; *Remote Shares* does.
+- **What the disks are attached to is drawn from what the kernel says** (2026-12-27: *Storage › Array*, *Disk Connections*,
+  `paritas drives`). Left:
+  - SAS expanders one behind the other, and port multipliers, were tried with copies of `/sys` only, not with real shelves.
+  - A shelf with two ways to it (multipath) is drawn once for each way.
+  - RAID cards with a driver of their own show their disks at the card, whatever is between.
+  - Which card is in which slot of the board, and bays that a backplane does not number, are not known.
 - **Points of failure are not shown** (roadmap). Parity covers disks
   failing, but not what the disks share: a controller, a USB hub, a SAS
   expander or enclosure, a power supply, the boot stick. Wanted: a

@@ -275,8 +275,8 @@
     $('fb-new-folder').disabled = !r || diskTop;
     $('fb-upload').disabled = !r || diskTop;
     $('fb-empty-bin').hidden = !inBin();
-    $('fb-new-folder').hidden = inBin() || inSnapshots();
-    $('fb-upload').hidden = inBin() || inSnapshots();
+    $('fb-new-folder').hidden = inBin() || isLocked();
+    $('fb-upload').hidden = inBin() || isLocked();
     renderNote(r);
     if (view.mode === 'list') renderRows(list);
     else renderTiles(list);
@@ -294,6 +294,8 @@
   // How a share was at earlier times: a folder for each, named by its time in
   // UTC. Nothing can be changed there.
   const inSnapshots = () => (place || '').startsWith('snapshots/');
+  // Nor in what is mounted to read only.
+  const isLocked = () => inSnapshots() || Boolean(rootOf(place) && rootOf(place).read_only);
 
   function snapshotTime(name) {
     const m = /^@GMT-(\d{4})\.(\d\d)\.(\d\d)-(\d\d)\.(\d\d)\.(\d\d)$/.exec(name);
@@ -405,6 +407,7 @@
       ['snapshots/', 'Snapshots', 'share'],
       ['disk/', 'Array disks', 'disk'],
       ['unassigned/', 'Unassigned Disks', 'usb'],
+      ['remote/', 'Remote Shares', 'share'],
     ];
     const items = [];
     for (const [prefix, title, kind] of groups) {
@@ -414,11 +417,11 @@
       for (const r of these) {
         const a = el('a', { href: hashFor(r.place, ''), className: 'fb-place' }, icon(kind, 18), el('span', { className: 'fb-place-name' }, prefix === 'snapshots/' ? r.place.slice(prefix.length) : r.label));
         if (r.place === place) a.setAttribute('aria-current', 'page');
-        a.title = `${r.path} · ${human(r.free)} free of ${human(r.bytes)}`;
+        a.title = r.bytes ? `${r.path} · ${human(r.free)} free of ${human(r.bytes)}` : r.path;
         const free = el('meter', { min: 0, max: r.bytes || 1, value: r.bytes - r.free, high: r.bytes * 0.9 });
         free.setAttribute('aria-label', `${r.label}: ${human(r.free)} free`);
-        a.append(free);
-        if (prefix !== 'snapshots/') dropTarget(a, r.place, '');
+        if (r.bytes) a.append(free);
+        if (prefix !== 'snapshots/' && !r.read_only) dropTarget(a, r.place, '');
         items.push(el('li', {}, a));
       }
     }
@@ -729,9 +732,9 @@
     $('fb-selcount').textContent = sel.length === 1 ? sel[0].name : `${sel.length} selected`;
     const bar = $('fb-selbar');
     const old = inSnapshots();
-    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin() || old;
+    bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin() || isLocked();
     bar.querySelector('[data-fb-act="putback"]').hidden = !(inBin() || (old && path));
-    for (const act of ['move', 'delete']) bar.querySelector(`[data-fb-act="${act}"]`).hidden = old;
+    for (const act of ['move', 'delete']) bar.querySelector(`[data-fb-act="${act}"]`).hidden = isLocked();
     bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file' || e.kind === 'dir');
     renderDetails();
   }
@@ -935,7 +938,7 @@
 
   function askDelete() {
     const sel = chosen();
-    if (!sel.length || inSnapshots()) return;
+    if (!sel.length || isLocked()) return;
     $('fb-delete-title').textContent = sel.length === 1 ? `Delete ${sel[0].name}?` : `Delete ${sel.length} items?`;
     const folders = sel.filter((e) => e.kind === 'dir').length;
     $('fb-delete-intro').textContent = folders
@@ -1092,7 +1095,7 @@
     if (!pl) {
       $('fb-choose-path').replaceChildren(el('li', {}, el('span', { className: 'fb-pill' }, 'Places')));
       list.replaceChildren(
-        ...roots.filter((r) => !r.place.startsWith('snapshots/')).map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), r.place.startsWith('share/') ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
+        ...roots.filter((r) => !r.place.startsWith('snapshots/') && !r.read_only).map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), r.place.startsWith('share/') ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
       );
       return;
     }
@@ -1661,18 +1664,18 @@
     }
     const old = inSnapshots();
     if (inBin() || (old && path)) items.push(['Put Back', () => putBack(sel)]);
-    if (one && !old) items.push(['Rename…', () => openName('rename', one)]);
+    if (one && !isLocked()) items.push(['Rename…', () => openName('rename', one)]);
     items.push(['Copy to…', () => openChoose('copy')]);
-    if (!old) items.push(['Move to…', () => openChoose('move')]);
+    if (!isLocked()) items.push(['Move to…', () => openChoose('move')]);
     items.push(null);
     if (one && isDiskImage(one)) items.push(['Write to a disk…', () => openWrite(one)], null);
-    if (!old) items.push(['Delete…', askDelete], null);
+    if (!isLocked()) items.push(['Delete…', askDelete], null);
     items.push(['Details', () => setDetails(true)]);
     showMenu(x, y, items);
   }
 
   function folderMenu(x, y) {
-    const writable = rootOf(place) && !isDiskTop(place, path) && !inSnapshots();
+    const writable = rootOf(place) && !isDiskTop(place, path) && !isLocked();
     showMenu(x, y, [
       ...(writable
         ? [
@@ -1784,7 +1787,7 @@
         return;
       case 'F2':
         ev.preventDefault();
-        if (chosen().length === 1 && !inSnapshots()) openName('rename', chosen()[0]);
+        if (chosen().length === 1 && !isLocked()) openName('rename', chosen()[0]);
         return;
       case 'Escape':
         selected = new Set();

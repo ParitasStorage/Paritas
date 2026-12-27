@@ -154,6 +154,21 @@ impl Shared<'_> {
         }
     }
 
+    /// The array called `name`; the first one, if none is named.
+    pub(super) fn array_called(&self, name: Option<&str>) -> std::result::Result<Arc<One>, String> {
+        name.map_or_else(|| Ok(Arc::clone(&self.main)), |n| self.called(n))
+    }
+
+    /// The member called `name`, and its array: `disk 7`, `parity P of Fast`.
+    pub(super) fn member(&self, name: &str) -> std::result::Result<(Arc<One>, Member), String> {
+        let (member, array) = crate::names::parse_with_array(name)?;
+        let one = match array {
+            None => self.of(member),
+            Some(array) => self.called(array)?,
+        };
+        Ok((one, member))
+    }
+
     /// The data disks of all of them.
     pub(super) fn data_slots(&self) -> Vec<SlotInfo> {
         let all = self.arrays();

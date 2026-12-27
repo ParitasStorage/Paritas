@@ -27,7 +27,7 @@
   }
 
   function render(shown) {
-    const s = shown && session.logged_in && lastStatus && lastStatus.running ? lastStatus.status : null;
+    const s = shown && session.logged_in ? disksNow() : null;
     const growing = s && (s.growing || []).find((g) => isPage(g.member));
     const room = s && (s.room || []).find((r) => isPage(r.member));
     const at = growing || room;

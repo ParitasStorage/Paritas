@@ -55,6 +55,7 @@ function capitalise(s) {
 function cliName(name) {
   if (name === 'parity P') return 'P';
   if (name === 'parity Q') return 'Q';
+  if (name.includes(' of ')) return `"${name}"`;
   return name.replace(' ', '');
 }
 
@@ -257,7 +258,7 @@ function memberRow(m, device) {
             { className: 'mono' },
             device.path,
             device.emulated
-              ? el('span', { className: 'tag' }, lastStatus?.status?.spare_redundancy == null ? 'unreadable' : 'emulated')
+              ? el('span', { className: 'tag' }, shownArray()?.spare_redundancy == null ? 'unreadable' : 'emulated')
               : null,
           )
         : el('td', { className: 'muted' }, '—'),
@@ -501,6 +502,7 @@ const PAGES = {
   'storage/settings': { title: 'Storage › Settings' },
   'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
+  'shares/remote': { title: 'Shares › Remote Shares', menu: 'shares' },
   // #/files/<place>/<folder>
   files: { title: 'Tools › File Explorer' },
   transfer: { title: 'Tools › File Transfer' },
@@ -552,6 +554,10 @@ const TABS = {
     ['storage', 'Status', 'array'],
     ['storage/assign', 'Assignment'],
     ['storage/cache', 'Cache', 'cache'],
+  ],
+  shares: [
+    ['shares', 'On This Server'],
+    ['shares/remote', 'Remote Shares'],
   ],
   hardware: [
     ['hardware', 'Overview'],
@@ -683,12 +689,15 @@ function markArray(body) {
     return;
   }
   // The page's own verdict, in a word.
-  const [tone, title] = health(body.status);
+  const [worst, [tone, title]] = arraysOf(body.status)
+    .map((a) => [a, health(a)])
+    .reduce((w, one) => ((TONE_RANK[one[1][0]] ?? 0) > (TONE_RANK[w[1][0]] ?? 0) ? one : w));
   // Protected, but a disk needs looking at: not degraded.
   const warned = /^Protected/.test(title) ? 'Attention' : title.split(':')[0];
-  const word = { crit: 'At risk', warn: warned, busy: busyWord(body.status) }[tone] || '';
+  const word = { crit: 'At risk', warn: warned, busy: busyWord(worst) }[tone] || '';
   setMark('array', word, tone);
-  const check = body.status.parity_check || {};
+  const checks = arraysOf(body.status).map((a) => a.parity_check || {});
+  const check = checks.find((c) => c.running) || checks[0];
   const run = check.running;
   if (!run) setMark('check', '', '');
   else if (run.paused) setMark('check', 'Paused', 'warn');
@@ -957,6 +966,8 @@ function showRoute() {
   if (window.paritasVms) window.paritasVms.show();
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
+  if (window.paritasDrives) window.paritasDrives.show();
+  if (window.paritasRemotes) window.paritasRemotes.show();
   if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasMirror) window.paritasMirror.show();
   if (window.paritasUps) window.paritasUps.show();
@@ -1092,12 +1103,11 @@ function withDiskHealth([tone, title, detail], members, summarised) {
   const sick = members.filter((m) => m.health && ['warning', 'failing'].includes(m.health.state));
   if (!sick.length) return [tone, title, detail];
   const failing = sick.some((m) => m.health.state === 'failing');
-  const rank = { ok: 0, busy: 1, warn: 2, crit: 3 };
   const wanted = failing ? 'crit' : 'warn';
   const note = sick
     .map((m) => `${capitalise(m.name)} ${m.health.state === 'failing' ? 'is failing' : 'needs attention'}: ${m.health.problems[0]}.`)
     .join(' ');
-  return [(rank[tone] ?? 0) >= rank[wanted] ? tone : wanted, title, `${detail} ${note}`.trim()];
+  return [(TONE_RANK[tone] ?? 0) >= TONE_RANK[wanted] ? tone : wanted, title, `${detail} ${note}`.trim()];
 }
 
 // ----- Parity check -----
@@ -1241,7 +1251,7 @@ async function checkAction(action) {
   if (action === 'cancel' && !window.confirm('Cancel the parity check? What it found so far is kept in the history.')) {
     return;
   }
-  const [ok, reply] = await post('/api/check', { action });
+  const [ok, reply] = await post('/api/check', { action, ...toArray() });
   showNotice(ok ? 'ok' : 'crit', capitalise(ok ? reply.done : reply.error || 'The parity check request failed.'));
   refresh();
 }
@@ -1250,7 +1260,7 @@ async function submitCheck(event) {
   event.preventDefault();
   const policy = $('check-form').querySelector('input[name="check-policy"]:checked').value;
   $('check-submit').disabled = true;
-  const [ok, reply] = await post('/api/check', { action: 'start', policy });
+  const [ok, reply] = await post('/api/check', { action: 'start', policy, ...toArray() });
   $('check-submit').disabled = false;
   if (!ok) {
     $('check-error').textContent = capitalise(reply.error || 'The check could not be started.');
@@ -1285,6 +1295,87 @@ async function submitSchedule(event) {
 let lastStatus = null;
 let lastRendered = '';
 
+// ----- Several arrays: the one shown, and all of them -----
+
+// Which one the Storage pages show, by its UUID: the first, until another is
+// chosen.
+let arrayChosen = stored('array', '');
+
+// Each array's own status, the first one first.
+function arraysOf(s) {
+  return s ? [s, ...(s.beside || [])] : [];
+}
+
+function shownArray() {
+  const all = arraysOf(lastStatus && lastStatus.running ? lastStatus.status : null);
+  return all.find((a) => a.array_uuid === arrayChosen) || all[0] || null;
+}
+
+// For a request about it: which array is meant, where there are several.
+function toArray(a = shownArray()) {
+  return lastStatus?.status?.beside?.length && a ? { array: a.array_uuid } : {};
+}
+
+// The disks of them all, as one: what is asked of a disk goes by its name,
+// which no two have. What can fail is what can in the one that is worst off.
+function everyArray(s) {
+  if (!s || !s.beside || !s.beside.length) return s;
+  const all = arraysOf(s);
+  const joined = (key) => all.flatMap((a) => a[key] || []);
+  const spare = all.map((a) => a.spare_redundancy);
+  return {
+    ...s,
+    members: joined('members'),
+    devices: joined('devices'),
+    rebuilding: joined('rebuilding'),
+    growing: joined('growing'),
+    room: joined('room'),
+    changing: all.map((a) => a.changing).find(Boolean) || null,
+    emptying: all.map((a) => a.emptying).find(Boolean) || null,
+    parity_in_doubt: all.reduce((sum, a) => sum + (a.parity_in_doubt || 0), 0),
+    spare_redundancy: spare.some((r) => r === null || r === undefined) ? null : Math.min(...spare),
+  };
+}
+
+// All the disks in use now; null while nothing runs.
+function disksNow() {
+  return lastStatus && lastStatus.running ? everyArray(lastStatus.status) : null;
+}
+
+const TONE_RANK = { ok: 0, busy: 1, warn: 2, crit: 3 };
+
+// The choice between them, on each page about one array.
+function drawArrayChoice() {
+  const all = arraysOf(lastStatus && lastStatus.running ? lastStatus.status : null);
+  const shown = shownArray();
+  for (const place of document.querySelectorAll('[data-array-choice]')) {
+    place.hidden = all.length < 2;
+    place.replaceChildren(
+      ...(all.length < 2
+        ? []
+        : all.map((a) => {
+            const [tone, title] = health(a);
+            const button = el('button', { type: 'button' }, a.name || 'Main');
+            button.dataset.array = a.array_uuid;
+            button.setAttribute('aria-pressed', String(a === shown));
+            if (tone !== 'ok') button.append(' ', el('span', { className: `mark ${tone}` }, title.split(':')[0]));
+            return button;
+          })),
+    );
+  }
+}
+
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-array-choice] [data-array]');
+  if (!button) return;
+  arrayChosen = button.dataset.array;
+  store('array', arrayChosen);
+  lastRendered = '';
+  render(lastStatus);
+  // The buttons are new: the one pressed has the focus again.
+  document.querySelector(`.page:not([hidden]) [data-array="${CSS.escape(arrayChosen)}"]`)?.focus();
+});
+
 // How many disks can fail, in a word and a few.
 function protection(spare, parity) {
   if (!parity) return ['None', 'there is no parity disk'];
@@ -1298,6 +1389,7 @@ function render(body) {
   // Its own check for a change: a choice on it is kept until one.
   if (window.paritasAssign) window.paritasAssign.show(route);
   if (window.paritasActions) window.paritasActions.show();
+  if (window.paritasDrives) window.paritasDrives.render();
   // Re-render only on change, so that buttons are not replaced under the
   // pointer.
   const key = JSON.stringify([body, session.logged_in]);
@@ -1312,6 +1404,7 @@ function render(body) {
   $('check-panel').hidden = !body.running;
   $('check-stopped').hidden = Boolean(body.running);
   markArray(body);
+  drawArrayChoice();
   if (!body.running) {
     $('array').hidden = true;
     $('stopped').hidden = false;
@@ -1319,7 +1412,7 @@ function render(body) {
     renderDashboard();
     return;
   }
-  const s = body.status;
+  const s = shownArray();
   $('stopped').hidden = true;
   $('array').hidden = false;
   setMeta(
@@ -1480,8 +1573,7 @@ let lastSpinKey = '';
 
 function renderSpin(force) {
   if (route !== 'storage/settings' && !force) return;
-  const body = lastStatus;
-  const s = body && body.running ? body.status : null;
+  const s = disksNow();
   $('spin-stopped').hidden = Boolean(s);
   $('spin-body').hidden = !s;
   if (!s) return;
@@ -1550,7 +1642,7 @@ async function refreshSpinUp() {
   $('up-form').hidden = !info;
   if (!info) return;
   const s = info.settings;
-  const disks = lastStatus && lastStatus.running ? lastStatus.status.members.filter((m) => m.disk).length : 0;
+  const disks = (disksNow()?.members || []).filter((m) => m.disk).length;
   upBase = { disks };
   $('up-now').textContent = `Now ${info.watts} W${info.measured ? '' : ', reckoned'}${info.waiting ? ` · ${plural(info.waiting, 'disk waits', 'disks wait')}` : ''}`;
   if (upSaved === null || JSON.stringify(upForm()) === upSaved) {
@@ -1789,7 +1881,7 @@ function renderDashboard() {
       `This USB stick has no settings yet, and a backup of them was found on the array (made ${new Date(offer.time * 1000).toLocaleString()}).`;
   }
 
-  const s = body && body.running ? body.status : null;
+  const s = body && body.running ? everyArray(body.status) : null;
   $('dash-tiles').hidden = !s;
   $('dash-disks-panel').hidden = !s;
   if (s) {
@@ -1805,8 +1897,9 @@ function renderDashboard() {
       : 'no data disk has a filesystem yet';
 
     const r = s.spare_redundancy;
-    const hasParity = s.members.some((m) => m.name.startsWith('parity'));
+    const hasParity = arraysOf(body.status).every((a) => a.members.some((m) => m.name.startsWith('parity')));
     [$('d-protection').textContent, $('d-protection-note').textContent] = protection(r, hasParity);
+    if (s.beside?.length) $('d-protection-note').textContent += ', in each array';
 
     const attention = s.members.filter(
       (m) =>
@@ -1946,24 +2039,29 @@ function renderDiskView(s, devices) {
   $('disk-view').replaceChildren(view === 'chassis' ? chassisView(s, devices) : arrayView(s, devices));
 }
 
-// One block per disk, grouped by role: the array's inside its dashed outline,
-// the cache's, which is no part of it, below.
+// One block per disk, grouped by role: each array's inside a dashed outline,
+// the cache's, which is no part of one, below.
 function arrayView(s, devices) {
-  const total = s.members.reduce((n, m) => n + m.bytes, 0);
-  const outline = el(
-    'div',
-    { className: 'array-outline' },
-    el('span', { className: 'array-outline-label' }, `${plural(s.members.length, 'disk', 'disks')} · ${human(total)}`),
-  );
+  const arrays = arraysOf(lastStatus?.running && s.beside?.length ? lastStatus.status : { ...s, beside: null });
   const group = (role, blocks) =>
     el('div', { className: `block-group ${role}` }, el('h3', {}, ROLES[role].plural), el('div', { className: 'blocks' }, ...blocks));
-  for (const role of Object.keys(ROLES)) {
-    const members = s.members.filter((m) => roleOf(m) === role);
-    if (members.length) outline.append(group(role, members.map((m) => diskBlock(m, devices.get(m.name)))));
-  }
+  const outlines = arrays.map((a) => {
+    const total = a.members.reduce((n, m) => n + m.bytes, 0);
+    const name = arrays.length > 1 ? `${a.name || 'Main'} · ` : '';
+    const outline = el(
+      'div',
+      { className: 'array-outline' },
+      el('span', { className: 'array-outline-label' }, `${name}${plural(a.members.length, 'disk', 'disks')} · ${human(total)}`),
+    );
+    for (const role of Object.keys(ROLES)) {
+      const members = a.members.filter((m) => roleOf(m) === role);
+      if (members.length) outline.append(group(role, members.map((m) => diskBlock(m, devices.get(m.name)))));
+    }
+    return outline;
+  });
   const cache = cacheMember(s);
-  if (!cache) return outline;
-  return el('div', { className: 'array-and-cache' }, outline, group('cache', [diskBlock(cache, { space: s.cache.space })]));
+  if (!cache && outlines.length === 1) return outlines[0];
+  return el('div', { className: 'array-and-cache' }, ...outlines, cache ? group('cache', [diskBlock(cache, { space: s.cache.space })]) : null);
 }
 
 function diskBlock(m, d) {
@@ -2532,7 +2630,7 @@ async function savePrefs(change) {
 function renderChecklist(body) {
   const s = body && body.running ? body.status : null;
   const arrayExists = Boolean(s || (body && body.stopped && body.stopped.array_uuid));
-  const formatted = Boolean(s && s.devices.some((d) => d.filesystem || d.pending));
+  const formatted = Boolean(s && arraysOf(s).flatMap((a) => a.devices).some((d) => d.filesystem || d.pending));
   const n = dashNotify && dashNotify.settings;
   const skipped = new Set((dashPrefs && dashPrefs.skipped_steps) || []);
   const steps = [
@@ -2744,7 +2842,7 @@ async function loadReplaceDisks(member) {
 }
 
 async function openReplace(name) {
-  const member = lastStatus?.status?.members.find((m) => m.name === name);
+  const member = disksNow()?.members.find((m) => m.name === name);
   if (!member) return;
   replacing = member;
   replaceDisks = [];
@@ -3417,7 +3515,7 @@ function contentsText(c) {
 // in use, or it is stopped.
 function canAddDisks() {
   if (!session.logged_in || !lastStatus) return false;
-  const s = lastStatus.status;
+  const s = shownArray();
   return lastStatus.running ? !s.changing && s.members.every((m) => m.state === 'active') : Boolean(lastStatus.stopped?.array_uuid);
 }
 
@@ -3530,7 +3628,8 @@ function openAdd(path) {
   adding = unassignedDisks.find((d) => d.path === path);
   if (!adding) return;
   const d = adding;
-  $('add-title').textContent = `Add ${d.path} to the array`;
+  const several = Boolean(lastStatus?.status?.beside?.length);
+  $('add-title').textContent = `Add ${d.path} to ${several ? shownArray().name || 'Main' : 'the array'}`;
   $('add-intro').textContent =
     `${[d.model, d.serial].filter(Boolean).join(' · ') || d.path}, ${human(d.bytes)}` +
     `${connection(d)[1] ? ', on a USB 2 link (folding it in will be slow)' : ''}. ` +
@@ -3553,7 +3652,7 @@ async function submitAdd(event) {
   $('add-error').textContent = '';
   $('add-submit').disabled = true;
   $('add-submit').textContent = 'Adding…';
-  const [ok, body] = await post('/api/add', { disk: adding.path, erase: $('add-erase').checked });
+  const [ok, body] = await post('/api/add', { disk: adding.path, erase: $('add-erase').checked, ...toArray() });
   $('add-submit').textContent = 'Add disk';
   if (!ok) {
     $('add-error').textContent = body.error || 'The disk could not be added.';
@@ -5093,7 +5192,7 @@ let formattingErases = false; // it holds data that is not known
 const formatWord = () => (formattingErases ? 'erase ' : '') + cliName(formatting);
 
 function openFormat(name) {
-  const device = lastStatus?.status?.devices.find((d) => d.name === name);
+  const device = disksNow()?.devices.find((d) => d.name === name);
   if (!device) return;
   formatting = name;
   const word = cliName(name);

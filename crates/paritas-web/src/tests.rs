@@ -1687,6 +1687,83 @@ fn hardware() {
     assert_ne!(r.status, 200);
 }
 
+/// Shares › Remote Shares: listed without a password, changed, forgotten.
+#[test]
+fn shares_of_other_computers() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/remotes.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/remotes")).status, 401);
+    let (cookie, csrf) = login(&app);
+    let send = |path, body: serde_json::Value| {
+        let body = body.to_string();
+        let r = app.respond(&HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post(path, &body)
+        });
+        (r.status, json(&r))
+    };
+    let list = || json(&get_in(&app, "/api/remotes"))["remotes"]["shares"].clone();
+    assert_eq!(list().as_array().unwrap().len(), 2);
+    let share = json!({"name": "Music", "host": "//nas/music", "share": "", "user": "anna",
+        "password": "s3cret-word", "read_only": true});
+    let (status, said) = send("/api/remotes", json!({ "share": share }));
+    assert_eq!(
+        (
+            status,
+            said["done"].as_str().unwrap().contains("to read only")
+        ),
+        (200, true)
+    );
+    assert!(!list().to_string().contains("s3cret-word"));
+    let act = |what| json!({"name": "Music", "action": {"what": what}});
+    assert_eq!(send("/api/remotes/act", act("disconnect")).0, 200);
+    let music = list()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Music")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&music["state"], &music["automatic"]),
+        (&json!("off"), &json!(true))
+    );
+    assert_eq!(send("/api/remotes/act", act("forget")).0, 200);
+    assert_ne!(send("/api/remotes/act", act("connect")).0, 200);
+    assert_eq!(send("/api/remotes/act", act("erase")).0, 400);
+    let bad = json!({"share": {"name": "x", "host": "nas", "share": "a,uid=0"}});
+    assert_ne!(send("/api/remotes", bad).0, 200);
+}
+
+/// Storage › Array: what each disk is attached to.
+#[test]
+fn what_the_disks_are_attached_to() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/drives.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/drives")).status, 401);
+    let t = json(&get_in(&app, "/api/drives"))["drives"].clone();
+    let parts = t["parts"].as_array().unwrap();
+    let part = |id: &serde_json::Value| parts.iter().find(|p| p["id"] == *id).unwrap();
+    let drives = t["drives"].as_array().unwrap();
+    // One shelf behind the other, behind the card.
+    let sdf = drives.iter().find(|d| d["disk"] == "/dev/sdf").unwrap();
+    let rear = part(&sdf["parent"]);
+    let front = part(&rear["parent"]);
+    assert_eq!(
+        (&rear["kind"], &front["kind"]),
+        (&json!("expander"), &json!("expander"))
+    );
+    assert_eq!(part(&front["parent"])["name"], "SAS9211-8i");
+    assert_eq!(sdf["bay"], 0);
+    for d in drives {
+        part(&d["parent"]);
+    }
+    assert_eq!(drives.iter().filter(|d| d["boot"] == true).count(), 1);
+}
+
 /// Settings › Diagnostics: a text file, with nothing personal in it.
 #[test]
 fn diagnostics() {

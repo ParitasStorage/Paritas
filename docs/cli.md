@@ -84,6 +84,22 @@ like members but cannot be read are listed with the reason. Read-only.
 Disks of several arrays are followed by a list of the arrays: UUID, name, the numbers of the data
 disks, and which numbers two of them have in common. Those two cannot be served together.
 
+### `paritas drives`
+
+Shows what each disk is attached to, as a tree: the controllers in the computer, and behind them the SAS expanders,
+SATA port multipliers and USB hubs, one inside the other as they are plugged. Each disk has its size, its bay if the backplane
+numbers them, the speed of its link, its model and what it is used for. A USB 3 hub, which the
+computer sees twice, is shown once. Read-only, and does not need `paritas serve`; the uses of the disks do. The
+page draws the same at the bottom of *Storage › Array*.
+
+```text
+SAS9300-8i  (Serial Attached SCSI controller, SAS3008, 01:00.0)
+  Front Shelf  (LSI, 4 × 12 Gbit/s)
+    /dev/sda  3.6 TiB, bay 3, 6 Gbit/s, disk 1
+    Rear Shelf  (LSI, 4 × 12 Gbit/s)
+      /dev/sdb  3.6 TiB, bay 0, 6 Gbit/s, disk 2
+```
+
 ### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`
 
 Creates a new array. **Destroys everything on the named disks.**
@@ -105,6 +121,11 @@ Data disks are numbered through the whole machine. With another array on the con
 new one's numbers begin after the highest that is in use, and the command says which they are. The
 server serves the one named with `paritas serve --array <UUID>`, and beside it those that
 `arrays.json`, beside `shares.json`, names.
+
+Where several are served, a data disk's number says which array it is of. A parity disk of an array beside the
+first is called by its array, in quotes for the shell: `paritas swap "parity P of Fast" /dev/sdx`. That goes for every
+command that takes a member. `paritas add`, `paritas check` and `paritas swap --cancel` take `--array` with the name or the
+UUID, and mean the first array without it.
 
 ### `paritas status [--array <UUID>] [DEVICES]...`
 
@@ -325,7 +346,7 @@ fails, or systemd giving up after five crashes: `paritas-gone.service`), they ar
 first: what uses them gets errors then, rather than waiting for ever. Run by hand, without systemd, the
 devices of a server that was killed wait until `paritas serve` is started again.
 
-### `paritas add <DISK> [--erase] [--parity] [--array <UUID>] [DEVICES]...`
+### `paritas add <DISK> [--erase] [--parity] [--array <ARRAY>] [DEVICES]...`
 
 Adds a disk to the array as a new data disk, in the lowest free slot
 (disk 4 after disks 1–3), and folds it into parity: each region of the
@@ -458,7 +479,7 @@ serve`, with the array running.
 The web page has it on the disk's own page, as *Use All of This Disk*, and *Storage › Actions ›
 Move to a Larger Disk* names the disks that can grow.
 
-### `paritas swap <MEMBER> <DISK> [--erase]`, `paritas swap --cancel`
+### `paritas swap <MEMBER> <DISK> [--erase]`, `paritas swap --cancel [--array <ARRAY>]`
 
 Changes the disk of a member that is *in use* for another, as large or larger:
 for a **larger parity disk**, a **larger data disk**, or a disk that **still works
@@ -472,6 +493,7 @@ disk cannot read is made from the others. `paritas status` shows how far it is, 
 notification says when it is done.
 
 - `DISK` must be blank, or `--erase` given, and hold at least as much as the member.
+- One disk is changed at a time in each array. `--cancel` needs `--array` only if one is being changed in several.
 - **Parity:** the whole new disk is used. Data disks as large can be added once *every*
   parity disk is: with P and Q, change both, one after the other.
 - **Data:** the new disk is used as far as the smallest parity disk reaches. The new
@@ -2032,6 +2054,36 @@ next time, so what was removed takes room until then. If more than half is gone 
 all versions, or what the copies cannot be opened without has changed, a notification says so, and nothing more is removed
 until `bring-back` or `that-is-right`.
 
+### `paritas remote-share [list]`, `paritas remote-share set <NAME> --from <//COMPUTER/SHARE> [OPTIONS]`
+
+Mounts a share of another computer (a NAS, Windows, a Mac, Samba) here over SMB, at `/mnt/remotes/<NAME>`: for the
+File Explorer, containers, virtual machines and transfers. On the page it is *Shares › Remote Shares*. The Paritas
+OS only; needs `paritas serve`, and goes on while the array is stopped.
+
+```sh
+paritas remote-share set "Old NAS" --from //192.168.1.20/films --user anna --read-only
+```
+
+| Option | |
+|---|---|
+| `--from <//COMPUTER/SHARE>` | The share, with a folder in it if wanted: `//nas/films/new` |
+| `--user <USER>` | The user there, or `guest`. The password is asked for; `--stdin` reads one line instead |
+| `--domain <DOMAIN>` | The user's domain, if they are of one |
+| `--read-only [true\|false]` | Nothing can be changed there from here, whoever tries |
+| `--automatic [true\|false]` | Mounted whenever the server runs, and again after the other computer was away. True if not given |
+| `--encrypt [true\|false]` | Refuse to go on unencrypted (SMB 3) |
+| `--smb <auto\|3\|2\|1>` | Which SMB is spoken. 1 is for very old devices, and not safe |
+
+- `set` with the name of one that is there changes it: what is not given stays.
+- `connect <NAME>`, `disconnect <NAME>` and `remove <NAME>`. One that is in use is not taken off without `--force`. What was
+  disconnected stays so until it is connected, or the server starts anew. Removing one leaves its files where they are.
+- The password is kept in `remotes.json` with the settings on the boot stick, for root only, and is not shown again.
+- One that cannot be reached is tried again after 15 seconds, then less often, every 5 minutes at last, and told of after ten.
+  Reading from one whose computer is gone fails after a while, and does not wait forever.
+- Who may do what there is for the other computer to say. Here, every program that sees the folder may use it.
+- **Containers:** give them the folder with `:rslave` (`/mnt/remotes/films:/films:rslave`), so that they see a share that is
+  connected after they started. While it is not, the folder is empty and takes nothing.
+
 ### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
 
 Reaching the server from anywhere over [Tailscale](https://tailscale.com/),
@@ -2438,13 +2490,14 @@ would drop what the newer version put in it.
   finished version is newer. Its *Allow unsigned update files*
   box does what `--allow-unsigned` does, for the upload, after a warning.
 
-### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--hours <FROM-TO>] [--array <UUID>] [DEVICES]...`
+### `paritas check [--policy <POLICY>] [--pause | --resume | --cancel] [--every <DAYS>] [--hours <FROM-TO>] [--array <ARRAY>] [DEVICES]...`
 
 Compares every data region against its parity.
 
 While `paritas serve` runs the array, the server does it in the
 background, one region at a time between rebuild steps and file I/O, so
-the shares stay available (`--array` and `DEVICES` are ignored). `check`
+the shares stay available. `--array` says which array, by name or UUID, where several are
+served; the schedule is for all of them (`DEVICES` are ignored). `check`
 returns at once; `paritas status` shows its progress, speed and the
 mismatches found so far (`check      42.0% of 57.7 GiB, 31.5 MiB/s, 0
 mismatched byte(s), about 2 h 10 min left`; the time left follows the

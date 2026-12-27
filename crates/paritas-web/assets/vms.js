@@ -556,7 +556,7 @@
   function drawSettings(force) {
     $('vm-settings').hidden = !info;
     if (!info) return;
-    const s = lastStatus && lastStatus.running ? lastStatus.status : null;
+    const s = disksNow();
     const disks = s ? s.devices.filter((v) => v.mount_point || v.filesystem) : [];
     const key = JSON.stringify([info.enabled, info.location, info.disk, info.ready, info.error, info.machines.length, disks.map((d) => d.name)]);
     if (!force && (settingsTouched || drawn.settings === key)) return;

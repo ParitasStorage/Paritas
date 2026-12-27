@@ -49,7 +49,7 @@
   }
 
   function render(shown) {
-    const s = lastStatus && lastStatus.running ? lastStatus.status : null;
+    const s = disksNow();
     const d = shown && session.logged_in && s ? s.devices.find((x) => isPage(x.name)) : null;
     // A disk without a filesystem is formatted on the Array page.
     const c = d && d.fs_check;

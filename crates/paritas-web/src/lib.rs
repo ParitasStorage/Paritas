@@ -59,6 +59,7 @@
 //! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `GET /api/hardware` | `{"hardware":{…}}` ([`Hardware`](paritasd::hardware::Hardware)): the system (processor, memory, board, firmware, sensors) and its PCI and USB devices with their drivers. Logged in. |
+//! | `GET /api/drives` | `{"drives":{"parts":[…],"drives":[…]}}` ([`Topology`](paritasd::topology::Topology)): what each disk is attached to: controllers, SAS expanders, USB hubs. Logged in. |
 //! | `GET /api/hardware/kernel-log` | `{"log":{"boot_time":…,"messages":[…]}}` ([`KernelLog`](paritasd::hardware::KernelLog)): the kernel's messages since the system started. Logged in. |
 //! | `GET /api/diagnostics` | The diagnostics report, as a text file to download: versions, hardware, the array, settings and recent logs, with personal and sensitive details taken out ([`paritasd::diagnostics`]). Logged in. |
 //! | `POST /api/system` | A [`SystemSettings`](paritasd::system::SystemSettings), all of it: applies and keeps it (Paritas OS only). Logged in. |
@@ -114,6 +115,9 @@
 //! | `POST /api/spinup` | A [`SpinUpSettings`](paritasd::spinup::SpinUpSettings), all of it. Logged in. |
 //! | `GET /api/allowlist` | `{"allowlist":{…}}` ([`AllowlistInfo`](paritasd::allowlist::AllowlistInfo)): who may reach the server. Logged in. |
 //! | `POST /api/allowlist` | An [`AllowlistSettings`](paritasd::allowlist::AllowlistSettings), all of it. 409 if it would shut out who asks. Logged in. |
+//! | `GET /api/remotes` | `{"remotes":{…}}` ([`RemotesInfo`](paritasd::remotes::RemotesInfo)): shares of other computers mounted here. Logged in. |
+//! | `POST /api/remotes` | `{"share":{…},"was":"…"}`: a [`RemoteShare`](paritasd::remotes::RemoteShare), new or in place of `was`, kept and mounted. Logged in. |
+//! | `POST /api/remotes/act` | `{"name":"…","action":{"what":"connect"}}`, `disconnect` or `forget`, with `"force":true` even if in use. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
@@ -186,6 +190,7 @@ mod demo_grow;
 mod demo_hardware;
 mod demo_history;
 mod demo_mirror;
+mod demo_remotes;
 mod demo_sas;
 mod demo_snapshots;
 mod demo_sums;
@@ -229,6 +234,8 @@ const USAGE_JS: &str = include_str!("../assets/usage.js");
 const ERASE_JS: &str = include_str!("../assets/erase.js");
 const STICK_JS: &str = include_str!("../assets/stick.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
+const REMOTES_JS: &str = include_str!("../assets/remotes.js");
+const DRIVES_JS: &str = include_str!("../assets/drives.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const ACTIONS_JS: &str = include_str!("../assets/actions.js");
@@ -674,6 +681,8 @@ impl<'a> App<'a> {
             "/erase.js" => Reply::new(200, "text/javascript; charset=utf-8", ERASE_JS),
             "/stick.js" => Reply::new(200, "text/javascript; charset=utf-8", STICK_JS),
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
+            "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
+            "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/actions.js" => Reply::new(200, "text/javascript; charset=utf-8", ACTIONS_JS),
@@ -766,6 +775,13 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.hardware() {
                     Ok(hw) => Reply::json(200, json!({ "hardware": hw })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/drives" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.drives() {
+                    Ok(t) => Reply::json(200, json!({ "drives": t })),
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -987,14 +1003,15 @@ impl<'a> App<'a> {
                 }
             },
             "/api/packages" | "/api/tailscale" | "/api/allowlist" | "/api/spinup"
-            | "/api/transfers" | "/api/checksums" | "/api/sas" | "/api/ups" | "/api/usage"
-            | "/api/vms" | "/api/vms/images" | "/api/mirror" => {
+            | "/api/remotes" | "/api/transfers" | "/api/checksums" | "/api/sas" | "/api/ups"
+            | "/api/usage" | "/api/vms" | "/api/vms/images" | "/api/mirror" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/remotes" => self.backend.remotes().map(|r| json!({ "remotes": r })),
                     "/api/spinup" => self.backend.spin_up().map(|s| json!({ "spinup": s })),
                     "/api/allowlist" => self.backend.allowlist().map(|a| json!({ "allowlist": a })),
                     "/api/checksums" => self.backend.checksums().map(|c| json!({ "checksums": c })),
@@ -1958,6 +1975,8 @@ impl<'a> App<'a> {
                 | "/api/packages/install"
                 | "/api/packages/remove"
                 | "/api/tailscale"
+                | "/api/remotes"
+                | "/api/remotes/act"
                 | "/api/allowlist"
                 | "/api/spinup"
                 | "/api/ups"
@@ -2243,6 +2262,7 @@ impl<'a> App<'a> {
                 };
                 let erase = body["erase"].as_bool().unwrap_or(false);
                 let parity = body["parity"].as_bool().unwrap_or(false);
+                let array = body["array"].as_str().map(str::to_owned);
                 log(
                     req,
                     &format!(
@@ -2251,7 +2271,7 @@ impl<'a> App<'a> {
                         if erase { ", erasing it" } else { "" }
                     ),
                 );
-                Reply::done(self.backend.add_disk(Path::new(disk), erase, parity))
+                Reply::done(self.backend.add_disk(Path::new(disk), erase, parity, array))
             }
             "/api/check" => {
                 let Some(action) = body["action"].as_str() else {
@@ -2269,8 +2289,12 @@ impl<'a> App<'a> {
                         "give every_days, a number of days (0: never), or hours",
                     );
                 }
+                let array = body["array"].as_str().map(str::to_owned);
                 log(req, &format!("parity check: {action}"));
-                Reply::done(self.backend.parity_check(action, policy, every_days, hours))
+                Reply::done(
+                    self.backend
+                        .parity_check(action, policy, every_days, hours, array),
+                )
             }
             "/api/trust" => {
                 let Some(members) = body["members"].as_array().and_then(|v| {
@@ -2819,7 +2843,8 @@ impl<'a> App<'a> {
             | "/api/console/close" => self.console_post(path, req, body),
             "/api/change/cancel" => {
                 log(req, "cancel the change of a disk");
-                Reply::done(self.backend.cancel_change())
+                let array = body["array"].as_str().map(str::to_owned);
+                Reply::done(self.backend.cancel_change(array))
             }
             "/api/change" => {
                 let (Some(member), Some(disk)) = (body["member"].as_str(), body["disk"].as_str())
@@ -2938,6 +2963,24 @@ impl<'a> App<'a> {
                     &format!("change who may reach the server: allowlists {on}"),
                 );
                 Reply::done(self.backend.set_allowlist(settings))
+            }
+            "/api/remotes" => {
+                let share = serde_json::from_value(body["share"].clone());
+                let share: paritasd::remotes::RemoteShare = match share {
+                    Ok(share) => share,
+                    Err(e) => return Reply::error(400, &format!("share: {e}")),
+                };
+                let was = body["was"].as_str().map(str::to_owned);
+                log(req, &format!("mount the remote share {}", share.name));
+                Reply::done(self.backend.save_remote(share, was))
+            }
+            "/api/remotes/act" => {
+                let action = serde_json::from_value(body["action"].clone());
+                let (Some(name), Ok(action)) = (body["name"].as_str(), action) else {
+                    return Reply::error(400, "give name and action");
+                };
+                log(req, &format!("remote share {name}: {action:?}"));
+                Reply::done(self.backend.act_on_remote(name, action))
             }
             "/api/tailscale" => {
                 match serde_json::from_value::<paritasd::tailscale::TailscaleSettings>(body.clone())

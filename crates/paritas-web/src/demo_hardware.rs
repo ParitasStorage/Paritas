@@ -6,6 +6,8 @@ use paritasd::diagnostics::Local;
 use paritasd::hardware::{
     Hardware, KernelLog, KernelMessage, Overview, PciDevice, Sensor, UsbDevice,
 };
+use paritasd::topology::{Drive, Kind, Part, Topology};
+use std::path::PathBuf;
 
 /// When the demo's system started: an hour and a bit before the demo's
 /// clock.
@@ -80,6 +82,133 @@ fn zigbee() -> UsbDevice {
             &["cp210x"],
         )
     }
+}
+
+/// What the demo's disks are attached to: `disks` with their sizes and models.
+/// A SAS card with two shelves, one behind the other, and what the board has.
+pub fn drives(disks: Vec<(PathBuf, u64, Option<String>)>) -> Topology {
+    let part = |id: &str, parent: Option<&str>, kind, name: &str, about: &str| Part {
+        id: id.into(),
+        parent: parent.map(str::to_owned),
+        kind,
+        name: name.into(),
+        about: Some(about.into()),
+        link: None,
+        at: None,
+    };
+    let (board, card, sas) = ("0000:00:17.0", "0000:03:00.0", "0000:01:00.0");
+    let (usb, front, rear) = ("0000:00:14.0", "expander-0:0", "expander-0:1");
+    let parts = vec![
+        Part {
+            at: Some("00:17.0".into()),
+            ..part(
+                board,
+                None,
+                Kind::Controller,
+                "Alder Lake-N SATA AHCI Controller",
+                "SATA controller, Intel Corporation",
+            )
+        },
+        Part {
+            at: Some("01:00.0".into()),
+            ..part(
+                sas,
+                None,
+                Kind::Controller,
+                "SAS9211-8i",
+                "Serial Attached SCSI controller, SAS2008",
+            )
+        },
+        Part {
+            link: Some("4 × 6 Gbit/s".into()),
+            ..part(
+                front,
+                Some(sas),
+                Kind::Expander,
+                "Front Shelf 12-Bay",
+                "Demo Systems",
+            )
+        },
+        Part {
+            link: Some("4 × 6 Gbit/s".into()),
+            ..part(
+                rear,
+                Some(front),
+                Kind::Expander,
+                "Rear Shelf 12-Bay",
+                "Demo Systems",
+            )
+        },
+        Part {
+            at: Some("03:00.0".into()),
+            ..part(
+                card,
+                None,
+                Kind::Controller,
+                "ASM1166 Serial ATA Controller",
+                "SATA controller, ASMedia Technology Inc.",
+            )
+        },
+        part(
+            "pcie",
+            None,
+            Kind::Controller,
+            "PCI Express",
+            "Each NVMe disk has its own controller",
+        ),
+        Part {
+            at: Some("00:14.0".into()),
+            ..part(
+                usb,
+                None,
+                Kind::Controller,
+                "Alder Lake-N PCH USB 3.2 xHCI Host Controller",
+                "USB controller, Intel Corporation",
+            )
+        },
+        Part {
+            link: Some(paritasd::hardware::usb_speed(480.0)),
+            at: Some("1-2".into()),
+            ..part("1-2", Some(usb), Kind::Hub, "USB2.0 Hub", "Demo Systems")
+        },
+    ];
+    // Where each is plugged: the part, and the bay.
+    let place = |disk: &str| match disk {
+        "sda" | "sdh" | "sde" => (board, None),
+        "sdb" => (front, Some(0)),
+        "sdc" => (front, Some(1)),
+        "sdd" => (front, Some(2)),
+        "sdf" => (rear, Some(0)),
+        "sdg" => (rear, Some(1)),
+        "sdn" => (rear, Some(5)),
+        "sdl" => ("1-2", None),
+        "sdm" => (usb, None),
+        d if d.starts_with("nvme") => ("pcie", None),
+        _ => (card, None),
+    };
+    let drive = |(disk, bytes, model): (PathBuf, u64, Option<String>)| {
+        let name = disk.file_name()?.to_str()?.to_owned();
+        let (parent, bay) = place(&name);
+        let link = match parent {
+            "pcie" => "PCIe 4.0 ×4".into(),
+            p if p == usb || p == "1-2" => paritasd::hardware::usb_speed(480.0),
+            _ => "6 Gbit/s".into(),
+        };
+        Some(Drive {
+            parent: parent.into(),
+            link: Some(link),
+            bay,
+            bytes,
+            model,
+            serial: None,
+            boot: name == "sdm",
+            disk,
+        })
+    };
+    let mut drives: Vec<Drive> = disks.into_iter().filter_map(drive).collect();
+    drives.sort_by(|a, b| a.disk.cmp(&b.disk));
+    drives.dedup_by(|a, b| a.disk == b.disk);
+    Topology { parts, drives }
 }
 
 /// The demo's hardware.

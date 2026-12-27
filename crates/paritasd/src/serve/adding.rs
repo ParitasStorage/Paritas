@@ -61,19 +61,21 @@ impl Shared<'_> {
         disk: &Path,
         erase: bool,
         parity: bool,
+        array: Option<&str>,
     ) -> std::result::Result<String, String> {
         if !self.ready.load(Ordering::SeqCst) {
             return Err("the disks are still being mounted: try again in a moment".into());
         }
-        let _one = self
-            .main
+        let one = self.array_called(array)?;
+        let one = &*one;
+        let _adding = one
             .adding
             .try_lock()
             .map_err(|_| "another disk is being added: wait a moment")?;
         if self.stopping() {
             return Err("the array is stopping".into());
         }
-        if self.main.array.swapping().is_some() {
+        if one.array.swapping().is_some() {
             return Err(
                 "a disk is being changed for another: that has to end first, or be ended".into(),
             );
@@ -87,21 +89,21 @@ impl Shared<'_> {
         }
         let disk = usable_disk(disk, erase, &in_use, &cache)?;
         self.disks.forget();
-        let ours = Some(self.main.array.superblock().array_uuid);
+        let ours = Some(one.array.superblock().array_uuid);
         let taken = crate::arrays::taken_now(&self.shares_file, ours, &[])?;
         let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
         let added = if parity {
-            self.main.array.add_parity_disk(dev)
+            one.array.add_parity_disk(dev)
         } else {
-            self.main.array.add_data_disk_beside(dev, &taken)
+            one.array.add_data_disk_beside(dev, &taken)
         }
         .map_err(|e| e.to_string())?;
         self.disks.forget();
         let said = added.words_while_served(&disk);
         eprintln!("paritasd: {said}");
-        self.remember_array();
+        self.remember_array(one);
         if let Member::Data(slot) = added.member {
-            self.serve_added(slot).map_err(|e| {
+            self.serve_added(one, slot).map_err(|e| {
                 format!(
                     "{} is in the array now, but cannot be used before the array was stopped and \
                      started: {e}",
@@ -114,30 +116,29 @@ impl Shared<'_> {
 
     /// Keeps with the settings which numbers the array's disks have, for when
     /// they are not connected and another array gets a disk.
-    pub(super) fn remember_array(&self) {
-        let sb = self.main.array.superblock();
+    pub(super) fn remember_array(&self, one: &whose::One) {
+        let sb = one.array.superblock();
         if let Err(e) = crate::arrays::remember(&self.shares_file, &sb) {
             eprintln!("paritasd: the array's name and numbers were not kept: {e}");
         }
     }
 
     /// Makes the device of a slot that is new.
-    fn serve_added(&self, slot: usize) -> std::result::Result<(), String> {
+    fn serve_added(&self, one: &whose::One, slot: usize) -> std::result::Result<(), String> {
         // That of a disk taken out before, which had the number.
         if self.devices().iter().any(|(s, _)| *s == slot) {
-            self.main.serving.end(slot);
+            one.serving.end(slot);
             self.devices.write().unwrap().retain(|(s, _)| *s != slot);
         }
         self.filesystems.lock().unwrap().remove(&slot);
         self.fs_checks.lock().unwrap().remove(&slot);
-        let slots = self.main.array.data_slots();
+        let slots = one.array.data_slots();
         let info = *slots
             .iter()
             .find(|i| i.slot == slot)
             .ok_or("it is not in the array")?;
         let (ready, is_ready) = mpsc::channel();
-        self.main
-            .serving
+        one.serving
             .serve(info, false, ready)
             .map_err(|e| e.to_string())?;
         match is_ready.recv() {

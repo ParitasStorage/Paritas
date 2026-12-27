@@ -94,6 +94,14 @@ impl Default for DemoFiles {
                     ("Pictures", Node::Dir),
                 ][..],
             ),
+            (
+                "remote/Old NAS Films",
+                &[
+                    ("Classics", Node::Dir),
+                    ("Classics/Harbour Lights.mkv", Node::File(4 * GIB)),
+                    ("list.txt", Node::File(2_300)),
+                ][..],
+            ),
         ] {
             for (path, node) in entries {
                 add(place, path, *node);
@@ -153,6 +161,7 @@ impl DemoFiles {
                 Some(("share", n)) => format!("/mnt/user/{n}"),
                 Some(("snapshots", n)) => format!("/mnt/snapshots/{n}"),
                 Some(("disk", n)) => format!("/mnt/disk{n}"),
+                Some(("remote", n)) => format!("/mnt/remotes/{n}"),
                 Some((_, n)) => format!("/mnt/disks/{n}"),
                 None => String::new(),
             }),
@@ -165,6 +174,7 @@ impl DemoFiles {
                 .then(|| DEMO_DATA_DISK.into()),
             bytes,
             free,
+            read_only: place.starts_with("remote/"),
         };
         let mut out = vec![
             root(
@@ -199,6 +209,7 @@ impl DemoFiles {
                 120 * GIB,
             ));
         }
+        out.push(root("remote/Old NAS Films", "Old NAS Films", "cifs", 0, 0));
         out
     }
 
@@ -475,6 +486,7 @@ impl DemoFiles {
                 disk: None,
                 bytes: 8_000 * GIB,
                 free: 4_800 * GIB,
+                read_only: false,
             });
         }
         Ok(out)

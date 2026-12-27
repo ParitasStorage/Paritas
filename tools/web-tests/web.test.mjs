@@ -1362,6 +1362,126 @@ test('a share uses the disks of its array, by their own numbers', async () => {
   });
 });
 
+test('several arrays: one is chosen, and each is acted on by itself', async () => {
+  await d.go('storage');
+  const asked = await d.js(`(async () => {
+    const keep = lastStatus;
+    const send = post;
+    const sent = [];
+    const out = {};
+    const page = () => document.querySelector('.page:not([hidden])');
+    const choices = () => [...page().querySelectorAll('[data-array-choice] button')].map((b) => b.firstChild.textContent + (b.getAttribute('aria-pressed') === 'true' ? '*' : ''));
+    const visible = () => !page().querySelector('[data-array-choice]').hidden;
+    try {
+      render(keep);
+      out.alone = visible();
+      post = async (url, body) => { sent.push([url, body]); return [false, { error: 'only a test' }]; };
+      const s = { ...keep.status, changing: null };
+      const from = s.members.find((m) => m.name === 'disk 1');
+      const p = s.members.find((m) => m.name === 'parity P');
+      const fast = {
+        ...s, name: 'Fast', array_uuid: 'b-2', cache: null, spare_redundancy: 1, rebuilding: [], summary: null, parity_check: {},
+        members: [{ ...p, name: 'parity P of Fast', state: 'active' }, { ...from, name: 'disk 6' }, { ...from, name: 'disk 7' }],
+        devices: [6, 7].map((n) => ({ ...s.devices[0], name: 'disk ' + n })),
+      };
+      render({ ...keep, status: { ...s, name: 'Main', beside: [fast] } });
+      out.two = [visible(), choices()];
+      page().querySelector('[data-array="b-2"]').click();
+      out.fast = [choices(), document.getElementById('t-disks').textContent, [...document.querySelectorAll('#parity th, #data th')].map((c) => c.innerText.trim())];
+      await submitCheck(new Event('submit'));
+      const uuid = keep.status.array_uuid;
+      page().querySelector('[data-array="' + uuid + '"]').click();
+      await submitCheck(new Event('submit'));
+      out.sent = sent.map(([url, body]) => [url, body.array === uuid ? 'first' : body.array]);
+      out.outlines = [...arrayView(disksNow(), new Map()).querySelectorAll('.array-outline-label')].map((l) => l.textContent.split(' · ')[0]);
+      out.disks = disksNow().members.length - keep.status.members.length;
+      out.names = [cliName('parity P of Fast'), cliName('disk 6')];
+    } finally {
+      post = send;
+      arrayChosen = '';
+      store('array', '');
+      lastRendered = '';
+      render(keep);
+    }
+    return JSON.stringify(out);
+  })()`);
+  assert.deepEqual(JSON.parse(asked), {
+    alone: false,
+    two: [true, ['Main*', 'Fast']],
+    fast: [['Main', 'Fast*'], '2 + 1', ['Parity P of Fast', 'Disk 6', 'Disk 7']],
+    sent: [['/api/check', 'b-2'], ['/api/check', 'first']],
+    outlines: ['Main', 'Fast'],
+    disks: 3,
+    names: ['"parity P of Fast"', 'disk6'],
+  });
+});
+
+test('a share of another computer is mounted to read only, and forgotten', async () => {
+  await d.go('shares/remote');
+  await d.until('document.querySelectorAll("#remotes-list tr").length === 2');
+  assert.match(await d.text('#remotes-list'), /office-pc does not answer/);
+  await d.js('document.getElementById("remote-new").click()');
+  await d.js(`(() => {
+    const set = (id, value) => { document.getElementById(id).value = value; document.getElementById(id).dispatchEvent(new Event('input', { bubbles: true })); };
+    set('rs-name', 'Music'); set('rs-host', 'nas'); set('rs-share', 'music'); set('rs-user', 'nobody');
+    set('rs-password', 'pw'); set('rs-mode', 'read');
+  })()`);
+  // Refused: said in the form, which goes on with what is saved by now.
+  await d.js('document.getElementById("rs-submit").click()');
+  await d.until('/refused the user/.test(document.getElementById("rs-error").innerText)');
+  await d.js('document.getElementById("rs-user").value = "anna"; document.getElementById("rs-submit").click()');
+  await d.until('!document.getElementById("remote-dialog").open');
+  const row = '[...document.querySelectorAll("#remotes-list tr")].find((r) => /^Music/.test(r.innerText))';
+  await d.until(`/Read only/.test(${row}?.innerText || "") && /Connected/.test(${row}.innerText)`);
+  await d.js(`${row}.querySelector('[data-remote-action="forget"]').click()`);
+  await d.until('document.querySelectorAll("#remotes-list tr").length === 2');
+  assert.match(d.asked, /files on nas stay/);
+  // To read only: no button that would change anything there.
+  await d.js('document.querySelector("#remotes-list th a").click()');
+  await d.until('/Classics/.test(document.getElementById("fb-list").innerText)');
+  assert.equal(await d.js('document.getElementById("fb-upload").hidden && document.getElementById("fb-new-folder").hidden'), true);
+});
+
+test('what the disks are attached to is drawn, one shelf behind the other', async () => {
+  await d.go('storage');
+  await d.until('document.querySelectorAll("#drivemap .dt-drive").length > 5');
+  const seen = JSON.parse(await d.js(`(() => {
+    const card = (name) => [...document.querySelectorAll('#drivemap .dt-part')].find((n) => n.querySelector('.nm-name').textContent === name);
+    const [sas, front, rear] = ['SAS9211-8i', 'Front Shelf 12-Bay', 'Rear Shelf 12-Bay'].map(card);
+    const behind = (a, b) => a.parentElement.querySelector('.dt-behind').contains(b);
+    const lit = () => [...document.querySelectorAll('#drivemap .dt-drive.on')].length;
+    const over = (n) => n.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    const out = {
+      chain: [behind(sas, front), behind(front, rear), behind(rear, front)],
+      lines: [...document.querySelectorAll('#drivemap .dt-line')].every((l) => /^M/.test(l.getAttribute('d'))),
+      last: document.getElementById('drives-panel').nextElementSibling === null,
+      legend: document.getElementById('drives-legend').innerText.split('\\n').map((w) => w.trim()).filter(Boolean),
+    };
+    over(front);
+    out.front = lit() === front.parentElement.querySelectorAll('.dt-drive').length;
+    const disk = rear.parentElement.querySelector('.dt-drive');
+    over(disk);
+    out.one = [lit(), rear.classList.contains('on'), front.classList.contains('on'), sas.classList.contains('on')];
+    document.getElementById('drivemap').dispatchEvent(new PointerEvent('pointerleave'));
+    out.wide = document.documentElement.scrollWidth <= document.documentElement.clientWidth;
+    out.inside = [...document.querySelectorAll('#drivemap .dt-drives')].every((box) => {
+      const b = box.getBoundingClientRect();
+      return [...box.children].every((c) => c.getBoundingClientRect().right <= b.right + 1);
+    });
+    return JSON.stringify(out);
+  })()`));
+  assert.deepEqual(seen, {
+    chain: [true, true, false],
+    lines: true,
+    last: true,
+    legend: ['Data', 'Parity', 'Cache', 'Boot stick', 'Unassigned'],
+    front: true,
+    one: [1, true, true, true],
+    wide: true,
+    inside: true,
+  });
+});
+
 test('a filesystem is checked, and says how it is', async () => {
   await d.go('disk/disk1');
   await d.until('!document.getElementById("fscheck-panel").hidden');

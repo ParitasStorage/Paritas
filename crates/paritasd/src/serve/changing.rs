@@ -11,9 +11,9 @@ use crate::runtime::SwapStep;
 /// range took it.
 const BUSY_FACTOR: u32 = 2;
 
-/// Copies as asked, until the array stops.
-pub(super) fn run(shared: &Shared<'_>) {
-    let array = &shared.main.array;
+/// Copies as asked, until the array `one` stops.
+pub(super) fn run(shared: &Shared<'_>, one: &whose::One) {
+    let array = &one.array;
     // First it is seen whether the old disk was written to elsewhere.
     while !shared.ready.load(Ordering::SeqCst) {
         if shared.finished.load(Ordering::SeqCst) {
@@ -21,7 +21,7 @@ pub(super) fn run(shared: &Shared<'_>) {
         }
         thread::sleep(Duration::from_millis(200));
     }
-    shared.take_up_change();
+    shared.take_up_change(one);
     while !shared.finished.load(Ordering::SeqCst) {
         // Bringing disks back, and rebuilding what is missing, comes first.
         if array.catching_up().is_some() || array.has_operations() {
@@ -30,7 +30,7 @@ pub(super) fn run(shared: &Shared<'_>) {
         }
         let began = Instant::now();
         let Some(was) = array.swapping() else {
-            if !shared.grow_a_step() {
+            if !shared.grow_a_step(one) {
                 thread::sleep(Duration::from_millis(500));
             } else if array.quiet_for() < CHECK_BUSY_WINDOW {
                 rest(began);
@@ -45,7 +45,7 @@ pub(super) fn run(shared: &Shared<'_>) {
                 why: e.to_string(),
             },
         };
-        shared.tell_change(step);
+        shared.tell_change(one, step);
         if array.quiet_for() < CHECK_BUSY_WINDOW {
             rest(began);
         }
@@ -58,32 +58,35 @@ fn rest(began: Instant) {
     thread::sleep((began.elapsed() * BUSY_FACTOR).min(Duration::from_secs(5)));
 }
 
-/// `Disk 2`, `Parity P`.
-fn capital(member: Member) -> String {
-    let name = member_name(member);
-    name[..1].to_uppercase() + &name[1..]
+/// The UUID of the disk that `member` of `one` has.
+fn disk_uuid(one: &whose::One, member: Member) -> Option<String> {
+    let sb = one.array.superblock();
+    let entry = sb.members.iter().find(|e| e.member == member)?;
+    Some(entry.uuid.to_string())
 }
 
 impl Shared<'_> {
     /// Goes on with a change that a stop or a crash cut short, or tells that
     /// it cannot.
-    fn take_up_change(&self) {
+    fn take_up_change(&self, one: &whose::One) {
         let changes = &self.options.changes;
-        let kept = changes.current();
-        if let Some(swap) = self.main.array.swapping() {
+        let uuid = one.array.uuid();
+        let kept = changes.of(&uuid);
+        if let Some(swap) = one.array.swapping() {
             eprintln!(
                 "paritasd: {} is copied to {} from where it was: {} of {} are there",
-                member_name(swap.member),
+                one.name_of(swap.member),
                 swap.disk.display(),
                 human_bytes(swap.done),
                 human_bytes(swap.total)
             );
-            self.change_goes_on(&swap);
-        } else if let Some(change) = kept.filter(|c| c.array == self.main.array.uuid()) {
-            changes.set(None);
-            let has = parse_member(&change.member)
+            self.change_goes_on(one, &swap);
+        } else if let Some(change) = kept {
+            changes.set(&uuid, None);
+            let has = crate::names::parse_with_array(&change.member)
                 .ok()
-                .and_then(|m| self.disk_uuid(m));
+                .map(|(m, _)| m)
+                .and_then(|m| disk_uuid(one, m));
             if has.is_some_and(|uuid| uuid != change.old) {
                 // Done, just before the server went down.
                 return;
@@ -102,25 +105,20 @@ impl Shared<'_> {
         }
     }
 
-    /// The UUID of the disk that `member` has.
-    fn disk_uuid(&self, member: Member) -> Option<String> {
-        let sb = self.main.array.superblock();
-        let entry = sb.members.iter().find(|e| e.member == member)?;
-        Some(entry.uuid.to_string())
-    }
-
     /// Notes that `swap` is under way, from now on.
-    fn change_goes_on(&self, swap: &crate::runtime::Swap) {
-        *self.main.change_began.lock().unwrap() = Some((Instant::now(), swap.done));
-        let filling = self.main.array.swap_uuid().map(|u| u.to_string());
-        let old = self.disk_uuid(swap.member).unwrap_or_default();
-        self.options.changes.set(filling.map(|filling| Change {
-            array: self.main.array.uuid(),
-            member: member_name(swap.member),
+    fn change_goes_on(&self, one: &whose::One, swap: &crate::runtime::Swap) {
+        *one.change_began.lock().unwrap() = Some((Instant::now(), swap.done));
+        let filling = one.array.swap_uuid().map(|u| u.to_string());
+        let old = disk_uuid(one, swap.member).unwrap_or_default();
+        let array = one.array.uuid();
+        let change = filling.map(|filling| Change {
+            array: array.clone(),
+            member: one.name_of(swap.member),
             old,
             disk: swap.disk.clone(),
             filling,
-        }));
+        });
+        self.options.changes.set(&array, change);
     }
 
     /// Starts changing a member's disk.
@@ -130,7 +128,8 @@ impl Shared<'_> {
         disk: &Path,
         erase: bool,
     ) -> std::result::Result<String, String> {
-        let member = parse_member(member)?;
+        let (one, member) = self.member(member)?;
+        let one = &*one;
         let members = self.array_disks();
         let cache = self.cache_disks();
         let disk = usable_disk(disk, erase, &members, &cache)?;
@@ -138,17 +137,16 @@ impl Shared<'_> {
             if self.closed_slot() == Some(slot) {
                 return Err(format!(
                     "{} is being emptied, to be taken out: end that first",
-                    member_name(member)
+                    one.name_of(member)
                 ));
             }
         }
         let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
-        let swap = self
-            .main
+        let swap = one
             .array
             .start_swap(member, dev)
             .map_err(|e| e.to_string())?;
-        self.change_goes_on(&swap);
+        self.change_goes_on(one, &swap);
         let more = if swap.total > swap.was {
             format!(
                 ". It is larger: {} instead of {}",
@@ -160,9 +158,9 @@ impl Shared<'_> {
         };
         let message = format!(
             "{} is being copied to {}; the old disk is used{} until that is done{more}",
-            member_name(member),
+            one.name_of(member),
             disk.display(),
-            if self.main.array.superblock().has_parity() {
+            if one.array.superblock().has_parity() {
                 ", and the array protected,"
             } else {
                 ""
@@ -172,24 +170,34 @@ impl Shared<'_> {
         Ok(message)
     }
 
-    pub(super) fn cancel_change(&self) -> std::result::Result<String, String> {
-        let swap = self
-            .main
-            .array
-            .cancel_swap()
-            .ok_or("no disk is being changed")?;
-        self.options.changes.set(None);
+    /// Ends the change of a disk of `array`, or the only one there is.
+    pub(super) fn cancel_change(&self, array: Option<&str>) -> std::result::Result<String, String> {
+        let one = match array {
+            Some(name) => self.called(name)?,
+            None => {
+                let mut all = self.arrays();
+                all.retain(|one| one.array.swapping().is_some());
+                if all.len() > 1 {
+                    return Err(
+                        "a disk is being changed in several arrays: say in which one".into(),
+                    );
+                }
+                all.pop().ok_or("no disk is being changed")?
+            }
+        };
+        let swap = one.array.cancel_swap().ok_or("no disk is being changed")?;
+        self.options.changes.set(&one.array.uuid(), None);
         Ok(format!(
             "cancelled: {} keeps its old disk, and {} is blank",
-            member_name(swap.member),
+            one.name_of(swap.member),
             swap.disk.display()
         ))
     }
 
     /// The change under way, for the status.
-    pub(super) fn change_status(&self) -> Option<ChangeStatus> {
-        let swap = self.main.array.swapping()?;
-        let began = *self.main.change_began.lock().unwrap();
+    pub(super) fn change_status(&self, one: &whose::One) -> Option<ChangeStatus> {
+        let swap = one.array.swapping()?;
+        let began = *one.change_began.lock().unwrap();
         let seconds_left = began
             .map(|(at, from)| (at.elapsed(), swap.done.saturating_sub(from)))
             .filter(|(t, copied)| t.as_secs() >= 30 && *copied > 0)
@@ -198,7 +206,7 @@ impl Shared<'_> {
                 ((swap.total - swap.done) as f64 / rate) as u64
             });
         Some(ChangeStatus {
-            member: member_name(swap.member),
+            member: one.name_of(swap.member),
             disk: swap.disk,
             done: swap.done,
             total: swap.total,
@@ -206,23 +214,26 @@ impl Shared<'_> {
         })
     }
 
-    fn tell_change(&self, step: SwapStep) {
+    fn tell_change(&self, one: &whose::One, step: SwapStep) {
         let (level, title, body) = match step {
             SwapStep::Copied => return,
             SwapStep::Ended { swap, why } => (
                 Level::Warning,
-                format!("{} still has its old disk", capital(swap.member)),
+                format!(
+                    "{} still has its old disk",
+                    capitalise_first(&one.name_of(swap.member))
+                ),
                 format!(
                     "The change to {} ended before it was done: {why}. Nothing was lost.",
                     swap.disk.display()
                 ),
             ),
             SwapStep::Done { swap, old } => {
-                let name = member_name(swap.member);
+                let name = one.name_of(swap.member);
                 // The old disk's health is not the new one's.
                 self.options.health.lock().unwrap().remove(&name);
                 read_health(
-                    &[(member_name(swap.member), swap.disk.clone())],
+                    &[(one.name_of(swap.member), swap.disk.clone())],
                     self.options,
                 );
                 self.disks.forget();
@@ -230,8 +241,7 @@ impl Shared<'_> {
                     _ if swap.total == swap.was => String::new(),
                     Member::Parity(_) => {
                         // A data disk is no larger than the smallest of them.
-                        let most = self
-                            .main
+                        let most = one
                             .array
                             .superblock()
                             .members
@@ -247,12 +257,11 @@ impl Shared<'_> {
                                 human_bytes(most)
                             )
                         } else {
-                            let room: Vec<String> = self
-                                .main
+                            let room: Vec<String> = one
                                 .array
                                 .growable()
                                 .into_keys()
-                                .map(member_name)
+                                .map(|m| one.name_of(m))
                                 .collect();
                             let grow = match room.len() {
                                 0 => String::new(),
@@ -283,7 +292,10 @@ impl Shared<'_> {
                 };
                 (
                     Level::Info,
-                    format!("{} is on its new disk", capital(swap.member)),
+                    format!(
+                        "{} is on its new disk",
+                        capitalise_first(&one.name_of(swap.member))
+                    ),
                     format!(
                         "It is {} now. The old disk, {}, {kept}, and can be taken out.{more}",
                         swap.disk.display(),
@@ -294,6 +306,6 @@ impl Shared<'_> {
         };
         // Told first: the note is on the stick, which may be slow.
         self.options.notifier.notify(level, title, body);
-        self.options.changes.set(None);
+        self.options.changes.set(&one.array.uuid(), None);
     }
 }

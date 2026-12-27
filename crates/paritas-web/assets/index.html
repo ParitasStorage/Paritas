@@ -27,6 +27,8 @@
 <script src="/actions.js" defer></script>
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
+<script src="/drives.js" defer></script>
+<script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
 <script src="/ups.js" defer></script>
 <script src="/certificate.js" defer></script>
@@ -355,6 +357,7 @@
       </div>
     </div>
     <nav class="page-tabs" data-tabs="array" aria-label="Array"></nav>
+    <div class="segmented array-choice" data-array-choice role="group" aria-label="Which array" hidden></div>
     <section class="banner" id="banner" role="status" aria-live="polite">
       <div class="banner-mark" aria-hidden="true"></div>
       <div>
@@ -501,6 +504,15 @@
       </div>
     </section>
 
+    <section class="panel netmap-panel" id="drives-panel" hidden>
+      <h2>Disk Connections</h2>
+      <p class="note">What each disk is attached to. Point at a controller, an expander or a hub to see which
+        disks go away with it.</p>
+      <p class="form-error" id="drives-error" hidden></p>
+      <div class="drivemap" id="drivemap" role="group" aria-label="What the disks are attached to"></div>
+      <ul class="disk-legend" id="drives-legend" aria-label="Uses of the disks"></ul>
+    </section>
+
   </div>
 
   <!-- Storage › Actions: what is done to an array, step by step -->
@@ -514,6 +526,7 @@
     <section class="panel locked" data-locked hidden>
       <p>Log in to be led through these.</p>
     </section>
+    <div class="segmented array-choice" data-array-choice role="group" aria-label="Which array" hidden></div>
     <div class="stack" id="actions-body"></div>
   </div>
 
@@ -526,6 +539,7 @@
       </div>
     </div>
     <nav class="page-tabs" data-tabs="array" aria-label="Array"></nav>
+    <div class="segmented array-choice" data-array-choice role="group" aria-label="Which array" hidden></div>
     <section class="panel locked" id="assign-locked" hidden>
       <p>Log in to assign disks to the array.</p>
     </section>
@@ -593,6 +607,7 @@
       <p>The array is not running. Parity is checked while it runs, with the shares
         available: start it on the <a href="#/storage">Array</a> page.</p>
     </section>
+    <div class="segmented array-choice" data-array-choice role="group" aria-label="Which array" hidden></div>
     <section class="panel" id="check-panel" hidden>
         <div class="panel-head">
           <h2>Parity Check</h2>
@@ -842,6 +857,46 @@
     </section>
   </div>
 
+  <!-- Shares › Remote Shares: those of other computers, mounted here -->
+  <div class="page" data-page="shares/remote" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/shares">Shares</a> <span aria-hidden="true">›</span></p>
+        <h1>Remote Shares</h1>
+      </div>
+      <div class="panel-actions">
+        <button type="button" class="button primary" id="remote-new" hidden>New Remote Share…</button>
+      </div>
+    </div>
+    <nav class="page-tabs" data-tabs="shares" aria-label="Shares"></nav>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the shares of other computers.</p>
+    </section>
+    <p class="callout info" id="remotes-unavailable" hidden></p>
+    <section class="panel" id="remotes-none" hidden>
+      <p>Shares of other computers (a NAS, Windows, a Mac) can be used here as folders: in the File Explorer, in
+        containers and in virtual machines. None is set up yet.</p>
+    </section>
+    <section class="panel" id="remotes-panel" hidden>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Share</th>
+              <th scope="col">Access</th>
+              <th scope="col">State</th>
+              <th scope="col" class="num">Free</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="remotes-list"></tbody>
+        </table>
+      </div>
+      <p class="note">These files are on the other computer: parity here does not protect them.</p>
+    </section>
+  </div>
+
   <!-- Shares -->
   <div class="page" data-page="shares" hidden>
     <div class="page-head">
@@ -851,6 +906,7 @@
         <button type="button" class="button primary" id="share-new" hidden>New share…</button>
       </div>
     </div>
+    <nav class="page-tabs" data-tabs="shares" aria-label="Shares"></nav>
     <section class="panel">
       <div class="table-wrap">
         <table>
@@ -3727,6 +3783,54 @@
     <p class="form-error" id="snapshots-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="remote-dialog" aria-labelledby="rs-title">
+  <form id="remote-form">
+    <h2 id="rs-title">New Remote Share</h2>
+    <label for="rs-name">Name here</label>
+    <input type="text" id="rs-name" autocomplete="off" spellcheck="false" maxlength="64" required>
+    <label for="rs-host">Computer</label>
+    <input type="text" id="rs-host" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="nas, or 192.168.1.20" required>
+    <label for="rs-share">Share</label>
+    <input type="text" id="rs-share" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    <label for="rs-folder">Folder in it (optional)</label>
+    <input type="text" id="rs-folder" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <label for="rs-user">User there</label>
+    <input type="text" id="rs-user" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="A guest, if empty">
+    <div id="rs-password-row" hidden>
+      <label for="rs-password">Password</label>
+      <input type="password" id="rs-password" autocomplete="new-password">
+      <p class="dialog-note">It is kept with the settings on the boot stick, and not shown again.</p>
+    </div>
+    <label for="rs-mode">Access</label>
+    <select id="rs-mode">
+      <option value="read">Read only: nothing can be changed there from here</option>
+      <option value="write">Read and write</option>
+    </select>
+    <label class="confirm"><input type="checkbox" id="rs-automatic"> <span>Connect whenever the server runs, and again
+      after the other computer was away</span></label>
+    <details id="rs-more">
+      <summary>More</summary>
+      <label for="rs-domain">Domain</label>
+      <input type="text" id="rs-domain" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <label for="rs-version">Version of SMB</label>
+      <select id="rs-version">
+        <option value="auto">The newest that both know</option>
+        <option value="3">SMB 3</option>
+        <option value="2">SMB 2, for old devices</option>
+        <option value="1">SMB 1, for very old devices</option>
+      </select>
+      <p class="dialog-note warn-text" id="rs-old" hidden>SMB 1 is not safe: others on the network can read and change
+        what is sent. Use it only for a device that knows nothing newer.</p>
+      <label class="confirm"><input type="checkbox" id="rs-encrypt"> <span>Only encrypted (SMB 3)</span></label>
+    </details>
+    <p class="form-error" id="rs-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="rs-submit">Connect</button>
     </div>
   </form>
 </dialog>

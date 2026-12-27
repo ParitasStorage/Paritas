@@ -1,0 +1,286 @@
+use super::*;
+use std::sync::Arc;
+
+/// A system where another computer, `nas`, has one share, `films`, for the
+/// user `anna` with the password `it's, me`.
+#[derive(Clone)]
+struct Fake {
+    root: PathBuf,
+    ran: Arc<Mutex<Vec<String>>>,
+    mounts: Arc<Mutex<Vec<PathBuf>>>,
+    credentials: Arc<Mutex<String>>,
+    away: Arc<Mutex<bool>>,
+    busy: Arc<Mutex<bool>>,
+}
+
+impl Programs for Fake {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        let line = format!("{program} {}", args.join(" "));
+        self.ran.lock().unwrap().push(line.clone());
+        let away = *self.away.lock().unwrap();
+        if line.contains(" mount ") {
+            if away {
+                return Err("mount error(113): could not connect to 10.0.0.9".into());
+            }
+            let options = args[args.len() - 3];
+            if let Some(file) = options
+                .split(',')
+                .find_map(|o| o.strip_prefix("credentials="))
+            {
+                let text = std::fs::read_to_string(self.host(Path::new(file))).unwrap();
+                *self.credentials.lock().unwrap() = text.clone();
+                if !text.contains("password=it's, me\n") {
+                    return Err(
+                        "mount error(13): Permission denied\nRefer to the mount.cifs(8) \
+                                manual page"
+                            .into(),
+                    );
+                }
+            }
+            if !args[args.len() - 2].starts_with("//nas/films") {
+                return Err("mount error(2): No such file or directory".into());
+            }
+            let point = PathBuf::from(args[args.len() - 1]);
+            self.mounts.lock().unwrap().push(point);
+        }
+        if line.contains("umount ") {
+            if *self.busy.lock().unwrap() && !args.contains(&"-l") {
+                return Err("umount: /mnt/remotes/x: target is busy.".into());
+            }
+            let point = Path::new(args[args.len() - 1]);
+            self.mounts.lock().unwrap().retain(|m| m != point);
+        }
+        if line.contains(" stat ") {
+            if away {
+                return Err(String::new());
+            }
+            return Ok("4096 1000 250\n".into());
+        }
+        Ok(String::new())
+    }
+
+    fn write(&self, path: &Path, text: &str) -> Result<(), String> {
+        crate::record::save(&self.host(path), text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn host(&self, path: &Path) -> PathBuf {
+        self.root.join(path.strip_prefix("/").unwrap())
+    }
+
+    fn mounted(&self, point: &Path) -> bool {
+        self.mounts.lock().unwrap().iter().any(|m| m == point)
+    }
+
+    fn free(&self, _: &Path) -> Option<u64> {
+        None
+    }
+}
+
+fn system(name: &str) -> (Fake, Remotes) {
+    let root = std::env::temp_dir().join(format!("paritas-remotes-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("usr/sbin")).unwrap();
+    std::fs::write(root.join("usr/sbin/mount.cifs"), "").unwrap();
+    let fake = Fake {
+        root: root.clone(),
+        ran: Arc::default(),
+        mounts: Arc::default(),
+        credentials: Arc::default(),
+        away: Arc::default(),
+        busy: Arc::default(),
+    };
+    let config = root.join("remotes.json");
+    let remotes = Remotes::with_programs(Some(config), Path::new("/mnt"), Box::new(fake.clone()));
+    (fake, remotes)
+}
+
+fn films() -> RemoteShare {
+    RemoteShare {
+        name: "Films".into(),
+        host: "nas".into(),
+        share: "films".into(),
+        user: "anna".into(),
+        password: "it's, me".into(),
+        automatic: true,
+        ..RemoteShare::default()
+    }
+}
+
+#[test]
+fn mounted_to_read_only_and_to_write() {
+    let (fake, remotes) = system("modes");
+    let mut share = films();
+    share.read_only = true;
+    let said = remotes.save(share.clone(), None).unwrap();
+    assert!(said.ends_with("/mnt/remotes/Films, to read only"), "{said}");
+    let line = |fake: &Fake| {
+        let ran = fake.ran.lock().unwrap();
+        ran.iter().rfind(|l| l.contains(" mount ")).unwrap().clone()
+    };
+    let how = line(&fake);
+    assert!(how.contains(" -o ro,") && how.contains(",soft,"), "{how}");
+    assert!(how.ends_with(" //nas/films /mnt/remotes/Films"), "{how}");
+    // The password is in no command, and its file is gone.
+    assert!(!fake.ran.lock().unwrap().iter().any(|l| l.contains("it's")));
+    assert_eq!(
+        std::fs::read_dir(fake.root.join("run/paritas"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let info = remotes.info();
+    let shown = &info.shares[0];
+    assert_eq!(
+        (shown.state, shown.settings.password.as_str()),
+        (State::Connected, KEPT)
+    );
+    assert_eq!((shown.bytes, shown.free), (4_096_000, 1_024_000));
+    // Changed, with the password as it was shown: it is mounted anew.
+    share.password = KEPT.into();
+    share.read_only = false;
+    share.encrypt = true;
+    remotes.save(share.clone(), Some("Films")).unwrap();
+    let how = line(&fake);
+    assert!(how.contains(" -o rw,") && how.contains(",seal "), "{how}");
+    assert_eq!(fake.mounts.lock().unwrap().len(), 1);
+    // To another computer it is not sent.
+    share.host = "elsewhere".into();
+    let why = remotes.save(share, Some("Films")).unwrap_err();
+    assert!(why.contains("give the password again"), "{why}");
+    let _ = std::fs::remove_dir_all(&fake.root);
+}
+
+#[test]
+fn what_goes_wrong_is_said_in_words() {
+    let (fake, remotes) = system("wrong");
+    let mut share = films();
+    share.password = "wrong".into();
+    let why = remotes.save(share.clone(), None).unwrap_err();
+    assert!(
+        why.contains("nas refused the user or the password"),
+        "{why}"
+    );
+    assert!(why.ends_with("(it is tried again)"), "{why}");
+    assert_eq!(remotes.info().shares[0].state, State::Failed);
+    assert!(remotes.save(films(), None).unwrap_err().contains("already"));
+    share = films();
+    share.share = "music".into();
+    let why = remotes.save(share, Some("Films")).unwrap_err();
+    assert!(why.contains("nas has no share called music"), "{why}");
+    let guest = RemoteShare {
+        user: String::new(),
+        ..films()
+    };
+    assert!(why_of(&guest, 13).contains("does not let guests"));
+    assert!(why_of(&films(), 112).contains("does not answer"));
+    assert!(why_of(&films(), 95).contains("no version of SMB"));
+    assert!(super::why(&films(), "").contains("did not answer in time"));
+    let _ = std::fs::remove_dir_all(&fake.root);
+}
+
+fn why_of(share: &RemoteShare, code: u32) -> String {
+    super::why(
+        share,
+        &format!("mount error({code}): x\nRefer to the manual"),
+    )
+}
+
+#[test]
+fn taken_off_and_forgotten() {
+    let (fake, remotes) = system("off");
+    remotes.save(films(), None).unwrap();
+    let mut quiet = |_: Level, _: &str, _: &str| panic!("nothing to tell");
+    *fake.busy.lock().unwrap() = true;
+    let act = |action| remotes.act("Films", &action);
+    let why = act(RemoteAction::Disconnect { force: false }).unwrap_err();
+    assert!(why.contains("is in use"), "{why}");
+    act(RemoteAction::Disconnect { force: true }).unwrap();
+    assert_eq!(remotes.info().shares[0].state, State::Off);
+    // What the user took off stays off, until they say otherwise.
+    remotes.keep_up(&mut quiet);
+    assert_eq!(remotes.info().shares[0].state, State::Off);
+    act(RemoteAction::Connect).unwrap();
+    assert_eq!(remotes.info().shares[0].state, State::Connected);
+    *fake.busy.lock().unwrap() = false;
+    act(RemoteAction::Forget { force: false }).unwrap();
+    assert!(remotes.info().shares.is_empty() && fake.mounts.lock().unwrap().is_empty());
+    assert!(!fake.root.join("mnt/remotes/Films").exists());
+    assert!(
+        act(RemoteAction::Connect)
+            .unwrap_err()
+            .contains("no remote share")
+    );
+    let _ = std::fs::remove_dir_all(&fake.root);
+}
+
+#[test]
+fn one_that_is_away_is_told_once_and_again_when_back() {
+    let (fake, remotes) = system("away");
+    *fake.away.lock().unwrap() = true;
+    remotes.save(films(), None).unwrap_err();
+    let mut told: Vec<String> = Vec::new();
+    remotes.keep_up(&mut |_, subject, _| told.push(subject.into()));
+    assert!(told.is_empty(), "not at once: {told:?}");
+    // Ten minutes later.
+    let past = |remotes: &Remotes| {
+        remotes.with("Films", |s| {
+            s.away = Instant::now().checked_sub(TOLD_AFTER);
+            s.next = None;
+            s.looked = None;
+        });
+    };
+    past(&remotes);
+    remotes.keep_up(&mut |_, subject, _| told.push(subject.into()));
+    past(&remotes);
+    remotes.keep_up(&mut |_, subject, _| told.push(subject.into()));
+    assert_eq!(told, ["Remote share Films is away"]);
+    *fake.away.lock().unwrap() = false;
+    past(&remotes);
+    remotes.keep_up(&mut |_, subject, _| told.push(subject.into()));
+    assert_eq!(told[1..], ["Remote share Films is back"]);
+    // Mounted, and the other computer goes away: it is not taken off.
+    *fake.away.lock().unwrap() = true;
+    remotes.with("Films", |s| s.looked = None);
+    remotes.keep_up(&mut |_, subject, _| told.push(subject.into()));
+    let info = remotes.info();
+    assert_eq!(info.shares[0].state, State::Silent);
+    assert!(
+        info.shares[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("does not answer")
+    );
+    let _ = std::fs::remove_dir_all(&fake.root);
+}
+
+#[test]
+fn what_may_be_given() {
+    let ok = |change: &dyn Fn(&mut RemoteShare)| {
+        let mut s = films();
+        change(&mut s);
+        s.check().map(|()| s)
+    };
+    let s = ok(&|s| {
+        s.host = "\\\\NAS\\My Films\\new\\2026".into();
+        s.share.clear();
+        s.user = "HOME\\anna".into();
+    })
+    .unwrap();
+    assert_eq!(s.source(), "//NAS/My Films/new/2026");
+    assert_eq!((s.domain.as_str(), s.user.as_str()), ("HOME", "anna"));
+    assert!(ok(&|s| s.host = "smb://nas/".into()).is_ok_and(|s| s.host == "nas"));
+    // Nothing that would be an option of the mount, or lead elsewhere.
+    for bad in ["films,uid=0", "a\nb", "a/b", "-x"] {
+        assert!(ok(&|s| s.share = bad.into()).is_err(), "{bad}");
+    }
+    assert!(ok(&|s| s.folder = "a/../../b".into()).is_err());
+    assert!(ok(&|s| s.folder = "a,exec".into()).is_err());
+    assert!(ok(&|s| s.user = "anna,sec=none".into()).is_err());
+    assert!(ok(&|s| s.host = "nas;reboot".into()).is_err());
+    assert!(ok(&|s| s.password = "a\npassword=b".into()).is_err());
+    assert!(ok(&|s| s.name = "../etc".into()).is_err());
+    assert!(ok(&|s| (s.encrypt, s.version) = (true, Version::V1)).is_err());
+    // A guest has no password.
+    assert!(ok(&|s| s.user.clear()).is_ok_and(|s| s.password.is_empty()));
+}

@@ -23,7 +23,7 @@
 
   // ----- How things are -----
 
-  const running = () => (lastStatus && lastStatus.running ? lastStatus.status : null);
+  const running = () => (lastStatus && lastStatus.running ? shownArray() : null);
   const stopped = () => (lastStatus && !lastStatus.running ? lastStatus.stopped : null);
   const hasArray = () => Boolean(running() || (stopped() && stopped().array_uuid));
   const members = () => (running() || stopped() || { members: [] }).members;
@@ -204,7 +204,7 @@
     button('Cancel', () => {
       if (!window.confirm('Stop this? The old disk stays in use, and what was copied is discarded.')) return;
       doing('Stopping…', async () => {
-        await ask('/api/change/cancel');
+        await ask('/api/change/cancel', toArray());
         keep(id, { started: false });
       });
     }, 'danger-outline small');
@@ -282,7 +282,7 @@
   const add = (id, parity) =>
     doing('Adding the disk…', async () => {
       const g = chosen(id);
-      await ask('/api/add', { disk: g.disk, erase: Boolean(g.erase), parity });
+      await ask('/api/add', { disk: g.disk, erase: Boolean(g.erase), parity, ...toArray() });
       keep(id, { started: true });
       await until(() => running(), 'The array did not start: see Storage › Array.');
     });

@@ -332,3 +332,169 @@ fn show_plan(p: &paritasd::plans::PlanInfo) {
         println!("  {how} {}: {}", crate::ago(run.ended), run.message);
     }
 }
+
+#[derive(Subcommand)]
+pub enum RemoteShareCommand {
+    /// List them, and how they are.
+    List,
+    /// Mount one, new or changed: what is not given stays as it is.
+    Set {
+        /// What it is called here; it is at /mnt/remotes/<NAME>.
+        name: String,
+        /// The share, as //computer/share or //computer/share/folder.
+        #[arg(long, value_name = "//COMPUTER/SHARE")]
+        from: Option<String>,
+        /// The user there, or "guest". The password is asked for.
+        #[arg(long)]
+        user: Option<String>,
+        /// Read the password from standard input, one line.
+        #[arg(long)]
+        stdin: bool,
+        /// The user's domain, if they are of one.
+        #[arg(long)]
+        domain: Option<String>,
+        /// Nothing can be changed there from here (true).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        read_only: Option<bool>,
+        /// Mount it whenever the server runs (true, and so if not given).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        automatic: Option<bool>,
+        /// Refuse to go on unencrypted (SMB 3 only).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        encrypt: Option<bool>,
+        /// Which SMB is spoken: auto, 3, 2, or 1 (old, and not safe).
+        #[arg(long, value_parser = ["auto", "3", "2", "1"])]
+        smb: Option<String>,
+    },
+    /// Mount one now.
+    Connect {
+        /// Its name.
+        name: String,
+    },
+    /// Unmount one, until it is connected again or the server starts anew.
+    Disconnect {
+        /// Its name.
+        name: String,
+        /// Even if something uses it.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Unmount one, and forget it. Its files there stay.
+    Remove {
+        /// Its name.
+        name: String,
+        /// Even if something uses it.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// `paritas remote-share`.
+pub fn remotes_cmd(action: Option<RemoteShareCommand>) -> CmdResult {
+    use paritasd::remotes::{RemoteAction, RemoteShare, Version};
+    let act = |name, action| done(ask(Request::ActOnRemote { name, action })?);
+    match action.unwrap_or(RemoteShareCommand::List) {
+        RemoteShareCommand::List => {
+            let info = remotes_info()?;
+            if let Some(why) = &info.unavailable {
+                println!("{why}");
+            }
+            if info.shares.is_empty() && info.unavailable.is_none() {
+                println!("no share of another computer is mounted here");
+            }
+            for s in &info.shares {
+                print_remote(s);
+            }
+            Ok(())
+        }
+        RemoteShareCommand::Set {
+            name,
+            from,
+            user,
+            stdin,
+            domain,
+            read_only,
+            automatic,
+            encrypt,
+            smb,
+        } => {
+            let there = remotes_info()?.shares.into_iter();
+            let old = there.map(|s| s.settings).find(|s| s.name == name);
+            let was = old.as_ref().map(|s| s.name.clone());
+            let mut share = old.unwrap_or(RemoteShare {
+                name,
+                automatic: true,
+                ..RemoteShare::default()
+            });
+            if let Some(from) = from {
+                share.host = from;
+                (share.share, share.folder) = Default::default();
+            } else if was.is_none() {
+                return Err("say which share it is: --from //computer/share".into());
+            }
+            if let Some(user) = user {
+                share.user = if user == "guest" { String::new() } else { user };
+                share.password.clear();
+            }
+            share.domain = domain.unwrap_or(share.domain);
+            share.read_only = read_only.unwrap_or(share.read_only);
+            share.automatic = automatic.unwrap_or(share.automatic);
+            share.encrypt = encrypt.unwrap_or(share.encrypt);
+            share.version = match smb.as_deref() {
+                None => share.version,
+                Some("3") => Version::V3,
+                Some("2") => Version::V2,
+                Some("1") => Version::V1,
+                Some(_) => Version::Auto,
+            };
+            share.check()?;
+            if !share.user.is_empty() && (stdin || share.password.is_empty()) {
+                share.password =
+                    crate::ask_password(&format!("{} on {}", share.user, share.host), stdin)?;
+            }
+            done(ask(Request::SaveRemote { share, was })?)
+        }
+        RemoteShareCommand::Connect { name } => act(name, RemoteAction::Connect),
+        RemoteShareCommand::Disconnect { name, force } => {
+            act(name, RemoteAction::Disconnect { force })
+        }
+        RemoteShareCommand::Remove { name, force } => act(name, RemoteAction::Forget { force }),
+    }
+}
+
+fn remotes_info() -> Result<paritasd::remotes::RemotesInfo, Box<dyn std::error::Error>> {
+    match ask(Request::Remotes)? {
+        Response::Remotes(info) => Ok(*info),
+        Response::Error(why) => Err(why.into()),
+        other => Err(format!("the server gave an unexpected answer: {other:?}").into()),
+    }
+}
+
+fn print_remote(s: &paritasd::remotes::RemoteStatus) {
+    use paritasd::notify::human_bytes;
+    use paritasd::remotes::State;
+    println!("{}", s.settings.name);
+    let user = match s.settings.user.as_str() {
+        "" => "a guest",
+        user => user,
+    };
+    let mode = match s.settings.read_only {
+        true => "read only",
+        false => "read and write",
+    };
+    println!("  {} as {user}, {mode}", s.settings.source());
+    let state = match s.state {
+        State::Connected => format!(
+            "connected, {} free of {}",
+            human_bytes(s.free),
+            human_bytes(s.bytes)
+        ),
+        State::Silent => "not answering now".into(),
+        State::Failed => "not connected".into(),
+        State::Off => "disconnected".into(),
+    };
+    println!("  {}: {state}", s.point.display());
+    if let Some(e) = &s.error {
+        println!("  {e}");
+    }
+}

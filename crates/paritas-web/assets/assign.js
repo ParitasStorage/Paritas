@@ -224,12 +224,17 @@
       }, (d) => Math.min(dataBytes(d), largestParity), parity.length > 1 ? 'Rarely needed: for arrays of very many disks.' : ''));
     }
     for (const m of data) rows.push(...memberRow(m));
-    const next = data.length + 1;
-    rows.push(emptyRow('data', `Disk ${next}`, 'a new data disk', blocked, taken, (d) =>
+    // The lowest number that is free, as a disk may have been taken out. With
+    // several arrays the server alone knows which it is.
+    const numbers = new Set(data.map((m) => Number(m.name.replace(/\D/g, ''))));
+    let next = 1;
+    while (numbers.has(next)) next += 1;
+    rows.push(emptyRow('data', lastStatus?.status?.beside?.length ? 'A new data disk' : `Disk ${next}`, 'a new data disk', blocked, taken, (d) =>
       dataBytes(d) > smallestParity
         ? `Uses ${human(smallestParity)} of its ${human(dataBytes(d))}: no more than the smallest parity disk.`
         : null, (d) => Math.min(dataBytes(d), smallestParity)));
-    if (running || lastCache) rows.push(cacheRow(s, running, taken));
+    // The one cache there is serves every array: it is listed with the first.
+    if ((running && s.array_uuid === lastStatus.status.array_uuid) || (!running && lastCache)) rows.push(cacheRow(s, running, taken));
     $('assign-slots').replaceChildren(...rows);
 
     $('assign-summary').className = 'create-summary muted';
@@ -321,7 +326,7 @@
         'background. Until that is done, the array survives no more failures than now.' +
         (dataBytes(d) > largestParity ? ` It uses ${human(largestParity)} of its ${human(dataBytes(d))}.` : '');
     } else if (pending.role === 'change') {
-      const m = ((lastStatus.status || {}).members || []).find((x) => x.name === pending.member);
+      const m = ((shownArray() || {}).members || []).find((x) => x.name === pending.member);
       if (!m || dataBytes(d) < m.bytes) {
         $('assign-plan').hidden = true;
         $('assign-apply').hidden = true;
@@ -354,7 +359,7 @@
       ? await post('/api/change', { member: pending.member, disk: pending.disk, erase })
       : pending.role === 'cache'
       ? await post('/api/cache', { disk: pending.disk, filesystem: 'xfs', erase })
-      : await post('/api/add', { disk: pending.disk, erase, parity: pending.role === 'parity' });
+      : await post('/api/add', { disk: pending.disk, erase, parity: pending.role === 'parity', ...toArray() });
     busy = false;
     if (!ok) {
       $('assign-error').textContent = capitalise(body.error || 'The disk could not be added.');
@@ -369,7 +374,7 @@
 
   async function cancelChange(button) {
     button.disabled = true;
-    const [ok, body] = await post('/api/change/cancel', {});
+    const [ok, body] = await post('/api/change/cancel', toArray());
     showNotice(ok ? 'ok' : 'crit', `${capitalise(ok ? body.done : body.error || 'That did not work')}.`);
     await load(true);
     refresh();
@@ -407,7 +412,7 @@
       $('assign-plan').hidden = true;
       drawCreate();
     } else if (m === 'array') {
-      drawArray(lastStatus.running ? lastStatus.status : lastStatus.stopped);
+      drawArray(lastStatus.running ? shownArray() : lastStatus.stopped);
     } else {
       $('assign-apply').hidden = true;
     }
@@ -444,7 +449,7 @@
     }
     if (!readAt || Date.now() - readAt > 15000) load(false);
     // Redraw only on change, so a choice is not lost under the pointer.
-    const key = JSON.stringify([lastStatus, disks, chosen, pending, busy, loadError]);
+    const key = JSON.stringify([lastStatus, arrayChosen, disks, chosen, pending, busy, loadError]);
     if (key === lastKey) return;
     lastKey = key;
     draw();

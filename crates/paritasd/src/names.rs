@@ -67,9 +67,32 @@ pub fn parse_member(s: &str) -> Result<Member, String> {
     })
 }
 
+/// Parses a member name that may say which array it is of: `parity P of Fast`.
+pub fn parse_with_array(s: &str) -> Result<(Member, Option<&str>), String> {
+    match s.split_once(" of ") {
+        Some((member, array)) => Ok((parse_member(member)?, Some(array.trim()))),
+        None => Ok((parse_member(s)?, None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_its_array() {
+        assert_eq!(parse_with_array("disk2"), Ok((Member::Data(1), None)));
+        assert_eq!(
+            parse_with_array("Parity P of Array 2"),
+            Ok((Member::Parity(0), Some("Array 2")))
+        );
+        // An array may have that word in its name.
+        assert_eq!(
+            parse_with_array("parity Q of Best of all"),
+            Ok((Member::Parity(1), Some("Best of all")))
+        );
+        assert!(parse_with_array("lid of Array 2").is_err());
+    }
 
     #[test]
     fn lists() {

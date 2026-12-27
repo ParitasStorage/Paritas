@@ -124,4 +124,42 @@ for i in $(seq 1 50); do mountpoint -q "$mnt/user/vms" && break; sleep 0.2; done
 right
 stopped
 pass "one that lacks a disk is not started, and the other is; with the disk it is again"
+
+# Checked, added to and changed, each array by itself.
+serve $one $two
+until_status "on $mnt/disk$n4"
+ours check --array Fast | grep -q 'parity check started' || fail "a check of the second array does not start"
+until_status '^check .*last finished .* 0 mismatched'
+[ "$(ours status | grep -c '^check .*last finished')" = 1 ] || fail "both arrays say they were checked"
+d5=$(disk d5 370)
+ours add "$d5" --array Fast | grep -q "disk $((n4 + 1))" || fail "a disk is not added to the second array"
+until_status "^ *disk $((n4 + 1)) .* active"
+ours array | grep -q "^Fast .*  disks $n3, $n4 and $((n4 + 1))$" || fail "the new disk is not listed: $(ours array)"
+ours format "disk$((n4 + 1))" --yes > /dev/null
+write "disk$((n4 + 1))" g; right
+pass "a second array is checked, and gets a disk, by itself"
+
+p3=$(disk p3 420); d6=$(disk d6 380); d7=$(disk d7 400)
+ours swap "disk$n3" "$d6" > /dev/null || fail "a disk of the second array is not changed"
+ours swap disk1 "$d7" > /dev/null || fail "not one in each array at the same time"
+if ours swap --cancel > "$dir/said" 2>&1; then fail "one of two changes is ended without saying which"; fi
+grep -q 'say in which' "$dir/said" || fail "it said: $(cat "$dir/said")"
+write disk2 h; write "disk$n4" i
+until_status "^ *disk $n3 +$d6 .* active"; until_status "^ *disk 1 +$d7 .* active"
+right
+ours swap "parity P of Fast" "$p3" > /dev/null || fail "its parity disk is not changed"
+until_status "^ *parity P of Fast +$p3 .* active"
+until_status "^ *parity P +$p1 .* active"
+right
+stopped
+one="$p1 $d7 $d2"; two="$p3 $d6 $d4 $d5"
+for u in "$a" "$b"; do
+  paritas check --array "$u" $one $two > "$dir/check" 2>&1 || { cat "$dir/check"; fail "a check"; }
+  grep -Eq '(^|[^0-9])0 mismatch' "$dir/check" || { cat "$dir/check"; fail "parity does not agree"; }
+done
+serve $one $two
+until_status "on $mnt/disk$((n4 + 1))"
+right
+stopped
+pass "disks are changed in both at the same time, and a parity disk of the second"
 echo "two arrays test passed"

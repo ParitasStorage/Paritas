@@ -78,6 +78,10 @@ pub enum Request {
         /// Add it as a parity disk (the next row: Q after P).
         #[serde(default)]
         parity: bool,
+        /// The array to add it to, by its name or UUID. The first one if left
+        /// out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        array: Option<String>,
     },
     /// Stop serving and stop the array cleanly. Refused while an array
     /// device is in use. The server keeps running, ready to start the
@@ -124,6 +128,10 @@ pub enum Request {
         /// `01:00-06:00`, or `any`. As they were, if left out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hours: Option<String>,
+        /// The array to check, by its name or UUID. The first one if left out.
+        /// The schedule is for all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        array: Option<String>,
     },
     /// Make a filesystem on a data disk's array device, which must have
     /// none, and mount it.
@@ -714,6 +722,23 @@ pub enum Request {
         /// All that is chosen.
         settings: crate::allowlist::AllowlistSettings,
     },
+    /// The shares of other computers mounted here (see [`crate::remotes`]).
+    Remotes,
+    /// Keep one, new or changed, and mount it.
+    SaveRemote {
+        /// All its settings.
+        share: crate::remotes::RemoteShare,
+        /// What the one that is changed is called now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
+    },
+    /// Connect, disconnect or forget one.
+    ActOnRemote {
+        /// Its name.
+        name: String,
+        /// What to do.
+        action: crate::remotes::RemoteAction,
+    },
     /// Tailscale (see [`crate::tailscale`]).
     Tailscale,
     /// Turn Tailscale on or off, or change what it does.
@@ -846,7 +871,12 @@ pub enum Request {
         erase: bool,
     },
     /// End that before it is done: the old disk stays.
-    CancelChange,
+    CancelChange {
+        /// In which array, by its name or UUID: needed only if a disk is being
+        /// changed in several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        array: Option<String>,
+    },
     /// Erase a disk that is not in the array, which is blank after that, or
     /// the filesystem of a data disk, which can be formatted anew then.
     /// Everything on it is lost. Never a disk that is in use.
@@ -1156,6 +1186,8 @@ impl Request {
                 | Request::InstallPackage { .. }
                 | Request::RemovePackage { .. }
                 | Request::SetTailscale { .. }
+                | Request::SaveRemote { .. }
+                | Request::ActOnRemote { .. }
                 | Request::SetAllowlist { .. }
                 | Request::ActOnArray { .. }
                 | Request::SetSpinUp { .. }
@@ -1222,6 +1254,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::Remotes
                 | Request::Allowlist
                 | Request::SpinUp
                 | Request::MirrorReceiving
@@ -1336,6 +1369,8 @@ pub enum Response {
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Acme`].
     Acme(crate::acme::AcmeInfo),
+    /// The answer to [`Request::Remotes`].
+    Remotes(Box<crate::remotes::RemotesInfo>),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
     /// The answer to [`Request::SpinUp`].

@@ -708,6 +708,19 @@ pub fn format_usb(d: &UsbDevice) -> String {
     s
 }
 
+/// The PCI devices of the system this runs on, as `lspci` tells them.
+pub fn pci_devices() -> Result<Vec<PciDevice>, String> {
+    let out = std::process::Command::new("lspci")
+        .args(["-vmmnnk", "-D"])
+        .output()
+        .map_err(|e| format!("cannot run lspci: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("lspci: {}", why.trim()));
+    }
+    Ok(parse_lspci(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Reads the hardware of the system this runs on.
 pub fn read() -> Hardware {
     let root = Path::new("/");
@@ -716,18 +729,9 @@ pub fn read() -> Hardware {
         usb: usb_at(Path::new("/sys/bus/usb/devices")),
         ..Hardware::default()
     };
-    match std::process::Command::new("lspci")
-        .args(["-vmmnnk", "-D"])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            hw.pci = parse_lspci(&String::from_utf8_lossy(&out.stdout))
-        }
-        Ok(out) => hw.errors.push(format!(
-            "lspci: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => hw.errors.push(format!("cannot run lspci: {e}")),
+    match pci_devices() {
+        Ok(pci) => hw.pci = pci,
+        Err(e) => hw.errors.push(e),
     }
     hw.without_driver = without_driver(&hw.pci, &hw.usb);
     hw

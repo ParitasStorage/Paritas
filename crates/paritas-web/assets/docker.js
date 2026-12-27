@@ -1048,7 +1048,7 @@
   // ----- Docker Settings -----
 
   function settingsState() {
-    const s = lastStatus && lastStatus.running ? lastStatus.status : null;
+    const s = disksNow();
     return JSON.stringify([info, s ? s.devices.map((v) => [v.name, v.filesystem, v.mount_point]) : null]);
   }
 
@@ -1062,7 +1062,7 @@
     $('docker-unavailable').hidden = !d.unavailable;
     $('docker-unavailable').textContent = d.unavailable || '';
     $('docker-enabled').checked = d.enabled;
-    const s = lastStatus && lastStatus.running ? lastStatus.status : null;
+    const s = disksNow();
     const disks = s ? s.devices.filter((v) => v.mount_point || v.filesystem) : [];
     const auto = d.location === 'auto' && d.disk ? `Auto (now ${d.disk})` : 'Auto (the data disk with the most free space)';
     const options = [el('option', { value: 'auto' }, auto), el('option', { value: 'usb' }, 'Boot USB')];

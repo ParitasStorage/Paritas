@@ -9,7 +9,7 @@
 (() => {
   let lastKey = '';
 
-  const status = () => (lastStatus && lastStatus.running ? lastStatus.status : null);
+  const status = () => disksNow();
   // An array without a parity disk.
   const alone = () => Boolean(status()) && !status().members.some((m) => m.name.startsWith('parity'));
   const files = (n) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;

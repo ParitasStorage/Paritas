@@ -112,3 +112,15 @@ stand back there. To be decided then, and not now:
 - While its array is not in use, a share gets no new files on the disks of another.
 - The page asks for the array only where there are several.
 - **Not yet:** moving a share to another array.
+
+## As Built: Step 4
+
+- A disk is added, changed for another, replaced and grown, and parity is checked, in each array by itself; a disk can be changed in
+  several at the same time. Each has a thread of its own for it, and `change.json` holds one change for each array. A
+  single one is written as before, which a version for one array reads.
+- A member is named with its array where that is needed (*Parity P of Fast*); requests about an array carry its name or UUID,
+  and mean the first without one.
+- What was told of an array is kept for each, so a restart does not tell it again.
+- The page has a choice of the array on *Array*, *Assignment*, *Actions* and with the parity check in *Settings*; the Dashboard shows every array in an outline of its own, and
+  what can fail in the one that is worst off.
+- **Not yet:** starting and stopping one by itself, making and letting in a second one on the page, moving a share.

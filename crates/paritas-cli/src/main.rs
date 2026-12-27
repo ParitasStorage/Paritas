@@ -377,6 +377,9 @@ enum Command {
         /// Devices to probe instead of scanning every disk.
         devices: Vec<PathBuf>,
     },
+    /// Show what each disk is attached to: controllers, SAS expanders one
+    /// behind the other, port multipliers and USB hubs, as a tree.
+    Drives,
     /// Create a new array. Destroys everything on the named disks.
     Create {
         /// A parity disk, in row order (P, then Q, …). Repeat for more.
@@ -720,6 +723,12 @@ enum Command {
         #[command(flatten)]
         change: remote::AllowlistChange,
     },
+    /// Shares of other computers, mounted here over SMB: to read and write, or
+    /// to read only. The Paritas OS only; needs paritas serve.
+    RemoteShare {
+        #[command(subcommand)]
+        action: Option<remote::RemoteShareCommand>,
+    },
     /// Tailscale: reach the server from anywhere, over a private network of
     /// your own devices. The Paritas OS only; needs paritas serve.
     Tailscale {
@@ -767,6 +776,9 @@ enum Command {
         /// End it before it is done: the old disk stays.
         #[arg(long)]
         cancel: bool,
+        /// With --cancel: in which array, if a disk is being changed in several.
+        #[arg(long, requires = "cancel")]
+        array: Option<String>,
     },
     /// Erase a disk that is not in the array, or the filesystem of a data
     /// disk, to format it anew: everything on it is lost. Never a disk that
@@ -982,6 +994,7 @@ fn main() -> ExitCode {
         Command::Transfers { action } => remote::transfers_cmd(action),
         Command::Mirror { action } => mirror::mirror_cmd(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
+        Command::RemoteShare { action } => remote::remotes_cmd(action),
         Command::Allowlist { change } => remote::allowlist_cmd(change),
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
@@ -992,7 +1005,8 @@ fn main() -> ExitCode {
             disk,
             erase,
             cancel,
-        } => swap_cmd(member.zip(disk).filter(|_| !cancel), erase),
+            array,
+        } => swap_cmd(member.zip(disk).filter(|_| !cancel), erase, array),
         Command::Erase { disk, confirm } => erase::erase_cmd(disk, confirm),
         Command::Grow { disk, cancel } => grow_cmd(disk, cancel),
         Command::Smart { action } => alerts::smart_cmd(action),
@@ -1029,6 +1043,7 @@ fn main() -> ExitCode {
         },
         Command::Certificate { action } => certificate(action),
         Command::Scan { devices } => scan(devices),
+        Command::Drives => drives_cmd(),
         Command::Create {
             parity,
             without_parity: _,
@@ -1164,6 +1179,35 @@ fn serve_docker() -> paritasd::docker::Docker {
 }
 
 /// Prints a server's message, or turns its error into ours.
+/// `paritas drives`.
+fn drives_cmd() -> CmdResult {
+    let mut uses: Vec<(PathBuf, String)> = Vec::new();
+    // Without the server, only the tree is known.
+    let members = match ask_server(&Request::Status) {
+        Ok(Some(Response::Status(s))) => {
+            if let Some(disk) = s.cache.as_ref().and_then(|c| c.disk.clone()) {
+                uses.push((disk, "cache".into()));
+            }
+            s.all().flat_map(|a| a.members.clone()).collect()
+        }
+        Ok(Some(Response::Stopped(s))) => s.members,
+        _ => Vec::new(),
+    };
+    uses.extend(members.into_iter().filter_map(|m| Some((m.disk?, m.name))));
+    let role = |d: &Path| {
+        let of = uses.iter().find(|(disk, _)| disk == d);
+        of.map(|(_, name)| name.clone())
+    };
+    let tree = paritasd::topology::read();
+    if tree.drives.is_empty() {
+        println!("no disks were found");
+    }
+    for line in paritasd::topology::lines(&tree, &role) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn done(response: Response) -> CmdResult {
     match response {
         Response::Done(message) => {
@@ -1178,6 +1222,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Users(_)
         | Response::Arrays(_)
         | Response::Tailscale(_)
+        | Response::Remotes(_)
         | Response::MirrorReceiving(_)
         | Response::MirrorInvitation(_)
         | Response::MirrorSending(_)
@@ -2214,6 +2259,7 @@ fn add(
         disk: std::path::absolute(&disk)?,
         erase,
         parity,
+        array: array.clone(),
     };
     if let Some(response) = ask_server(&request)? {
         done(response)?;
@@ -2357,6 +2403,12 @@ fn serve(
         .map_or(wait, |s| Duration::from_secs(s.into()));
     let hold = startup.hold_if_missing.unwrap_or(hold);
     let no_start = startup.automatic.map_or(no_start, |a| !a);
+    let remotes = paritasd::remotes::Remotes::new(
+        machines::managed().then(|| paritasd::remotes::DEFAULT_CONFIG.into()),
+        mount_root
+            .as_deref()
+            .unwrap_or(Path::new(paritasd::fs::DEFAULT_MOUNT_ROOT)),
+    );
     let mut options = ServeOptions {
         socket: SOCKET.get().cloned(),
         mount_root,
@@ -2422,6 +2474,7 @@ fn serve(
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
         tailscale: Arc::new(remote::serve_tailscale()),
+        remotes: Arc::new(remotes),
         allowlist: Arc::new(paritasd::allowlist::Allowlist::new(
             machines::managed().then(|| paritasd::allowlist::DEFAULT_CONFIG.into()),
         )),
@@ -2512,6 +2565,18 @@ fn serve(
     {
         let history = Arc::clone(&options.history);
         std::thread::spawn(move || history.watch());
+    }
+    {
+        // Whether or not the array runs.
+        let (remotes, notifier) = (Arc::clone(&options.remotes), Arc::clone(&options.notifier));
+        std::thread::spawn(move || {
+            loop {
+                remotes.keep_up(&mut |level, subject: &str, body: &str| {
+                    notifier.notify(level, subject.to_string(), body.to_string());
+                });
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
     }
     {
         let (watch, notifier) = (
@@ -2747,6 +2812,7 @@ fn check(
         policy: Some(policy.into()),
         every_days: every,
         hours,
+        array: array.clone(),
     };
     if let Some(response) = ask_server(&request)? {
         done(response)?;
@@ -3461,9 +3527,9 @@ fn user_local(_: Request) -> CmdResult {
 }
 
 /// `paritas swap MEMBER DISK`, or with neither, `--cancel`.
-fn swap_cmd(change: Option<(String, PathBuf)>, erase: bool) -> CmdResult {
+fn swap_cmd(change: Option<(String, PathBuf)>, erase: bool, array: Option<String>) -> CmdResult {
     let request = match change {
-        None => Request::CancelChange,
+        None => Request::CancelChange { array },
         Some((member, disk)) => Request::ChangeDisk {
             member,
             disk: std::path::absolute(disk)?,
@@ -4627,6 +4693,16 @@ fn web_two_step_off(path: &Path) -> CmdResult {
         println!("two-step login was not on");
     }
     Ok(())
+}
+
+/// Asks for the password that `whom` has elsewhere: once, as it is known.
+fn ask_password(whom: &str, stdin: bool) -> Result<String, Box<dyn std::error::Error>> {
+    if !stdin {
+        return Ok(rpassword::prompt_password(format!("Password of {whom}: "))?);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn web_password(path: &Path, stdin: bool) -> CmdResult {
