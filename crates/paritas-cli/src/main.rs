@@ -1411,7 +1411,7 @@ fn health_local(array: Option<String>, disks: Vec<PathBuf>) -> CmdResult {
         }
         return Ok(());
     }
-    let find = paritasd::serve::Find {
+    let find = paritasd::arrays::Find {
         shares_file: None,
         array: parse_array(array)?,
         devices: Vec::new(),
@@ -1819,7 +1819,7 @@ fn start_array(
 /// The new disk of a change under way (`changes`) is waited for too: without
 /// it, what was copied is of no more use.
 fn wait_for_members(
-    find: &paritasd::serve::Find,
+    find: &paritasd::arrays::Find,
     wait: Duration,
     changes: Option<&paritasd::change::Changes>,
 ) -> CmdResult {
@@ -1974,7 +1974,7 @@ fn start_found(
         allow_lost,
     };
     if !wait.is_zero() {
-        let find = paritasd::serve::Find {
+        let find = paritasd::arrays::Find {
             array: options.array,
             devices: devices.clone(),
             shares_file: None,

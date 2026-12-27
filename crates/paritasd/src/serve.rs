@@ -4790,86 +4790,9 @@ pub fn serve(
     }
 }
 
-/// Where the daemon finds the array.
-#[derive(Clone, Debug, Default)]
-pub struct Find {
-    /// Which array, if disks from several are present.
-    pub array: Option<paritas_core::format::Uuid>,
-    /// The disks to look at; every disk if empty.
-    pub devices: Vec<PathBuf>,
-    /// Where the shares' settings are: the arrays' names beside them say which
-    /// is the first, if none is asked for.
-    pub shares_file: Option<PathBuf>,
-}
-
-/// What is waited for at the boot, beside the disks of the first array.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Awaited {
-    /// Disks that are to come: the others of their array are there.
-    pub disks: Vec<String>,
-    /// The first array, if nothing of it is there.
-    pub first: Option<String>,
-    /// Others of which nothing is there: they may have been taken out.
-    pub arrays: Vec<String>,
-}
+pub use crate::arrays::{Awaited, Find};
 
 impl Find {
-    fn known(&self) -> crate::arrays::ArraysFile {
-        let file = self.shares_file.as_deref().map(crate::arrays::file_beside);
-        match file.map(|f| crate::arrays::ArraysFile::load(&f)) {
-            Some(Ok(known)) => known,
-            Some(Err(e)) => {
-                eprintln!("paritasd: which array is the first is not known: {e}");
-                Default::default()
-            }
-            None => Default::default(),
-        }
-    }
-
-    /// Which array is meant, among those on the disks: `None` for the only one.
-    pub fn choose(
-        &self,
-        probes: &[(PathBuf, crate::scan::Probe)],
-    ) -> std::result::Result<Option<paritas_core::format::Uuid>, String> {
-        match self.array {
-            Some(array) => Ok(Some(array)),
-            None => self.known().first(&crate::arrays::found(probes)).choose(),
-        }
-    }
-
-    /// The known arrays that are not all there, but for the first one if its
-    /// disks are: those are looked for by themselves.
-    pub fn awaited(&self, probes: &[(PathBuf, crate::scan::Probe)]) -> Awaited {
-        let mut awaited = Awaited::default();
-        if self.array.is_some() {
-            return awaited;
-        }
-        let known = self.known();
-        let found = crate::arrays::found(probes);
-        for (i, known) in known.arrays.iter().enumerate() {
-            let is =
-                |a: &&crate::arrays::FoundArray| a.superblock.array_uuid.to_string() == known.uuid;
-            let Some(array) = found.iter().find(is) else {
-                match i {
-                    0 => awaited.first = Some(known.name.clone()),
-                    _ => awaited.arrays.push(known.name.clone()),
-                }
-                continue;
-            };
-            if i == 0 {
-                continue;
-            }
-            let uuid = array.superblock.array_uuid;
-            let its = crate::scan::probe_all(&array.disks);
-            if let Ok(i) = crate::array::inspect(its, Some(uuid)).0 {
-                let gone = i.newly_missing().into_iter();
-                let name = |m| format!("{} of {}", member_name(m), known.name);
-                awaited.disks.extend(gone.map(name));
-            }
-        }
-        awaited
-    }
-
     /// The array as it is on the disks at `devices`.
     fn inspect(
         &self,
