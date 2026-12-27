@@ -13,7 +13,7 @@ files first, then what cannot be changed once others run it, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
-Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25. What was to be done
+Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.11 with its corrections since 2026-12-27. What was to be done
 before it is done, and what is left of each is in its entry. The work for 0.9.10, 1.0.0 and 1.1.0 was listed anew on
 2026-12-25, in tables in the roadmap. **For 1.0.0**, of this list:
 
@@ -903,9 +903,12 @@ which someone writing to the share could have made a link meanwhile.
     among them, are on the stick and in its backups as they are, for root only. Compose's own
     `env_file: .env` and `secrets:` need files in the project's folder.
   - In 0.9.9 and 0.9.10 a shutdown or a restart could take five minutes, and leave the array unclean: the engine gave up
-    on a container and left its filesystem mounted on the disk (seen on the ZimaBoard, 2026-12-26). Fixed on
-    `development`: what it leaves is released. Why it gives up on a container that ended seconds before is Docker's own
+    on a container and left its filesystem mounted on the disk (seen on the ZimaBoard, 2026-12-26). Fixed in
+    0.9.11: what it leaves is released. Why it gives up on a container that ended seconds before is Docker's own
     fault, and not looked into.
+  - A stop of the service that was refused as a disk was in use could start Docker before its disk was mounted: it came
+    up empty, and the containers were missing until the next restart (seen 2026-12-26 in a build for 0.9.11; by the
+    code 0.9.10 does it too). Fixed in 0.9.11: the stop is tried again, and nothing is started in between.
   - Changing Docker's place (a disk, auto's choice, the boot stick)
     starts afresh: images, containers and volumes are not moved, and auto
     moves by itself when its disk is gone.
