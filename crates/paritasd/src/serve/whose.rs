@@ -19,6 +19,8 @@ pub(super) struct One {
     pub(super) serving: adding::Serving,
     /// Held while a disk is added.
     pub(super) adding: Mutex<()>,
+    /// It was stopped by itself: its threads end.
+    pub(super) ended: AtomicBool,
     /// While the shares are busy, the parity check's next step waits until
     /// then (see [`check_step`]).
     pub(super) check_after: Mutex<Option<Instant>>,
@@ -54,6 +56,7 @@ impl One {
             array,
             serving,
             adding: Mutex::new(()),
+            ended: AtomicBool::new(false),
             check_after: Mutex::new(None),
             change_began: Mutex::default(),
             paces: Mutex::default(),
@@ -326,7 +329,7 @@ pub(super) fn start_others(
     started
 }
 
-fn start_one(
+pub(super) fn start_one(
     uuid: paritas_core::format::Uuid,
     disks: &[PathBuf],
 ) -> std::result::Result<Array, String> {

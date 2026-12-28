@@ -1687,6 +1687,40 @@ fn hardware() {
     assert_ne!(r.status, 200);
 }
 
+/// Storage › Array: the arrays, and what is done to one by itself.
+#[test]
+fn arrays_by_themselves() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/arrays.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/arrays")).status, 401);
+    let list = || json(&get_in(&app, "/api/arrays"))["arrays"].clone();
+    let main = &list()[0];
+    assert_eq!(
+        (&main["name"], &main["served"]),
+        (&json!("Main"), &json!(true))
+    );
+    assert!(main["disks"].as_array().unwrap().len() >= 3);
+    let (cookie, csrf) = login(&app);
+    let send = |body: serde_json::Value| {
+        let body = body.to_string();
+        let r = HttpRequest {
+            cookie: Some(&cookie),
+            csrf: Some(&csrf),
+            ..post("/api/arrays/act", &body)
+        };
+        app.respond(&r).status
+    };
+    let id = &main["uuid"];
+    assert_eq!(
+        send(json!({"array": id, "action": "rename", "name": "Films"})),
+        200
+    );
+    assert_eq!(list()[0]["name"], "Films");
+    assert_ne!(send(json!({"array": id, "action": "stop"})), 200);
+    assert_eq!(send(json!({"array": id})), 400);
+}
+
 /// Shares › Remote Shares: listed without a password, changed, forgotten.
 #[test]
 fn shares_of_other_computers() {

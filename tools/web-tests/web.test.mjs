@@ -1442,6 +1442,52 @@ test('a share of another computer is mounted to read only, and forgotten', async
   assert.equal(await d.js('document.getElementById("fb-upload").hidden && document.getElementById("fb-new-folder").hidden'), true);
 });
 
+test('the arrays are listed, each started and stopped by itself, and a further one is made', async () => {
+  await d.go('storage');
+  await d.until('!document.getElementById("arrays-panel").hidden');
+  assert.match(await d.text('#arrays-list'), /Main[^]*Started, the first one/);
+  // Two more, as a server with several has them: one stopped, one not known.
+  const sent = JSON.parse(await d.js(`(async () => {
+    const keep = [window.fetch, post];
+    const sent = [];
+    const more = [
+      { uuid: 'a-1', name: 'Main', disks: [1, 2], connected: 3, members: 3, served: true },
+      { uuid: 'b-2', name: 'Fast', disks: [6, 7], connected: 3, members: 3, served: true },
+      { uuid: 'c-3', name: 'Old', disks: [9], connected: 2, members: 2, served: false },
+      { uuid: 'd-4', name: null, disks: [1], connected: 1, members: 2, served: false },
+    ];
+    const buttons = () => [...document.querySelectorAll('#arrays-list tr')].map((r) => [...r.querySelectorAll('button')].map((b) => b.innerText).join(' '));
+    const out = {};
+    try {
+      window.fetch = (u, i) => (u === '/api/arrays' ? Promise.resolve(new Response(JSON.stringify({ arrays: more }))) : keep[0](u, i));
+      post = async (url, body) => { sent.push([url, body]); return [true, { done: 'done' }]; };
+      paritasArrays.show();
+      await new Promise((r) => setTimeout(r, 300));
+      out.buttons = buttons();
+      document.querySelector('[data-uuid="b-2"][data-array-act="stop"]').click();
+      await new Promise((r) => setTimeout(r, 300));
+      document.querySelector('[data-uuid="c-3"][data-array-act="start"]').click();
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      [window.fetch, post] = keep;
+      paritasArrays.show();
+    }
+    out.sent = sent;
+    return JSON.stringify(out);
+  })()`));
+  assert.deepEqual(sent, {
+    buttons: ['Rename…', 'Stop Rename… Forget…', 'Start Rename… Forget…', 'Use It Here…'],
+    sent: [['/api/arrays/act', { action: 'stop', array: 'b-2' }], ['/api/arrays/act', { action: 'start', array: 'c-3' }]],
+  });
+  assert.match(d.asked, /Stop Fast\?/);
+  await d.js('document.getElementById("array-new").click()');
+  await d.until('!document.getElementById("assign-intro-another").hidden');
+  assert.match(await d.text('#assign-slots'), /Parity P[^]*Data disk 1/);
+  assert.equal(await d.js('document.getElementById("assign-apply").innerText'), 'Create array');
+  await d.js('document.getElementById("assign-back").click()');
+  await d.until('!document.getElementById("assign-intro-array").hidden');
+});
+
 test('what the disks are attached to is drawn, one shelf behind the other', async () => {
   await d.go('storage');
   await d.until('document.querySelectorAll("#drivemap .dt-drive").length > 5');

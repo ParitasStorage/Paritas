@@ -125,4 +125,11 @@ stand back there. To be decided then, and not now:
   what can fail in the one that is worst off.
 - Which array is the first is what `arrays.json` lists first. With its disks away nothing starts in its place (`First`, `Find::choose`). The
   Paritas OS starts the server without `--array`, and with two arrays connected none started before this.
-- **Not yet:** starting and stopping one by itself, making and letting in a second one on the page, moving a share.
+
+## As Built: Step 5
+
+- An array beside the first is stopped and started by itself (`serve/apart.rs`): out of the shares, unmounted, its devices ended, closed
+  cleanly; put back if one of its disks is in use. Its filesystems' signatures are kept in a file of its own meanwhile.
+- One is made, let in and forgotten while the others go on, on the page too (*Storage › Array*, *Arrays*).
+- The first does not stop by itself: shares without an array of their own, Docker and the virtual machines count on it.
+- **Not yet:** moving a share to another array.

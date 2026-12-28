@@ -63,6 +63,13 @@ impl Signatures {
         Signatures { file }
     }
 
+    /// Those of an array that is stopped by itself, while others go on: in a
+    /// file of their own.
+    pub fn beside(&self, array: &str) -> Signatures {
+        let name = format!("filesystems-{array}.json");
+        Signatures::new(self.file.as_ref().map(|f| f.with_file_name(name)))
+    }
+
     /// Keeps the signatures of the data devices (slot, device) of `array`,
     /// at a clean stop.
     pub fn keep(&self, array: &str, devices: &[(usize, PathBuf)]) {

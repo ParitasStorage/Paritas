@@ -21,6 +21,8 @@
   // An array exists: the one slot being filled ({ slot, role, label, disk }).
   let pending = null;
   let busy = false;
+  // A further array is being made, beside those that run.
+  let making = false;
   let lastKey = '';
 
   const usable = (d) => d.contents.kind !== 'in_use' && d.contents.kind !== 'unreadable';
@@ -85,7 +87,7 @@
     const all = [...parity, ...data].filter(Boolean);
     const limit = parity.length ? Math.min(...parity.map(dataBytes)) : 0;
     let problem = null;
-    if (!parity.length && !data.length) problem = 'Choose a disk for parity P and for disk 1.';
+    if (!parity.length && !data.length) problem = 'Choose a disk for parity P and for the first data disk.';
     else if (!data.length) problem = 'Choose at least one data disk.';
     return { parity, data, all, limit, problem, alone: !parity.length && data.length > 0 };
   }
@@ -107,7 +109,8 @@
     const count = Math.max(1, dataKeys.length + 1);
     for (let n = 0; n < count; n += 1) {
       const id = `data${n}`;
-      const select = picker(`assign-${id}`, `Disk for disk ${n + 1}`, chosen[id] || '', taken);
+      const label = making ? `Data disk ${n + 1}` : `Disk ${n + 1}`;
+      const select = picker(`assign-${id}`, `Disk for ${label.toLowerCase()}`, chosen[id] || '', taken);
       select.dataset.assignSlot = id;
       const d = byPath(chosen[id]);
       let size = '—';
@@ -117,7 +120,7 @@
         size = human(used);
         if (used < dataBytes(d)) note = `Uses ${human(used)} of its ${human(dataBytes(d))}: no more than the smallest parity disk.`;
       }
-      rows.push(row(`Disk ${n + 1}`, select, size, n === 0 ? 'Required' : 'Optional', null, note));
+      rows.push(row(label, select, size, n === 0 ? 'Required' : 'Optional', null, note));
     }
     $('assign-slots').replaceChildren(...rows);
 
@@ -169,6 +172,7 @@
       return;
     }
     chosen = {};
+    making = false;
     showNotice('ok', `${capitalise(body.done)}.`);
     await load(true);
     refresh();
@@ -393,7 +397,8 @@
 
   function mode() {
     if (!lastStatus) return 'none';
-    if (lastStatus.running) return 'array';
+    if (!lastStatus.running) making = false;
+    if (lastStatus.running) return making ? 'create' : 'array';
     if (!lastStatus.stopped) return 'none';
     return lastStatus.stopped.array_uuid ? 'array' : 'create';
   }
@@ -403,7 +408,9 @@
     $('assign-panel').hidden = false;
     $('assign-error-load').hidden = !loadError;
     $('assign-error-load').textContent = loadError;
-    $('assign-intro-create').hidden = m !== 'create';
+    $('assign-intro-create').hidden = m !== 'create' || making;
+    $('assign-intro-another').hidden = !making;
+    $('assign-back').hidden = !making;
     $('assign-intro-array').hidden = m !== 'array';
     $('assign-none').hidden = m !== 'none';
     $('assign-table').hidden = m === 'none';
@@ -438,7 +445,10 @@
 
   // Called on every page change and status poll.
   function show(page) {
-    if (page !== 'storage/assign') return;
+    if (page !== 'storage/assign') {
+      making = false;
+      return;
+    }
     $('assign-locked').hidden = session.logged_in;
     if (!session.logged_in) {
       $('assign-panel').hidden = true;
@@ -449,7 +459,7 @@
     }
     if (!readAt || Date.now() - readAt > 15000) load(false);
     // Redraw only on change, so a choice is not lost under the pointer.
-    const key = JSON.stringify([lastStatus, arrayChosen, disks, chosen, pending, busy, loadError]);
+    const key = JSON.stringify([lastStatus, arrayChosen, making, disks, chosen, pending, busy, loadError]);
     if (key === lastKey) return;
     lastKey = key;
     draw();
@@ -490,5 +500,25 @@
   $('assign-apply').addEventListener('click', () => (mode() === 'create' ? create() : applyPending()));
   $('assign-rescan').addEventListener('click', () => load(true));
 
-  window.paritasAssign = { show };
+  $('assign-back').addEventListener('click', () => {
+    making = false;
+    chosen = {};
+    lastKey = '';
+    draw();
+  });
+
+  // Opens the page to make a further array.
+  function make() {
+    chosen = {};
+    pending = null;
+    location.hash = '#/storage/assign';
+    // After the page was changed, which ends this otherwise.
+    setTimeout(() => {
+      making = true;
+      lastKey = '';
+      show('storage/assign');
+    }, 0);
+  }
+
+  window.paritasAssign = { show, make };
 })();

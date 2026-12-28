@@ -115,6 +115,8 @@
 //! | `POST /api/spinup` | A [`SpinUpSettings`](paritasd::spinup::SpinUpSettings), all of it. Logged in. |
 //! | `GET /api/allowlist` | `{"allowlist":{…}}` ([`AllowlistInfo`](paritasd::allowlist::AllowlistInfo)): who may reach the server. Logged in. |
 //! | `POST /api/allowlist` | An [`AllowlistSettings`](paritasd::allowlist::AllowlistSettings), all of it. 409 if it would shut out who asks. Logged in. |
+//! | `GET /api/arrays` | `{"arrays":[…]}` ([`ArrayInfo`](paritasd::arrays::ArrayInfo)): the arrays, started or not. Reads each disk's label. Logged in. |
+//! | `POST /api/arrays/act` | `{"array":"…","action":"start"}`, `stop`, `rename`, `add` (both with `"name"`) or `forget`. Logged in. |
 //! | `GET /api/remotes` | `{"remotes":{…}}` ([`RemotesInfo`](paritasd::remotes::RemotesInfo)): shares of other computers mounted here. Logged in. |
 //! | `POST /api/remotes` | `{"share":{…},"was":"…"}`: a [`RemoteShare`](paritasd::remotes::RemoteShare), new or in place of `was`, kept and mounted. Logged in. |
 //! | `POST /api/remotes/act` | `{"name":"…","action":{"what":"connect"}}`, `disconnect` or `forget`, with `"force":true` even if in use. Logged in. |
@@ -234,6 +236,7 @@ const USAGE_JS: &str = include_str!("../assets/usage.js");
 const ERASE_JS: &str = include_str!("../assets/erase.js");
 const STICK_JS: &str = include_str!("../assets/stick.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
+const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
@@ -681,6 +684,7 @@ impl<'a> App<'a> {
             "/erase.js" => Reply::new(200, "text/javascript; charset=utf-8", ERASE_JS),
             "/stick.js" => Reply::new(200, "text/javascript; charset=utf-8", STICK_JS),
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
+            "/arrays.js" => Reply::new(200, "text/javascript; charset=utf-8", ARRAYS_JS),
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
@@ -775,6 +779,13 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.hardware() {
                     Ok(hw) => Reply::json(200, json!({ "hardware": hw })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/arrays" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.arrays() {
+                    Ok(a) => Reply::json(200, json!({ "arrays": a })),
                     Err(why) => Reply::error(502, &why),
                 },
             },
@@ -1977,6 +1988,7 @@ impl<'a> App<'a> {
                 | "/api/tailscale"
                 | "/api/remotes"
                 | "/api/remotes/act"
+                | "/api/arrays/act"
                 | "/api/allowlist"
                 | "/api/spinup"
                 | "/api/ups"
@@ -2973,6 +2985,15 @@ impl<'a> App<'a> {
                 let was = body["was"].as_str().map(str::to_owned);
                 log(req, &format!("mount the remote share {}", share.name));
                 Reply::done(self.backend.save_remote(share, was))
+            }
+            "/api/arrays/act" => {
+                let (Some(array), Some(action)) = (body["array"].as_str(), body["action"].as_str())
+                else {
+                    return Reply::error(400, "give array and action");
+                };
+                let name = body["name"].as_str().map(str::to_owned);
+                log(req, &format!("array {array}: {action}"));
+                Reply::done(self.backend.act_on_array(action, array, name))
             }
             "/api/remotes/act" => {
                 let action = serde_json::from_value(body["action"].clone());

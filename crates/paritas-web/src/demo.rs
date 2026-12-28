@@ -575,6 +575,8 @@ pub struct Demo {
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
     remotes: crate::demo_remotes::DemoRemotes,
+    /// What the array was called by the user; *Main* before.
+    array_name: Mutex<Option<String>>,
     allowlist: Mutex<paritasd::allowlist::AllowlistSettings>,
     spin_up: Mutex<paritasd::spinup::SpinUpSettings>,
     mirror: crate::demo_mirror::DemoMirror,
@@ -594,6 +596,11 @@ const DEMO_RUNNING: &str = "0.1.0";
 const DEMO_PREVIOUS: &str = "0.0.9";
 
 impl Demo {
+    fn array_name(&self) -> String {
+        let name = self.array_name.lock().unwrap().clone();
+        name.unwrap_or_else(|| "Main".into())
+    }
+
     /// The names of the shares, and of the one kept for Docker's projects.
     fn share_names(&self) -> std::collections::BTreeSet<String> {
         let shares = self.shares().ok().flatten().unwrap_or_default();
@@ -1609,6 +1616,7 @@ impl Backend for Demo {
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
             remotes: Default::default(),
+            array_name: Mutex::default(),
             allowlist: Default::default(),
             spin_up: Default::default(),
             mirror: Default::default(),
@@ -2464,6 +2472,39 @@ impl Backend for Demo {
         } else {
             "the allowlists are off: everyone who finds the server can reach it".into()
         })
+    }
+
+    fn arrays(&self) -> Result<Vec<paritasd::arrays::ArrayInfo>, String> {
+        let running = self.status()?;
+        let members = match &running {
+            Some(s) => s.members.clone(),
+            None => self.stopped()?.map(|s| s.members).unwrap_or_default(),
+        };
+        let number = |m: &MemberStatus| m.name.strip_prefix("disk ")?.parse().ok();
+        Ok(vec![paritasd::arrays::ArrayInfo {
+            uuid: DEMO_UUID.into(),
+            name: Some(self.array_name()),
+            disks: members.iter().filter_map(number).collect(),
+            connected: members.iter().filter(|m| m.disk.is_some()).count(),
+            members: members.len(),
+            served: running.is_some(),
+        }])
+    }
+
+    fn act_on_array(
+        &self,
+        action: &str,
+        _array: &str,
+        name: Option<String>,
+    ) -> Result<String, String> {
+        match (action, name) {
+            ("rename", Some(name)) => {
+                let was = self.array_name();
+                *self.array_name.lock().unwrap() = Some(name.clone());
+                Ok(format!("{was} is called {name} now"))
+            }
+            _ => Err("this demo has one array only".into()),
+        }
     }
 
     fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {

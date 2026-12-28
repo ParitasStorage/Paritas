@@ -28,6 +28,7 @@
 <script src="/vms.js" defer></script>
 <script src="/network.js" defer></script>
 <script src="/drives.js" defer></script>
+<script src="/arrays.js" defer></script>
 <script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
 <script src="/ups.js" defer></script>
@@ -504,6 +505,29 @@
       </div>
     </section>
 
+    <section class="panel" id="arrays-panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Arrays</h2>
+          <p class="note">Each array has its own parity, and can be stopped by itself, but for the first.</p>
+        </div>
+        <button type="button" class="button secondary" id="array-new" hidden>New Array…</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Array</th>
+              <th scope="col">Data disks</th>
+              <th scope="col">State</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="arrays-list"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel netmap-panel" id="drives-panel" hidden>
       <h2>Disk Connections</h2>
       <p class="note">What each disk is attached to. Point at a controller, an expander or a hub to see which
@@ -556,9 +580,13 @@
             A missing disk is replaced while the array runs.
         <strong>Change…</strong> moves a disk that is in use to a larger or newer one, with everything protected
         meanwhile. To take a disk out, empty it on its own page.</p>
+          <p class="note" id="assign-intro-another" hidden>A further array, with its own parity, beside what is
+            there: its disks get the next free numbers. The other arrays, and the shares, stay in use. A share is
+            in one array, which is chosen on the <a href="#/shares">Shares</a> page.</p>
           <p class="note" id="assign-none" hidden>The server is not running: nothing can be assigned.</p>
         </div>
         <div class="panel-head-end">
+          <button type="button" class="button small secondary" id="assign-back" hidden>Back to the Array</button>
           <button type="button" class="button small secondary" id="assign-rescan">Look again</button>
         </div>
       </div>

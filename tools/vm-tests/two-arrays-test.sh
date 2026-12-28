@@ -66,7 +66,8 @@ until_status '^ *parity P .* active'
 [ -b /dev/ublkb0 ] && ! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "an array that is not known is served"
 ours array | grep -q "^Main .*$a  disks 1 and 2$" || fail "the first array is not listed"
 ours array | grep -q "^(not served) .*$b  disks $n3 and $n4$" || fail "the second array is not listed"
-ours array add "$b" --name Fast | grep -q 'Fast is served from the next start' || fail "it is not let in"
+ours array add "$b" --name Fast | grep -q 'Fast is started' || fail "it is not let in, and started"
+[ -b "/dev/ublkb$((n3 - 1))" ] || fail "it is let in, but not served"
 stopped
 pass "an array that is not known is left alone, until it is let in"
 
@@ -161,6 +162,32 @@ serve $one $two
 until_status "on $mnt/disk$((n4 + 1))"
 right
 stopped
+# One stopped and started by itself, while the first is written to.
+serve $one $two
+until_status "on $mnt/disk$((n4 + 1))"; until_status "on $mnt/disk2"
+(while [ -d "$dir" ] && ! [ -e "$dir/enough" ]; do head -c 2M /dev/urandom > "$mnt/disk2/busy" 2>> "$dir/errors"; sleep 0.05; done) & writer=$!
+if ours array stop Main > "$dir/said" 2>&1; then fail "the first array is stopped by itself"; fi
+sleep 1000 < "$mnt/disk$n4/d1" & holder=$!
+if ours array stop Fast > "$dir/said" 2>&1; then fail "an array in use is stopped"; fi
+grep -q 'Fast goes on: .*in use' "$dir/said" || fail "it said: $(cat "$dir/said")"
+right
+kill $holder; wait $holder 2> /dev/null || true
+ours array stop Fast | grep -q 'Fast is stopped' || fail "it does not stop"
+ours array | grep -q "^Fast .*; stopped$" || fail "it is not listed as stopped: $(ours array)"
+! ours status | grep -q "disk $n3 " || fail "its disks are still there"
+[ -b /dev/ublkb1 ] && ! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "its devices are still there"
+paritas check --array "$b" $two > "$dir/check" 2>&1 && grep -Eq '(^|[^0-9])0 mismatch' "$dir/check" || { cat "$dir/check"; fail "it was not closed cleanly"; }
+for i in 1 2 3; do ours array start Fast | grep -q 'Fast is started' || fail "it does not start again"; right; [ $i = 3 ] || ours array stop Fast > /dev/null || fail "it does not stop again"; done
+touch "$dir/enough"; wait $writer; ! [ -s "$dir/errors" ] || { cat "$dir/errors"; fail "the first array was disturbed"; }
+p8=$(disk p8 300); d8=$(disk d8 250)
+ours create --parity "$p8" --data "$d8" | grep -q 'is started' || fail "a further array is not made while the others are used"
+ours array | grep -q '^Array 2 ' || fail "it is not listed: $(ours array)"
+ours array forget "Array 2" > /dev/null || fail "it is not forgotten"
+! ours array | grep -q '^Array 2 ' || fail "it is still known"
+right
+stopped
+pass "an array is stopped, started, made and forgotten by itself, while another is written to"
+
 # As the Paritas OS starts it: nobody says which array is the first.
 asked=
 serve $two $one

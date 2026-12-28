@@ -117,6 +117,9 @@ Each disk gets a GPT with a 16 MiB metadata partition and a data partition
 parity starts in the *rebuilding* state, so run `paritas run` next to build
 it.
 
+While `paritas serve` runs, the server makes the array and starts it at once, beside those it serves (with the usual region
+size only).
+
 Data disks are numbered through the whole machine. With another array on the connected disks, the
 new one's numbers begin after the highest that is in use, and the command says which they are. The
 server serves the one named with `paritas serve --array <UUID>`, and beside it those that
@@ -1098,7 +1101,7 @@ reading leaves a spun-down disk alone. `paritas status` marks a spun-down
 disk `spun down`; the web page's **Storage › Settings** shows the same and
 sets the delays.
 
-### `paritas array [list|add <UUID> [--name <NAME>]|forget <ARRAY>|rename <ARRAY> <NAME>]`
+### `paritas array [list|start <ARRAY>|stop <ARRAY>|add <UUID> [--name <NAME>]|forget <ARRAY>|rename <ARRAY> <NAME>]`
 
 Several arrays on one server. Without an action, or with `list`, it shows those that are served, in
 their order, then those that are on connected disks and are not served: name, UUID and the numbers
@@ -1106,7 +1109,9 @@ of the data disks.
 
 - `add` lets an array be served beside the others, if none of its disks has a number of theirs. Disks from another
   server are never used by themselves.
-- `forget` ends that. Its disks keep what is on them. The first array can be forgotten only while its disks are not connected: the
+- `stop` stops one beside the first while the others go on: its disks leave the shares, and can be taken out. Refused while something on
+  them is in use. It starts again with the server, or with `start`. The first one stops with all of them only (`paritas stop`).
+- `forget` stops an array, and it is served no more. Its disks keep what is on them. The first array can be forgotten only while its disks are not connected: the
   next one is the first then, and gets what has no array of its own, such as a share.
 - `rename` gives it another name (1 to 32 characters).
 
@@ -1114,7 +1119,7 @@ The first one in the list starts with the server, and the others beside it. If i
 place**, as the shares would then write to the wrong disks: the server waits for them, and says so. At the boot it waits for the
 disks of all of them, but no longer than 20 seconds for an array of which nothing is there, unless it is the first.
 
-`add` and `forget` count from the next start of the array on (`paritas stop`, `paritas start`). An array that lacks a
+`add` starts the array at once, if the server runs its arrays. An array that lacks a
 disk it had when it was last stopped is not started; the others are, and that is told. Needs `paritas serve`.
 
 ### `paritas spin-up [--at-once <N>] [--limit <WATTS>] [--warn <WATTS>] [--server <WATTS>] [--spinning <WATTS>] [--starting <WATTS>] [--ups <BOOL>]`

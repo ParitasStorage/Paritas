@@ -16,13 +16,13 @@ pub(super) fn run(shared: &Shared<'_>, one: &whose::One) {
     let array = &one.array;
     // First it is seen whether the old disk was written to elsewhere.
     while !shared.ready.load(Ordering::SeqCst) {
-        if shared.finished.load(Ordering::SeqCst) {
+        if shared.finished.load(Ordering::SeqCst) || one.ended.load(Ordering::SeqCst) {
             return;
         }
         thread::sleep(Duration::from_millis(200));
     }
     shared.take_up_change(one);
-    while !shared.finished.load(Ordering::SeqCst) {
+    while !shared.finished.load(Ordering::SeqCst) && !one.ended.load(Ordering::SeqCst) {
         // Bringing disks back, and rebuilding what is missing, comes first.
         if array.catching_up().is_some() || array.has_operations() {
             thread::sleep(Duration::from_secs(1));

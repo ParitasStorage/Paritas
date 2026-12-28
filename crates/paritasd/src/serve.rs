@@ -29,6 +29,7 @@
 //! starts it again when asked.
 
 mod adding;
+mod apart;
 mod changing;
 mod checksums;
 mod counting;
@@ -1288,6 +1289,10 @@ struct Shared<'a> {
     /// Data disks taken out of the array since it started: their devices
     /// are still there, and not to be used.
     leaving: Mutex<std::collections::BTreeSet<usize>>,
+    /// Held while an array beside the first is started by itself.
+    starting_one: Mutex<()>,
+    /// Such an array goes here, to be looked after.
+    hire: mpsc::Sender<Arc<whose::One>>,
 }
 
 /// What is known about the filesystem on a device.
@@ -2209,7 +2214,32 @@ impl Shared<'_> {
             &req,
             Request::RestoreStick { parts, .. } if parts.contains(&crate::stick::Part::Shares)
         );
+        if matches!(req, Request::Arrays) {
+            return self.list_arrays(req);
+        }
+        let after = match &req {
+            Request::ActOnArray { action, array, .. } => {
+                if let Some(answer) = self.act_apart(action, array) {
+                    return match answer {
+                        Ok(message) => Response::Done(message),
+                        Err(why) => Response::Error(why),
+                    };
+                }
+                // One that is served is stopped first.
+                if action == "forget" && self.called(array).is_ok_and(|o| o.beside.is_some()) {
+                    if let Err(why) = self.stop_one(array) {
+                        return Response::Error(why);
+                    }
+                }
+                (action == "add").then(|| array.clone())
+            }
+            _ => None,
+        };
         let req = match answer_common(self.options, &|| self.members(), req) {
+            Ok(Response::Done(said)) if after.is_some() => {
+                let array = after.unwrap_or_default();
+                return Response::Done(self.let_in(&array, said));
+            }
             Ok(answer) => {
                 if shares_back {
                     self.sync_shares_quietly();
@@ -2319,10 +2349,12 @@ impl Shared<'_> {
             } => self.copy_stick((&disk, &confirm, serial.as_deref())),
             Request::Stop { exit } => self.request_stop(exit),
             Request::Start { .. } => Err("the array is already running".into()),
-            Request::Create { .. } => Err(
-                "an array is running: Paritas serves one array, so a new one cannot be created"
-                    .into(),
-            ),
+            Request::Create {
+                parity,
+                data,
+                erase,
+                unprotected,
+            } => self.create_another(parity, data, erase, unprotected),
             Request::Trust { .. } => Err(
                 "disks are accepted as they are while the array is stopped: stop it first".into(),
             ),
@@ -4581,9 +4613,16 @@ pub fn serve(
     }
 
     if failure.is_none() {
+        let (hire, hired) = mpsc::channel();
+        let others = ones.split_off(1);
+        for one in &others {
+            let _ = hire.send(Arc::clone(one));
+        }
         let shared = Shared {
             main: Arc::clone(&ones[0]),
-            beside: ones[1..].to_vec().into(),
+            beside: others.into(),
+            starting_one: Mutex::new(()),
+            hire,
             disks: DiskCache::new(),
             options,
             stop,
@@ -4668,9 +4707,8 @@ pub fn serve(
                 s.spawn(move || fsck::run(shared));
                 s.spawn(move || recycling::run(shared));
                 s.spawn(move || snapping::run(shared));
-                for one in shared.arrays() {
-                    s.spawn(move || changing::run(shared, &one));
-                }
+                let main = Arc::clone(&shared.main);
+                s.spawn(move || changing::run(shared, &main));
                 s.spawn(move || {
                     // Newer container images: a registry may take its time.
                     let began = Instant::now();
@@ -4742,24 +4780,29 @@ pub fn serve(
             shared.sync_shares(&mut events);
             shared.ready.store(true, Ordering::SeqCst);
             shared.start_docker_and_vms();
-            // Each of the others is looked after by a thread of its own.
+            // Each of the others is looked after by threads of its own, also one
+            // that is started later.
             let (say, said) = mpsc::channel();
-            for one in &ones[1..] {
-                let (shared, say) = (&shared, say.clone());
+            {
+                let shared = &shared;
                 s.spawn(move || {
-                    let mut kept = Kept::default();
                     while !shared.finished.load(Ordering::SeqCst) {
-                        let mut events = |event| drop(say.send(event));
-                        if !look_after(shared, one, &mut kept, &mut events) {
-                            thread::sleep(Duration::from_millis(200));
-                        }
+                        let Ok(one) = hired.recv_timeout(Duration::from_millis(500)) else {
+                            continue;
+                        };
+                        let (say, too) = (say.clone(), Arc::clone(&one));
+                        s.spawn(move || {
+                            let mut events = |event| drop(say.send(event));
+                            apart::look_after_it(shared, &one, &mut events);
+                        });
+                        s.spawn(move || changing::run(shared, &too));
                     }
                 });
             }
-            drop(say);
             maintain(&shared, &said, &mut events);
             shared.finished.store(true, Ordering::SeqCst);
         });
+        ones.extend(shared.beside.into_inner().unwrap());
     }
 
     let mut arrays = Vec::new();

@@ -967,6 +967,7 @@ function showRoute() {
   if (window.paritasPackages) window.paritasPackages.show();
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasDrives) window.paritasDrives.show();
+  if (window.paritasArrays) window.paritasArrays.show();
   if (window.paritasRemotes) window.paritasRemotes.show();
   if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasMirror) window.paritasMirror.show();
@@ -1390,6 +1391,7 @@ function render(body) {
   if (window.paritasAssign) window.paritasAssign.show(route);
   if (window.paritasActions) window.paritasActions.show();
   if (window.paritasDrives) window.paritasDrives.render();
+  if (window.paritasArrays) window.paritasArrays.render();
   // Re-render only on change, so that buttons are not replaced under the
   // pointer.
   const key = JSON.stringify([body, session.logged_in]);

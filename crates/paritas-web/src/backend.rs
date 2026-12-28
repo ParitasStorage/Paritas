@@ -388,6 +388,19 @@ pub trait Backend: Send + Sync {
     fn mirror(&self, _ask: paritasd::control::Request) -> Result<serde_json::Value, String> {
         Err(paritasd::mirror_backup::receiving::NOT_MANAGED.into())
     }
+    /// The arrays there are.
+    fn arrays(&self) -> Result<Vec<paritasd::arrays::ArrayInfo>, String> {
+        Err("the arrays are not known here".into())
+    }
+    /// Starts, stops, names, lets in or forgets one.
+    fn act_on_array(
+        &self,
+        _action: &str,
+        _array: &str,
+        _name: Option<String>,
+    ) -> Result<String, String> {
+        Err("the arrays are not known here".into())
+    }
     /// The shares of other computers mounted here.
     fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {
         Err(paritasd::remotes::NOT_MANAGED.into())
@@ -1725,6 +1738,28 @@ mod socket {
             settings: paritasd::allowlist::AllowlistSettings,
         ) -> Result<String, String> {
             self.done(&Request::SetAllowlist { settings })
+        }
+
+        fn arrays(&self) -> Result<Vec<paritasd::arrays::ArrayInfo>, String> {
+            match self.ask(&Request::Arrays)? {
+                Some(Response::Arrays(a)) => Ok(a),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn act_on_array(
+            &self,
+            action: &str,
+            array: &str,
+            name: Option<String>,
+        ) -> Result<String, String> {
+            self.done(&Request::ActOnArray {
+                action: action.into(),
+                array: array.into(),
+                name,
+            })
         }
 
         fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {

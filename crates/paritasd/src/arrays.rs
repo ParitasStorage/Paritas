@@ -387,9 +387,7 @@ impl ArraysFile {
                     self.rename(new.superblock.array_uuid, name)?;
                 }
                 let name = self.name(new.superblock.array_uuid).unwrap_or_default();
-                Ok(format!(
-                    "{name} is served from the next start on (paritas stop, paritas start)"
-                ))
+                Ok(format!("{name} is served from the next start on"))
             }
             "forget" => {
                 let known = known.ok_or_else(none)?;
@@ -412,8 +410,7 @@ impl ArraysFile {
                     ));
                 }
                 Ok(format!(
-                    "{} is not served any more from the next start on; its disks keep what is on \
-                     them",
+                    "{} is forgotten, and not served any more; its disks keep what is on them",
                     known.name
                 ))
             }
@@ -423,7 +420,12 @@ impl ArraysFile {
                 self.rename_known(&known.uuid, name)?;
                 Ok(format!("{} is called {} now", known.name, name.trim()))
             }
-            other => Err(format!("{other:?} is not one of add, forget and rename")),
+            "start" | "stop" => {
+                Err("the arrays are stopped: start them first (paritas start)".into())
+            }
+            other => Err(format!(
+                "{other:?} is not one of add, forget, rename, start and stop"
+            )),
         }
     }
 
@@ -518,6 +520,9 @@ pub struct ArrayInfo {
     pub connected: usize,
     /// The same, of all of them; 0 if none is connected.
     pub members: usize,
+    /// Whether it is started now.
+    #[serde(default)]
+    pub served: bool,
 }
 
 /// The arrays that `known` names, in its order, then the others of `found`.
@@ -529,6 +534,7 @@ fn list(known: &ArraysFile, found: &[FoundArray]) -> Vec<ArrayInfo> {
     let info = |uuid: String, name: Option<String>, disks: BTreeSet<usize>| {
         let here = of(&uuid);
         ArrayInfo {
+            served: false,
             connected: here.map_or(0, |a| a.disks.len()),
             members: here.map_or(0, |a| a.superblock.members.len()),
             disks: here.map_or(disks, |a| numbers(&a.superblock)),

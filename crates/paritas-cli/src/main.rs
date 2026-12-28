@@ -1599,6 +1599,21 @@ fn create_cmd(
     region_size: u64,
     force: bool,
 ) -> CmdResult {
+    // A running server makes it, and starts it, beside what it serves.
+    if region_size == paritas_core::format::DEFAULT_REGION_SIZE {
+        let named = |disks: &[PathBuf]| -> std::io::Result<Vec<PathBuf>> {
+            disks.iter().map(std::path::absolute).collect()
+        };
+        let request = Request::Create {
+            parity: named(&parity)?,
+            data: named(&data)?,
+            erase: force,
+            unprotected: parity.is_empty(),
+        };
+        if let Some(response) = ask_server(&request)? {
+            return done(response);
+        }
+    }
     if !force {
         for path in parity.iter().chain(&data) {
             if !is_blank(path)? {
