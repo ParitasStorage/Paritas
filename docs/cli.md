@@ -89,7 +89,7 @@ disks, and which numbers two of them have in common. Those two cannot be served 
 Shows what each disk is attached to, as a tree: the controllers in the computer, and behind them the SAS expanders,
 SATA port multipliers and USB hubs, one inside the other as they are plugged. Each disk has its size, its bay if the backplane
 numbers them, the speed of its link, its model and what it is used for. A USB 3 hub, which the
-computer sees twice, is shown once. Read-only, and does not need `paritas serve`; the uses of the disks do. The
+computer sees twice, is shown once. A controller for disks and a SAS expander are shown also while nothing is attached. Read-only, and does not need `paritas serve`; the uses of the disks do. The
 page draws the same at the bottom of *Storage › Array*.
 
 ```text
@@ -2084,7 +2084,8 @@ paritas remote-share set "Old NAS" --from //192.168.1.20/films --user anna --rea
   disconnected stays so until it is connected, or the server starts anew. Removing one leaves its files where they are.
 - The password is kept in `remotes.json` with the settings on the boot stick, for root only, and is not shown again.
 - One that cannot be reached is tried again after 15 seconds, then less often, every 5 minutes at last, and told of after ten.
-  Reading from one whose computer is gone fails after a while, and does not wait forever.
+  Reading from one whose computer is gone fails after a while, and does not wait forever. It is taken off by force
+  only, and by itself as the system goes down: what was not written there yet is lost then.
 - Who may do what there is for the other computer to say. Here, every program that sees the folder may use it.
 - **Containers:** give them the folder with `:rslave` (`/mnt/remotes/films:/films:rslave`), so that they see a share that is
   connected after they started. While it is not, the folder is empty and takes nothing.

@@ -9,7 +9,8 @@
 //! pci0000:00/0000:00:17.0/ata3/host2/target2:0:0/2:0:0:0/block/sdc
 //! ```
 //!
-//! Only what has a disk behind it is listed.
+//! Hubs are listed only if a disk is behind them; a controller for disks and a
+//! SAS expander also without one: a shelf may have been plugged in just now.
 
 use crate::hardware::{PciDevice, usb_speed};
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,29 @@ pub fn read_at(sys: &Path, pci: &[PciDevice]) -> Topology {
             found.disk(&name, &at);
         }
     }
+    let expanders = std::fs::read_dir(sys.join("class/sas_expander"));
+    let expanders = expanders.into_iter().flatten().flatten();
+    let mut expanders: Vec<PathBuf> = expanders
+        .filter_map(|e| {
+            // …/expander-0:0/sas_expander/expander-0:0
+            let at = std::fs::canonicalize(e.path()).ok()?;
+            Some(at.parent()?.parent()?.to_owned())
+        })
+        .collect();
+    expanders.sort();
+    for at in expanders {
+        found.way(&at, "");
+    }
+    // SCSI, RAID, SATA and SAS.
+    let holds_disks = |d: &&PciDevice| ["0100", "0104", "0106", "0107"].contains(&&*d.class_id);
+    for d in pci.iter().filter(holds_disks) {
+        let slot = match d.slot.matches(':').count() {
+            1 => format!("0000:{}", d.slot),
+            _ => d.slot.clone(),
+        };
+        let at = sys.join("bus/pci/devices").join(&slot);
+        found.controller(Some((&slot, &at)), "");
+    }
     found.finish()
 }
 
@@ -147,6 +171,26 @@ impl Found<'_> {
             // A card reader with no card.
             return;
         }
+        let (parent, mut link, bay) = self.way(at, name);
+        if name.starts_with("nvme") {
+            let own = |a: &&Path| a.file_name().and_then(|n| n.to_str()).is_some_and(is_pci);
+            link = at.ancestors().find(own).and_then(pcie_link);
+        }
+        self.drives.push(Drive {
+            disk: Path::new("/dev").join(name),
+            parent,
+            link,
+            bay,
+            bytes,
+            model: None,
+            serial: None,
+            boot: false,
+        });
+    }
+
+    /// The parts on the way to what is `at` that path, the last of which is
+    /// returned, with the link to it and its bay.
+    fn way(&mut self, at: &Path, name: &str) -> (String, Option<String>, Option<u32>) {
         let mut dirs: Vec<(&str, &Path)> = at
             .ancestors()
             .filter_map(|a| Some((a.file_name()?.to_str()?, a)))
@@ -182,19 +226,7 @@ impl Found<'_> {
                 }
             }
         }
-        if name.starts_with("nvme") {
-            link = last.and_then(|i| pcie_link(dirs[i].1));
-        }
-        self.drives.push(Drive {
-            disk: Path::new("/dev").join(name),
-            parent,
-            link,
-            bay,
-            bytes,
-            model: None,
-            serial: None,
-            boot: false,
-        });
+        (parent, link, bay)
     }
 
     fn add(&mut self, part: Part) -> String {
@@ -469,6 +501,10 @@ fn lines_of(
         false => format!("  ({})", more.join(", ")),
     };
     out.push(format!("{}{}{more}", "  ".repeat(depth), part.name));
+    let behind = |p: &Part| p.parent.as_deref() == Some(&part.id);
+    if !t.drives.iter().any(|d| d.parent == part.id) && !t.parts.iter().any(behind) {
+        out.push(format!("{}no disks", "  ".repeat(depth + 1)));
+    }
     for d in t.drives.iter().filter(|d| d.parent == part.id) {
         let mut words = vec![crate::notify::human_bytes(d.bytes)];
         words.extend(d.bay.map(|b| format!("bay {b}")));
@@ -487,7 +523,7 @@ fn lines_of(
         ));
     }
     for p in t.parts.iter() {
-        if p.parent.as_deref() == Some(&part.id) {
+        if behind(p) {
             lines_of(t, p, depth + 1, role, out);
         }
     }

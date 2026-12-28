@@ -2599,8 +2599,18 @@ fn serve(
         let history = Arc::clone(&options.history);
         std::thread::spawn(move || history.watch());
     }
+    let remotes = Arc::clone(&options.remotes);
     {
         // Whether or not the array runs.
+        let (remotes, exit) = (Arc::clone(&remotes), Arc::clone(&exit));
+        std::thread::spawn(move || {
+            // By itself: the other one may wait for a computer that is gone.
+            // Ended alone, or refused, the server leaves them as they are.
+            while !(exit.load(std::sync::atomic::Ordering::SeqCst) && remotes.system_ends()) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            remotes.let_go();
+        });
         let (remotes, notifier) = (Arc::clone(&options.remotes), Arc::clone(&options.notifier));
         std::thread::spawn(move || {
             loop {
@@ -2796,6 +2806,10 @@ fn serve(
             }
         },
     )?;
+    // Not before those that are gone are let go of: nobody else does it.
+    if remotes.system_ends() {
+        remotes.let_go();
+    }
     println!("server ended");
     Ok(())
 }

@@ -644,9 +644,10 @@ pub fn read_backup(tar: &[u8]) -> Result<Vec<Entry<'_>>, String> {
 /// stick has none (what the system makes as it first starts does not
 /// count: the SSH host keys, the web certificate, Samba's databases).
 pub fn configured(config: &Path) -> bool {
-    // The code to set the page up with is there because nothing is set yet.
-    let is_set =
-        |f: &(String, PathBuf, bool)| !f.2 && !f.0.starts_with("paritas/web-password.code");
+    // The code to set the page up with is there because nothing is set yet, and
+    // which arrays there are is noted as soon as one is found and started.
+    let made = ["paritas/web-password.code", "paritas/arrays.json"];
+    let is_set = |f: &(String, PathBuf, bool)| !f.2 && !made.iter().any(|m| f.0.starts_with(m));
     let has_files = |rel: &str| {
         let mut found = Vec::new();
         let dir = config.join(rel);
@@ -1308,6 +1309,10 @@ mod tests {
             !configured(&new),
             "keys, a certificate, Samba's files and the setup code are not settings"
         );
+        let arrays = new.join("paritas/arrays.json");
+        fs::write(&arrays, "{\"arrays\":[]}").unwrap();
+        assert!(!configured(&new), "nor is what arrays were found");
+        fs::remove_file(arrays).unwrap();
 
         fs::create_dir_all(new.join("users")).unwrap();
         fs::write(new.join("users/numbers"), "3004\n").unwrap();

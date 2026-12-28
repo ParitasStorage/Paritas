@@ -278,6 +278,11 @@ impl RemoteShare {
     }
 }
 
+/// Whether a program was ended as it took too long, from what is said of it.
+fn ended(said: &str) -> bool {
+    said.trim().is_empty() || said.starts_with("timeout failed")
+}
+
 /// Why it was not mounted, in words, from what `mount.cifs` said.
 fn why(share: &RemoteShare, said: &str) -> String {
     let code = said
@@ -309,7 +314,8 @@ fn why(share: &RemoteShare, said: &str) -> String {
         _ if said.contains("unknown filesystem type") => {
             "this system cannot mount SMB shares: its kernel lacks cifs".into()
         }
-        _ if said.trim().is_empty() => format!("{host} did not answer in time"),
+        // `timeout` ended it, which says nothing itself.
+        _ if ended(said) => format!("{host} did not answer in time"),
         _ => {
             let last = said.lines().rfind(|l| {
                 let l = l.trim();
@@ -346,6 +352,8 @@ pub struct Remotes {
     seen: Mutex<BTreeMap<String, Seen>>,
     /// Held while one is mounted, unmounted or changed.
     one: Mutex<()>,
+    /// Held while all are let go of.
+    going: Mutex<()>,
 }
 
 impl Default for Remotes {
@@ -398,6 +406,7 @@ impl Remotes {
             programs,
             seen: Mutex::default(),
             one: Mutex::new(()),
+            going: Mutex::new(()),
         }
     }
 
@@ -643,9 +652,11 @@ impl Remotes {
             return Ok(());
         }
         let shown = point.to_string_lossy().into_owned();
+        // What is not written there yet is; not for long if it goes anyway.
+        let patience = if force { "10" } else { PATIENCE };
         let plainly = self
             .programs
-            .run("timeout", &["-k", "5", PATIENCE, "umount", &shown]);
+            .run("timeout", &["-k", "5", patience, "umount", &shown]);
         match plainly {
             Ok(_) => Ok(()),
             // Taken off at once, whoever uses it: they get errors.
@@ -657,6 +668,10 @@ impl Remotes {
             Err(e) if e.contains("busy") => Err(format!(
                 "remote share {name} is in use, by a container, a virtual machine or an open file: \
                  stop that first, or disconnect it by force"
+            )),
+            Err(e) if ended(&e) => Err(format!(
+                "remote share {name} was not disconnected: the other computer does not answer. \
+                 By force it goes at once, and what was not written there yet is lost"
             )),
             Err(e) => Err(format!("remote share {name} was not disconnected: {e}")),
         }
@@ -695,6 +710,75 @@ impl Remotes {
         });
     }
 
+    /// Whether the system goes down. Asked for only before something is
+    /// mounted, and once this server is told to end.
+    pub fn system_ends(&self) -> bool {
+        let args = ["show", "-P", "SystemState"];
+        let state = self.programs.run("systemctl", &args);
+        state.is_ok_and(|s| s.trim() == "stopping")
+    }
+
+    /// The system goes down: what does not answer now is taken off, and holds
+    /// nothing up. The others are systemd's to unmount, which writes what is not
+    /// written there yet. Takes some seconds; asked again meanwhile, it waits.
+    pub fn let_go(&self) {
+        let _going = self.going.lock().unwrap();
+        std::thread::scope(|s| {
+            for share in self.list() {
+                s.spawn(move || self.let_go_of(&share.name));
+            }
+        });
+    }
+
+    fn let_go_of(&self, name: &str) {
+        let point = self.point(name);
+        let shown = point.to_string_lossy().into_owned();
+        if !self.programs.mounted(&point) {
+            return;
+        }
+        let asked = ["-k", "1", "5", "stat", "-f", "-c", "%S", &shown];
+        if self.programs.run("timeout", &asked).is_ok() {
+            return;
+        }
+        // Whoever has something to write there waits until the kernel gives that
+        // computer up, for 45 seconds, and taking the share off does not end
+        // that. Its connection cut, it does at once.
+        if let Some(address) = self.address(&point) {
+            let args = ["-K", "dst", &address, "dport", "=", ":445"];
+            let _ = self.programs.run("ss", &args);
+        }
+        // Nor does systemd's own `umount`, which waits already.
+        let args = ["-p", "--suffix=mount", &shown];
+        if let Ok(unit) = self.programs.run("systemd-escape", &args) {
+            let args = ["kill", "--signal=KILL", unit.trim()];
+            let _ = self.programs.run("systemctl", &args);
+        }
+        let args = ["-k", "1", "5", "umount", "-f", "-l", &shown];
+        match self.programs.run("timeout", &args) {
+            Ok(_) => eprintln!(
+                "paritasd: remote share {name}: the other computer does not answer: taken off, as \
+                 the system goes down"
+            ),
+            Err(e) => eprintln!("paritasd: remote share {name} was not taken off: {e}"),
+        }
+    }
+
+    /// The address of the computer whose share is mounted at `point`.
+    fn address(&self, point: &Path) -> Option<String> {
+        let mounts = self.programs.host(Path::new("/proc/1/mountinfo"));
+        let mounts = std::fs::read_to_string(mounts).ok()?;
+        let of = |l: &&str| {
+            l.split(' ').nth(4).map(crate::fs::unescape) == point.to_str().map(Into::into)
+        };
+        let options = mounts.lines().rfind(of)?.rsplit(' ').next()?;
+        let address = options.split(',').find_map(|o| o.strip_prefix("addr="))?;
+        // An IPv6 one as `ss` takes it, whose colons are not a port's.
+        Some(match address.contains(':') {
+            true => format!("[{address}]"),
+            false => address.to_owned(),
+        })
+    }
+
     /// Mounts what is to be there and is not, looks at what is, and says what
     /// is worth telling. Called every few seconds.
     pub fn keep_up(&self, notify: &mut dyn FnMut(Level, &str, &str)) {
@@ -720,6 +804,7 @@ impl Remotes {
             } else if share.automatic
                 && !seen.off
                 && seen.next.is_none_or(|at| now >= at)
+                && !self.system_ends()
                 && let Err(e) = self.mount(share)
                 && seen.failed == 0
             {

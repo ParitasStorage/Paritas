@@ -11,6 +11,7 @@ struct Fake {
     credentials: Arc<Mutex<String>>,
     away: Arc<Mutex<bool>>,
     busy: Arc<Mutex<bool>>,
+    ends: Arc<Mutex<bool>>,
 }
 
 impl Programs for Fake {
@@ -18,6 +19,14 @@ impl Programs for Fake {
         let line = format!("{program} {}", args.join(" "));
         self.ran.lock().unwrap().push(line.clone());
         let away = *self.away.lock().unwrap();
+        if line == "systemctl show -P SystemState" {
+            let ends = *self.ends.lock().unwrap();
+            return Ok(if ends { "stopping\n" } else { "running\n" }.into());
+        }
+        if program == "systemd-escape" {
+            let name = args[2].trim_matches('/').replace('/', "-");
+            return Ok(format!("{name}.mount\n"));
+        }
         if line.contains(" mount ") {
             if away {
                 return Err("mount error(113): could not connect to 10.0.0.9".into());
@@ -30,15 +39,11 @@ impl Programs for Fake {
                 let text = std::fs::read_to_string(self.host(Path::new(file))).unwrap();
                 *self.credentials.lock().unwrap() = text.clone();
                 if !text.contains("password=it's, me\n") {
-                    return Err(
-                        "mount error(13): Permission denied\nRefer to the mount.cifs(8) \
-                                manual page"
-                            .into(),
-                    );
+                    return Err(said("mount error(13): Permission denied"));
                 }
             }
             if !args[args.len() - 2].starts_with("//nas/films") {
-                return Err("mount error(2): No such file or directory".into());
+                return Err(said("mount error(2): No such file or directory"));
             }
             let point = PathBuf::from(args[args.len() - 1]);
             self.mounts.lock().unwrap().push(point);
@@ -46,6 +51,9 @@ impl Programs for Fake {
         if line.contains("umount ") {
             if *self.busy.lock().unwrap() && !args.contains(&"-l") {
                 return Err("umount: /mnt/remotes/x: target is busy.".into());
+            }
+            if away && !args.contains(&"-l") {
+                return Err("timeout failed (exit status: 124)".into());
             }
             let point = Path::new(args[args.len() - 1]);
             self.mounts.lock().unwrap().retain(|m| m != point);
@@ -88,6 +96,7 @@ fn system(name: &str) -> (Fake, Remotes) {
         credentials: Arc::default(),
         away: Arc::default(),
         busy: Arc::default(),
+        ends: Arc::default(),
     };
     let config = root.join("remotes.json");
     let remotes = Remotes::with_programs(Some(config), Path::new("/mnt"), Box::new(fake.clone()));
@@ -174,15 +183,23 @@ fn what_goes_wrong_is_said_in_words() {
     assert!(why_of(&guest, 13).contains("does not let guests"));
     assert!(why_of(&films(), 112).contains("does not answer"));
     assert!(why_of(&films(), 95).contains("no version of SMB"));
-    assert!(super::why(&films(), "").contains("did not answer in time"));
+    for nothing in ["", "timeout failed (exit status: 124)"] {
+        assert!(super::why(&films(), nothing).contains("did not answer in time"));
+    }
     let _ = std::fs::remove_dir_all(&fake.root);
 }
 
+/// What is handed on of what `mount.cifs` says.
+fn said(error: &str) -> String {
+    let all = format!(
+        "{error}\nRefer to the mount.cifs(8) manual page (e.g. man mount.cifs) and kernel log \
+         messages (dmesg)\n"
+    );
+    crate::fs::last_words(&all).to_owned()
+}
+
 fn why_of(share: &RemoteShare, code: u32) -> String {
-    super::why(
-        share,
-        &format!("mount error({code}): x\nRefer to the manual"),
-    )
+    super::why(share, &said(&format!("mount error({code}): x")))
 }
 
 #[test]
@@ -202,6 +219,10 @@ fn taken_off_and_forgotten() {
     act(RemoteAction::Connect).unwrap();
     assert_eq!(remotes.info().shares[0].state, State::Connected);
     *fake.busy.lock().unwrap() = false;
+    *fake.away.lock().unwrap() = true;
+    let why = act(RemoteAction::Disconnect { force: false }).unwrap_err();
+    assert!(why.contains("does not answer. By force"), "{why}");
+    *fake.away.lock().unwrap() = false;
     act(RemoteAction::Forget { force: false }).unwrap();
     assert!(remotes.info().shares.is_empty() && fake.mounts.lock().unwrap().is_empty());
     assert!(!fake.root.join("mnt/remotes/Films").exists());
@@ -283,4 +304,42 @@ fn what_may_be_given() {
     assert!(ok(&|s| (s.encrypt, s.version) = (true, Version::V1)).is_err());
     // A guest has no password.
     assert!(ok(&|s| s.user.clear()).is_ok_and(|s| s.password.is_empty()));
+}
+
+/// As the system goes down, what does not answer is taken off, systemd's own
+/// `umount` of it ended first; what answers is left to systemd.
+#[test]
+fn let_go_as_the_system_ends() {
+    let (fake, remotes) = system("ends");
+    let mut quiet = |_: Level, _: &str, _: &str| panic!("nothing to tell");
+    remotes.save(films(), None).unwrap();
+    assert!(!remotes.system_ends());
+    let since = fake.ran.lock().unwrap().len();
+    let ran = || fake.ran.lock().unwrap()[since..].join("\n");
+    remotes.let_go();
+    assert!(!ran().contains("umount") && remotes.info().shares[0].state == State::Connected);
+    *fake.away.lock().unwrap() = true;
+    std::fs::create_dir_all(fake.root.join("proc/1")).unwrap();
+    let line = |at: &str, addr: &str| {
+        format!(
+            "50 40 0:66 / /mnt/remotes/{at} rw - cifs //nas/films rw,vers=3.1.1,addr={addr},soft\n"
+        )
+    };
+    let mounts = line("Other", "10.0.0.8") + &line("Films", "10.0.0.9");
+    std::fs::write(fake.root.join("proc/1/mountinfo"), mounts).unwrap();
+    remotes.let_go();
+    let ran = ran();
+    let at = |what: &str| ran.find(what).unwrap_or_else(|| panic!("no {what}: {ran}"));
+    assert!(at("ss -K dst 10.0.0.9 dport = :445") < at("umount -f -l"));
+    assert!(at("kill --signal=KILL mnt-remotes-Films.mount") < at("umount -f -l"));
+    assert!(fake.mounts.lock().unwrap().is_empty());
+    // Nothing is mounted any more, though it is there again.
+    *fake.away.lock().unwrap() = false;
+    *fake.ends.lock().unwrap() = true;
+    remotes.keep_up(&mut quiet);
+    assert!(fake.mounts.lock().unwrap().is_empty());
+    *fake.ends.lock().unwrap() = false;
+    remotes.keep_up(&mut quiet);
+    assert_eq!(fake.mounts.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&fake.root);
 }

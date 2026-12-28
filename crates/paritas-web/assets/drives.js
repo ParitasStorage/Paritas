@@ -119,6 +119,11 @@
       edges.push({ from: id, to: `${id}:disks`, kind: 'disks' });
       behind.append(box);
     }
+    if (!own.length && !parts.length) {
+      const none = node(`${id}:none`, 'dt-none', note('No disks yet'));
+      edges.push({ from: id, to: `${id}:none`, kind: 'disks' });
+      behind.append(none);
+    }
     for (const p of parts) {
       edges.push({ from: id, to: `part:${p.id}`, kind: p.kind });
       behind.append(branch(p, used));

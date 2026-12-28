@@ -153,6 +153,15 @@ pub fn array_mounts_in(mountinfo: &str) -> Vec<ArrayMount> {
     found
 }
 
+/// What a program that failed says of it: its last line, but not one that only
+/// names its manual, as `mount.cifs` ends with.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn last_words(stderr: &str) -> &str {
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let own = lines().rfind(|l| !l.starts_with("Refer to the "));
+    own.or(lines().next_back()).unwrap_or_default()
+}
+
 /// Whether `path` is `point` or inside it.
 #[cfg(any(target_os = "linux", test))]
 fn within(path: &Path, point: &Path) -> bool {
@@ -199,11 +208,9 @@ mod sys {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
         let err = String::from_utf8_lossy(&out.stderr);
-        let err = err.trim();
-        Err(if err.is_empty() {
-            format!("{what} failed ({})", out.status)
-        } else {
-            err.lines().last().unwrap_or(err).to_owned()
+        Err(match super::last_words(&err) {
+            "" => format!("{what} failed ({})", out.status),
+            words => words.to_owned(),
         })
     }
 

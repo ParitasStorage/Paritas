@@ -1728,6 +1728,7 @@ pre.diag-text { max-height: 70vh; }
 .dt-drive.cache { --nm-tone: var(--role-cache); }
 .dt-drive.boot, .dt-drive.free { --nm-tone: var(--border-strong); }
 .dt-drive.free { border-style: dashed; border-left-style: solid; }
+.dt-none { justify-self: start; padding: 0.5rem 0.8rem; border: 1px dashed var(--border-strong); border-radius: 12px; }
 .dt-drive-head { display: flex; align-items: center; gap: 0.5rem; }
 .dt-line { stroke: var(--muted); }
 .dt-line.expander { stroke: var(--role-parity); }

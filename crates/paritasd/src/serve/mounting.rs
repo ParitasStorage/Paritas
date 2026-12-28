@@ -52,17 +52,21 @@ pub(super) fn run(shared: &Shared<'_>) {
     let mut away = 0;
     while !shared.finished.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(300));
-        if looked.elapsed() < Duration::from_secs(2) || shared.stop.load(Ordering::SeqCst) {
+        if shared.stop.load(Ordering::SeqCst) {
             continue;
         }
-        looked = Instant::now();
         // The shares do without a disk that went missing for good: once, and
-        // not again as it comes back, which brings it into them.
+        // not again as it comes back, which brings it into them. At once, as a
+        // new file that goes to it still is lost.
         let now = shared.cut_off().len();
         if now > away {
             shared.sync_shares_quietly();
         }
         away = now;
+        if looked.elapsed() < Duration::from_secs(2) {
+            continue;
+        }
+        looked = Instant::now();
         shared.mount_what_is_not(&mut waiting, looked);
         shared.mount_anew(&mut held_up, looked);
     }

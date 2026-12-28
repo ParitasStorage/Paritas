@@ -39,6 +39,12 @@ impl Sys {
             class: class.into(),
             vendor: "Maker".into(),
             device: device.into(),
+            class_id: match class {
+                "SATA controller" => "0106",
+                "USB controller" => "0c03",
+                _ => "0107",
+            }
+            .into(),
             ..PciDevice::default()
         };
         read_at(
@@ -71,6 +77,16 @@ fn ways(t: &Topology) -> Vec<String> {
         names.join(" > ")
     };
     t.drives.iter().map(way).collect()
+}
+
+/// How many parts have something behind them: the computer of these tests has
+/// a card and SATA ports in any case, which are listed when empty too.
+fn used(t: &Topology) -> usize {
+    let is = |p: &&Part| {
+        t.drives.iter().any(|d| d.parent == p.id)
+            || t.parts.iter().any(|o| o.parent.as_deref() == Some(&p.id))
+    };
+    t.parts.iter().filter(is).count()
 }
 
 #[test]
@@ -121,7 +137,7 @@ fn sas_expanders_one_behind_the_other() {
             "SAS9300-8i > sdc"
         ]
     );
-    assert_eq!(t.parts.len(), 3);
+    assert_eq!(used(&t), 3);
     assert_eq!(t.parts[0].at.as_deref(), Some("01:00.0"));
     assert_eq!(t.parts[1].link.as_deref(), Some("4 × 12 Gbit/s"));
     assert_eq!(t.parts[1].about.as_deref(), Some("LSI"));
@@ -201,7 +217,7 @@ fn a_usb_hub_is_one_though_it_has_two_halves() {
             "xHCI > Two bays > sdd"
         ]
     );
-    assert_eq!(t.parts.len(), 3);
+    assert_eq!(used(&t), 3);
     assert_eq!(t.parts[2].kind, Kind::Enclosure);
     assert_eq!(t.drives[0].link, Some(usb_speed(5000.0)));
 }
@@ -232,7 +248,43 @@ fn nvme_cards_and_virtual_disks() {
         ]
     );
     assert_eq!(t.drives[2].link.as_deref(), Some("PCIe 3.0 ×4"));
-    assert_eq!(t.parts.len(), 3, "{:?}", t.parts);
+    assert_eq!(used(&t), 3, "{:?}", t.parts);
+}
+
+/// A card and a shelf with no disks yet, behind one that has some.
+#[test]
+fn what_is_still_empty() {
+    let s = Sys::new("empty");
+    let card = "pci0000:00/0000:00:01.0/0000:01:00.0/host0";
+    let first = format!("{card}/port-0:0/expander-0:0");
+    let second = format!("{first}/port-0:0:9/expander-0:1");
+    for (at, id) in [(&first, "expander-0:0"), (&second, "expander-0:1")] {
+        s.file(&format!("{at}/sas_expander/{id}/product_id"), id);
+        let class = s.0.join("class/sas_expander");
+        std::fs::create_dir_all(&class).unwrap();
+        let to = s.at(&format!("{at}/sas_expander/{id}"));
+        std::os::unix::fs::symlink(to, class.join(id)).unwrap();
+    }
+    let t = s.read();
+    assert!(t.drives.is_empty());
+    let parts: Vec<_> = t
+        .parts
+        .iter()
+        .map(|p| (&*p.name, p.parent.as_deref()))
+        .collect();
+    let card = Some("0000:01:00.0");
+    // The SATA controller too; not the one for USB, which may have none ever.
+    assert_eq!(
+        parts,
+        [
+            ("SAS3008", None),
+            ("expander-0:0", card),
+            ("expander-0:1", Some("expander-0:0")),
+            ("Six ports", None)
+        ]
+    );
+    let lines = lines(&t, &|_| None);
+    assert_eq!(lines.iter().filter(|l| l.trim() == "no disks").count(), 2);
 }
 
 #[test]

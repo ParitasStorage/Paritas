@@ -281,7 +281,9 @@ pub(super) fn start_others(
         .collect();
     let mut taken = crate::arrays::slots(&ours);
     let mut started = Vec::new();
-    for found in crate::arrays::found(&crate::scan::probe_all(&devices)) {
+    let there = crate::arrays::found(&crate::scan::probe_all(&devices));
+    let away = known.away(&there, ours.array_uuid);
+    for found in there {
         let uuid = found.superblock.array_uuid;
         let Some(name) = known.name(uuid).filter(|_| uuid != ours.array_uuid) else {
             continue;
@@ -307,6 +309,19 @@ pub(super) fn start_others(
                 );
             }
         }
+    }
+    // An enclosure that is off takes all of an array with it.
+    for name in away {
+        eprintln!("paritasd: {name} was not started: none of its disks is there");
+        options.notifier.notify(
+            crate::notify::Level::Alert,
+            format!("{name} was not started"),
+            format!(
+                "None of the disks of this array is connected. The others are in use. Connect them, \
+                 then stop and start the array; or forget {name} if it is gone for good (paritas \
+                 array forget \"{name}\")."
+            ),
+        );
     }
     started
 }

@@ -1482,6 +1482,22 @@ test('what the disks are attached to is drawn, one shelf behind the other', asyn
   });
 });
 
+test('a card and a shelf with no disks yet are drawn too', async () => {
+  await d.go('storage');
+  await d.js(`(() => {
+    window.keptFetch = window.fetch;
+    const part = (id, parent, kind, name) => ({ id, parent, kind, name });
+    const parts = [part('c', undefined, 'controller', 'Card'), part('e', 'c', 'expander', 'Shelf'), part('s', undefined, 'controller', 'Ports')];
+    window.fetch = (url, init) => (url === '/api/drives' ? Promise.resolve(new Response(JSON.stringify({ drives: { parts, drives: [] } }))) : window.keptFetch(url, init));
+    paritasDrives.show();
+  })()`);
+  await d.until('document.querySelectorAll("#drivemap .dt-none").length === 2');
+  assert.match(await d.text('#drivemap'), /0 disks[^]*Card[^]*Shelf[^]*No disks yet[^]*Ports[^]*No disks yet/);
+  if (process.env.SHOT) await d.picture(process.env.SHOT);
+  await d.js('window.fetch = window.keptFetch; paritasDrives.show()');
+  await d.until('document.querySelectorAll("#drivemap .dt-drive").length > 5');
+});
+
 test('a filesystem is checked, and says how it is', async () => {
   await d.go('disk/disk1');
   await d.until('!document.getElementById("fscheck-panel").hidden');

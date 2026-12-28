@@ -298,6 +298,18 @@ impl ArraysFile {
         }
     }
 
+    /// What those are called that are known and of which no disk is among those
+    /// `found`, but for `served`.
+    pub fn away(&self, found: &[FoundArray], served: Uuid) -> Vec<String> {
+        let served = served.to_string();
+        let here = |k: &Known| {
+            let mut found = found.iter().map(|a| a.superblock.array_uuid.to_string());
+            k.uuid == served || found.any(|uuid| uuid == k.uuid)
+        };
+        let away = self.arrays.iter().filter(|k| !here(k));
+        away.map(|k| k.name.clone()).collect()
+    }
+
     /// Makes an array the first one. Whether it was not.
     pub fn put_first(&mut self, uuid: Uuid) -> bool {
         let uuid = uuid.to_string();
@@ -746,6 +758,8 @@ mod tests {
         // The first by the settings, not by the disks' numbers or UUIDs.
         let both = on(&[&fast, &main]);
         assert_eq!(file.first(&both).choose(), Ok(Some(main.array_uuid)));
+        assert!(file.away(&both, main.array_uuid).is_empty());
+        assert_eq!(file.away(&[], main.array_uuid), ["Array 2"]);
         // One let in, or not, starts nothing in its place.
         let why = file.first(&on(&[&fast, &new])).choose().unwrap_err();
         assert!(

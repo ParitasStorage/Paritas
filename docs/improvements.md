@@ -225,6 +225,20 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   - Parity checks of different arrays on different days.
   - Arrays that have a number in common (disks from another server) cannot be served together; numbers cannot be
     changed yet.
+  - **Going back to 0.9.11 or older with two arrays connected starts none** (tried 2026-12-27): those know of one only.
+    `paritas status` and the page say "disks from 2 arrays found; choose one", no share is there, and nothing is changed on
+    the disks. The way out is to unplug the second one's disks and start again: the first is served, with every file. Forward
+    again both are back. But a share that was saved anew there, as all are when any is changed, has lost which array it is
+    of (*Going back a version drops newer settings*): its new files go to the first one, what it has in the other is still
+    seen, and `paritas share set NAME --array Fast` puts it right.
+- **After a crash the devices are not taken over if a disk was changed for a larger one since the last start** (found
+  2026-12-27). The disk's device keeps its size until the array is started anew, and the next server would give it the new
+  one. So it removes the devices and makes new ones, and programs with files open on any disk get errors, as before 0.9.9.
+  Nothing on the disks is lost. It could take the devices over with the sizes that were noted.
+- **What was written to a disk just before it went missing for good can be lost** (found 2026-12-27, a data disk pulled out of an
+  array without parity). Files are in memory for up to half a minute before they are on the disk, as on every Linux system, and only
+  a program that asks for them to be there (`fsync`) is told. The shares leave such a disk out within a second now, so that new
+  files go to the others; it took up to three before.
 - **What Mirror Backup cannot do yet** (2026-12-25; called *No Mirror Backup* before). It is there
   ([ADR 0006](adr/0006-mirror-backup.md)): shares are sent to another Paritas server, encrypted here, on days and at a
   time chosen, from a snapshot; files are got back; old versions are removed once a month, with a way back; a new server
