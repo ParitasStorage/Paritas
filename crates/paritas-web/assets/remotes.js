@@ -51,7 +51,7 @@
         there ? el('a', { href: `#/files/${encodeURIComponent(`remote/${s.name}`)}` }, s.name) : s.name,
         el('span', { className: 'assign-note mono' }, s.point),
       ),
-      el('td', {}, el('span', { className: 'mono' }, `//${s.host}/${s.share}${folder}`), el('span', { className: 'assign-note' }, s.user ? `As ${s.domain ? `${s.domain}\\` : ''}${s.user}` : 'As a guest')),
+      el('td', {}, el('span', { className: 'mono' }, `//${s.host}${s.port ? `:${s.port}` : ''}/${s.share}${folder}`), el('span', { className: 'assign-note' }, s.user ? `As ${s.domain ? `${s.domain}\\` : ''}${s.user}` : 'As a guest')),
       el('td', {}, s.read_only ? 'Read only' : 'Read and write'),
       el('td', {}, el('span', { className: `badge ${tone}` }, words), s.error ? el('span', { className: 'assign-note' }, `${s.error}.`) : null),
       el('td', { className: 'num' }, there && s.bytes ? `${human(s.free)} of ${human(s.bytes)}` : '—'),
@@ -81,6 +81,7 @@
     const s = share || { automatic: true, version: 'auto' };
     $('rs-title').textContent = share ? `Change ${share.name}` : 'New Remote Share';
     for (const [key, id] of Object.entries(TEXTS)) $(id).value = s[key] || '';
+    if (s.port) $('rs-host').value = s.host.includes(':') ? `[${s.host}]:${s.port}` : `${s.host}:${s.port}`;
     $('rs-mode').value = s.read_only ? 'read' : 'write';
     $('rs-automatic').checked = Boolean(s.automatic);
     $('rs-version').value = s.version || 'auto';

@@ -132,4 +132,5 @@ stand back there. To be decided then, and not now:
   cleanly; put back if one of its disks is in use. Its filesystems' signatures are kept in a file of its own meanwhile.
 - One is made, let in and forgotten while the others go on, on the page too (*Storage › Array*, *Arrays*).
 - The first does not stop by itself: shares without an array of their own, Docker and the virtual machines count on it.
-- **Not yet:** moving a share to another array.
+- A share is given another array, and its files are brought along (`paritas share gather`): as a disk is emptied, by the same code, from every
+  disk that is not of its array.

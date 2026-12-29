@@ -290,6 +290,7 @@ pub trait Backend: Send + Sync {
         _disk: Option<String>,
         _to: Vec<String>,
         _order: Option<String>,
+        _share: Option<String>,
     ) -> Result<String, String> {
         Err("needs Linux".into())
     }
@@ -1418,12 +1419,14 @@ mod socket {
             disk: Option<String>,
             to: Vec<String>,
             order: Option<String>,
+            share: Option<String>,
         ) -> Result<String, String> {
             self.done(&Request::Empty {
                 action: action.into(),
                 disk,
                 to,
                 order,
+                share,
             })
         }
 

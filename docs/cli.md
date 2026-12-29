@@ -1367,7 +1367,7 @@ A notification tells how it ended. The web page has it on each disk's page,
 under *Filesystem*, with *Repair* when something is wrong. Stopping the array cuts a
 check short, and waits for a repair.
 
-### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | snapshots <NAME> [--take [<LABEL>] | --remove <NUMBER>] | remove <NAME> [--delete-files]`
+### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | snapshots <NAME> [--take [<LABEL>] | --remove <NUMBER>] | gather <NAME> | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -1474,6 +1474,15 @@ and the `users` group, and are writable by the group (`0664`, folders
 `2775`), so users who may write to a share can change each other's files
 there; share folders made by Paritas are owned by root and the `users`
 group, writable by it.
+
+#### `paritas share gather <NAME>`
+
+Brings a share's files into the array it belongs to, after `paritas share set <NAME> --array <ARRAY>` gave it another one. New files go
+there from then on; those it has already stay where they are, and in the share, until this.
+
+It shows how many files would be moved, and to which disks. `paritas empty start` does it, in the background; `paritas empty show` says how far
+it is, and `paritas empty stop` ends it. The share can be used meanwhile. Each copy is read back and compared before the file it was made from is
+deleted, a file in use is tried again later, and it goes on after a restart. One share is moved, or one disk emptied, at a time.
 
 ### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--mirror <DISK>] | mirror <DISK> [--instead <DISK>] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
 
@@ -2076,7 +2085,7 @@ paritas remote-share set "Old NAS" --from //192.168.1.20/films --user anna --rea
 
 | Option | |
 |---|---|
-| `--from <//COMPUTER/SHARE>` | The share, with a folder in it if wanted: `//nas/films/new` |
+| `--from <//COMPUTER/SHARE>` | The share, with a folder in it if wanted: `//nas/films/new`. With a port, if it is not 445: `//nas:1445/films` |
 | `--user <USER>` | The user there, or `guest`. The password is asked for; `--stdin` reads one line instead |
 | `--domain <DOMAIN>` | The user's domain, if they are of one |
 | `--read-only [true\|false]` | Nothing can be changed there from here, whoever tries |
@@ -2088,7 +2097,8 @@ paritas remote-share set "Old NAS" --from //192.168.1.20/films --user anna --rea
 - `connect <NAME>`, `disconnect <NAME>` and `remove <NAME>`. One that is in use is not taken off without `--force`. What was
   disconnected stays so until it is connected, or the server starts anew. Removing one leaves its files where they are.
 - The password is kept in `remotes.json` with the settings on the boot stick, for root only, and is not shown again.
-- One that cannot be reached is tried again after 15 seconds, then less often, every 5 minutes at last, and told of after ten.
+- One that cannot be reached is tried again after 15 seconds, then less often, every 5 minutes at last, and told of after ten. After a wrong password it is tried again in an hour only, as
+  many computers lock out a user who is refused too often.
   Reading from one whose computer is gone fails after a while, and does not wait forever. It is taken off by force
   only, and by itself as the system goes down: what was not written there yet is lost then.
 - Who may do what there is for the other computer to say. Here, every program that sees the folder may use it.

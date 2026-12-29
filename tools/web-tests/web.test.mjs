@@ -1362,6 +1362,51 @@ test('a share uses the disks of its array, by their own numbers', async () => {
   });
 });
 
+test('a share with files in another array has them moved, once that is agreed to', async () => {
+  await d.go('shares');
+  const out = JSON.parse(await d.js(`(async () => {
+    const keep = [lastStatus, post, refresh, refreshShares, window.confirm];
+    const sent = [];
+    const asked = [];
+    const disk = (n) => ({ name: 'disk ' + n });
+    const share = (name, array, on) => ({ config: { ...keepShare.config, name, array }, configured: true, on_disks: on, mount_point: '/x', space: null, error: null });
+    const keepShare = lastShares[0];
+    const status = (emptying) => ({ running: true, status: { ...keep[0].status, array_uuid: 'a-1', name: 'Main', devices: [disk(1), disk(2)], emptying: null, beside: [{ ...keep[0].status, array_uuid: 'b-2', name: 'Fast', beside: undefined, devices: [disk(6)], emptying }] } });
+    const plan = { files: 3, bytes: 3072, shares: [], problems: [], stays: [] };
+    const res = {};
+    try {
+      lastStatus = status(null);
+      refresh = async () => {};
+      refreshShares = () => {};
+      window.confirm = (t) => { asked.push(t); return true; };
+      post = async (url, body) => {
+        sent.push(body.action + (body.share ? ' ' + body.share : ''));
+        if (body.action === 'plan') lastStatus = status({ share: 'films', disk: 'share films', phase: 'planned', plan, files: 0, bytes: 0, left_count: 0 });
+        return [true, { done: body.action === 'start' ? 'the files of films are being moved into its array' : 'ok' }];
+      };
+      lastSharesKey = '';
+      renderShares({ running: true, shares: [share('films', 'b-2', ['disk 1', 'disk 6']), share('papers', null, ['disk 1', 'disk 2'])] });
+      res.rows = [...document.querySelectorAll('#shares tr')].map((r) => /Also has files on ([^,]*),/.exec(r.innerText)?.[1] || '');
+      await gather(document.querySelector('[data-gather="plan"]'));
+      lastStatus = status({ share: 'films', disk: 'share films', phase: 'moving', plan, files: 1, bytes: 1024, left_count: 0 });
+      lastSharesKey = '';
+      renderShares({ running: true, shares: [share('films', 'b-2', ['disk 1', 'disk 6'])] });
+      res.moving = document.getElementById('shares').innerText.match(/Moving its files here: [^S]*/)[0].trim();
+    } finally {
+      [lastStatus, post, refresh, refreshShares, window.confirm] = keep;
+      lastSharesKey = '';
+    }
+    return JSON.stringify({ ...res, sent, asked: asked.map((a) => a.split('\\n')[0]) });
+  })()`));
+  assert.deepEqual(out, {
+    rows: ['disk 1', ''],
+    moving: 'Moving its files here: 1.0 KiB of 3.0 KiB',
+    sent: ['plan films', 'start'],
+    asked: ['Move 3 files (3.0 KiB) of films into its array?'],
+  });
+  await d.go('storage');
+});
+
 test('several arrays: one is chosen, and each is acted on by itself', async () => {
   await d.go('storage');
   const asked = await d.js(`(async () => {

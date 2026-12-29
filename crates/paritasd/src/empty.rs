@@ -8,6 +8,9 @@
 //! from its disk and compared before the file it was made from is removed.
 //! Parity covers both disks throughout. Files in use are tried again later.
 //!
+//! In the same way the files of one share are brought into the array that it
+//! belongs to, from the disks of another ([`EmptyStatus::for_share`]).
+//!
 //! What is under way is kept ([`Emptying`]), so that it goes on after a
 //! restart. An emptied disk gets no new files until that is ended.
 
@@ -68,15 +71,22 @@ pub struct Plan {
     pub stays: Vec<String>,
 }
 
-/// The emptying of a disk.
+/// The slot in the place of a disk's where a share is moved: no disk has it, so
+/// that a version that knows only of disks waits, and moves nothing.
+const NO_SLOT: usize = 100_000;
+
+/// The emptying of a disk, or the move of a share into its array.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyStatus {
     /// The array it is of, by UUID.
     pub array: String,
     /// The disk's slot (0 for disk 1).
     pub slot: usize,
-    /// Its name, `disk 1`.
+    /// Its name, `disk 1`; `share films` where a share is moved.
     pub disk: String,
+    /// The share whose files are brought into its array, if it is that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
     /// The slots files may go to; every other data disk if empty.
     #[serde(default)]
     pub to: Vec<usize>,
@@ -127,6 +137,7 @@ impl EmptyStatus {
             array,
             slot,
             disk: format!("disk {}", slot + 1),
+            share: None,
             to,
             order,
             phase: Phase::Planning,
@@ -142,9 +153,24 @@ impl EmptyStatus {
         }
     }
 
-    /// Whether the disk gets no new files.
-    pub fn closed(&self) -> bool {
+    /// The files of `share`, wherever they are, brought into the array with the
+    /// UUID `array`, which it belongs to; to be planned.
+    pub fn for_share(array: String, share: &str) -> EmptyStatus {
+        EmptyStatus {
+            disk: format!("share {share}"),
+            share: Some(share.to_owned()),
+            ..EmptyStatus::new(array, NO_SLOT, Vec::new(), None)
+        }
+    }
+
+    /// Whether it was accepted: it is kept over a restart.
+    pub fn accepted(&self) -> bool {
         matches!(self.phase, Phase::Moving | Phase::Left | Phase::Empty)
+    }
+
+    /// Whether the disk gets no new files. A share's go to its array anyway.
+    pub fn closed(&self) -> bool {
+        self.share.is_none() && self.accepted()
     }
 
     /// Notes a file left where it is.
@@ -180,7 +206,7 @@ impl Emptying {
             .as_deref()
             .and_then(crate::record::load::<Option<EmptyStatus>>)
             .flatten()
-            .filter(EmptyStatus::closed);
+            .filter(EmptyStatus::accepted);
         Emptying {
             file,
             state: Mutex::new(state),
@@ -408,6 +434,24 @@ mod tests {
         // The most free each time: 20, then 15 (over 14), then 14.
         assert_eq!(plan.shares[0].to["disk 1"], 12 * G);
         assert_eq!(plan.shares[0].to["disk 3"], 6 * G);
+    }
+
+    #[test]
+    fn a_share_that_is_moved_closes_no_disk() {
+        let file = std::env::temp_dir().join(format!("paritas-gather-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let e = Emptying::new(Some(file.clone()));
+        let mut s = EmptyStatus::for_share("a1".into(), "films");
+        assert_eq!((s.disk.as_str(), s.slot), ("share films", NO_SLOT));
+        s.phase = Phase::Moving;
+        e.set(Some(s)).unwrap();
+        assert_eq!(e.closed("a1"), None);
+        // It goes on after a restart.
+        let e = Emptying::new(Some(file.clone()));
+        assert_eq!(e.status("a1").unwrap().share.as_deref(), Some("films"));
+        e.set(None).unwrap();
+        let _ = std::fs::remove_file(crate::record::tmp_of(&file));
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

@@ -218,7 +218,7 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   (2026-12-26), with disk numbers of its own, and is served beside the first if it was let in (`paritas array add`), and a share belongs to
   one of them. Disks are added, changed, replaced and grown, and parity is checked, in each by itself (2026-12-27), with a
   choice of the array on the page, only where there are two. Left:
-  - A share moved to another array.
+  - A virtual machine's disk or Docker's data in a share that is moved stays while it runs.
   - The page's guides (*Storage › Actions*) keep one set of choices, not one for each array.
   - Parity checks of different arrays on different days.
   - Arrays that have a number in common (disks from another server) cannot be served together; numbers cannot be

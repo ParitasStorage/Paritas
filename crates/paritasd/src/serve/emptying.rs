@@ -92,8 +92,10 @@ impl Shared<'_> {
         disk: Option<&str>,
         to: &[String],
         order: Option<&str>,
+        share: Option<&str>,
     ) -> std::result::Result<String, String> {
         match action {
+            "plan" if share.is_some() => self.gather_plan(share.unwrap_or_default()),
             "plan" => self.empty_plan(disk.ok_or("name the disk to empty")?, to, order),
             "start" => self.empty_start(),
             "stop" => self.empty_stop(),
@@ -101,6 +103,43 @@ impl Shared<'_> {
                 "unknown action {action:?}: use plan, start or stop"
             )),
         }
+    }
+
+    /// Plans bringing the files of `share` into the array it belongs to.
+    fn gather_plan(&self, share: &str) -> std::result::Result<String, String> {
+        let shares = self.share_configs()?;
+        let config = shares.iter().find(|(c, _)| c.name == share);
+        let (config, _) = config.ok_or_else(|| format!("there is no share {share}"))?;
+        let one = self
+            .array_of(config)
+            .ok_or_else(|| format!("the array of the share {share} is not started"))?;
+        if let Some(s) = self.emptying().filter(EmptyStatus::accepted) {
+            return Err(match s.phase {
+                Phase::Moving => {
+                    format!("the files of {} are being moved: stop that first", s.disk)
+                }
+                _ => format!(
+                    "{} was emptied, or not wholly: end that first (paritas empty stop)",
+                    s.disk
+                ),
+            });
+        }
+        if self.emptying_busy.load(Ordering::SeqCst) && self.options.emptying.cancelled() {
+            return Err("still ending the last one: try again in a moment".into());
+        }
+        let new = EmptyStatus::for_share(one.array.uuid(), share);
+        self.options.emptying.set(Some(new))?;
+        Ok(format!(
+            "looking for the files of {share} outside its array"
+        ))
+    }
+
+    /// The shares whose files are moved: all of a disk, or one.
+    fn emptied_shares(&self, s: &EmptyStatus) -> Vec<ShareConfig> {
+        let all = self.share_configs().unwrap_or_default().into_iter();
+        all.map(|(c, _)| c)
+            .filter(|c| s.share.as_ref().is_none_or(|name| c.name == *name))
+            .collect()
     }
 
     fn empty_plan(
@@ -168,10 +207,16 @@ impl Shared<'_> {
             Phase::Moving => return Err(format!("{} is already being emptied", s.disk)),
             Phase::Empty => return Err(format!("{} is empty", s.disk)),
         }
-        let said = format!(
-            "{} is being emptied, in the background, and gets no new files",
-            s.disk
-        );
+        let said = match &s.share {
+            Some(share) => format!(
+                "the files of {share} are being moved into its array, in the background: it can be \
+                 used meanwhile"
+            ),
+            None => format!(
+                "{} is being emptied, in the background, and gets no new files",
+                s.disk
+            ),
+        };
         s.phase = Phase::Moving;
         s.started.get_or_insert_with(crate::notify::now);
         s.finished = None;
@@ -189,6 +234,11 @@ impl Shared<'_> {
         }
         Ok(match s.phase {
             Phase::Planning | Phase::Planned => "the plan was dropped".into(),
+            _ if s.share.is_some() => format!(
+                "the files of {} are not moved any more: those that were stay where they are now, and \
+                 all are in the share as before",
+                s.share.as_deref().unwrap_or_default()
+            ),
             Phase::Moving => format!(
                 "{} is no longer being emptied and takes new files again; the files moved stay \
                  where they are now",
@@ -224,30 +274,36 @@ impl Shared<'_> {
             .then(|| "the cache's mover is running".into())
     }
 
-    /// Where the disk being emptied is mounted, and the disks its files may
-    /// go to, by slot and mount point. The disk may be missing, its files
-    /// made from parity: moving them brings them back to safety where there
-    /// is no disk to replace it with. A missing one gets none.
-    fn emptying_disks(&self, s: &EmptyStatus) -> (Option<PathBuf>, Vec<(usize, PathBuf)>) {
+    /// Where files are moved from, and the disks they may go to, by slot and
+    /// mount point. The disk being emptied may be missing, its files made
+    /// from parity: moving them brings them back to safety where there is no
+    /// disk to replace it with. A missing one gets none.
+    fn emptying_disks(&self, s: &EmptyStatus) -> (Vec<PathBuf>, Vec<(usize, PathBuf)>) {
         let mounted = self.mounted_disks();
-        let present: Vec<usize> = self
-            .whose(s.slot)
-            .array
-            .data_slots()
-            .iter()
-            .filter(|i| i.present)
-            .map(|i| i.slot)
-            .collect();
-        let slots: Vec<usize> = mounted
-            .iter()
-            .map(|(slot, _)| *slot)
-            .filter(|slot| present.contains(slot))
-            .collect();
+        let share = s.share.as_ref().and_then(|_| self.emptied_shares(s).pop());
+        let into = match &share {
+            Some(share) => self.array_of(share),
+            None if s.share.is_none() => Some(self.whose(s.slot)),
+            None => None,
+        };
+        let Some(into) = into else {
+            return (Vec::new(), Vec::new());
+        };
+        let its = into.array.data_slots();
+        let present = |slot: &usize| its.iter().any(|i| i.present && i.slot == *slot);
+        let slots: Vec<usize> = mounted.iter().map(|(s, _)| *s).filter(present).collect();
         let targets = s.targets(&slots);
         let from = mounted
             .iter()
-            .find(|(slot, _)| *slot == s.slot)
-            .map(|(_, p)| p.clone());
+            .filter(|(slot, point)| match &share {
+                Some(share) => {
+                    !its.iter().any(|i| i.slot == *slot)
+                        && host_path(&point.join(&share.name)).is_dir()
+                }
+                None => *slot == s.slot,
+            })
+            .map(|(_, p)| p.clone())
+            .collect();
         let to = mounted
             .into_iter()
             .filter(|(slot, _)| targets.contains(slot))
@@ -268,19 +324,22 @@ impl Shared<'_> {
             planner.problem("there is no other mounted data disk to move the files to".into());
         }
         let mut stays = Vec::new();
-        if let Some(point) = &from {
+        for point in &from {
             let top = host_path(point);
-            for problem in self.guests_on(&s.disk, &top) {
-                planner.problem(problem);
+            if s.share.is_none() {
+                for problem in self.guests_on(&s.disk, &top) {
+                    planner.problem(problem);
+                }
+                stays = outside_shares(&top);
             }
-            for (share, _) in self.share_configs().unwrap_or_default() {
+            for share in self.emptied_shares(&s) {
                 if self.emptying_stopped() {
                     return;
                 }
                 self.plan_share(&s, &share, &top, &targets, &mut planner);
             }
-            stays = outside_shares(&top);
-        } else {
+        }
+        if from.is_empty() && s.share.is_none() {
             planner.problem(format!("{} is not mounted", s.disk));
         }
         if self.emptying_stopped() {
@@ -363,19 +422,19 @@ impl Shared<'_> {
     /// another first: new files only go where their folder is.
     fn close_emptied(&self) {
         let Some(s) = self.emptying() else { return };
-        let (Some(from), targets) = self.emptying_disks(&s) else {
-            return;
-        };
-        for (share, _) in self.share_configs().unwrap_or_default() {
-            if !share.keep_together || self.emptying_stopped() {
-                continue;
-            }
-            let dir = host_path(&from.join(&share.name));
-            let (_, folders) = crate::cache::tree(&dir);
-            // From the top down.
-            for folder in folders.iter().rev() {
-                if let Err(e) = self.make_elsewhere(&s, &share, &dir, &targets, folder) {
-                    eprintln!("paritasd: {}/{}: {e}", share.name, folder.display());
+        let (from, targets) = self.emptying_disks(&s);
+        for share in self.emptied_shares(&s) {
+            for from in from.iter().filter(|_| share.keep_together) {
+                if self.emptying_stopped() {
+                    return;
+                }
+                let dir = host_path(&from.join(&share.name));
+                let (_, folders) = crate::cache::tree(&dir);
+                // From the top down.
+                for folder in folders.iter().rev() {
+                    if let Err(e) = self.make_elsewhere(&s, &share, &dir, &targets, folder) {
+                        eprintln!("paritasd: {}/{}: {e}", share.name, folder.display());
+                    }
                 }
             }
         }
@@ -472,10 +531,20 @@ impl Shared<'_> {
         let Some(s) = self.emptying() else {
             return Pass::Stopped;
         };
-        let (Some(from), targets) = self.emptying_disks(&s) else {
-            self.emptying_waiting(Some(format!("{} is not mounted", s.disk)));
-            return Pass::Stopped;
+        let (from, targets) = self.emptying_disks(&s);
+        let into = || {
+            self.emptied_shares(&s)
+                .pop()
+                .and_then(|c| self.array_of(&c))
         };
+        if (from.is_empty() && s.share.is_none()) || (s.share.is_some() && into().is_none()) {
+            let what = match s.share {
+                Some(_) => "its array is not started".into(),
+                None => format!("{} is not mounted", s.disk),
+            };
+            self.emptying_waiting(Some(what));
+            return Pass::Stopped;
+        }
         emptying.update(false, |s| {
             s.waiting = None;
             s.left.clear();
@@ -487,13 +556,16 @@ impl Shared<'_> {
         let mut kept = Instant::now();
         // The disk, and the place, the first name of a file went to.
         let mut linked: BTreeMap<(u64, u64), (usize, PathBuf)> = BTreeMap::new();
-        for (share, _) in self.share_configs().unwrap_or_default() {
+        let shares = self.emptied_shares(&s);
+        for (from, share) in from.iter().flat_map(|f| shares.iter().map(move |s| (f, s))) {
             let dir = host_path(&from.join(&share.name));
             if !dir.is_dir() {
                 continue;
             }
+            // A number names a file on one disk only.
+            linked.clear();
             let (files, folders) = crate::cache::tree(&dir);
-            let mut followed = self.followed(&from, &share);
+            let mut followed = self.followed(from, share);
             for (rel, size, id) in files {
                 if !self.emptying_turn() {
                     return Pass::Stopped;
@@ -508,7 +580,7 @@ impl Shared<'_> {
                         .map(|(_, p)| p.join(&share.name)),
                     None => {
                         let folder = rel.parent().unwrap_or(Path::new(""));
-                        self.emptied_to(&s, &share, &targets, folder, size)
+                        self.emptied_to(&s, share, &targets, folder, size)
                     }
                 };
                 let Some(to) = to else {
@@ -572,7 +644,7 @@ impl Shared<'_> {
                 if !crate::cache::Folder::open(&dir, folder).is_ok_and(|f| f.is_empty()) {
                     continue;
                 }
-                match self.make_elsewhere(&s, &share, &dir, &targets, folder) {
+                match self.make_elsewhere(&s, share, &dir, &targets, folder) {
                     Ok(()) => {
                         let _ = crate::cache::remove_folder(&dir, folder);
                     }
@@ -612,6 +684,36 @@ impl Shared<'_> {
         );
         eprintln!("paritasd: {}: {moved}, {} left", s.disk, s.left_count);
         let notifier = &self.options.notifier;
+        if let Some(share) = &s.share {
+            let moved = format!(
+                "{} file(s) ({}) were moved",
+                s.files,
+                crate::notify::human_bytes(s.bytes)
+            );
+            if s.phase == Phase::Empty {
+                // Nothing is left to be ended by hand.
+                if let Err(e) = self.options.emptying.set(None) {
+                    eprintln!("paritasd: {e}");
+                }
+                notifier.notify(
+                    crate::notify::Level::Info,
+                    format!("The share {share} is in its array"),
+                    format!("{moved}. None of its files is on another array's disks any more."),
+                );
+            } else {
+                notifier.notify(
+                    crate::notify::Level::Warning,
+                    format!("The share {share} was not moved wholly"),
+                    format!(
+                        "{moved}, and {} stay on another array's disks: {}. They are in the share all \
+                         the same. Close what uses them, and try again on the Shares page.",
+                        s.left_count,
+                        s.left[..s.left.len().min(5)].join("; ")
+                    ),
+                );
+            }
+            return;
+        }
         if s.phase == Phase::Empty {
             notifier.notify(
                 crate::notify::Level::Info,

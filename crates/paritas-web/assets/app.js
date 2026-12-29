@@ -2959,8 +2959,67 @@ const CACHE_MODES = {
 let lastShares = [];
 let lastSharesKey = '';
 
+// The disks of other arrays that have files of a share: it was in another
+// before. They are in the share all the same, and can be brought over.
+function strayDisks(s) {
+  const all = arraysOf(lastStatus && lastStatus.running ? lastStatus.status : null);
+  if (all.length < 2) return [];
+  const own = s.config.array ? all.find((a) => a.array_uuid === s.config.array) : all[0];
+  if (!own) return [];
+  const others = new Set(all.filter((a) => a !== own).flatMap((a) => a.devices.map((d) => d.name)));
+  return (s.on_disks || []).filter((d) => others.has(d));
+}
+
+function strayFiles(s) {
+  const e = disksNow()?.emptying;
+  const name = s.config.name;
+  const small = (...parts) => el('div', { className: 'small-text' }, ...parts);
+  const button = (label, action) => {
+    const b = el('button', { type: 'button', className: 'button small' }, label);
+    b.dataset.gather = action;
+    b.dataset.share = name;
+    return b;
+  };
+  if (e && e.share === name && e.phase !== 'planning' && e.phase !== 'planned') {
+    const total = Math.max(e.plan.bytes, e.bytes);
+    const words = e.phase === 'moving' ? `Moving its files here: ${human(e.bytes)} of ${human(total)}${e.waiting ? ` (waiting: ${e.waiting})` : ''}` : `${e.left_count} of its files could not be moved here`;
+    return small(words, ' ', ...(session.logged_in ? [e.phase === 'moving' ? null : button('Try Again', 'start'), button('Stop', 'stop')] : []));
+  }
+  const strays = strayDisks(s);
+  if (!strays.length) return null;
+  return small(`Also has files on ${strays.join(', ')}, of another array. `, session.logged_in ? button('Move Them Here…', 'plan') : null);
+}
+
+async function gather(button) {
+  const { share, gather: action } = button.dataset;
+  button.disabled = true;
+  let [ok, body] = await post('/api/empty', { action, ...(action === 'plan' ? { share } : {}) });
+  if (ok && action === 'plan') {
+    // The plan is made in the background; then it is asked for.
+    let e = null;
+    for (let i = 0; i < 600; i += 1) {
+      await new Promise((r) => setTimeout(r, 500));
+      await refresh();
+      e = disksNow()?.emptying;
+      if (!e || e.share !== share || e.phase !== 'planning') break;
+    }
+    if (!e || e.share !== share) [ok, body] = [false, { error: 'the plan was dropped' }];
+    else if (e.plan.problems.length) [ok, body] = [false, { error: e.plan.problems.join('; ') }];
+    else if (!e.plan.files) [ok, body] = [true, { done: `no file of ${share} is outside its array` }];
+    else if (window.confirm(`Move ${plural(e.plan.files, 'file', 'files')} (${human(e.plan.bytes)}) of ${share} into its array?\n\nThe share can be used meanwhile. Each copy is read back and compared before the original is deleted.`)) [ok, body] = await post('/api/empty', { action: 'start' });
+    else [ok, body] = [true, null];
+    if (!(e && e.share === share && ok && body && /being moved/.test(body.done || ''))) await post('/api/empty', { action: 'stop' });
+  }
+  button.disabled = false;
+  if (body) showNotice(ok ? 'ok' : 'crit', `${capitalise(ok ? body.done : body.error || 'That did not work')}.`);
+  lastSharesKey = '';
+  await refresh();
+  refreshShares();
+}
+
 function renderShares(body) {
-  const key = JSON.stringify([body, session.logged_in]);
+  const now = disksNow();
+  const key = JSON.stringify([body, session.logged_in, now && now.emptying && now.emptying.share ? now.emptying : null, arraysOf(lastStatus?.running ? lastStatus.status : null).map((a) => a.array_uuid)]);
   if (key === lastSharesKey) return;
   lastSharesKey = key;
   lastShares = body.shares || [];
@@ -3031,7 +3090,7 @@ function renderShares(body) {
         holdsCell(s),
         place,
         el('td', { className: 'wrap' }, rules.join(', ')),
-        el('td', { className: 'wrap' }, shareDisks(c)),
+        el('td', { className: 'wrap' }, shareDisks(c), strayFiles(s)),
         network,
         actions,
       );
@@ -5263,6 +5322,7 @@ document.addEventListener('click', (event) => {
   else if (target.dataset.member) openReplace(target.dataset.member);
   else if (target.dataset.format) openFormat(target.dataset.format);
   else if (target.dataset.shareEdit) openShare(target.dataset.shareEdit);
+  else if (target.dataset.gather) gather(target);
   else if (target.dataset.shareSnapshots) paritasSnapshots.show(target.dataset.shareSnapshots);
   else if (target.dataset.shareRemove) removeShare(target.dataset.shareRemove);
   else if (target.id === 'share-new') openShare(null);

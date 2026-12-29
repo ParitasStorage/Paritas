@@ -583,6 +583,10 @@ pub enum Request {
         /// `fill-up`, `least-used`); as its share does if not given.
         #[serde(default)]
         order: Option<String>,
+        /// For `plan`, instead of a disk: the share whose files are to be
+        /// brought into the array it belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share: Option<String>,
     },
     /// Take a data disk out of the array (see
     /// [`Array::take_out`](crate::runtime::Array::take_out)).

@@ -2160,7 +2160,11 @@ impl Backend for Demo {
         disk: Option<String>,
         to: Vec<String>,
         order: Option<String>,
+        share: Option<String>,
     ) -> Result<String, String> {
+        if share.is_some() {
+            return Err("this demo has one array only".into());
+        }
         let status = self.status()?.ok_or("the array is stopped")?;
         let disks = status
             .devices

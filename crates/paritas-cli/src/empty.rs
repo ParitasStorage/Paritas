@@ -39,6 +39,7 @@ pub fn empty_cmd(action: EmptyCommand) -> CmdResult {
             disk,
             to,
             order,
+            share: None,
         })? {
             Some(r) => done(r),
             None => Err(NOT_SERVED.into()),
@@ -47,21 +48,7 @@ pub fn empty_cmd(action: EmptyCommand) -> CmdResult {
     match action {
         EmptyCommand::Plan { disk, to, order } => {
             ask("plan", Some(disk), to, order)?;
-            loop {
-                std::thread::sleep(Duration::from_millis(300));
-                match state()? {
-                    None => return Err("the plan was dropped".into()),
-                    Some(s) if s.phase == Phase::Planning => {}
-                    Some(s) => {
-                        print(&s);
-                        if s.phase == Phase::Planned && !s.plan.problems.is_empty() {
-                            return Err(format!("{} cannot be emptied yet", s.disk).into());
-                        }
-                        println!("nothing was moved yet: `paritas empty start` does it");
-                        return Ok(());
-                    }
-                }
-            }
+            show_plan()
         }
         EmptyCommand::Start => ask("start", None, Vec::new(), None),
         EmptyCommand::Stop => ask("stop", None, Vec::new(), None),
@@ -71,6 +58,46 @@ pub fn empty_cmd(action: EmptyCommand) -> CmdResult {
                 None => println!("no disk is being emptied"),
             }
             Ok(())
+        }
+    }
+}
+
+/// `paritas share gather`.
+pub fn gather(share: String) -> CmdResult {
+    let request = Request::Empty {
+        action: "plan".into(),
+        disk: None,
+        to: Vec::new(),
+        order: None,
+        share: Some(share),
+    };
+    match ask_server(&request)? {
+        Some(r) => done(r)?,
+        None => return Err(NOT_SERVED.into()),
+    }
+    show_plan()
+}
+
+/// Waits for the plan, and shows it.
+fn show_plan() -> CmdResult {
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        match state()? {
+            None => return Err("the plan was dropped".into()),
+            Some(s) if s.phase == Phase::Planning => {}
+            Some(s) => {
+                print(&s);
+                if s.phase == Phase::Planned && !s.plan.problems.is_empty() {
+                    return Err(match s.share {
+                        Some(share) => format!("{share} cannot be moved yet").into(),
+                        None => format!("{} cannot be emptied yet", s.disk).into(),
+                    });
+                }
+                if s.plan.files > 0 || s.share.is_none() {
+                    println!("nothing was moved yet: `paritas empty start` does it");
+                }
+                return Ok(());
+            }
         }
     }
 }
@@ -111,7 +138,8 @@ const NOT_SERVED: &str = "emptying a disk needs the array served: start `paritas
 
 fn state() -> Result<Option<EmptyStatus>, Box<dyn std::error::Error>> {
     match ask_server(&Request::Status)? {
-        Some(Response::Status(s)) => Ok(s.emptying.map(|e| *e)),
+        // In whichever array it is.
+        Some(Response::Status(s)) => Ok(s.all().find_map(|a| a.emptying.as_deref().cloned())),
         Some(Response::Stopped(_)) => {
             Err("the array is stopped: start it (paritas start) first".into())
         }
@@ -174,7 +202,12 @@ pub fn describe(s: &EmptyStatus) -> Vec<String> {
         }
         Phase::Moving => {
             out.push(format!(
-                "{disk} is being emptied: {moved} of {} ({})",
+                "{disk} is being {}: {moved} of {} ({})",
+                if s.share.is_some() {
+                    "moved"
+                } else {
+                    "emptied"
+                },
                 s.plan.files,
                 human(s.plan.bytes)
             ));
@@ -185,7 +218,12 @@ pub fn describe(s: &EmptyStatus) -> Vec<String> {
             }
         }
         Phase::Left => {
-            out.push(format!("{disk}: {moved}, {} left on it:", s.left_count));
+            let place = if s.share.is_some() {
+                "where they were"
+            } else {
+                "on it"
+            };
+            out.push(format!("{disk}: {moved}, {} left {place}:", s.left_count));
             list(&mut out, &s.left);
             if s.left_count > s.left.len() as u64 {
                 out.push(format!("  and {} more", s.left_count - s.left.len() as u64));

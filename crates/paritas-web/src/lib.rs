@@ -2778,11 +2778,11 @@ impl<'a> App<'a> {
                     .filter_map(|t| t.as_str().map(str::to_string))
                     .collect();
                 let disk = text("disk");
-                log(
-                    req,
-                    &format!("{action} emptying {}", disk.as_deref().unwrap_or("a disk")),
-                );
-                Reply::done(self.backend.empty_disk(action, disk, to, text("order")))
+                let share = text("share");
+                let what = disk.as_deref().or(share.as_deref()).unwrap_or("a disk");
+                log(req, &format!("{action} emptying {what}"));
+                let order = text("order");
+                Reply::done(self.backend.empty_disk(action, disk, to, order, share))
             }
             "/api/take-out" => {
                 let Some(disk) = body["disk"].as_str() else {

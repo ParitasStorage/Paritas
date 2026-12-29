@@ -32,12 +32,17 @@ const RUN: &str = "/run/paritas";
 const PATIENCE: &str = "40";
 /// How long after it failed one is tried again; then every last of them.
 const AGAIN: [u64; 4] = [15, 30, 60, 300];
+/// How long after the user or the password was refused: many computers lock a
+/// user out who is refused too often.
+const REFUSED_AGAIN: u64 = 3600;
 /// How often one that is mounted is looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// It is told of if it is away for this long.
 const TOLD_AFTER: Duration = Duration::from_secs(600);
 /// The most of them.
 const MOST: usize = 100;
+/// Where SMB is spoken, unless another port is given.
+const SMB_PORT: u16 = 445;
 
 /// Said where they are not managed.
 pub const NOT_MANAGED: &str = "shares of other computers are mounted by Paritas on the Paritas OS \
@@ -68,6 +73,9 @@ pub struct RemoteShare {
     pub name: String,
     /// The computer: a name, or an address.
     pub host: String,
+    /// The port there, if it is not SMB's own, 445.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// The share there.
     pub share: String,
     /// A folder in it, if not all of it is wanted.
@@ -193,7 +201,17 @@ impl RemoteShare {
         } else {
             self.host = whole;
         }
-        self.host = self.host.trim_matches(['[', ']', '/']).to_owned();
+        self.host = self.host.trim_matches('/').to_owned();
+        // nas:1445, but not an IPv6 address, which has more of them.
+        if let Some((host, port)) = self.host.clone().rsplit_once(':')
+            && (!host.contains(':') || host.ends_with(']'))
+        {
+            let number = port.parse::<u16>().ok().filter(|p| *p > 0);
+            let number = number.ok_or_else(|| format!("{port:?} is not a port"))?;
+            (self.host, self.port) = (host.to_owned(), Some(number));
+        }
+        self.port = self.port.filter(|p| *p != SMB_PORT);
+        self.host = self.host.trim_matches(['[', ']']).to_owned();
         let ok = |c: char| c.is_ascii_alphanumeric() || ".-_:".contains(c);
         if self.host.is_empty() {
             return Err("give the computer's name or address".into());
@@ -274,8 +292,16 @@ impl RemoteShare {
         if self.encrypt {
             o.push("seal".into());
         }
+        if let Some(port) = self.port {
+            o.push(format!("port={port}"));
+        }
         o.join(",")
     }
+}
+
+/// Whether the other computer refused the user, from [`why`]'s words.
+fn refused(why: &str) -> bool {
+    why.contains(" refused the user ")
 }
 
 /// Whether a program was ended as it took too long, from what is said of it.
@@ -303,12 +329,19 @@ fn why(share: &RemoteShare, said: &str) -> String {
             format!("{host} has no share called {}", share.share)
         }
         Some(2 | 6 | 53) => format!("{host} has no {} in a share {}", share.folder, share.share),
+        Some(95) if share.encrypt => {
+            format!("{host} does not encrypt: it speaks no SMB 3. Do not ask for encryption there")
+        }
         Some(95) => format!(
             "{host} speaks no version of SMB that is allowed here: choose an older one if it is an \
              old device"
         ),
         Some(101 | 103 | 104 | 110 | 111 | 112 | 113 | 115) => {
-            format!("{host} does not answer: it is off, or takes no SMB")
+            let old = match share.version {
+                Version::V1 => "",
+                _ => ", or only SMB 1, as very old devices do",
+            };
+            format!("{host} does not answer: it is off, or takes no SMB{old}")
         }
         _ if said.contains("could not resolve") => format!("no computer called {host} was found"),
         _ if said.contains("unknown filesystem type") => {
@@ -504,7 +537,9 @@ impl Remotes {
             let kept = old.map(|i| &list[i]);
             // To another computer the password is not sent unasked.
             share.password = match kept {
-                Some(k) if k.host == share.host && k.user == share.user => k.password.clone(),
+                Some(k) if (&k.host, k.port, &k.user) == (&share.host, share.port, &share.user) => {
+                    k.password.clone()
+                }
                 _ => return Err("give the password again for another computer or user".into()),
             };
         }
@@ -533,10 +568,10 @@ impl Remotes {
             )),
             Err(e) => Err(format!(
                 "remote share {name} is saved, but was not connected: {e}{}",
-                if share.automatic {
-                    " (it is tried again)"
-                } else {
-                    ""
+                match (share.automatic, refused(&e)) {
+                    (false, _) => "",
+                    (true, false) => " (it is tried again)",
+                    (true, true) => " (it is tried again in an hour)",
                 }
             )),
         }
@@ -601,7 +636,10 @@ impl Remotes {
                 }
                 Err(e) => {
                     s.error = Some(e.clone());
-                    let wait = AGAIN[s.failed.min(AGAIN.len() - 1)];
+                    let wait = match refused(e) {
+                        true => REFUSED_AGAIN,
+                        false => AGAIN[s.failed.min(AGAIN.len() - 1)],
+                    };
                     s.failed += 1;
                     s.next = Some(now + Duration::from_secs(wait));
                 }
@@ -725,12 +763,13 @@ impl Remotes {
         let _going = self.going.lock().unwrap();
         std::thread::scope(|s| {
             for share in self.list() {
-                s.spawn(move || self.let_go_of(&share.name));
+                s.spawn(move || self.let_go_of(&share));
             }
         });
     }
 
-    fn let_go_of(&self, name: &str) {
+    fn let_go_of(&self, share: &RemoteShare) {
+        let name = &share.name;
         let point = self.point(name);
         let shown = point.to_string_lossy().into_owned();
         if !self.programs.mounted(&point) {
@@ -744,7 +783,8 @@ impl Remotes {
         // computer up, for 45 seconds, and taking the share off does not end
         // that. Its connection cut, it does at once.
         if let Some(address) = self.address(&point) {
-            let args = ["-K", "dst", &address, "dport", "=", ":445"];
+            let port = format!(":{}", share.port.unwrap_or(SMB_PORT));
+            let args = ["-K", "dst", &address, "dport", "=", &port];
             let _ = self.programs.run("ss", &args);
         }
         // Nor does systemd's own `umount`, which waits already.

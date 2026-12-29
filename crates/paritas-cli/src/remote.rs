@@ -428,6 +428,7 @@ pub fn remotes_cmd(action: Option<RemoteShareCommand>) -> CmdResult {
             });
             if let Some(from) = from {
                 share.host = from;
+                share.port = None;
                 (share.share, share.folder) = Default::default();
             } else if was.is_none() {
                 return Err("say which share it is: --from //computer/share".into());

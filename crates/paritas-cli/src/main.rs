@@ -263,6 +263,12 @@ enum ShareCommand {
         /// The shares; every one if none is named.
         names: Vec<String>,
     },
+    /// Bring a share's files into the array it belongs to, from the disks of
+    /// another: shows what would be moved, and `paritas empty start` does it.
+    Gather {
+        /// The share's name.
+        name: String,
+    },
     /// Create a share, or change its settings (those not given are kept).
     #[command(alias = "create")]
     Set {
@@ -3284,6 +3290,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             }
             Ok(())
         }
+        ShareCommand::Gather { name } => empty::gather(name),
         ShareCommand::Set {
             name,
             allocation,

@@ -12,6 +12,8 @@ export LC_ALL=C
 ours() { paritas --socket "$dir/run/control.sock" "$@"; }
 
 cleanup() {
+  [ -z "$holder" ] || kill "$holder" 2> /dev/null || true
+  [ -z "$writer" ] || kill "$writer" 2> /dev/null || true
   ours stop --exit > /dev/null 2>&1 || true
   for i in $(seq 1 50); do [ -n "$server" ] && kill -0 "$server" 2> /dev/null || break; sleep 0.2; done
   for f in "$dir"/*.img; do
@@ -22,7 +24,7 @@ cleanup() {
   rmdir /mnt/paritas-two-arrays-test/user/films /mnt/paritas-two-arrays-test/user/vms 2> /dev/null || true
   rmdir /mnt/paritas-two-arrays-test/disk[0-9]* /mnt/paritas-two-arrays-test/user /mnt/paritas-two-arrays-test 2> /dev/null || true
 }
-server=
+server= holder= writer=
 trap cleanup EXIT
 
 disk() { # name size_mb: a loop device on a new file
@@ -95,6 +97,37 @@ if ours share set films --disks "1,$n3" > "$dir/said" 2>&1; then fail "disks of 
 grep -q "disk $n3 belongs to another array" "$dir/said" || fail "it said: $(cat "$dir/said")"
 sha256sum "$mnt"/user/films/* "$mnt"/user/vms/* >> "$dir/sums"
 pass "a share keeps to its array"
+# Its files are brought along when it changes to the other array.
+mkdir -p "$mnt/user/films/deep/er" "$mnt/disk1/films/only/here"
+for i in 1 2 3 4 5; do head -c 2M /dev/urandom > "$mnt/user/films/deep/er/g$i"; done
+ln "$mnt/disk1/films/f1" "$mnt/disk1/films/f1too" 2> /dev/null || ln "$mnt/disk2/films/f1" "$mnt/disk2/films/f1too"
+echo held > "$mnt/user/films/held"; sleep 1000 < "$mnt/user/films/held" & holder=$!
+(cd "$mnt/user/films" && find . -type f | sort | xargs sha256sum) > "$dir/films"
+ours share set films --array Fast > /dev/null
+ours share gather films > "$dir/said" || { cat "$dir/said"; fail "no plan is made"; }
+grep -Eq '^Share films: [0-9]+ file\(s\), .* to move' "$dir/said" || fail "it said: $(cat "$dir/said")"
+[ "$(ls "$mnt"/disk[12]/films/deep/er/g? | wc -l)" = 5 ] || fail "a plan moves files"
+ours empty start | grep -q 'being moved into its array' || fail "it does not start"
+for i in $(seq 1 300); do [ "$(find "$mnt"/disk[12]/films -type f 2> /dev/null | wc -l)" -le 1 ] && break; sleep 0.2; done
+[ "$(find "$mnt"/disk[12]/films -type f | xargs -n1 basename)" = held ] || fail "left: $(find "$mnt"/disk[12]/films -type f)"
+(cd "$mnt/user/films" && sha256sum --quiet -c "$dir/films") || fail "files of the share changed"
+if ours array stop Fast > "$dir/said" 2>&1; then fail "an array that files go to is stopped"; fi
+kill $holder; wait $holder 2> /dev/null || true
+for i in $(seq 1 400); do ls -d "$mnt"/disk[12]/films > /dev/null 2>&1 || break; sleep 0.2; done
+! ls -d "$mnt"/disk[12]/films 2> /dev/null || fail "its folder is still in the other array"
+(cd "$mnt/user/films" && sha256sum --quiet -c "$dir/films") || fail "files of the share changed"
+[ "$(stat -c %h "$mnt/user/films/f1")" = 2 ] || fail "a file with two names is two now"
+for i in $(seq 1 50); do ours empty show | grep -q 'no disk is being emptied' && break; sleep 0.2; done
+ours empty show | grep -q 'no disk is being emptied' || fail "it does not end by itself: $(ours empty show)"
+ours share gather films | grep -q '^Share films: 0 file(s)' || fail "something is outside its array still"
+ours empty stop > /dev/null
+echo new > "$mnt/user/films/new"; ls "$mnt/disk$n3/films/new" "$mnt/disk$n4/films/new" 2> /dev/null | grep -q . || fail "a new file goes to the old array"
+ours share set films --array Main > /dev/null; ours share gather films > /dev/null; ours empty start > /dev/null
+for i in $(seq 1 300); do ls -d "$mnt/disk$n3/films" "$mnt/disk$n4/films" > /dev/null 2>&1 || break; sleep 0.2; done
+(cd "$mnt/user/films" && sha256sum --quiet -c "$dir/films") || fail "files of the share changed on the way back"
+sed -i '/user\/films/d' "$dir/sums"; sha256sum "$mnt"/user/films/f? >> "$dir/sums"
+for i in $(seq 1 50); do ours empty show | grep -q 'no disk is being emptied' && break; sleep 0.2; done
+pass "a share is moved to another array with its files, and back, while it is used"
 
 kill -9 "$server"; wait "$server" 2> /dev/null || true
 serve $one $two

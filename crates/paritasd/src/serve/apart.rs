@@ -133,9 +133,13 @@ impl Shared<'_> {
         };
         self.calm()?;
         let slots = crate::arrays::slots(&one.array.superblock());
-        if let Some(s) = self.emptying().filter(|s| slots.contains(&s.slot)) {
+        let touches = |s: &crate::empty::EmptyStatus| s.share.is_some() || slots.contains(&s.slot);
+        if let Some(s) = self.emptying().filter(touches) {
             if s.phase == crate::empty::Phase::Moving {
-                return Err(format!("{} is being emptied: end that first", s.disk));
+                return Err(format!(
+                    "the files of {} are being moved: end that first",
+                    s.disk
+                ));
             }
         }
         if let Some((slot, _)) = self.fs_check_running().filter(|(s, _)| slots.contains(s)) {

@@ -169,7 +169,10 @@ fn what_goes_wrong_is_said_in_words() {
         why.contains("nas refused the user or the password"),
         "{why}"
     );
-    assert!(why.ends_with("(it is tried again)"), "{why}");
+    assert!(why.ends_with("(it is tried again in an hour)"), "{why}");
+    // Not in five minutes: that would lock the user out there.
+    let next = remotes.with("Films", |s| s.next).unwrap();
+    assert!(next - Instant::now() > Duration::from_secs(3000));
     assert_eq!(remotes.info().shares[0].state, State::Failed);
     assert!(remotes.save(films(), None).unwrap_err().contains("already"));
     share = films();
@@ -183,6 +186,12 @@ fn what_goes_wrong_is_said_in_words() {
     assert!(why_of(&guest, 13).contains("does not let guests"));
     assert!(why_of(&films(), 112).contains("does not answer"));
     assert!(why_of(&films(), 95).contains("no version of SMB"));
+    let sealed = RemoteShare {
+        encrypt: true,
+        ..films()
+    };
+    assert!(why_of(&sealed, 95).contains("does not encrypt"));
+    assert!(why_of(&films(), 104).contains("or only SMB 1"));
     for nothing in ["", "timeout failed (exit status: 124)"] {
         assert!(super::why(&films(), nothing).contains("did not answer in time"));
     }
@@ -291,6 +300,24 @@ fn what_may_be_given() {
     assert_eq!(s.source(), "//NAS/My Films/new/2026");
     assert_eq!((s.domain.as_str(), s.user.as_str()), ("HOME", "anna"));
     assert!(ok(&|s| s.host = "smb://nas/".into()).is_ok_and(|s| s.host == "nas"));
+    // A port of its own; an IPv6 address has colons, too.
+    let s = ok(&|s| s.host = "//nas:1445/films".into()).unwrap();
+    assert_eq!(
+        (s.host.as_str(), s.port, s.source().as_str()),
+        ("nas", Some(1445), "//nas/films")
+    );
+    assert!(s.options(None).ends_with(",port=1445"));
+    assert!(ok(&|s| s.host = "nas:445".into()).is_ok_and(|s| s.port.is_none()));
+    assert!(
+        ok(&|s| s.host = "fd00::9".into()).is_ok_and(|s| s.host == "fd00::9" && s.port.is_none())
+    );
+    assert!(
+        ok(&|s| s.host = "[fd00::9]:1445".into())
+            .is_ok_and(|s| s.host == "fd00::9" && s.port == Some(1445))
+    );
+    assert!(
+        ok(&|s| s.host = "nas:smb".into()).is_err() && ok(&|s| s.host = "nas:0".into()).is_err()
+    );
     // Nothing that would be an option of the mount, or lead elsewhere.
     for bad in ["films,uid=0", "a\nb", "a/b", "-x"] {
         assert!(ok(&|s| s.share = bad.into()).is_err(), "{bad}");

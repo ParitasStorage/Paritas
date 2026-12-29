@@ -234,8 +234,8 @@
     else if (here && e.phase === 'left') parts = left(e);
     else if (here) parts = empty(e, device);
     else if (e && e.phase !== 'planning' && e.phase !== 'planned') {
-      const link = el('a', { href: diskHref(e.disk) }, capitalise(e.disk));
-      parts = [el('p', {}, link, e.phase === 'moving' ? ' is being emptied: one disk at a time.' : ' was emptied and gets no new files. Use it again before emptying another.')];
+      const link = e.share ? el('a', { href: '#/shares' }, `The share ${e.share}`) : el('a', { href: diskHref(e.disk) }, capitalise(e.disk));
+      parts = [el('p', {}, link, e.share ? ' is being moved into its array: one thing at a time.' : e.phase === 'moving' ? ' is being emptied: one disk at a time.' : ' was emptied and gets no new files. Use it again before emptying another.')];
     } else parts = form(s, device.name);
     $('empty-body').replaceChildren(...parts.filter(Boolean));
   }

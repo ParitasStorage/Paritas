@@ -2298,7 +2298,14 @@ impl Shared<'_> {
                 disk,
                 to,
                 order,
-            } => self.empty(&action, disk.as_deref(), &to, order.as_deref()),
+                share,
+            } => self.empty(
+                &action,
+                disk.as_deref(),
+                &to,
+                order.as_deref(),
+                share.as_deref(),
+            ),
             Request::TakeOut { disk, with_files } => self.take_out(&disk, with_files),
             Request::Users => {
                 return match crate::users::list() {
