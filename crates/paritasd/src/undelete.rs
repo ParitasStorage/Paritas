@@ -1,0 +1,179 @@
+//! Getting deleted files back from a disk (`paritas undelete`): what the
+//! filesystem still knows of them, read from the device, which is only read.
+//!
+//! Parity does not help here, as it follows what is deleted. What does is
+//! that a filesystem forgets a file by giving its room free: the data stays
+//! until something else is written there.
+
+pub mod xfs;
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// What is left of a deleted file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// The filesystem's number for it.
+    pub inode: u64,
+    /// Its name with the folders it was in, as far as known.
+    pub path: Option<String>,
+    /// What its first bytes say that it is: `mkv`, `jpg`.
+    pub kind: Option<String>,
+    /// Its size, if that is known.
+    pub size: Option<u64>,
+    /// The room it had, in whole blocks.
+    pub bytes: u64,
+    /// How much of that was given to other files since.
+    pub overwritten: u64,
+    /// Whether more of it may have been elsewhere: a file in very many pieces.
+    pub cut: bool,
+    /// Its pieces.
+    #[serde(skip)]
+    pub pieces: Vec<Piece>,
+}
+
+/// A piece of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// Where in the file, in bytes.
+    pub at: u64,
+    /// Where on the device.
+    pub from: u64,
+    /// How long it is.
+    pub bytes: u64,
+    /// Room that was set aside and never written: it reads as zeros.
+    pub unwritten: bool,
+}
+
+/// Reads `buf.len()` bytes at `at`.
+pub(crate) fn read_at(disk: &mut (impl Read + Seek), at: u64, buf: &mut [u8]) -> io::Result<()> {
+    disk.seek(SeekFrom::Start(at))?;
+    disk.read_exact(buf)
+}
+
+/// What the first bytes of a file say that it is.
+pub fn kind_of(head: &[u8]) -> Option<&'static str> {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..).is_some_and(|h| h.starts_with(magic));
+    let known: &[(usize, &[u8], &str)] = &[
+        (0, b"\xff\xd8\xff", "jpg"),
+        (0, b"\x89PNG\r\n", "png"),
+        (0, b"GIF8", "gif"),
+        (0, b"%PDF-", "pdf"),
+        (0, b"\x1aE\xdf\xa3", "mkv"),
+        (4, b"ftypqt", "mov"),
+        (4, b"ftyphei", "heic"),
+        (4, b"ftypM4A", "m4a"),
+        (4, b"ftyp", "mp4"),
+        (8, b"AVI ", "avi"),
+        (8, b"WAVE", "wav"),
+        (8, b"WEBP", "webp"),
+        (0, b"ID3", "mp3"),
+        (0, b"fLaC", "flac"),
+        (0, b"OggS", "ogg"),
+        (0, b"PK\x03\x04", "zip"),
+        (0, b"7z\xbc\xaf\x27\x1c", "7z"),
+        (0, b"Rar!\x1a\x07", "rar"),
+        (0, b"\x1f\x8b\x08", "gz"),
+        (0, b"\xfd7zXZ\0", "xz"),
+        (0, b"\x28\xb5\x2f\xfd", "zst"),
+        (0, b"SQLite format 3\0", "sqlite"),
+        (0, b"QFI\xfb", "qcow2"),
+        (0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "doc"),
+        (257, b"ustar", "tar"),
+        (0x8001, b"CD001", "iso"),
+    ];
+    let found = known.iter().find(|(offset, magic, _)| at(*offset, magic));
+    found.map(|(_, _, kind)| *kind)
+}
+
+/// Writes what is left of `file` to `out`, which is empty. Where its size is
+/// not known, the zeros at the end are left off. How long it is then.
+pub fn copy_out(
+    disk: &mut (impl Read + Seek),
+    file: &Deleted,
+    out: &mut (impl Write + Seek),
+) -> io::Result<u64> {
+    let mut buf = vec![0; 1 << 20];
+    // The end of the last data that is not zeros.
+    let mut end = 0;
+    let written = file.pieces.iter().filter(|p| !p.unwritten);
+    for piece in written {
+        let mut done = 0;
+        while done < piece.bytes {
+            let n = buf.len().min((piece.bytes - done) as usize);
+            let within = file
+                .size
+                .map_or(u64::MAX, |s| s.saturating_sub(piece.at + done));
+            let n = n.min(within.try_into().unwrap_or(usize::MAX));
+            if n == 0 {
+                break;
+            }
+            read_at(disk, piece.from + done, &mut buf[..n])?;
+            if let Some(last) = buf[..n].iter().rposition(|b| *b != 0) {
+                out.seek(SeekFrom::Start(piece.at + done))?;
+                out.write_all(&buf[..=last])?;
+                end = piece.at + done + last as u64 + 1;
+            }
+            done += n as u64;
+        }
+    }
+    match file.size {
+        // The rest are zeros.
+        Some(size) if size > end => {
+            out.seek(SeekFrom::Start(size - 1))?;
+            out.write_all(&[0])?;
+            Ok(size)
+        }
+        _ => Ok(end),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn a_file_in_pieces_is_put_together() {
+        let mut disk = vec![0u8; 64];
+        disk[8..12].copy_from_slice(b"tail");
+        disk[32..40].copy_from_slice(b"headhead");
+        let piece = |at, from, unwritten| Piece {
+            at,
+            from,
+            bytes: 8,
+            unwritten,
+        };
+        let mut file = Deleted {
+            inode: 1,
+            path: None,
+            kind: None,
+            size: None,
+            bytes: 24,
+            overwritten: 0,
+            cut: false,
+            pieces: vec![piece(0, 32, false), piece(8, 40, true), piece(16, 8, false)],
+        };
+        let mut disk = Cursor::new(disk);
+        let mut back = |file: &Deleted| {
+            let mut out = Cursor::new(Vec::new());
+            let long = copy_out(&mut disk, file, &mut out).unwrap();
+            assert_eq!(long, out.get_ref().len() as u64);
+            out.into_inner()
+        };
+        assert_eq!(back(&file), b"headhead\0\0\0\0\0\0\0\0tail");
+        file.size = Some(18);
+        assert_eq!(back(&file), b"headhead\0\0\0\0\0\0\0\0ta");
+        file.size = Some(22);
+        assert_eq!(back(&file), b"headhead\0\0\0\0\0\0\0\0tail\0\0");
+    }
+
+    #[test]
+    fn what_it_is() {
+        assert_eq!(kind_of(b"\0\0\0\x18ftypisom"), Some("mp4"));
+        assert_eq!(kind_of(b"RIFF\0\0\0\0WAVE"), Some("wav"));
+        assert_eq!(kind_of(b"hello"), None);
+        assert_eq!(kind_of(b""), None);
+    }
+}

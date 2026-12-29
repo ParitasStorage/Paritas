@@ -82,6 +82,7 @@ pub mod tailscale;
 pub mod topology;
 pub mod totp;
 pub mod transfers;
+pub mod undelete;
 pub mod units;
 pub mod update;
 pub mod ups;
