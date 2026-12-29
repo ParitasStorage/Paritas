@@ -1771,6 +1771,23 @@ fn shares_of_other_computers() {
     assert_ne!(send("/api/remotes", bad).0, 200);
 }
 
+/// Tools › Open Files.
+#[test]
+fn the_files_in_use() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/open-files.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/open-files")).status, 401);
+    let open = json(&get_in(&app, "/api/open-files"))["open"].clone();
+    let files = open["files"].as_array().unwrap();
+    let film = files
+        .iter()
+        .find(|f| f["name"] == "kids/birthday.mp4")
+        .unwrap();
+    assert_eq!(film["users"][0]["kind"], "smb");
+    assert_eq!(film["places"], json!(["disk 1"]));
+}
+
 /// Storage › Array: what each disk is attached to.
 #[test]
 fn what_the_disks_are_attached_to() {

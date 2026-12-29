@@ -176,8 +176,13 @@ pass "a second array is checked, and gets a disk, by itself"
 p3=$(disk p3 420); d6=$(disk d6 380); d7=$(disk d7 400)
 ours swap "disk$n3" "$d6" > /dev/null || fail "a disk of the second array is not changed"
 ours swap disk1 "$d7" > /dev/null || fail "not one in each array at the same time"
-if ours swap --cancel > "$dir/said" 2>&1; then fail "one of two changes is ended without saying which"; fi
-grep -q 'say in which' "$dir/said" || fail "it said: $(cat "$dir/said")"
+if ours swap --cancel > "$dir/said" 2>&1; then
+  # Right only if the first of them was done already: these disks are fast.
+  ours status | grep -Eq "^ *disk $n3 +$d6 .* active" || fail "one of two changes is ended without saying which"
+  ours swap disk1 "$d7" --erase > /dev/null || fail "an ended change is not made again"
+else
+  grep -Eq 'say in which|no disk is being changed' "$dir/said" || fail "it said: $(cat "$dir/said")"
+fi
 write disk2 h; write "disk$n4" i
 until_status "^ *disk $n3 +$d6 .* active"; until_status "^ *disk 1 +$d7 .* active"
 right
@@ -203,11 +208,16 @@ if ours array stop Main > "$dir/said" 2>&1; then fail "the first array is stoppe
 sleep 1000 < "$mnt/disk$n4/d1" & holder=$!
 if ours array stop Fast > "$dir/said" 2>&1; then fail "an array in use is stopped"; fi
 grep -q 'Fast goes on: .*in use' "$dir/said" || fail "it said: $(cat "$dir/said")"
+grep -q 'Open there: .*d1' "$dir/said" || fail "it does not name the file: $(cat "$dir/said")"
+ours open-files > "$dir/said"; grep -A3 "disk$n4/d1$" "$dir/said" | grep -q "used by sleep (pid $holder)" || { cat "$dir/said"; fail "who uses it is not listed"; }
 right
 kill $holder; wait $holder 2> /dev/null || true
+ours share set onfast --array Fast > /dev/null
 ours array stop Fast | grep -q 'Fast is stopped' || fail "it does not stop"
 ours array | grep -q "^Fast .*; stopped$" || fail "it is not listed as stopped: $(ours array)"
 ! ours status | grep -q "disk $n3 " || fail "its disks are still there"
+ours share list | grep -A3 '^onfast' | grep -q 'its array Fast is stopped' || { ours share list; fail "a share of a stopped array does not say so"; }
+ours share remove onfast > /dev/null
 [ -b /dev/ublkb1 ] && ! [ -b "/dev/ublkb$((n3 - 1))" ] || fail "its devices are still there"
 paritas check --array "$b" $two > "$dir/check" 2>&1 && grep -Eq '(^|[^0-9])0 mismatch' "$dir/check" || { cat "$dir/check"; fail "it was not closed cleanly"; }
 for i in 1 2 3; do ours array start Fast | grep -q 'Fast is started' || fail "it does not start again"; right; [ $i = 3 ] || ours array stop Fast > /dev/null || fail "it does not stop again"; done

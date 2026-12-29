@@ -153,9 +153,10 @@ impl Shared<'_> {
             let users = crate::fs::users_of(point);
             if !users.is_empty() {
                 return Err(format!(
-                    "{} is in use by {}; close what uses it",
+                    "{} is in use by {}; close what uses it{}",
                     point.display(),
-                    users.join(", ")
+                    users.join(", "),
+                    crate::open_files::open_there(point)
                 ));
             }
         }

@@ -59,6 +59,7 @@
 //! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `GET /api/hardware` | `{"hardware":{…}}` ([`Hardware`](paritasd::hardware::Hardware)): the system (processor, memory, board, firmware, sensors) and its PCI and USB devices with their drivers. Logged in. |
+//! | `GET /api/open-files` | `{"open":{"files":[…],"left_out":0}}` ([`OpenFiles`](paritasd::open_files::OpenFiles)): the files in use, by whom and by what. Logged in. |
 //! | `GET /api/drives` | `{"drives":{"parts":[…],"drives":[…]}}` ([`Topology`](paritasd::topology::Topology)): what each disk is attached to: controllers, SAS expanders, USB hubs. Logged in. |
 //! | `GET /api/hardware/kernel-log` | `{"log":{"boot_time":…,"messages":[…]}}` ([`KernelLog`](paritasd::hardware::KernelLog)): the kernel's messages since the system started. Logged in. |
 //! | `GET /api/diagnostics` | The diagnostics report, as a text file to download: versions, hardware, the array, settings and recent logs, with personal and sensitive details taken out ([`paritasd::diagnostics`]). Logged in. |
@@ -239,6 +240,7 @@ const GROW_JS: &str = include_str!("../assets/grow.js");
 const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
+const OPEN_FILES_JS: &str = include_str!("../assets/open-files.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const ACTIONS_JS: &str = include_str!("../assets/actions.js");
@@ -687,6 +689,7 @@ impl<'a> App<'a> {
             "/arrays.js" => Reply::new(200, "text/javascript; charset=utf-8", ARRAYS_JS),
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
+            "/open-files.js" => Reply::new(200, "text/javascript; charset=utf-8", OPEN_FILES_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/actions.js" => Reply::new(200, "text/javascript; charset=utf-8", ACTIONS_JS),
@@ -786,6 +789,13 @@ impl<'a> App<'a> {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.arrays() {
                     Ok(a) => Reply::json(200, json!({ "arrays": a })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
+            "/api/open-files" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.open_files() {
+                    Ok(o) => Reply::json(200, json!({ "open": o })),
                     Err(why) => Reply::error(502, &why),
                 },
             },

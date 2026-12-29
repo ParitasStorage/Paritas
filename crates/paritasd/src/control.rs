@@ -726,6 +726,8 @@ pub enum Request {
         /// All that is chosen.
         settings: crate::allowlist::AllowlistSettings,
     },
+    /// The files in use, by whom and by what (see [`crate::open_files`]).
+    OpenFiles,
     /// The shares of other computers mounted here (see [`crate::remotes`]).
     Remotes,
     /// Keep one, new or changed, and mount it.
@@ -1258,6 +1260,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::OpenFiles
                 | Request::Remotes
                 | Request::Allowlist
                 | Request::SpinUp
@@ -1373,6 +1376,8 @@ pub enum Response {
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Acme`].
     Acme(crate::acme::AcmeInfo),
+    /// The answer to [`Request::OpenFiles`].
+    OpenFiles(crate::open_files::OpenFiles),
     /// The answer to [`Request::Remotes`].
     Remotes(Box<crate::remotes::RemotesInfo>),
     /// The answer to [`Request::Tailscale`].

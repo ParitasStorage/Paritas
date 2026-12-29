@@ -844,6 +844,10 @@ pub trait Backend: Send + Sync {
     fn drives(&self) -> Result<paritasd::topology::Topology, String> {
         Err(HARDWARE_HERE.into())
     }
+    /// The files in use (Tools › Open Files).
+    fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
+        Err(HARDWARE_HERE.into())
+    }
     /// The kernel's messages (Tools › Hardware › Kernel Log).
     fn kernel_log(&self) -> Result<paritasd::hardware::KernelLog, String> {
         Err(HARDWARE_HERE.into())
@@ -1741,6 +1745,15 @@ mod socket {
             settings: paritasd::allowlist::AllowlistSettings,
         ) -> Result<String, String> {
             self.done(&Request::SetAllowlist { settings })
+        }
+
+        fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
+            match self.ask(&Request::OpenFiles)? {
+                Some(Response::OpenFiles(o)) => Ok(o),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
         }
 
         fn arrays(&self) -> Result<Vec<paritasd::arrays::ArrayInfo>, String> {

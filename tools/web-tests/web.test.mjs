@@ -147,7 +147,7 @@ nodeTest('every page of the menu, its tabs and the guides open, fit, and have th
 });
 
 test('the tools are together, and open at their old addresses', async () => {
-  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Mirror Backup,Console,Packages,Hardware');
+  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Mirror Backup,Open Files,Console,Packages,Hardware');
   await d.load('files');
   await d.until('/File Explorer/.test(document.title)');
   assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
@@ -1531,6 +1531,22 @@ test('the arrays are listed, each started and stopped by itself, and a further o
   assert.equal(await d.js('document.getElementById("assign-apply").innerText'), 'Create array');
   await d.js('document.getElementById("assign-back").click()');
   await d.until('!document.getElementById("assign-intro-array").hidden');
+});
+
+test('the files in use are listed with who uses them, folders only when asked', async () => {
+  await d.go('open-files');
+  await d.until('document.querySelectorAll("#of-rows tr").length === 3');
+  const rows = () => d.js('JSON.stringify([...document.querySelectorAll("#of-rows tr")].map((r) => [...r.cells].map((c) => c.innerText.replace(/\\s+/g, " ").trim())))').then(JSON.parse);
+  assert.deepEqual((await rows())[1], ['media/kids/birthday.mp4', 'Disk 1', '1.8 GiB', 'alice over SMB from 192.168.1.42']);
+  assert.match((await rows())[0][0], /Open to Write$/);
+  await d.js('document.getElementById("of-folders").click()');
+  assert.equal((await rows()).length, 4);
+  await d.js('(() => { const f = document.getElementById("of-filter"); f.value = "jellyfin disk"; f.dispatchEvent(new Event("input")); })()');
+  assert.deepEqual((await rows()).map((r) => r[3]), ['Container media-jellyfin-1']);
+  assert.equal(await d.js('document.getElementById("of-count").textContent'), '1 of 4 files');
+  await d.js('(() => { const f = document.getElementById("of-filter"); f.value = "nothing such"; f.dispatchEvent(new Event("input")); })()');
+  assert.equal(await d.js('document.getElementById("of-none").textContent'), 'No file in use matches.');
+  await d.js('(() => { const f = document.getElementById("of-filter"); f.value = ""; f.dispatchEvent(new Event("input")); document.getElementById("of-folders").click(); })()');
 });
 
 test('what the disks are attached to is drawn, one shelf behind the other', async () => {

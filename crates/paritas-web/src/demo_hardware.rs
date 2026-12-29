@@ -84,6 +84,55 @@ fn zigbee() -> UsbDevice {
     }
 }
 
+/// The files in use in the demo.
+pub fn open_files() -> paritasd::open_files::OpenFiles {
+    use paritasd::open_files::{Kind, OpenFile, OpenFiles, User};
+    let user = |kind, name: &str, from: Option<&str>, pid| User {
+        kind,
+        name: name.into(),
+        from: from.map(str::to_owned),
+        pids: vec![pid],
+    };
+    let file = |share: Option<&str>, name: &str, place: &str, mib: u64, user| OpenFile {
+        path: match share {
+            Some(share) => PathBuf::from(format!("/mnt/user/{share}/{name}")),
+            None => name.into(),
+        },
+        share: share.map(str::to_owned),
+        name: name.into(),
+        places: vec![place.into()],
+        bytes: Some(mib << 20),
+        users: vec![user],
+        ..OpenFile::default()
+    };
+    let alice = || user(Kind::Smb, "alice", Some("192.168.1.42"), 1204);
+    let mut machine = file(
+        None,
+        "/mnt/cache/vms/homeassistant/disk.qcow2",
+        "cache",
+        14_336,
+        user(Kind::Machine, "homeassistant", None, 2310),
+    );
+    machine.writing = true;
+    let mut folder = file(Some("media"), "kids", "disk 1", 0, alice());
+    (folder.folder, folder.bytes) = (true, None);
+    OpenFiles {
+        files: vec![
+            machine,
+            folder,
+            file(Some("media"), "kids/birthday.mp4", "disk 1", 1_840, alice()),
+            file(
+                Some("media"),
+                "movies/Big Buck Bunny (2008).mkv",
+                "disk 2",
+                691,
+                user(Kind::Container, "media-jellyfin-1", None, 3127),
+            ),
+        ],
+        left_out: 0,
+    }
+}
+
 /// What the demo's disks are attached to: `disks` with their sizes and models.
 /// A SAS card with two shelves, one behind the other, and what the board has.
 pub fn drives(disks: Vec<(PathBuf, u64, Option<String>)>) -> Topology {

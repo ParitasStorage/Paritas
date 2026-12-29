@@ -386,6 +386,12 @@ enum Command {
     /// Show what each disk is attached to: controllers, SAS expanders one
     /// behind the other, port multipliers and USB hubs, as a tree.
     Drives,
+    /// Show which files are in use, by whom and by what.
+    OpenFiles {
+        /// Folders too: those that programs are in.
+        #[arg(long)]
+        folders: bool,
+    },
     /// Create a new array. Destroys everything on the named disks.
     Create {
         /// A parity disk, in row order (P, then Q, …). Repeat for more.
@@ -1050,6 +1056,7 @@ fn main() -> ExitCode {
         Command::Certificate { action } => certificate(action),
         Command::Scan { devices } => scan(devices),
         Command::Drives => drives_cmd(),
+        Command::OpenFiles { folders } => open_files_cmd(folders),
         Command::Create {
             parity,
             without_parity: _,
@@ -1200,6 +1207,16 @@ fn drives_cmd() -> CmdResult {
         _ => Vec::new(),
     };
     uses.extend(members.into_iter().filter_map(|m| Some((m.disk?, m.name))));
+    // The disks of the arrays that are not started: only said of others.
+    if let Ok(Some(Response::Arrays(arrays))) = ask_server(&Request::Arrays) {
+        for a in arrays.into_iter().filter(|a| !a.served) {
+            let of = match a.name {
+                Some(name) => format!("of {name}, which is stopped"),
+                None => "of an array that is not known here".into(),
+            };
+            uses.extend(a.devices.into_iter().map(|d| (d, of.clone())));
+        }
+    }
     let role = |d: &Path| {
         let of = uses.iter().find(|(disk, _)| disk == d);
         of.map(|(_, name)| name.clone())
@@ -1210,6 +1227,41 @@ fn drives_cmd() -> CmdResult {
     }
     for line in paritasd::topology::lines(&tree, &role) {
         println!("{line}");
+    }
+    Ok(())
+}
+
+/// `paritas open-files`.
+fn open_files_cmd(folders: bool) -> CmdResult {
+    let open = match ask_server(&Request::OpenFiles)? {
+        Some(Response::OpenFiles(open)) => open,
+        Some(other) => return done(other),
+        None => paritasd::open_files::read(Path::new(paritasd::fs::DEFAULT_MOUNT_ROOT)),
+    };
+    let shown: Vec<_> = open.files.iter().filter(|f| folders || !f.folder).collect();
+    if shown.is_empty() {
+        println!("no file is in use");
+    }
+    for f in shown {
+        println!("{}{}", f.path.display(), if f.folder { "/" } else { "" });
+        let mut about = f.places.clone();
+        about.extend(f.bytes.map(human));
+        about.extend(f.writing.then(|| "open to write".into()));
+        about.extend(f.deleted.then(|| "deleted".into()));
+        if !about.is_empty() {
+            println!("  {}", about.join(", "));
+        }
+        for user in &f.users {
+            let pids: Vec<String> = user.pids.iter().map(u32::to_string).collect();
+            let pids = match pids.is_empty() {
+                true => String::new(),
+                false => format!(" (pid {})", pids.join(", ")),
+            };
+            println!("  used by {}{pids}", user.words());
+        }
+    }
+    if open.left_out > 0 {
+        println!("and {} more", open.left_out);
     }
     Ok(())
 }
@@ -1227,6 +1279,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Shares(_)
         | Response::Users(_)
         | Response::Arrays(_)
+        | Response::OpenFiles(_)
         | Response::Tailscale(_)
         | Response::Remotes(_)
         | Response::MirrorReceiving(_)

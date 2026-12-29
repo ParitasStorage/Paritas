@@ -2035,3 +2035,12 @@ pre.diag-text { max-height: 70vh; }
 #stick-copy { margin-top: 0.75rem; }
 #stick-copy select { max-width: 100%; }
 #stick-copy progress { width: 100%; }
+
+/* Tools › Open Files: who uses a file matters most, so that it is in sight on
+   a phone too. */
+#of-table { margin-bottom: 0.75rem; }
+#of-rows td.wrap { overflow-wrap: anywhere; white-space: normal; }
+@media (max-width: 640px) {
+  #of-table th:nth-child(3), #of-table td:nth-child(3) { display: none; }
+  #of-rows td.wrap { min-width: 7rem; }
+}

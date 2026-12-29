@@ -2492,6 +2492,7 @@ impl Backend for Demo {
             connected: members.iter().filter(|m| m.disk.is_some()).count(),
             members: members.len(),
             served: running.is_some(),
+            devices: members.iter().filter_map(|m| m.disk.clone()).collect(),
         }])
     }
 
@@ -3113,6 +3114,13 @@ impl Backend for Demo {
 
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Ok(crate::demo_hardware::hardware())
+    }
+
+    fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
+        if self.status()?.is_none() {
+            return Ok(Default::default());
+        }
+        Ok(crate::demo_hardware::open_files())
     }
 
     fn drives(&self) -> Result<paritasd::topology::Topology, String> {

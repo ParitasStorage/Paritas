@@ -100,6 +100,21 @@ SAS9300-8i  (Serial Attached SCSI controller, SAS3008, 01:00.0)
       /dev/sdb  3.6 TiB, bay 0, 6 Gbit/s, disk 2
 ```
 
+### `paritas open-files [--folders]`
+
+Lists the files in use in the shares, on the array's disks, on the cache and in mounted remote shares: where each is, its size, whether
+it is open to write or was deleted meanwhile, and who uses it: a user over SMB and their computer, a computer over NFS, a container, a virtual
+machine, Paritas itself or another program. The page shows the same under *Tools › Open Files*. Read-only.
+
+`--folders` adds the folders that programs are in: nothing is read from them, but a disk cannot be unmounted either while one is on it. NFS
+clients are named with NFS 4 only. The files of containers that lie in Docker's own folder are not listed.
+
+```text
+/mnt/user/media/kids/birthday.mp4
+  disk 1, 1.8 GiB
+  used by alice over SMB from 192.168.1.42 (pid 1204)
+```
+
 ### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`
 
 Creates a new array. **Destroys everything on the named disks.**

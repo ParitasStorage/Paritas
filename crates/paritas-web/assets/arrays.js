@@ -120,5 +120,5 @@
   });
   $('array-new').addEventListener('click', () => paritasAssign.make());
 
-  window.paritasArrays = { show, render: () => route === 'storage' && draw() };
+  window.paritasArrays = { show, known: () => arrays || [], render: () => route === 'storage' && draw() };
 })();

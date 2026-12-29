@@ -2913,11 +2913,24 @@ mod sys {
     /// unmounts the disks mounted to browse that were unplugged. Returns a
     /// line for each disk unplugged so.
     pub fn housekeeping(mount_root: &Path, jobs: &FileJobs) -> Vec<String> {
+        tidy(mount_root, jobs, false);
+        unplugged(mount_root)
+    }
+
+    /// The same in the shares of other computers: apart, as it waits for a
+    /// computer that does not answer.
+    pub fn far_housekeeping(mount_root: &Path, jobs: &FileJobs) {
+        tidy(mount_root, jobs, true);
+    }
+
+    /// Removes what was left over, here or `far` away.
+    fn tidy(mount_root: &Path, jobs: &FileJobs, far: bool) {
+        let is_far = |place: &str| place.starts_with("remote/");
         let kept = jobs.trash_kept();
         let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
         let quiet = AtomicBool::new(false);
         for root in roots_in(&info, mount_root) {
-            if root.place.starts_with("share/") {
+            if root.place.starts_with("share/") || is_far(&root.place) != far {
                 continue;
             }
             let Ok(p) = open_place(mount_root, &root.place) else {
@@ -2959,8 +2972,16 @@ mod sys {
             }
         }
         for up in jobs.stale_uploads() {
-            let _ = abort_upload(mount_root, &up.place, &up.temp);
+            if is_far(&up.place) == far {
+                let _ = abort_upload(mount_root, &up.place, &up.temp);
+            }
         }
+    }
+
+    /// Takes off the unassigned disks that were unplugged while mounted, and
+    /// says which.
+    fn unplugged(mount_root: &Path) -> Vec<String> {
+        let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
         let mut gone = Vec::new();
         for line in info.lines() {
             let Some((left, right)) = line.split_once(" - ") else {

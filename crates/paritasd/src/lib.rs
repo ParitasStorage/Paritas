@@ -53,6 +53,7 @@ pub mod mirror;
 pub mod mirror_backup;
 pub mod names;
 pub mod notify;
+pub mod open_files;
 pub mod pace;
 pub mod packages;
 pub mod plans;

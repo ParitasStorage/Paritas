@@ -523,6 +523,9 @@ pub struct ArrayInfo {
     /// Whether it is started now.
     #[serde(default)]
     pub served: bool,
+    /// Its disks that are connected.
+    #[serde(default)]
+    pub devices: Vec<PathBuf>,
 }
 
 /// The arrays that `known` names, in its order, then the others of `found`.
@@ -535,6 +538,7 @@ fn list(known: &ArraysFile, found: &[FoundArray]) -> Vec<ArrayInfo> {
         let here = of(&uuid);
         ArrayInfo {
             served: false,
+            devices: here.map_or_else(Vec::new, |a| a.disks.clone()),
             connected: here.map_or(0, |a| a.disks.len()),
             members: here.map_or(0, |a| a.superblock.members.len()),
             disks: here.map_or(disks, |a| numbers(&a.superblock)),

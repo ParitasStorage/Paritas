@@ -774,6 +774,15 @@ fn file_housekeeping(options: &ServeOptions) {
     let Some(root) = options.mount_root.clone() else {
         return;
     };
+    let (far_root, far_files) = (root.clone(), options.files.clone());
+    let _ = thread::Builder::new()
+        .name("paritas-files-far".into())
+        .spawn(move || {
+            loop {
+                crate::files::far_housekeeping(&far_root, &far_files);
+                thread::sleep(Duration::from_secs(30));
+            }
+        });
     let files = options.files.clone();
     let notifier = options.notifier.clone();
     let _ = thread::Builder::new()
@@ -873,6 +882,13 @@ fn answer_common(
             }),
             Err(why) => Response::Error(why),
         });
+    }
+    if let Request::OpenFiles = req {
+        let root = options.mount_root.as_deref();
+        return Ok(Response::OpenFiles(match root {
+            Some(root) => crate::open_files::read(root),
+            None => Default::default(),
+        }));
     }
     let req = match crate::arrays::answer(&options.shares_file, req) {
         Ok(answer) => return Ok(answer),
@@ -2420,6 +2436,7 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::OpenFiles
             | Request::Remotes
             | Request::SaveRemote { .. }
             | Request::ActOnRemote { .. }
@@ -3530,11 +3547,25 @@ impl Shared<'_> {
             .into_iter()
             .map(|(config, configured)| {
                 let point = self.user_root().map(|r| r.join(&config.name));
-                let mount_point = point.filter(|p| crate::shares::is_mount_point(p));
+                let mut mount_point = point.filter(|p| crate::shares::is_mount_point(p));
                 let on_cache = cache
                     .as_ref()
                     .is_some_and(|c| crate::shares::host_path(&c.join(&config.name)).is_dir());
                 let (size, counting) = self.sizes.of(&config.name);
+                let mut error = errors.get(&config.name).cloned();
+                if !on_cache && self.array_of(&config).is_none() {
+                    // Mounted, with no disk in it.
+                    mount_point = None;
+                    let known = crate::arrays::ArraysFile::load(&crate::arrays::file_beside(
+                        &self.shares_file,
+                    ));
+                    let known = known.unwrap_or_default().arrays.into_iter();
+                    let mut its = known.filter(|k| Some(&k.uuid) == config.array.as_ref());
+                    error = Some(match its.next() {
+                        Some(its) => format!("its array {} is stopped", its.name),
+                        None => "its array is not known here".into(),
+                    });
+                }
                 ShareStatus {
                     size,
                     counting,
@@ -3553,7 +3584,7 @@ impl Shared<'_> {
                     space: mount_point.as_deref().and_then(crate::fs::space),
                     warnings: self.export_warnings(&config),
                     mount_point,
-                    error: errors.get(&config.name).cloned(),
+                    error,
                     configured,
                     config,
                 }
@@ -4464,9 +4495,10 @@ fn unmount_busy(point: &Path) -> std::result::Result<(), String> {
             format!("{} cannot be unmounted: {e}", point.display())
         } else {
             format!(
-                "{} is in use by {}; close what uses it",
+                "{} is in use by {}; close what uses it{}",
                 point.display(),
-                users.join(", ")
+                users.join(", "),
+                crate::open_files::open_there(point)
             )
         }
     })
@@ -5317,6 +5349,7 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::OpenFiles
             | Request::Remotes
             | Request::SaveRemote { .. }
             | Request::ActOnRemote { .. }

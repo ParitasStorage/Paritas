@@ -62,6 +62,13 @@
         });
       }
     }
+    // Those of an array that is stopped, or not known here, beside this one.
+    for (const a of window.paritasArrays ? window.paritasArrays.known() : []) {
+      if (a.served) continue;
+      for (const disk of a.devices || []) {
+        if (!out.has(disk)) out.set(disk, { role: 'data', name: a.name ? `${a.name} · Stopped` : 'Unknown Array', href: '#/storage' });
+      }
+    }
     const cache = running ? lastStatus.status.cache : null;
     const cacheDisks = cache ? [cache.disk, ...((cache.mirror && cache.mirror.halves) || []).map((h) => h.disk)] : [];
     for (const disk of cacheDisks) {
