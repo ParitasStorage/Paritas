@@ -1196,7 +1196,7 @@ A notification tells how it ended. The web page has it on each disk's page,
 under *Filesystem*, with *Repair* when something is wrong. Stopping the array cuts a
 check short, and waits for a repair.
 
-### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | remove <NAME> [--delete-files]`
+### `paritas share list | size [NAMES]... | set <NAME> [OPTIONS] | rename <NAME> <TO> | bin <NAME> [--restore <PATH>... | --empty] | doubles [--clean] | remove <NAME> [--delete-files]`
 
 User shares, as on Unraid: a share named `media` is the folder `media` at
 the top of each data disk's filesystem (`/mnt/disk1/media`,
@@ -1274,6 +1274,18 @@ and the `users` group, and are writable by the group (`0664`, folders
 `2775`), so users who may write to a share can change each other's files
 there; share folders made by Paritas are owned by root and the `users`
 group, writable by it.
+
+#### `paritas share doubles [--clean]`
+
+Looks for files of the shares that are on more than one data disk. A power cut while the mover ran, or while a disk was emptied, could leave
+some with versions before 0.9.13. The share shows the one on the first of the disks, and what is changed goes there: the other one takes room, and
+may be out of date.
+
+`--clean` removes the second one where both are the same to the last byte, with the same owner, mode, time and extended attributes. Different ones are
+only listed, with which of them is in the share: look at both under `/mnt/disk<N>`, and delete the one that is not wanted. Every folder is
+looked at, which spins the disks up.
+
+The server looks once by itself, some minutes after its first start with 0.9.13, and sends a notification if there are any. It never removes one unasked.
 
 ### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--mirror <DISK>] | mirror <DISK> [--instead <DISK>] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
 

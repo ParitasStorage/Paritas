@@ -492,7 +492,9 @@ impl Shared<'_> {
                         .map(|(_, p)| p.join(&share.name)),
                     None => {
                         let folder = rel.parent().unwrap_or(Path::new(""));
-                        self.emptied_to(&s, &share, &targets, folder, size)
+                        // Where it is already, if a power cut left it in both places.
+                        already_on(&targets, &share.name, &rel)
+                            .or_else(|| self.emptied_to(&s, &share, &targets, folder, size))
                     }
                 };
                 let Some(to) = to else {

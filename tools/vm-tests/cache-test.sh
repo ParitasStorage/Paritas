@@ -140,6 +140,49 @@ if mover_ran; then pass "the mover runs again"; else fail "the mover runs again"
 ! [ -e /mnt/cache/media/open.txt ] && [ "$(cat /mnt/user/media/open.txt)" = "start
 more" ] && pass "once closed, it moves, with what was written" || fail "closed file"
 
+# A power cut leaves a moved file on the cache too: that its removal there was
+# not on the disk yet. The next run ends that move, on the disk the file is on
+# already and not on a further one, though that has more room.
+mkdir -p /mnt/disk3/media/cut
+head -c 40M /dev/urandom > /mnt/disk3/ballast
+for n in 1 2 3; do head -c 1M /dev/urandom > /mnt/user/media/cut-$n; done
+echo mine > /mnt/user/media/cut-other
+cp -a /mnt/cache/media/cut-1 /mnt/cache/media/cut-2 /mnt/cache/media/cut-3 /mnt/disk3/media/
+echo another > /mnt/disk3/media/cut-other
+sha256sum /mnt/cache/media/cut-[123] | sed 's|/mnt/cache|/mnt/user|' > $sums
+if mover_ran; then pass "the mover runs after a power cut"; else fail "the mover runs"; fi
+[ "$(ls /mnt/disk*/media/cut-[123] /mnt/cache/media/cut-[123] 2> /dev/null | wc -l)" = 3 ] \
+  && [ "$(ls /mnt/disk3/media/cut-[123] | wc -l)" = 3 ] \
+  && pass "what was moved already is in one place" \
+  || { fail "in several places"; ls -la /mnt/disk*/media/cut-* /mnt/cache/media/cut-*; }
+sha256sum -c --quiet $sums && pass "and reads the same" || fail "checksums"
+[ "$(cat /mnt/cache/media/cut-other)" = mine ] && [ "$(cat /mnt/disk3/media/cut-other)" = another ] \
+  && pass "another file of the same name stays, and so does this one" || fail "another file"
+expect_ok "and that is said" "already another one at /mnt/disk3/media/cut-other" paritas cache show
+rm -f /mnt/disk3/ballast /mnt/disk3/media/cut-other /mnt/cache/media/cut-other
+
+# Files on two data disks, as versions before 0.9.13 could leave them.
+mkdir -p /mnt/disk1/media/two /mnt/disk2/media/two
+head -c 2M /dev/urandom > /mnt/disk1/media/two/alike
+cp -a /mnt/disk1/media/two/alike /mnt/disk2/media/two/
+echo new > /mnt/disk1/media/two/old; echo older > /mnt/disk2/media/two/old
+# The same size and time, but not the same bytes.
+echo aaa > /mnt/disk1/media/two/lies; echo bbb > /mnt/disk2/media/two/lies
+touch -d '2020-01-02 03:04:05' /mnt/disk1/media/two/lies /mnt/disk2/media/two/lies
+expect_ok "files on two disks are found" "media/two/alike: disk 1 and disk 2, alike" paritas share doubles
+grep -q "media/two/old: disk 1 (the one in the share) and disk 2, different" $out \
+  && pass "with which of two different ones is in the share" || { fail "different ones"; cat $out; }
+[ -f /mnt/disk2/media/two/alike ] && pass "nothing is removed unasked" || fail "removed unasked"
+expect_ok "one of two that are the same is removed" "1 removed, 2.0 MiB free again" \
+  paritas share doubles --clean
+[ -f /mnt/disk1/media/two/alike ] && ! [ -e /mnt/disk2/media/two/alike ] \
+  && pass "the one that the share does not show" || fail "the wrong one is removed"
+[ "$(cat /mnt/disk1/media/two/old /mnt/disk2/media/two/old /mnt/disk1/media/two/lies \
+  /mnt/disk2/media/two/lies | tr '\n' ' ')" = "new older aaa bbb " ] \
+  && pass "different ones stay, both" || fail "different ones"
+rm -r /mnt/disk1/media/two /mnt/disk2/media/two
+expect_ok "and then there are none" "no file is on two disks" paritas share doubles
+
 # Only: kept on the cache.
 paritas share set scratch --cache only > /dev/null
 head -c 2M /dev/urandom > /mnt/user/scratch/tmp

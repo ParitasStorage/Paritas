@@ -31,6 +31,7 @@
 mod changing;
 mod checksums;
 mod counting;
+mod doubles;
 mod emptying;
 mod fsck;
 mod mirroring;
@@ -1177,6 +1178,9 @@ struct Shared<'a> {
     /// Held while files are moved between disks: by the mover for its whole
     /// run, and by the emptying of a disk for each file.
     moving: Mutex<()>,
+    /// The files on several disks, and whether to look for them.
+    doubles: Mutex<crate::control::DoublesInfo>,
+    doubles_wanted: AtomicBool,
     /// Whether the thread emptying a disk is at work.
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
@@ -1271,6 +1275,7 @@ fn run_mover_when_due(shared: &Shared<'_>) {
         if asked || due {
             shared.run_mover(if asked { "asked" } else { "schedule" });
         }
+        shared.look_for_doubles(started.elapsed() > TRIM_AFTER);
         // Not while everything starts, nor often looked at.
         if started.elapsed() > TRIM_AFTER && looked.is_none_or(|at| at.elapsed() > TRIM_AFTER) {
             looked = Some(Instant::now());
@@ -1299,6 +1304,15 @@ fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
         .iter()
         .filter_map(|p| crate::cache::whole_disk(p))
         .collect()
+}
+
+/// The folder of `share` on the one of `disks` that has its file `rel`.
+fn already_on(disks: &[(usize, PathBuf)], share: &str, rel: &Path) -> Option<PathBuf> {
+    let mut its = disks.iter().map(|(_, point)| point.join(share));
+    its.find(|at| {
+        let file = crate::shares::host_path(at).join(rel);
+        file.symlink_metadata().is_ok()
+    })
 }
 
 /// Checks that `path` is a disk that is not in use (and not one of
@@ -1950,9 +1964,14 @@ impl Shared<'_> {
             }
             mover.update(|r| r.current = Some(format!("{}/{}", share.name, rel.display())));
             let first = linked.get(&id).filter(|_| id != (0, 0)).cloned();
+            // Where it is already: a power cut can leave it in both places. On
+            // another disk it would be there twice for good, and one of the two
+            // out of date once it is changed.
+            let there = already_on(&self.mounted_disks(), &share.name, &rel);
             let to = match &first {
                 Some((to, _)) => to.clone(),
-                None => match choose(rel.parent().unwrap_or(Path::new("")), size) {
+                None => match there.or_else(|| choose(rel.parent().unwrap_or(Path::new("")), size))
+                {
                     Some(dir) => dir,
                     None => {
                         mover.update(|r| {
@@ -2231,6 +2250,7 @@ impl Shared<'_> {
             Request::Detach { disk } => self.detach(&disk),
             Request::SpinDownNow { disks } => self.spin_down_now(&disks),
             Request::MeasureShares { shares } => self.measure_shares(shares),
+            Request::Doubles { action } => return self.doubles(&action),
             Request::EmptyRecycleBin { share } => self.empty_bin(&share),
             Request::RenameShare { name, to } => self.rename_share(&name, &to),
             Request::CheckFilesystem {
@@ -4319,6 +4339,8 @@ pub fn serve(
             cache_unprotected: Mutex::new(None),
             mover_wanted: AtomicBool::new(false),
             moving: Mutex::new(()),
+            doubles: Mutex::default(),
+            doubles_wanted: AtomicBool::new(false),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
             sizes: crate::sizes::Sizes::default(),
@@ -4782,6 +4804,7 @@ impl Idle<'_> {
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
             Request::MeasureShares { .. }
+            | Request::Doubles { .. }
             | Request::EmptyRecycleBin { .. }
             | Request::RenameShare { .. }
             | Request::CheckFilesystem { .. }
@@ -5107,8 +5130,11 @@ impl Idle<'_> {
             array: array_uuid.map(|s| s.array_uuid).or(find.array),
             ..Default::default()
         };
-        let (array, _) = Array::start(crate::scan::probe_all(&members), &options)
+        let (array, report) = Array::start(crate::scan::probe_all(&members), &options)
             .map_err(|e| format!("cannot open the array: {e}"))?;
+        // Not done here, but not forgotten either: the stop below keeps what is
+        // to be resynced after an unclean one, for the start that follows.
+        array.plan_resync(!report.was_clean, report.bitmap_lost);
         let added = BlockDevice::open(&disk, true)
             .map_err(|e| e.to_string())
             .and_then(|dev| {

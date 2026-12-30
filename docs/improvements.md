@@ -13,7 +13,7 @@ files first, then what cannot be changed once others run it, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
-Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.11 since 2026-12-27. What was to be done
+Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.13 since 2026-12-30. What was to be done
 before it is done, and what is left of each is in its entry. **For 1.0.0**, of this list, all of it things
 to try, and not to build:
 
@@ -23,6 +23,17 @@ to try, and not to build:
 3. What was tried with stand-ins only: *Updating SAS cards has not been tried on a real card*, *The UPS
    support is a first version*, *USB bridges vary*, and Windows 11 in a virtual machine (*Virtual machines are a first
    version*).
+
+## The server's own files
+
+- **A server that is killed while it reads or writes its own disks cannot end** (found 2026-12-30; in every version so far). A thread of it waits for an
+  answer that only it could give, the kernel keeps the devices as long as that thread is there, and the next server waits for them: all hangs until the machine
+  is reset. Seen in 11 of 13 kills while the mover ran, and in 5 of 6 while a disk was emptied; files and parity were right after each reset. Mended on the development branch: files are moved by a process of its own.
+
+## Moving files
+
+- **Files on two disks are found with a command only** (`paritas share doubles`, since 0.9.13), and by the server once. The page
+  could list them, show both, and let the user choose.
 
 ## Performance
 
