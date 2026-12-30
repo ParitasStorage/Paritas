@@ -133,6 +133,9 @@ kill -9 "$server"; wait "$server" 2> /dev/null || true
 serve $one $two
 until_status "^ *disk $n4 .* on $mnt/disk$n4"
 grep -q "went on with the devices" "$dir/log" || fail "the devices were not taken over"
+grep -q "Fast was not stopped cleanly: resyncing" "$dir/log" || fail "the second array's parity is not looked at"
+for i in $(seq 1 100); do grep -q "Fast: resync done" "$dir/log" && break; sleep 0.2; done
+grep -q "Fast: resync done" "$dir/log" || fail "the second array's parity is not made anew"
 until_status "on $mnt/disk2"
 for i in $(seq 1 50); do mountpoint -q "$mnt/user/vms" && break; sleep 0.2; done
 right; write disk1 e; write "disk$n4" f; right

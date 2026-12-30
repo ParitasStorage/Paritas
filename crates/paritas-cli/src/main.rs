@@ -752,6 +752,12 @@ enum Command {
     /// paritas-gone.service).
     #[command(hide = true)]
     ReleaseDevices,
+    /// The process that moves files for a server, which starts it itself.
+    #[command(hide = true)]
+    Hands {
+        /// Held while it is there.
+        lock: Option<PathBuf>,
+    },
     /// Get deleted files back from a data disk, as long as nothing else was
     /// written where they were. The disk is only read; they are written to a
     /// share on another disk. Needs paritas serve.
@@ -1019,6 +1025,7 @@ fn main() -> ExitCode {
         Command::Ups { action } => ups::ups_cmd(action),
         Command::Sas { action } => sas::sas_cmd(action),
         Command::ReleaseDevices => release_devices(),
+        Command::Hands { lock } => hands(lock),
         Command::Checksums { action } => sums::sums_cmd(action),
         Command::Undelete { action } => undelete::undelete_cmd(action),
         Command::Swap {
@@ -1819,6 +1826,16 @@ fn release_devices() -> CmdResult {
         println!("removed: nothing served them any more");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn hands(lock: Option<PathBuf>) -> CmdResult {
+    Ok(paritasd::hands::run(lock.as_deref())?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hands(_: Option<PathBuf>) -> CmdResult {
+    release_devices()
 }
 
 #[cfg(not(target_os = "linux"))]

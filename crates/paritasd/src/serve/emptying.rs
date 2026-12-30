@@ -387,7 +387,7 @@ impl Shared<'_> {
     ) {
         let dir = top.join(&share.name);
         let files = if dir.is_dir() {
-            crate::cache::tree(&dir).0
+            self.hands.tree(&dir).0
         } else {
             Vec::new()
         };
@@ -429,7 +429,7 @@ impl Shared<'_> {
                     return;
                 }
                 let dir = host_path(&from.join(&share.name));
-                let (_, folders) = crate::cache::tree(&dir);
+                let (_, folders) = self.hands.tree(&dir);
                 // From the top down.
                 for folder in folders.iter().rev() {
                     if let Err(e) = self.make_elsewhere(&s, &share, &dir, &targets, folder) {
@@ -457,9 +457,9 @@ impl Shared<'_> {
         let to = self
             .emptied_to(s, share, targets, rel, 0)
             .ok_or("no disk has room for it")?;
-        crate::shares::make_share_dir(&to)?;
-        crate::cache::make_folders(from, &host_path(&to), rel)
-            .map(drop)
+        self.hands.make_share_dir(&to)?;
+        self.hands
+            .make_folders(from, &host_path(&to), rel)
             .map_err(|e| e.to_string())
     }
 
@@ -519,7 +519,7 @@ impl Shared<'_> {
     fn clear_copies(&self, targets: &[(usize, PathBuf)]) {
         let _turn = self.moving.lock().unwrap();
         for (_, point) in targets {
-            if let Err(e) = crate::cache::clear_temp(&host_path(point)) {
+            if let Err(e) = self.hands.clear_temp(&host_path(point)) {
                 eprintln!("paritasd: {}: {e}", point.display());
             }
         }
@@ -564,7 +564,7 @@ impl Shared<'_> {
             }
             // A number names a file on one disk only.
             linked.clear();
-            let (files, folders) = crate::cache::tree(&dir);
+            let (files, folders) = self.hands.tree(&dir);
             let mut followed = self.followed(from, share);
             for (rel, size, id) in files {
                 if !self.emptying_turn() {
@@ -578,9 +578,11 @@ impl Shared<'_> {
                         .iter()
                         .find(|(t, _)| t == slot)
                         .map(|(_, p)| p.join(&share.name)),
+                    // Where it is already, if a power cut left it in both places.
                     None => {
                         let folder = rel.parent().unwrap_or(Path::new(""));
-                        self.emptied_to(&s, share, &targets, folder, size)
+                        already_on(&targets, &share.name, &rel)
+                            .or_else(|| self.emptied_to(&s, share, &targets, folder, size))
                     }
                 };
                 let Some(to) = to else {
@@ -589,7 +591,7 @@ impl Shared<'_> {
                     });
                     continue;
                 };
-                if let Err(e) = crate::shares::make_share_dir(&to) {
+                if let Err(e) = self.hands.make_share_dir(&to) {
                     emptying.update(false, |s| s.leave(format!("{path}: {e}")));
                     continue;
                 }
@@ -597,7 +599,8 @@ impl Shared<'_> {
                     let _turn = self.moving.lock().unwrap();
                     let _one = self.one_file_moves(&stop);
                     let link_to = first.as_ref().map(|(_, p)| p.as_path());
-                    crate::cache::move_one(&dir, &host_path(&to), &rel, link_to, true, &stop)
+                    self.hands
+                        .move_one(&dir, &host_path(&to), &rel, link_to, true, &stop)
                 };
                 let keep = kept.elapsed() > KEEP_EVERY;
                 if keep {
@@ -641,12 +644,12 @@ impl Shared<'_> {
                 if stop() {
                     return Pass::Stopped;
                 }
-                if !crate::cache::Folder::open(&dir, folder).is_ok_and(|f| f.is_empty()) {
+                if !self.hands.is_empty(&dir, folder) {
                     continue;
                 }
                 match self.make_elsewhere(&s, share, &dir, &targets, folder) {
                     Ok(()) => {
-                        let _ = crate::cache::remove_folder(&dir, folder);
+                        let _ = self.hands.remove_folder(&dir, folder);
                     }
                     Err(e) => emptying.update(false, |s| {
                         s.leave(format!("{}/{}: {e}", share.name, folder.display()));

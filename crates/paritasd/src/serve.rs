@@ -1297,6 +1297,8 @@ struct Shared<'a> {
     /// while one is moved to another disk.
     staying: AtomicBool,
     one_file: Mutex<()>,
+    /// The process that moves files.
+    hands: crate::hands::Orders,
     /// Checks and repairs of filesystems, by data slot: one may be under way.
     fs_checks: Mutex<BTreeMap<usize, crate::fscheck::FsCheck>>,
     /// What the shares hold, as last counted, and how many are going through
@@ -1411,6 +1413,15 @@ fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
 /// Checks that `path` is a disk that is not in use (and not one of
 /// `in_use`) and blank, or may be erased: one a new member or the cache may
 /// be made of.
+/// The folder of `share` on the one of `disks` that has its file `rel`.
+fn already_on(disks: &[(usize, PathBuf)], share: &str, rel: &Path) -> Option<PathBuf> {
+    let mut its = disks.iter().map(|(_, point)| point.join(share));
+    its.find(|at| {
+        let file = crate::shares::host_path(at).join(rel);
+        file.symlink_metadata().is_ok()
+    })
+}
+
 fn usable_disk(
     path: &Path,
     erase: bool,
@@ -1443,11 +1454,18 @@ fn usable_disk(
         DiskContents::Unreadable { why } => {
             return Err(format!("{} cannot be read: {why}", path.display()));
         }
+        // One that is stopped, perhaps: its disks are in no use then.
+        DiskContents::OtherArray { member, .. } if !erase => {
+            return Err(format!(
+                "{} is {member} of another array: choose to erase it only if that array is not \
+                 needed any more, or pick another disk",
+                path.display()
+            ));
+        }
         DiskContents::Data
         | DiskContents::ThisArray { .. }
         | DiskContents::Replaced { .. }
         | DiskContents::Filling { .. }
-        | DiskContents::OtherArray { .. }
             if !erase =>
         {
             return Err(format!(
@@ -1909,7 +1927,7 @@ impl Shared<'_> {
                 .chain(self.mounted_disks().into_iter().map(|(_, point)| point));
             for root in roots {
                 let root = crate::shares::host_path(&root);
-                if let Err(e) = crate::cache::clear_temp(&root) {
+                if let Err(e) = self.hands.clear_temp(&root) {
                     errors.push(format!(
                         "{}: {e}",
                         root.join(crate::cache::TEMP_DIR).display()
@@ -1978,7 +1996,7 @@ impl Shared<'_> {
     ) -> Option<crate::cache::Went> {
         let mover = &self.options.mover;
         let _one = self.one_file_moves(stop);
-        match crate::cache::move_one(from, to, rel, link_to, false, stop) {
+        match self.hands.move_one(from, to, rel, link_to, false, stop) {
             Ok(crate::cache::Moved::Done(went)) => {
                 mover.update(|r| {
                     r.files += 1;
@@ -2050,7 +2068,7 @@ impl Shared<'_> {
                 .find(|(s, _)| *s == slot)
                 .map(|(_, p)| p.join(&share.name))
         };
-        let (files, folders) = crate::cache::tree(&from);
+        let (files, folders) = self.hands.tree(&from);
         // Names of one file go to the disk its first name went to.
         let mut linked: BTreeMap<(u64, u64), (PathBuf, PathBuf)> = BTreeMap::new();
         // Its snapshots would keep the cache's room from being free.
@@ -2061,23 +2079,29 @@ impl Shared<'_> {
             }
             mover.update(|r| r.current = Some(format!("{}/{}", share.name, rel.display())));
             let first = linked.get(&id).filter(|_| id != (0, 0)).cloned();
+            // Where it is already: a power cut can leave it in both places. On
+            // another disk it would be there twice for good, and one of the two
+            // out of date once it is changed.
+            let there = || already_on(&self.mounted_disks(), &share.name, &rel);
             let to = match &first {
                 Some((to, _)) => to.clone(),
-                None => match choose(rel.parent().unwrap_or(Path::new("")), size) {
-                    Some(dir) => dir,
-                    None => {
-                        mover.update(|r| {
-                            r.skip(format!(
-                                "{}/{}: no data disk has room for it",
-                                share.name,
-                                rel.display()
-                            ))
-                        });
-                        continue;
+                None => {
+                    match there().or_else(|| choose(rel.parent().unwrap_or(Path::new("")), size)) {
+                        Some(dir) => dir,
+                        None => {
+                            mover.update(|r| {
+                                r.skip(format!(
+                                    "{}/{}: no data disk has room for it",
+                                    share.name,
+                                    rel.display()
+                                ))
+                            });
+                            continue;
+                        }
                     }
-                },
+                }
             };
-            if let Err(e) = crate::shares::make_share_dir(&to) {
+            if let Err(e) = self.hands.make_share_dir(&to) {
                 errors.push(e);
                 continue;
             }
@@ -2095,15 +2119,15 @@ impl Shared<'_> {
         // Folders left empty go too; one with nothing in it at all is made
         // on the array first.
         for folder in folders {
-            if crate::cache::Folder::open(&from, &folder).is_ok_and(|f| f.is_empty()) {
+            if self.hands.is_empty(&from, &folder) {
                 let on_array = disks
                     .iter()
                     .any(|(_, p)| host_path(&p.join(&share.name)).join(&folder).is_dir());
                 if !on_array {
                     if let Some(to) = choose(&folder, 0) {
-                        let made = crate::shares::make_share_dir(&to).and_then(|()| {
-                            crate::cache::make_folders(&from, &host_path(&to), &folder)
-                                .map(drop)
+                        let made = self.hands.make_share_dir(&to).and_then(|()| {
+                            self.hands
+                                .make_folders(&from, &host_path(&to), &folder)
                                 .map_err(|e| e.to_string())
                         });
                         if let Err(e) = made {
@@ -2112,7 +2136,7 @@ impl Shared<'_> {
                         }
                     }
                 }
-                let _ = crate::cache::remove_folder(&from, &folder);
+                let _ = self.hands.remove_folder(&from, &folder);
             }
         }
     }
@@ -2130,7 +2154,7 @@ impl Shared<'_> {
         use crate::shares::host_path;
         let mover = &self.options.mover;
         let to = cache.join(&share.name);
-        if let Err(e) = crate::shares::make_share_dir(&to) {
+        if let Err(e) = self.hands.make_share_dir(&to) {
             errors.push(e);
             return;
         }
@@ -2141,7 +2165,7 @@ impl Shared<'_> {
             if !from.is_dir() {
                 continue;
             }
-            let (files, folders) = crate::cache::tree(&from);
+            let (files, folders) = self.hands.tree(&from);
             for (rel, size, id) in files {
                 if stop() {
                     return;
@@ -2170,12 +2194,12 @@ impl Shared<'_> {
                 }
             }
             for folder in folders {
-                if crate::cache::Folder::open(&from, &folder).is_ok_and(|f| f.is_empty()) {
-                    if let Err(e) = crate::cache::make_folders(&from, &to, &folder) {
+                if self.hands.is_empty(&from, &folder) {
+                    if let Err(e) = self.hands.make_folders(&from, &to, &folder) {
                         errors.push(format!("{}/{}: {e}", share.name, folder.display()));
                         continue;
                     }
-                    let _ = crate::cache::remove_folder(&from, &folder);
+                    let _ = self.hands.remove_folder(&from, &folder);
                 }
             }
         }
@@ -2254,7 +2278,17 @@ impl Shared<'_> {
             }
             _ => None,
         };
+        let renamed = match &req {
+            Request::ActOnArray { action, array, .. } if action == "rename" => {
+                self.called(array).ok()
+            }
+            _ => None,
+        };
         let req = match answer_common(self.options, &|| self.members(), req) {
+            Ok(Response::Done(said)) if renamed.is_some() => {
+                self.call_anew(renamed.as_deref());
+                return Response::Done(said);
+            }
             Ok(Response::Done(said)) if after.is_some() => {
                 let array = after.unwrap_or_default();
                 return Response::Done(self.let_in(&array, said));
@@ -2653,7 +2687,7 @@ impl Shared<'_> {
         let mut devices = self.devices();
         devices.retain(|(s, _)| slots.iter().any(|i| i.slot == *s && !i.leaving));
         let mut status = ArrayStatus::of(&one.array, &devices);
-        status.name = one.beside.clone();
+        status.name = one.name();
         for m in &mut status.members {
             if let Ok(member) = parse_member(&m.name) {
                 m.name = one.name_of(member);
@@ -4703,6 +4737,9 @@ pub fn serve(
             snap_litter: AtomicBool::new(true),
             staying: AtomicBool::new(false),
             one_file: Mutex::new(()),
+            hands: crate::hands::Orders::new(
+                options.socket.as_ref().map(|s| s.with_extension("hands")),
+            ),
             sizes: crate::sizes::Sizes::default(),
             fs_checks: Mutex::default(),
             walking: AtomicUsize::new(0),
@@ -5672,6 +5709,8 @@ impl Idle<'_> {
         };
         let (array, report) = Array::start(crate::scan::probe_all(&members), &options)
             .map_err(|e| format!("cannot open the array: {e}"))?;
+        // Not done here, but not forgotten either: stopped, it stays unclean.
+        array.plan_resync(!report.was_clean, report.bitmap_lost);
         for (level, subject, body) in crate::catch_up::growth(&report) {
             self.options.notifier.notify(level, subject, body);
         }
@@ -7152,11 +7191,20 @@ fn catch_up_step(shared: &Shared<'_>, one: &whose::One, events: &mut impl FnMut(
             tell_brought_back(&done, array, shared.options, &unserved, events);
         }
         Ok(Some(crate::runtime::CatchUpEvent::Resynced(done))) => {
+            let name = one.name();
             events(Event::Note(format!(
-                "resync done: {} parity byte(s) corrected",
+                "{}resync done: {} parity byte(s) corrected",
+                name.as_ref().map(|n| format!("{n}: ")).unwrap_or_default(),
                 done.found.mismatched
             )));
             for (level, subject, body) in crate::catch_up::resynced(&done, array) {
+                let subject = match &name {
+                    Some(name) => match subject.strip_prefix("The array ") {
+                        Some(rest) => format!("{name} {rest}"),
+                        None => format!("{subject}: {name}"),
+                    },
+                    None => subject,
+                };
                 notifier.notify(level, subject, body);
             }
         }

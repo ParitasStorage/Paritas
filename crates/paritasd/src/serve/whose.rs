@@ -11,7 +11,7 @@ use crate::control::DiskInfo;
 pub(super) struct One {
     /// What it is called, if it is not the first one: its parity disks are
     /// named with it, as every array may have a parity P.
-    pub(super) beside: Option<String>,
+    pub(super) beside: Option<std::sync::RwLock<String>>,
     /// Its parity checks.
     pub(super) checks: Arc<crate::check::Checks>,
     pub(super) array: Arc<Array>,
@@ -51,7 +51,7 @@ impl One {
             Some(_) => Arc::new(checks.beside(&array.uuid())),
         };
         One {
-            beside,
+            beside: beside.map(std::sync::RwLock::new),
             checks,
             array,
             serving,
@@ -85,9 +85,14 @@ impl One {
 }
 
 impl One {
+    /// What it is called now, if it is not the first one.
+    pub(super) fn name(&self) -> Option<String> {
+        Some(self.beside.as_ref()?.read().unwrap().clone())
+    }
+
     /// What a member is called on this machine.
     pub(super) fn name_of(&self, member: Member) -> String {
-        match (&self.beside, member) {
+        match (self.name(), member) {
             (Some(array), Member::Parity(_)) => format!("{} of {array}", member_name(member)),
             _ => member_name(member),
         }
@@ -286,14 +291,27 @@ pub(super) fn start_others(
     let mut started = Vec::new();
     let there = crate::arrays::found(&crate::scan::probe_all(&devices));
     let away = known.away(&there, ours.array_uuid);
+    // After a crash it goes on as it was: with one more, or one less, the
+    // devices that wait could not be taken over, those of the first array
+    // neither, and whoever has files open there would get errors.
+    let before = takeover::served_before();
+    let stays = |uuid: &str| before.as_ref().is_some_and(|b| !b.contains(uuid));
+    let away = away.into_iter().filter(|name| {
+        let known = known.arrays.iter().find(|k| k.name == *name);
+        !known.is_some_and(|k| stays(&k.uuid))
+    });
     for found in there {
         let uuid = found.superblock.array_uuid;
         let Some(name) = known.name(uuid).filter(|_| uuid != ours.array_uuid) else {
             continue;
         };
+        if stays(&uuid.to_string()) {
+            eprintln!("paritasd: {name} stays stopped, as it was before the server ended");
+            continue;
+        }
         let slots = crate::arrays::slots(&found.superblock);
         let result = if slots.is_disjoint(&taken) {
-            start_one(uuid, &found.disks)
+            start_one(name, uuid, &found.disks)
         } else {
             Err("it has a disk of the same number as another array".into())
         };
@@ -329,7 +347,10 @@ pub(super) fn start_others(
     started
 }
 
+/// Starts the array called `name` from its `disks`, all of which have to be
+/// there. What a crash left in doubt is made anew while it is served.
 pub(super) fn start_one(
+    name: &str,
     uuid: paritas_core::format::Uuid,
     disks: &[PathBuf],
 ) -> std::result::Result<Array, String> {
@@ -344,7 +365,51 @@ pub(super) fn start_one(
         array: Some(uuid),
         ..Default::default()
     };
-    let (array, _) =
+    let (array, report) =
         Array::start(crate::scan::probe_all(disks), &options).map_err(|e| e.to_string())?;
+    array.plan_resync(!report.was_clean, report.bitmap_lost);
+    if !report.was_clean {
+        let what = match report.bitmap_lost {
+            true => "all parity".to_owned(),
+            false => format!("{} region(s)", report.dirty_regions),
+        };
+        eprintln!("paritasd: {name} was not stopped cleanly: resyncing {what} in the background");
+    }
     Ok(array)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::tests::TempDisk;
+
+    /// Parity where a crash cut a write is made anew in every array, not in
+    /// the first only.
+    #[test]
+    fn what_a_crash_left_is_caught_up_on() {
+        const MIB: u64 = 1 << 20;
+        let d = [40, 40, 39].map(|s| TempDisk::new(s * MIB));
+        let spec = crate::array::CreateSpec {
+            parity: vec![d[0].path.clone()],
+            data: vec![d[1].path.clone(), d[2].path.clone()],
+            region_size: MIB,
+        };
+        let uuid = crate::array::create(&spec).unwrap().array_uuid;
+        let disks: Vec<PathBuf> = d.iter().map(|d| d.path.clone()).collect();
+        let start = || start_one("Fast", uuid, &disks).unwrap();
+        let array = start();
+        assert!(array.catching_up().is_none());
+        while array.step().unwrap().is_some() {} // Build parity.
+        drop(array); // A crash.
+        let array = start();
+        assert!(array.catching_up().is_some());
+        // Stopped before it is done, it is still to do.
+        array.stop().unwrap();
+        drop(start());
+        let array = start();
+        while array.catch_up().unwrap().is_some() {}
+        assert!(array.catching_up().is_none());
+        array.stop().unwrap();
+        assert!(start().catching_up().is_none());
+    }
 }

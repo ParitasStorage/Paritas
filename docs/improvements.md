@@ -25,6 +25,21 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
 4. To try with the real thing: *Updating SAS cards has not been tried on a real card*, *The UPS support is a first
    version*, *USB bridges vary*, and Windows 11 in a virtual machine (*Virtual machines are a first version*).
 
+## Parity checks
+
+- ***Repair* can put old contents back where parity is out of date** (found by reading, 2026-12-30). With two or more parity rows that all missed the
+  same write, they agree with each other and with the old contents: the one that differs is the data disk with the new ones, which is then
+  "fixed". Only `--policy rewrite` is right there, and the page does not have it. The server resyncs after an unclean stop, so that this should not
+  come up; where it did (see the notes of 0.9.13), *Repair* must not be the advice. Wanted: *Make Parity Anew* on the page, and a word on this beside *Repair*.
+
+## The server's own files
+
+- **A server that is killed while it reads or writes its own disks cannot end** (found 2026-12-30). A thread of it waits for an answer
+  that only it could give, the kernel keeps the devices as long as that thread is there, and the next server waits for them: all hangs until
+  the machine is reset. Moving files (the mover, emptying a disk, a share's move to another array, bringing deleted files back) is done by a process of its own
+  since then (`hands.rs`, tried by `stuck-test.sh`). Left in the server, each for moments only: the File Explorer's copies, snapshots, checksums, counting what
+  shares hold. They should go the same way. It takes a crash of the server, or `kill -9`, in such a moment; it is the last to be ended when memory runs out.
+
 ## Performance
 
 - **Measuring on real disks.** On the development VM, parity builds are

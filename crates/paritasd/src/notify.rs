@@ -2096,10 +2096,16 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
         }
     }
 
+    // Its array may be called something else since: "parity P of Fast".
+    let of_any = |name: &str| name.split(" of ").next().map(str::to_owned);
     for o in &old.members {
         // Only a disk taken out leaves the array: on a small one that may
         // begin and end between two looks.
-        if !new.members.iter().any(|m| m.name == o.name) {
+        if !new
+            .members
+            .iter()
+            .any(|m| of_any(&m.name) == of_any(&o.name))
+        {
             out.push((
                 Level::Info,
                 format!("{} was taken out of the array", capitalised(&o.name)),
@@ -2117,7 +2123,7 @@ pub fn changes(old: Option<&Snapshot>, new: &Snapshot, settings: &Settings) -> V
     }
 
     for m in &new.members {
-        let Some(o) = old.members.iter().find(|o| o.name == m.name) else {
+        let Some(o) = (old.members.iter()).find(|o| of_any(&o.name) == of_any(&m.name)) else {
             continue;
         };
         let name = capitalised(&m.name);
@@ -2431,6 +2437,27 @@ mod tests {
         ] {
             assert!(!subjects(&c).iter().any(|s| s.contains("slowly")));
         }
+    }
+
+    /// Its array was given another name: nothing was taken out.
+    #[test]
+    fn an_array_renamed() {
+        let called = |name: &str, state: &str| {
+            let mut s = snap();
+            s.members
+                .push(member(&format!("parity P of {name}"), state));
+            s
+        };
+        let c = |to: &Snapshot| {
+            let before = called("Array 2", "active");
+            subjects(&changes(Some(&before), to, &Settings::default()))
+        };
+        assert!(c(&called("Fast", "active")).is_empty());
+        let failed = c(&called("Fast", "missing"));
+        assert!(
+            failed.iter().any(|s| s.contains("arity P of Fast")),
+            "{failed:?}"
+        );
     }
 
     #[test]

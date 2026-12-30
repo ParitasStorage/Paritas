@@ -42,6 +42,7 @@ pub mod files;
 pub mod fs;
 pub mod fscheck;
 pub mod gpt;
+pub mod hands;
 pub mod hardware;
 pub mod health;
 pub mod history;

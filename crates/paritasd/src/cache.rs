@@ -495,7 +495,7 @@ impl Mover {
 }
 
 /// A file that was moved to another disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Went {
     /// How much was copied: nothing for a link, or another name of a file that
     /// went before.
@@ -846,11 +846,17 @@ mod sys {
         let (src_dir, dst_dir) = make_folders(from, to, parent)?;
         let (src, dst) = (src_dir.at(name), dst_dir.at(name));
         let st = lstat(&src)?;
-        if lstat(&dst).is_ok() {
+        if let Ok(there) = lstat(&dst) {
+            if let Some(done) = finish_move(&src, &dst, rel, (&st, &there), stop)? {
+                return Ok(done);
+            }
+            // As the user sees it, not through this server's mount namespace.
+            let at = to.join(rel);
+            let at = at.strip_prefix("/proc/1/root").unwrap_or(&at);
             return Ok(Moved::Skipped(format!(
-                "{}: there is already one at {}",
+                "{}: there is already another one at {}",
                 rel.display(),
-                to.join(rel).display()
+                Path::new("/").join(at).display()
             )));
         }
         // In the mover's folder at the top of the destination's filesystem
@@ -1002,6 +1008,70 @@ mod sys {
         }
         drop(source);
         moved
+    }
+
+    /// After a power cut a file may be in both places: its copy is flushed, and
+    /// that the original was removed is not on the disk yet. If it is the same
+    /// file to the last byte, with the same owner, mode and times, the original
+    /// is removed now, with the same care as by [`move_one`]. `None` if not.
+    fn finish_move(
+        src: &Path,
+        dst: &Path,
+        rel: &Path,
+        (st, there): (&libc::stat, &libc::stat),
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<Moved>> {
+        let of = |st: &libc::stat| {
+            let who = (st.st_mode, st.st_uid, st.st_gid);
+            (who, st.st_size, st.st_mtime, st.st_mtime_nsec)
+        };
+        let id = |st: &libc::stat| (st.st_dev, st.st_ino);
+        let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+        if !file || of(st) != of(there) || id(st) == id(there) {
+            return Ok(None);
+        }
+        let how = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let (source, target) = (open(src, how, 0)?, open(dst, how, 0)?);
+        if xattrs(&fd_path(&source), true)? != xattrs(&fd_path(&target), true)? {
+            return Ok(None);
+        }
+        // Not known yet whether they are the same: nobody is to remove one.
+        let later = |why: &str| {
+            let why = format!("{}: {why}", rel.display());
+            Ok(Some(Moved::Skipped(why)))
+        };
+        // SAFETY: fcntl on an open descriptor.
+        if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
+            return later("in use");
+        }
+        let as_seen = || -> std::io::Result<bool> {
+            let (a, b) = (fstat(&source)?, fstat(&target)?);
+            let ctime = |st: &libc::stat| (st.st_ctime, st.st_ctime_nsec);
+            let unchanged = |now: &libc::stat, was: &libc::stat| {
+                id(now) == id(was) && of(now) == of(was) && ctime(now) == ctime(was)
+            };
+            Ok(unchanged(&a, st)
+                && unchanged(&b, there)
+                && lstat(src).is_ok_and(|now| id(&now) == id(st))
+                && lstat(dst).is_ok_and(|now| id(&now) == id(there)))
+        };
+        let abandon = || stop() || !lease_held(&source);
+        // SAFETY: fsync on an open descriptor.
+        check(unsafe { libc::fsync(target.as_raw_fd()) })?;
+        match same_data(&source, &target, st.st_size, &abandon)? {
+            None if stop() => return later("stopped"),
+            None => return later("in use"),
+            Some(false) => return Ok(None),
+            Some(true) => {}
+        }
+        if !as_seen()? {
+            return later("changed while it was being moved");
+        }
+        if !lease_held(&source) {
+            return later("in use");
+        }
+        std::fs::remove_file(src)?;
+        Ok(Some(Moved::Done(went(0, st, there))))
     }
 
     /// The next stretch of `file` holding data, from `at` on: where it
@@ -1651,6 +1721,53 @@ mod linux_tests {
         assert_eq!(
             std::fs::read_link(to.join("a/b/link")).unwrap(),
             Path::new("f.txt")
+        );
+        // The same one on both sides, as a power cut leaves it: the move is
+        // finished. Not if anything differs, or it is in use.
+        let twice = |old: &[u8], new: &[u8], later: u64| {
+            let (a, b) = (from.join("a/b/t"), to.join("a/b/t"));
+            for (file, text, at) in [(&a, old, 0), (&b, new, later)] {
+                std::fs::write(file, text).unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + at);
+                let file = std::fs::File::options().write(true).open(file).unwrap();
+                file.set_modified(at).unwrap();
+            }
+            let go = || move_one(&from, &to, Path::new("a/b/t"), None, true, &never).unwrap();
+            (a, b, go())
+        };
+        let (a, b, moved) = twice(b"the same", b"the same", 0);
+        assert!(copied(&moved) == Some(0) && !a.exists());
+        assert_eq!(std::fs::read(&b).unwrap(), b"the same");
+        for (old, new, later) in [(b"one", b"two", 0), (b"one", b"one", 7)] {
+            let (a, b, moved) = twice(old, new, later);
+            assert!(matches!(&moved, Moved::Skipped(why) if why.contains("already another one")));
+            assert_eq!(std::fs::read(&a).unwrap(), old);
+            assert_eq!(std::fs::read(&b).unwrap(), new);
+            let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
+        }
+        // In use, nothing is known of it: it is not called another one.
+        let (a, b, _) = twice(b"one", b"two", 0);
+        std::fs::copy(&a, &b).unwrap();
+        for file in [&a, &b] {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        let go = || move_one(&from, &to, Path::new("a/b/t"), None, true, &never).unwrap();
+        let open = std::fs::File::open(&a).unwrap();
+        assert!(matches!(go(), Moved::Skipped(why) if why.ends_with("in use")));
+        drop(open);
+        // A file with two names, of which one is there already: one file, after.
+        std::fs::hard_link(&a, from.join("a/b/t2")).unwrap();
+        assert!(matches!(go(), Moved::Done(_)));
+        let second = Path::new("a/b/t2");
+        let moved = move_one(&from, &to, second, Some(&b), true, &never).unwrap();
+        assert!(matches!(moved, Moved::Done(_)) && !from.join(second).exists());
+        let inode = |p: &Path| std::fs::metadata(p).unwrap().ino();
+        assert_eq!(inode(&b), inode(&to.join(second)));
+        let _ = (
+            std::fs::remove_file(&b),
+            std::fs::remove_file(to.join(second)),
         );
         // One already there is not replaced.
         std::fs::write(from.join("a/b/g"), b"new").unwrap();

@@ -115,7 +115,7 @@ pub struct UndeletePage {
 }
 
 /// A piece of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     /// Where in the file, in bytes.
     pub at: u64,
@@ -211,6 +211,79 @@ pub fn copy_out(
         }
         _ => Ok(end),
     }
+}
+
+/// The folder made in the share that files are brought back to.
+pub const FOLDER: &str = "Recovered Files";
+
+/// Copies `file` into [`FOLDER`] in the share's folder `top`, below the
+/// folders it was in; beside one that is there.
+#[cfg(target_os = "linux")]
+pub fn bring_back(
+    disk: &mut std::fs::File,
+    file: &Deleted,
+    top: &std::path::Path,
+    go_on: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let users = crate::exports::lookup_id("/etc/group", "users");
+    let shown = file.shown();
+    let mut parts: Vec<&str> = std::iter::once(FOLDER).chain(shown.split('/')).collect();
+    let name = parts.pop().unwrap_or("file");
+    if parts
+        .iter()
+        .chain([&name])
+        .any(|p| matches!(*p, "" | "." | ".."))
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // Each folder is opened without following a link, as others may write
+    // to the share.
+    let mut rel = std::path::PathBuf::new();
+    for part in parts {
+        let folder = crate::cache::Folder::open(top, &rel)?;
+        match std::fs::create_dir(folder.at(part)) {
+            Ok(()) => {
+                std::os::unix::fs::lchown(folder.at(part), Some(0), users)?;
+                rel.push(part);
+                let new = crate::cache::Folder::open(top, &rel)?;
+                let mode = std::fs::Permissions::from_mode(0o2775);
+                std::fs::set_permissions(new.at("."), mode)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => rel.push(part),
+            Err(e) => return Err(e),
+        }
+    }
+    let folder = crate::cache::Folder::open(top, &rel)?;
+    let mut n = 0;
+    let (mut out, at) = loop {
+        let name = match n {
+            0 => name.to_owned(),
+            n => crate::files::keep_both_name(name, n),
+        };
+        let at = folder.at(&name);
+        let new = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&at);
+        match new {
+            Ok(out) => break (out, at),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let copied = copy_out(disk, file, &mut out, go_on).and_then(|_| {
+        out.flush()?;
+        std::os::unix::fs::fchown(&out, Some(0), users)?;
+        out.set_permissions(std::fs::Permissions::from_mode(0o664))?;
+        out.sync_all()
+    });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(at);
+    }
+    copied
 }
 
 #[cfg(test)]

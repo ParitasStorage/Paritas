@@ -7,18 +7,14 @@ use super::*;
 use crate::shares::host_path;
 use crate::undelete::{Act, Deleted, UndeleteInfo, UndeletePage, xfs};
 use std::collections::BTreeSet;
-use std::io::{Error as IoError, ErrorKind, Write as _};
+use std::io::{Error as IoError, ErrorKind};
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 /// How long a filesystem may take to write to the disk what was deleted last.
 const SETTLES: Duration = Duration::from_secs(40);
 /// The most files shown at once, and the most that are said to have failed.
 const SHOWN: usize = 500;
 const FAILED: usize = 20;
-/// The folder made in the share.
-const FOLDER: &str = "Recovered Files";
-
 /// A search and what it found.
 #[derive(Default)]
 pub(super) struct Undeleting {
@@ -267,14 +263,19 @@ impl Shared<'_> {
             )));
         }
         let top = to.join(share);
-        crate::shares::make_share_dir(&top).map_err(IoError::other)?;
+        self.hands.make_share_dir(&top).map_err(IoError::other)?;
         let top = host_path(&top);
-        self.undeleting.lock().unwrap().info.to = Some(format!("{share}/{FOLDER}"));
+        self.undeleting.lock().unwrap().info.to =
+            Some(format!("{share}/{}", crate::undelete::FOLDER));
+        drop(disk);
+        let device = self.device_of(slot).map_err(IoError::other)?;
         let mut done = 0;
         for file in &files {
             self.undelete_goes_on()?;
             let part = file.size.unwrap_or(file.bytes);
-            let back = bring_back(&mut disk, file, &top, &mut || self.undelete_goes_on());
+            let back = self
+                .hands
+                .bring_back(&device, file, &top, &|| self.undelete_goes_on().is_err());
             done += part;
             let mut un = self.undeleting.lock().unwrap();
             un.info.percent = (done.saturating_mul(100) / bytes.max(1)).min(100) as u8;
@@ -292,72 +293,4 @@ impl Shared<'_> {
         }
         Ok(())
     }
-}
-
-/// Copies `file` into [`FOLDER`] in the share's folder `top`, below the
-/// folders it was in; beside one that is there.
-fn bring_back(
-    disk: &mut std::fs::File,
-    file: &Deleted,
-    top: &Path,
-    go_on: &mut dyn FnMut() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let users = crate::exports::lookup_id("/etc/group", "users");
-    let shown = file.shown();
-    let mut parts: Vec<&str> = std::iter::once(FOLDER).chain(shown.split('/')).collect();
-    let name = parts.pop().unwrap_or("file");
-    if parts
-        .iter()
-        .chain([&name])
-        .any(|p| matches!(*p, "" | "." | ".."))
-    {
-        return Err(IoError::from(ErrorKind::InvalidInput));
-    }
-    // Each folder is opened without following a link, as others may write
-    // to the share.
-    let mut rel = PathBuf::new();
-    for part in parts {
-        let folder = crate::cache::Folder::open(top, &rel)?;
-        match std::fs::create_dir(folder.at(part)) {
-            Ok(()) => {
-                std::os::unix::fs::lchown(folder.at(part), Some(0), users)?;
-                rel.push(part);
-                let new = crate::cache::Folder::open(top, &rel)?;
-                let mode = std::fs::Permissions::from_mode(0o2775);
-                std::fs::set_permissions(new.at("."), mode)?;
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => rel.push(part),
-            Err(e) => return Err(e),
-        }
-    }
-    let folder = crate::cache::Folder::open(top, &rel)?;
-    let mut n = 0;
-    let (mut out, at) = loop {
-        let name = match n {
-            0 => name.to_owned(),
-            n => crate::files::keep_both_name(name, n),
-        };
-        let at = folder.at(&name);
-        let new = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&at);
-        match new {
-            Ok(out) => break (out, at),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 1000 => n += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let copied = crate::undelete::copy_out(disk, file, &mut out, go_on).and_then(|_| {
-        out.flush()?;
-        std::os::unix::fs::fchown(&out, Some(0), users)?;
-        out.set_permissions(std::fs::Permissions::from_mode(0o664))?;
-        out.sync_all()
-    });
-    if copied.is_err() {
-        let _ = std::fs::remove_file(at);
-    }
-    copied
 }

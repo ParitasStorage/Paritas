@@ -188,6 +188,16 @@ pub fn left() -> bool {
     !waiting().is_empty()
 }
 
+/// The arrays that a server which died served, by UUID, if its devices wait
+/// for the next.
+pub(super) fn served_before() -> Option<BTreeSet<String>> {
+    if waiting().is_empty() {
+        return None;
+    }
+    let record = Record::read(Path::new(RECORD))?;
+    Some(record.0.into_iter().map(|a| a.array).collect())
+}
+
 /// Takes over the devices left behind, if they are what `arrays` serve now,
 /// with this many queues. Returns whether they were; if not, they
 /// were removed.

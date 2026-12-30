@@ -35,6 +35,18 @@ impl Shared<'_> {
         }
     }
 
+    /// An array that is started has another name now.
+    pub(super) fn call_anew(&self, one: Option<&whose::One>) {
+        let Some((one, called)) = one.and_then(|one| Some((one, one.beside.as_ref()?))) else {
+            return;
+        };
+        let file = crate::arrays::file_beside(&self.shares_file);
+        let known = crate::arrays::ArraysFile::load(&file).unwrap_or_default();
+        if let Some(name) = known.name(one.array.superblock().array_uuid) {
+            *called.write().unwrap() = name.to_owned();
+        }
+    }
+
     /// The arrays, with those that are started.
     pub(super) fn list_arrays(&self, req: Request) -> Response {
         let served: Vec<String> = self.arrays().iter().map(|one| one.array.uuid()).collect();
@@ -124,7 +136,7 @@ impl Shared<'_> {
     /// Stops the array called `name`, and leaves the others alone.
     pub(super) fn stop_one(&self, name: &str) -> std::result::Result<String, String> {
         let one = self.called(name)?;
-        let Some(name) = one.beside.clone() else {
+        let Some(name) = one.name() else {
             return Err(
                 "the first array does not stop by itself, as the others and what runs here count \
                  on it: stop them all (paritas stop)"
@@ -184,6 +196,15 @@ impl Shared<'_> {
                 }
             }
             self.sync_shares_quietly();
+            // Not a program of the user's, and not to be closed by them.
+            let why = match why.contains(" in use by mergerfs") {
+                true => {
+                    "a file is open in one of its shares, by a program, a container or another \
+                         computer: close it first"
+                        .into()
+                }
+                false => why,
+            };
             return Err(format!("{name} goes on: {why}"));
         }
         for (_, point) in mounted.iter().filter(|(s, _)| slots.contains(s)) {
@@ -233,7 +254,7 @@ impl Shared<'_> {
         self.disks.forget();
         let said = format!("{name} is stopped: its disks are in no share, and can be taken out");
         eprintln!("paritasd: {said}");
-        Ok(said)
+        Ok(format!("{said}. It starts again with the server"))
     }
 
     /// Whether something is under way that needs all disks as they are.
@@ -285,8 +306,8 @@ impl Shared<'_> {
                 ));
             }
         }
-        let array = whose::start_one(found.superblock.array_uuid, &found.disks)?;
         let name = known.name;
+        let array = whose::start_one(&name, found.superblock.array_uuid, &found.disks)?;
         match self.serve_one(array, name.clone()) {
             Ok(()) => {
                 let said = format!("{name} is started: its disks are in the shares");
