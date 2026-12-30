@@ -44,6 +44,7 @@ mod sending;
 mod snapping;
 mod sticking;
 mod takeover;
+mod undeleting;
 mod whose;
 
 use crate::array::check_replacement_disk;
@@ -1284,6 +1285,8 @@ struct Shared<'a> {
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
     sums_busy: AtomicBool,
+    /// Deleted files that were found, and are brought back.
+    undeleting: Mutex<undeleting::Undeleting>,
     /// While the thread that takes snapshots is at work, how many wait for it
     /// to let go of the disks, and whether files of removed ones are left.
     snapping: AtomicBool,
@@ -2394,6 +2397,10 @@ impl Shared<'_> {
             Request::Detach { disk } => self.detach(&disk),
             Request::SpinDownNow { disks } => self.spin_down_now(&disks),
             Request::MeasureShares { shares } => self.measure_shares(shares),
+            Request::Undelete { filter } => {
+                return Response::Undelete(Box::new(self.undelete_page(&filter)));
+            }
+            Request::UndeleteAct { act } => self.undelete_act(act),
             Request::EmptyRecycleBin { share } => self.empty_bin(&share),
             Request::RenameShare { name, to } => self.rename_share(&name, &to),
             Request::CheckFilesystem {
@@ -4688,6 +4695,7 @@ pub fn serve(
             moving: Mutex::new(()),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
+            undeleting: Mutex::default(),
             snapping: AtomicBool::new(false),
             snap_waits: AtomicUsize::new(0),
             snap_turn: Mutex::new(()),
@@ -4742,6 +4750,7 @@ pub fn serve(
                 s.spawn(move || mounting::run(shared));
                 s.spawn(move || sending::run(shared));
                 s.spawn(move || checksums::run(shared));
+                s.spawn(move || undeleting::run(shared));
                 s.spawn(move || counting::run(shared));
                 s.spawn(move || fsck::run(shared));
                 s.spawn(move || recycling::run(shared));
@@ -5255,6 +5264,8 @@ impl Idle<'_> {
                 .map_err(|e| e.to_string()),
             Request::Detach { disk } => self.detach(&disk),
             Request::MeasureShares { .. }
+            | Request::Undelete { .. }
+            | Request::UndeleteAct { .. }
             | Request::EmptyRecycleBin { .. }
             | Request::RenameShare { .. }
             | Request::CheckFilesystem { .. }
@@ -6956,8 +6967,10 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
             }
             // So does the comparing of files, soon: it sees the stop asked
             // for between two pieces.
+            shared.stop_undelete();
             let asked = Instant::now();
             while shared.sums_busy.load(Ordering::SeqCst)
+                || shared.undelete_runs()
                 || shared.walking.load(Ordering::SeqCst) > 0
             {
                 if asked.elapsed() > Duration::from_secs(60) {

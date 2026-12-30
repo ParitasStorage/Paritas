@@ -525,6 +525,7 @@ const PAGES = {
   'vms/templates': { title: 'VMs › Templates' },
   'vms/settings': { title: 'VMs › VM Settings' },
   'open-files': { title: 'Tools › Open Files' },
+  undelete: { title: 'Tools › Deleted Files' },
   packages: { title: 'Tools › Packages' },
   mirror: { title: 'Tools › Mirror Backup' },
   console: { title: 'Tools › Console' },
@@ -969,6 +970,7 @@ function showRoute() {
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasDrives) window.paritasDrives.show();
   if (window.paritasOpenFiles) window.paritasOpenFiles.show();
+  if (window.paritasUndelete) window.paritasUndelete.show();
   if (window.paritasArrays) window.paritasArrays.show();
   if (window.paritasRemotes) window.paritasRemotes.show();
   if (window.paritasRemote) window.paritasRemote.show();

@@ -60,6 +60,8 @@
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `GET /api/hardware` | `{"hardware":{…}}` ([`Hardware`](paritasd::hardware::Hardware)): the system (processor, memory, board, firmware, sensors) and its PCI and USB devices with their drivers. Logged in. |
 //! | `GET /api/open-files` | `{"open":{"files":[…],"left_out":0}}` ([`OpenFiles`](paritasd::open_files::OpenFiles)): the files in use, by whom and by what. Logged in. |
+//! | `GET /api/undelete?filter=…` | `{"undelete":{"info":{…},"matching":3,"files":[…]}}` ([`UndeletePage`](paritasd::undelete::UndeletePage)): the deleted files that were found, and how far it is. Logged in. |
+//! | `POST /api/undelete` | `{"act":{"what":"find","disk":"disk1","thorough":false}}`, `restore` with `share`, `inodes` or `filter`, and `damaged`, `stop` or `forget` ([`Act`](paritasd::undelete::Act)). Logged in. |
 //! | `GET /api/drives` | `{"drives":{"parts":[…],"drives":[…]}}` ([`Topology`](paritasd::topology::Topology)): what each disk is attached to: controllers, SAS expanders, USB hubs. Logged in. |
 //! | `GET /api/hardware/kernel-log` | `{"log":{"boot_time":…,"messages":[…]}}` ([`KernelLog`](paritasd::hardware::KernelLog)): the kernel's messages since the system started. Logged in. |
 //! | `GET /api/diagnostics` | The diagnostics report, as a text file to download: versions, hardware, the array, settings and recent logs, with personal and sensitive details taken out ([`paritasd::diagnostics`]). Logged in. |
@@ -199,6 +201,7 @@ mod demo_snapshots;
 mod demo_sums;
 mod demo_tailscale;
 mod demo_transfers;
+mod demo_undelete;
 mod demo_ups;
 mod demo_usage;
 mod demo_vms;
@@ -241,6 +244,7 @@ const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
 const OPEN_FILES_JS: &str = include_str!("../assets/open-files.js");
+const UNDELETE_JS: &str = include_str!("../assets/undelete.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const ACTIONS_JS: &str = include_str!("../assets/actions.js");
@@ -690,6 +694,7 @@ impl<'a> App<'a> {
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
             "/open-files.js" => Reply::new(200, "text/javascript; charset=utf-8", OPEN_FILES_JS),
+            "/undelete.js" => Reply::new(200, "text/javascript; charset=utf-8", UNDELETE_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
             "/actions.js" => Reply::new(200, "text/javascript; charset=utf-8", ACTIONS_JS),
@@ -791,6 +796,17 @@ impl<'a> App<'a> {
                     Ok(a) => Reply::json(200, json!({ "arrays": a })),
                     Err(why) => Reply::error(502, &why),
                 },
+            },
+            "/api/undelete" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => {
+                    let q = query(req.url);
+                    let filter = param(&q, "filter").unwrap_or_default();
+                    match self.backend.undelete(filter) {
+                        Ok(page) => Reply::json(200, json!({ "undelete": page })),
+                        Err(why) => Reply::error(502, &why),
+                    }
+                }
             },
             "/api/open-files" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
@@ -1998,6 +2014,7 @@ impl<'a> App<'a> {
                 | "/api/tailscale"
                 | "/api/remotes"
                 | "/api/remotes/act"
+                | "/api/undelete"
                 | "/api/arrays/act"
                 | "/api/allowlist"
                 | "/api/spinup"
@@ -3004,6 +3021,23 @@ impl<'a> App<'a> {
                 let name = body["name"].as_str().map(str::to_owned);
                 log(req, &format!("array {array}: {action}"));
                 Reply::done(self.backend.act_on_array(action, array, name))
+            }
+            "/api/undelete" => {
+                let Ok(act) = serde_json::from_value(body["act"].clone()) else {
+                    return Reply::error(400, "act is find, restore, stop or forget");
+                };
+                let what = match &act {
+                    paritasd::undelete::Act::Find { disk, .. } => {
+                        format!("look for deleted files on {disk}")
+                    }
+                    paritasd::undelete::Act::Restore { share, .. } => {
+                        format!("bring deleted files back to {share}")
+                    }
+                    paritasd::undelete::Act::Stop => "stop looking for deleted files".into(),
+                    paritasd::undelete::Act::Forget => "forget the deleted files found".into(),
+                };
+                log(req, &what);
+                Reply::done(self.backend.undelete_act(act))
             }
             "/api/remotes/act" => {
                 let action = serde_json::from_value(body["action"].clone());

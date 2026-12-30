@@ -115,6 +115,23 @@ clients are named with NFS 4 only. The files of containers that lie in Docker's 
   used by alice over SMB from 192.168.1.42 (pid 1204)
 ```
 
+### `paritas undelete find <DISK> [--thorough] | show [WORDS]... | restore --to <SHARE> [--damaged] [WORDS]... | stop | forget`
+
+Gets deleted files back from a data disk with XFS, as long as nothing else was written where they were. **Write nothing to that disk until you have
+them back.** Parity does not help here, as it follows what is deleted; look first in the share's recycle bin, its snapshots and your backups.
+
+| | |
+| --- | --- |
+| `find <DISK>` | Looks for them. The disk is only read, and can be used meanwhile. It begins after 40 seconds, so that what was deleted last is on the disk. `--thorough` looks through all free room too, which folders that were deleted whole may need: it takes as long as reading that room. |
+| `show [WORDS]...` | Lists what was found, those with all the words in their paths: the size, and whether it is whole or was written over in part. |
+| `restore --to <SHARE> [WORDS]...` | Copies them to the folder `Recovered Files` in the share, below the folders they were in, on another disk than the one they were on; nothing there is replaced. Files that were written over in part are left out without `--damaged`. |
+| `stop`, `forget` | Ends what is under way; forgets what was found. |
+
+What cannot be known: the size of a file is lost with some of them, and the zeros at its end are left off then, which hardly any kind of file
+minds. A file deleted straight from a folder with a few files only may have lost its name: it comes to `Without a Name`, called by its number and what its
+contents look like. A file that is written over with the same room given free again looks whole and is not: open what you got back. Files that were
+deleted within half a minute after they were made, and those in thousands of pieces, are not found. The page has the same under *Tools › Deleted Files*.
+
 ### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`
 
 Creates a new array. **Destroys everything on the named disks.**

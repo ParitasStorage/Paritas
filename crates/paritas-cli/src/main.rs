@@ -15,6 +15,7 @@ mod mirror;
 mod remote;
 mod sas;
 mod sums;
+mod undelete;
 mod ups;
 
 use clap::{Parser, Subcommand};
@@ -751,6 +752,13 @@ enum Command {
     /// paritas-gone.service).
     #[command(hide = true)]
     ReleaseDevices,
+    /// Get deleted files back from a data disk, as long as nothing else was
+    /// written where they were. The disk is only read; they are written to a
+    /// share on another disk. Needs paritas serve.
+    Undelete {
+        #[command(subcommand)]
+        action: undelete::UndeleteCommand,
+    },
     /// Checksums of the files on the data disks, to find silent damage:
     /// files whose contents changed though nobody wrote to them. Needs
     /// paritas serve.
@@ -1012,6 +1020,7 @@ fn main() -> ExitCode {
         Command::Sas { action } => sas::sas_cmd(action),
         Command::ReleaseDevices => release_devices(),
         Command::Checksums { action } => sums::sums_cmd(action),
+        Command::Undelete { action } => undelete::undelete_cmd(action),
         Command::Swap {
             member,
             disk,
@@ -1280,6 +1289,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Users(_)
         | Response::Arrays(_)
         | Response::OpenFiles(_)
+        | Response::Undelete(_)
         | Response::Tailscale(_)
         | Response::Remotes(_)
         | Response::MirrorReceiving(_)

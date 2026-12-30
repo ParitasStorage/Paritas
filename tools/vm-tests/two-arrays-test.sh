@@ -247,4 +247,24 @@ ours status | grep -q 'the disks of Main, the first array, are not there' || fai
 stopped
 unset asked
 pass "disks are changed in both at the same time, and a parity disk of the second"
+# Deleted files are brought back while the array is used, to another disk.
+serve $two $one
+until_status "on $mnt/disk1"; until_status "on $mnt/disk2"
+ours share set back > /dev/null; mkdir -p "$mnt/disk2/back/a folder with a longer name" "$dir/kept"
+for i in $(seq 1 25); do head -c $((RANDOM * 4 + 9000)) /dev/urandom > "$mnt/disk2/back/a folder with a longer name/deleted, with a long name $i"; done
+cp -a "$mnt/disk2/back/a folder with a longer name/." "$dir/kept"; sync; sleep 40
+rm "$mnt/disk2/back/a folder with a longer name/"*[27]
+if ours undelete restore --to back > "$dir/said" 2>&1; then fail "something is brought back before it was looked for"; fi
+ours undelete find disk2 > "$dir/said" || { cat "$dir/said"; fail "nothing is found"; }
+ours undelete show with a long name > "$dir/said"; [ "$(grep -c 'with a long name .*' "$dir/said")" -ge 5 ] || { cat "$dir/said"; fail "they are not listed"; }
+ours undelete restore --to back long name > "$dir/said" || { cat "$dir/said"; fail "they are not brought back"; }
+for i in 2 7 12 17 22; do cmp "$dir/kept/deleted, with a long name $i" "$mnt/user/back/Recovered Files/back/a folder with a longer name/deleted, with a long name $i" || { cat "$dir/said"; fail "file $i is another"; }; done
+! [ -e "$mnt/disk2/back/Recovered Files" ] || fail "they are written to the disk that they were on"
+[ "$(stat -c '%a %U:%G' "$mnt/user/back/Recovered Files/back/a folder with a longer name/deleted, with a long name 2")" = "664 root:users" ] || fail "whose they are"
+ours undelete restore --to back long name 22 > /dev/null; ls "$mnt/user/back/Recovered Files/back/a folder with a longer name/" | grep -q '(1)' || fail "one is written over"
+ours share set only2 --disks 2 > /dev/null
+if ours undelete restore --to only2 > "$dir/said" 2>&1; then fail "they are written to their own disk"; fi
+grep -q 'no other disk' "$dir/said" || fail "it said: $(cat "$dir/said")"
+pass "deleted files are brought back, to another disk, while the array is used"
+
 echo "two arrays test passed"

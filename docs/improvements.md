@@ -529,6 +529,9 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   - **Earlier versions of files do not leave a disk with the files.** On a disk that is
     taken out they are lost; on the cache they take room until their time is past.
   - **Their settings are for the shares one by one**, and at most hourly.
+- **Deleted files come back from XFS only** (`paritas undelete`, *Tools › Deleted Files*, 2026-12-30). Left: ext4 and Btrfs;
+  disks outside the array; names from small folders, which the log may still have; files in thousands of pieces, whose list is
+  elsewhere; and the rest of the entry below.
 - **No recovery of deleted or formatted-over files** (roadmap, added
   2026-12-20). Parity does not help here: deleting a file updates parity
   with it, so the file is gone from the array as from a single disk.

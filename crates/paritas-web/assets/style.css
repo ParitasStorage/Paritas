@@ -2039,8 +2039,12 @@ pre.diag-text { max-height: 70vh; }
 /* Tools › Open Files: who uses a file matters most, so that it is in sight on
    a phone too. */
 #of-table { margin-bottom: 0.75rem; }
-#of-rows td.wrap { overflow-wrap: anywhere; white-space: normal; }
+#of-rows td.wrap, #un-rows td.wrap { overflow-wrap: anywhere; white-space: normal; }
+#un-to { margin: 0.9rem 0 0; }
+#un-page .form-actions { margin-top: 0.9rem; }
+#un-page .form-actions .button { margin-left: 0; }
+#un-list { margin-top: 0.7rem; }
 @media (max-width: 640px) {
   #of-table th:nth-child(3), #of-table td:nth-child(3) { display: none; }
-  #of-rows td.wrap { min-width: 7rem; }
+  #of-rows td.wrap, #un-rows td.wrap { min-width: 7rem; }
 }

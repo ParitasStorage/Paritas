@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
         );
         if let Some(to) = args.get(2) {
             let mut out = std::fs::File::create(Path::new(to).join(f.inode.to_string()))?;
-            paritasd::undelete::copy_out(&mut disk, f, &mut out)?;
+            paritasd::undelete::copy_out(&mut disk, f, &mut out, &mut || Ok(()))?;
         }
     }
     Ok(())

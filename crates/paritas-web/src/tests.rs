@@ -1771,6 +1771,18 @@ fn shares_of_other_computers() {
     assert_ne!(send("/api/remotes", bad).0, 200);
 }
 
+/// Tools › Deleted Files.
+#[test]
+fn deleted_files_are_found_and_brought_back() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/undelete.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/undelete")).status, 401);
+    let page = json(&get_in(&app, "/api/undelete?filter=kids%20WORDS"))["undelete"].clone();
+    assert_eq!(page["matching"], 1);
+    assert_eq!(page["info"]["found"], 4);
+}
+
 /// Tools › Open Files.
 #[test]
 fn the_files_in_use() {

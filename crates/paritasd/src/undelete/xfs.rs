@@ -421,6 +421,27 @@ pub fn find(
     Ok(files)
 }
 
+/// Looks again how much of `files` was given to others.
+pub fn look_again(disk: &mut (impl Read + Seek), files: &mut [Deleted]) -> io::Result<()> {
+    let shape = Shape::read(disk)?;
+    let free = free_room(disk, &shape)?;
+    for file in files {
+        file.overwritten = file.bytes - left(&shape, &free, &file.pieces);
+    }
+    Ok(())
+}
+
+/// How much of `pieces` is in free room.
+fn left(shape: &Shape, free: &[Vec<(u64, u64)>], pieces: &[Piece]) -> u64 {
+    let of = |p: &Piece| {
+        let at = p.from / shape.block;
+        let (ag, start) = (at / shape.ag_blocks, at % shape.ag_blocks);
+        let free = free.get(ag as usize).map_or(&[][..], Vec::as_slice);
+        still_free(free, start, p.bytes / shape.block) * shape.block
+    };
+    pieces.iter().map(of).sum()
+}
+
 fn part_of(all: f64, part: f64) -> u8 {
     (all * part.clamp(0.0, 1.0)) as u8
 }
@@ -627,13 +648,7 @@ impl<D: Read + Seek> Search<'_, D> {
             return;
         }
         let bytes = pieces.iter().map(|p| p.bytes).sum();
-        let block = self.shape.block;
-        let left = |p: &Piece| {
-            let at = p.from / block;
-            let (ag, start) = (at / self.shape.ag_blocks, at % self.shape.ag_blocks);
-            still_free(&self.free[ag as usize], start, p.bytes / block) * block
-        };
-        let left: u64 = pieces.iter().map(left).sum();
+        let left = left(&self.shape, &self.free, &pieces);
         self.files.push(Deleted {
             inode: number,
             path: None,

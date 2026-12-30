@@ -147,7 +147,7 @@ nodeTest('every page of the menu, its tabs and the guides open, fit, and have th
 });
 
 test('the tools are together, and open at their old addresses', async () => {
-  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Mirror Backup,Open Files,Console,Packages,Hardware');
+  assert.equal(await d.js('[...document.querySelectorAll("#menu-tools a")].map((a) => a.textContent.trim()).join()'), 'File Explorer,File Transfer,Mirror Backup,Open Files,Deleted Files,Console,Packages,Hardware');
   await d.load('files');
   await d.until('/File Explorer/.test(document.title)');
   assert.equal(await d.js('document.querySelector("[data-group=tools]").classList.contains("current")'), true);
@@ -1531,6 +1531,24 @@ test('the arrays are listed, each started and stopped by itself, and a further o
   assert.equal(await d.js('document.getElementById("assign-apply").innerText'), 'Create array');
   await d.js('document.getElementById("assign-back").click()');
   await d.until('!document.getElementById("assign-intro-array").hidden');
+});
+
+test('deleted files are looked for, chosen and brought back', async () => {
+  await d.go('undelete');
+  await d.until('document.querySelectorAll("#un-rows tr").length === 4');
+  const text = (id) => d.js(`document.getElementById("${id}").textContent`);
+  assert.match(await text('un-summary'), /^4 deleted files on disk 1, .*; 3 of them whole\.$/);
+  assert.match(await d.js('document.querySelectorAll("#un-rows tr")[2].innerText'), /340\.0 MiB Written Over/);
+  await d.js('document.getElementById("un-disk").value = "disk 2"; document.getElementById("un-find").click()');
+  await d.until('/on disk 2,/.test(document.getElementById("un-summary").textContent)');
+  await d.js('(() => { const f = document.getElementById("un-filter"); f.value = "kids"; f.dispatchEvent(new Event("input")); })()');
+  await d.until('document.querySelectorAll("#un-rows tr").length === 2');
+  assert.equal(await text('un-restore'), 'Bring Back All That Match…');
+  await d.js('document.querySelector("#un-rows input").click()');
+  assert.equal(await text('un-restore'), 'Bring Back 1 File…');
+  const asked = await d.js('(async () => { const k = window.confirm; let t = ""; window.confirm = (x) => { t = x; return true; }; document.getElementById("un-share").value = "media"; document.getElementById("un-restore").click(); await new Promise((r) => setTimeout(r, 300)); window.confirm = k; return t; })()');
+  assert.match(asked, /^Bring 1 file back to the share media\?/);
+  await d.until('/^1 file brought back, to media\\/Recovered Files\\.$/.test(document.getElementById("un-done").textContent)');
 });
 
 test('the files in use are listed with who uses them, folders only when asked', async () => {

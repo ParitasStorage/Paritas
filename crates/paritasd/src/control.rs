@@ -728,6 +728,18 @@ pub enum Request {
     },
     /// The files in use, by whom and by what (see [`crate::open_files`]).
     OpenFiles,
+    /// The deleted files that were found, and how far it is (see
+    /// [`crate::undelete`]).
+    Undelete {
+        /// Those with these words in their paths.
+        #[serde(default)]
+        filter: String,
+    },
+    /// Look for deleted files, or bring them back.
+    UndeleteAct {
+        /// What.
+        act: crate::undelete::Act,
+    },
     /// The shares of other computers mounted here (see [`crate::remotes`]).
     Remotes,
     /// Keep one, new or changed, and mount it.
@@ -1261,6 +1273,7 @@ impl Request {
                 | Request::Packages
                 | Request::Tailscale
                 | Request::OpenFiles
+                | Request::Undelete { .. }
                 | Request::Remotes
                 | Request::Allowlist
                 | Request::SpinUp
@@ -1376,6 +1389,8 @@ pub enum Response {
     Packages(crate::packages::PackagesInfo),
     /// The answer to [`Request::Acme`].
     Acme(crate::acme::AcmeInfo),
+    /// The answer to [`Request::Undelete`].
+    Undelete(Box<crate::undelete::UndeletePage>),
     /// The answer to [`Request::OpenFiles`].
     OpenFiles(crate::open_files::OpenFiles),
     /// The answer to [`Request::Remotes`].

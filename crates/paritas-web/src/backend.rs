@@ -844,6 +844,14 @@ pub trait Backend: Send + Sync {
     fn drives(&self) -> Result<paritasd::topology::Topology, String> {
         Err(HARDWARE_HERE.into())
     }
+    /// The deleted files that were found (Tools › Deleted Files).
+    fn undelete(&self, _filter: &str) -> Result<paritasd::undelete::UndeletePage, String> {
+        Err(HARDWARE_HERE.into())
+    }
+    /// Looks for them, or brings them back.
+    fn undelete_act(&self, _act: paritasd::undelete::Act) -> Result<String, String> {
+        Err(HARDWARE_HERE.into())
+    }
     /// The files in use (Tools › Open Files).
     fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
         Err(HARDWARE_HERE.into())
@@ -1745,6 +1753,20 @@ mod socket {
             settings: paritasd::allowlist::AllowlistSettings,
         ) -> Result<String, String> {
             self.done(&Request::SetAllowlist { settings })
+        }
+
+        fn undelete(&self, filter: &str) -> Result<paritasd::undelete::UndeletePage, String> {
+            let filter = filter.to_owned();
+            match self.ask(&Request::Undelete { filter })? {
+                Some(Response::Undelete(page)) => Ok(*page),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn undelete_act(&self, act: paritasd::undelete::Act) -> Result<String, String> {
+            self.done(&Request::UndeleteAct { act })
         }
 
         fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {

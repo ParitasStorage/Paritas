@@ -29,6 +29,7 @@
 <script src="/network.js" defer></script>
 <script src="/drives.js" defer></script>
 <script src="/open-files.js" defer></script>
+<script src="/undelete.js" defer></script>
 <script src="/arrays.js" defer></script>
 <script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
@@ -146,6 +147,7 @@
         <li><a href="#/transfer" data-route="transfer" data-keywords="sftp scp ftp ftps smb samba copy remote server migrate import export rclone ssh schedule scheduled backup second copy offsite settings"><span class="side-text">File Transfer</span></a></li>
         <li><a href="#/mirror" data-route="mirror" data-keywords="backup offsite off-site second copy buddy friend replicate replication restic encrypted encryption key restore disaster fire remote server versions invitation"><span class="side-text">Mirror Backup</span></a></li>
         <li><a href="#/open-files" data-route="open-files" data-keywords="in use busy lsof locked lock who handles smbstatus awake spin standby unmount stop programs processes"><span class="side-text">Open Files</span></a></li>
+        <li><a href="#/undelete" data-route="undelete" data-keywords="undelete recover recovery restore get back lost removed by mistake trash bin photorec testdisk xfs"><span class="side-text">Deleted Files</span></a></li>
         <li><a href="#/console" data-route="console" data-keywords="terminal shell command line cli ssh zsh bash root commands"><span class="side-text">Console</span></a></li>
         <li><a href="#/packages" data-route="packages" data-keywords="install apt software tools programs apps extensions iperf3 plugins"><span class="side-text">Packages</span></a></li>
         <li><a href="#/hardware" data-route="hardware" data-keywords="system processor cpu memory ram board motherboard bios firmware uefi sensors temperature fan voltage uptime kernel lspci pci pcie cards controller hba sata nvme network nic graphics gpu driver module lsusb usb devices hub external drive enclosure stick ups speed uas sas lsi broadcom avago flash dmesg log messages errors warnings"><span class="side-text">Hardware</span></a></li>
@@ -1709,6 +1711,73 @@
       </div>
       <p class="muted" id="docker-registries-none" hidden>None yet: images come from Docker Hub and from public registries.</p>
     </section>
+  </div>
+
+  <!-- Tools › Deleted Files: found on a disk, and brought back -->
+  <div class="page" data-page="undelete" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs">Tools <span aria-hidden="true">›</span></p>
+        <h1>Deleted Files</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to get deleted files back.</p>
+    </section>
+    <div class="stack" id="un-page" hidden>
+      <section class="panel">
+        <h2>Look for Deleted Files</h2>
+        <p class="note">A deleted file stays on its disk until something else is written there. Write nothing to that disk until you
+          have it back. Look first in the share’s recycle bin, its snapshots and your backups: what is there is whole.</p>
+        <p class="callout info" id="un-stopped" hidden>Start the array first.</p>
+        <form id="un-form" class="settings-form" novalidate>
+          <div class="field-grid">
+            <label for="un-disk">The disk it was on</label>
+            <div>
+              <select id="un-disk"></select>
+              <p class="field-note">Disks with XFS only, the usual filesystem here. The disk is only read, and can be used meanwhile.</p>
+            </div>
+            <label for="un-thorough">Thorough</label>
+            <div>
+              <label><input type="checkbox" id="un-thorough"> Look through all free room, too</label>
+              <p class="field-note">For folders that were deleted whole. It takes as long as reading that room: hours on a large disk.</p>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="button small primary" id="un-find">Look for Deleted Files</button>
+          </div>
+        </form>
+        <div id="un-progress" hidden>
+          <p id="un-progress-text"></p>
+          <div class="bar"><progress id="un-bar" max="100" value="0" aria-label="How far it is"></progress></div>
+          <div class="form-actions"><button type="button" class="button small secondary" id="un-stop">Stop</button></div>
+        </div>
+        <p class="form-error" id="un-error" hidden></p>
+        <p class="callout info" id="un-done" hidden></p>
+      </section>
+      <section class="panel" id="un-found" hidden>
+        <h2>What Was Found</h2>
+        <p id="un-summary"></p>
+        <div id="un-list">
+          <div class="hw-tools">
+            <label class="hw-filter"><span class="visually-hidden">Filter the files</span>
+              <input type="search" id="un-filter" placeholder="Filter: a name, a folder, mkv…" autocomplete="off" spellcheck="false"></label>
+            <span class="muted" id="un-count"></span>
+          </div>
+          <div class="table-wrap" id="un-table">
+            <table>
+              <thead><tr><th><span class="visually-hidden">Choose</span></th><th>File</th><th class="num">Size</th><th>Condition</th></tr></thead>
+              <tbody id="un-rows"></tbody>
+            </table>
+          </div>
+          <div class="hw-tools" id="un-to">
+            <label>To the share <select id="un-share"></select></label>
+            <label><input type="checkbox" id="un-damaged"> Also those written over in part</label>
+            <button type="button" class="button small primary" id="un-restore">Bring Back All…</button>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
 
   <!-- Tools › Open Files: what is in use, by whom and by what -->

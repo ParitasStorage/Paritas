@@ -33,6 +33,87 @@ pub struct Deleted {
     pub pieces: Vec<Piece>,
 }
 
+impl Deleted {
+    /// Its path, or a name made of its number and kind.
+    pub fn shown(&self) -> String {
+        match (&self.path, &self.kind) {
+            (Some(path), _) => path.clone(),
+            (None, Some(kind)) => format!("Without a Name/{}.{kind}", self.inode),
+            (None, None) => format!("Without a Name/{}", self.inode),
+        }
+    }
+}
+
+/// What is asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum Act {
+    /// Look for deleted files.
+    Find {
+        /// On this disk, `disk1`.
+        disk: String,
+        /// Through all free room, too.
+        #[serde(default)]
+        thorough: bool,
+    },
+    /// Bring files back.
+    Restore {
+        /// Their numbers; all that match if there are none.
+        #[serde(default)]
+        inodes: Vec<u64>,
+        /// Words that are in their paths.
+        #[serde(default)]
+        filter: String,
+        /// To this share.
+        share: String,
+        /// Those too that were written over in part.
+        #[serde(default)]
+        damaged: bool,
+    },
+    /// End what is under way.
+    Stop,
+    /// Forget what was found.
+    Forget,
+}
+
+/// How far it is, and what came of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndeleteInfo {
+    /// `search` or `restore`, while it runs.
+    pub running: Option<String>,
+    /// The disk.
+    pub disk: Option<String>,
+    /// Whether all free room is looked through.
+    pub thorough: bool,
+    /// Of 100.
+    pub percent: u8,
+    /// How many files were found.
+    pub found: u64,
+    /// How many of them are whole, as far as known.
+    pub whole: u64,
+    /// How large they are together.
+    pub bytes: u64,
+    /// How many were brought back.
+    pub restored: u64,
+    /// Where to.
+    pub to: Option<String>,
+    /// The first of those that could not be, and why.
+    pub failed: Vec<String>,
+    /// Why it ended early.
+    pub error: Option<String>,
+}
+
+/// That, and the first of the files that match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndeletePage {
+    /// How far it is.
+    pub info: UndeleteInfo,
+    /// How many match.
+    pub matching: u64,
+    /// The first of them, by path.
+    pub files: Vec<Deleted>,
+}
+
 /// A piece of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
@@ -88,11 +169,13 @@ pub fn kind_of(head: &[u8]) -> Option<&'static str> {
 }
 
 /// Writes what is left of `file` to `out`, which is empty. Where its size is
-/// not known, the zeros at the end are left off. How long it is then.
+/// not known, the zeros at the end are left off. How long it is then. `go_on`
+/// is asked between two pieces, and may end it.
 pub fn copy_out(
     disk: &mut (impl Read + Seek),
     file: &Deleted,
     out: &mut (impl Write + Seek),
+    go_on: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<u64> {
     let mut buf = vec![0; 1 << 20];
     // The end of the last data that is not zeros.
@@ -109,6 +192,7 @@ pub fn copy_out(
             if n == 0 {
                 break;
             }
+            go_on()?;
             read_at(disk, piece.from + done, &mut buf[..n])?;
             if let Some(last) = buf[..n].iter().rposition(|b| *b != 0) {
                 out.seek(SeekFrom::Start(piece.at + done))?;
@@ -158,7 +242,7 @@ mod tests {
         let mut disk = Cursor::new(disk);
         let mut back = |file: &Deleted| {
             let mut out = Cursor::new(Vec::new());
-            let long = copy_out(&mut disk, file, &mut out).unwrap();
+            let long = copy_out(&mut disk, file, &mut out, &mut || Ok(())).unwrap();
             assert_eq!(long, out.get_ref().len() as u64);
             out.into_inner()
         };

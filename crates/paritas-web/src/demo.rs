@@ -575,6 +575,7 @@ pub struct Demo {
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
     remotes: crate::demo_remotes::DemoRemotes,
+    undelete: crate::demo_undelete::DemoUndelete,
     /// What the array was called by the user; *Main* before.
     array_name: Mutex<Option<String>>,
     allowlist: Mutex<paritasd::allowlist::AllowlistSettings>,
@@ -1616,6 +1617,7 @@ impl Backend for Demo {
             vms: crate::demo_vms::DemoVms::default(),
             tailscale: Default::default(),
             remotes: Default::default(),
+            undelete: Default::default(),
             array_name: Mutex::default(),
             allowlist: Default::default(),
             spin_up: Default::default(),
@@ -3114,6 +3116,14 @@ impl Backend for Demo {
 
     fn hardware(&self) -> Result<paritasd::hardware::Hardware, String> {
         Ok(crate::demo_hardware::hardware())
+    }
+
+    fn undelete(&self, filter: &str) -> Result<paritasd::undelete::UndeletePage, String> {
+        Ok(self.undelete.page(filter))
+    }
+
+    fn undelete_act(&self, act: paritasd::undelete::Act) -> Result<String, String> {
+        self.undelete.act(act)
     }
 
     fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
