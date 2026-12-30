@@ -258,6 +258,13 @@ enum UpdateCommand {
 enum ShareCommand {
     /// List the shares, with their settings and the disks holding them.
     List,
+    /// Look for files that are on several data disks, as a power cut while
+    /// the mover ran could leave them before 0.9.13.
+    Doubles {
+        /// Remove the second one where both are the same to the last byte.
+        #[arg(long)]
+        clean: bool,
+    },
     /// Count what shares hold, in all and on each disk, and wait for it.
     /// Every folder is looked at: it can take minutes, and spins disks up.
     Size {
@@ -1282,6 +1289,47 @@ fn open_files_cmd(folders: bool) -> CmdResult {
     Ok(())
 }
 
+/// `paritas share doubles`.
+fn doubles_cmd(clean: bool) -> CmdResult {
+    let ask = |action: &str| {
+        let action = action.to_owned();
+        match ask_server(&Request::Doubles { action })? {
+            Some(Response::Doubles(info)) => Ok(info),
+            Some(Response::Error(why)) => Err(why.into()),
+            Some(other) => Err(format!("unexpected answer: {other:?}").into()),
+            None => Err::<_, Box<dyn std::error::Error>>("shares need the array served".into()),
+        }
+    };
+    let mut info = ask(if clean { "clean" } else { "find" })?;
+    while info.running {
+        std::thread::sleep(Duration::from_millis(300));
+        info = ask("show")?;
+    }
+    for line in &info.files {
+        println!("{line}");
+    }
+    let left = info.same + info.different;
+    if left > info.files.len() as u64 {
+        println!("and {} more", left - info.files.len() as u64);
+    }
+    if info.removed > 0 {
+        println!("{} removed, {} free again", info.removed, human(info.freed));
+    }
+    if !info.whole {
+        return Err("it was ended before every share was looked through".into());
+    }
+    match (left, info.same) {
+        (0, _) => println!("no file is on two disks"),
+        (_, 0) => println!(
+            "{left} file(s) differ: the share shows the first one. Look at both on their disks, \
+             and delete the one that is not wanted"
+        ),
+        _ if clean => println!("{left} file(s) are left"),
+        (_, same) => println!("{same} of {left} look the same: --clean removes the second ones"),
+    }
+    Ok(())
+}
+
 fn done(response: Response) -> CmdResult {
     match response {
         Response::Done(message) => {
@@ -1297,6 +1345,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Arrays(_)
         | Response::OpenFiles(_)
         | Response::Undelete(_)
+        | Response::Doubles(_)
         | Response::Tailscale(_)
         | Response::Remotes(_)
         | Response::MirrorReceiving(_)
@@ -3247,6 +3296,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             };
             done(ask_server(&request)?.ok_or("shares need the array served")?)
         }
+        ShareCommand::Doubles { clean } => doubles_cmd(clean),
         ShareCommand::Size { names } => {
             match ask_server(&Request::MeasureShares {
                 shares: names.clone(),

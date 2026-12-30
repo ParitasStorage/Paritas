@@ -5374,6 +5374,35 @@ mod tests {
         rig.assert_parity();
     }
 
+    /// After an unclean stop a disk is added to the array, which is opened and
+    /// stopped for that: what is to be resynced is not forgotten by it.
+    #[test]
+    fn a_disk_added_after_an_unclean_stop() {
+        let mut rig = Rig::new();
+        let (array, _) = rig.start(&[]);
+        run_to_completion(&array);
+        array.mark(&(5 * MIB..5 * MIB + 1)).unwrap();
+        array.mark(&(9 * MIB..9 * MIB + 1)).unwrap();
+        drop(array);
+        rig.corrupt_parity(0, 5 * MIB + 8192);
+        rig.corrupt_parity(0, 9 * MIB);
+
+        let (array, report) = rig.start(&[]);
+        array.plan_resync(!report.was_clean, report.bitmap_lost);
+        let new = TempDisk::new(25 * MIB);
+        array.add_data_disk(new.open(true)).unwrap();
+        array.stop().unwrap();
+        rig.disks.push(new);
+
+        let (array, report) = rig.start(&[]);
+        assert!(!report.was_clean);
+        array.plan_resync(!report.was_clean, report.bitmap_lost);
+        while array.catch_up().unwrap().is_some() {}
+        run_to_completion(&array);
+        array.stop().unwrap();
+        rig.assert_parity();
+    }
+
     /// A data disk is added and folded into parity while it is written to,
     /// on both sides of the fold's checkpoint; parity is right at the end,
     /// and the disk is a full member at the next start.

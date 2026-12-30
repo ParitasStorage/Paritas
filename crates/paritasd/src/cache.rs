@@ -508,6 +508,19 @@ pub struct Went {
     pub now: (i64, i64),
 }
 
+/// What came of a file that is on two disks (see `end_double`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Double {
+    /// Both have the same size and time.
+    Same,
+    /// They differ.
+    Different,
+    /// They were the same: the second one is removed, of so many bytes.
+    Removed(u64),
+    /// Not now, and why.
+    Later(String),
+}
+
 /// What came of moving one file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Moved {
@@ -1072,6 +1085,54 @@ mod sys {
         }
         std::fs::remove_file(src)?;
         Ok(Some(Moved::Done(went(0, st, there))))
+    }
+
+    /// Looks at the file `rel` that both `first` and `second` have; if `clean`
+    /// and they are the same, the one of `second` is removed. `None` if it is
+    /// not in both any more.
+    pub fn end_double(
+        first: &Path,
+        second: &Path,
+        rel: &Path,
+        clean: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<Double>> {
+        let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        };
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let folders =
+            Folder::open(first, parent).and_then(|a| Ok((a, Folder::open(second, parent)?)));
+        let (keep, other) = match folders {
+            Ok((a, b)) => (a, b),
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let (dst, src) = (keep.at(name), other.at(name));
+        let (there, st) = match (lstat(&dst), lstat(&src)) {
+            (Ok(there), Ok(st)) => (there, st),
+            (Err(e), _) | (_, Err(e)) if gone(&e) => return Ok(None),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        let seen = |st: &libc::stat| (st.st_mode, st.st_size, st.st_mtime, st.st_mtime_nsec);
+        if seen(&st) != seen(&there) {
+            return Ok(Some(Double::Different));
+        }
+        if !clean {
+            return Ok(Some(Double::Same));
+        }
+        Ok(Some(
+            match finish_move(&src, &dst, rel, (&st, &there), stop)? {
+                // Another name of it still holds its room.
+                Some(Moved::Done(_)) if st.st_nlink > 1 => Double::Removed(0),
+                Some(Moved::Done(_)) => Double::Removed(st.st_size as u64),
+                Some(Moved::Skipped(why)) => {
+                    let why = why.rsplit(": ").next().unwrap_or_default();
+                    Double::Later(why.to_owned())
+                }
+                None => Double::Different,
+            },
+        ))
     }
 
     /// The next stretch of `file` holding data, from `at` on: where it

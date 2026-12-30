@@ -440,6 +440,13 @@ pub enum Request {
         /// The share.
         share: String,
     },
+    /// The files of the shares that are on several data disks: `find` looks
+    /// for them, `clean` removes the second one where both are the same,
+    /// `show` says what came of it.
+    Doubles {
+        /// Which.
+        action: String,
+    },
     /// Count what shares hold, in the background: the shares' status then
     /// has it. Reads every folder, and spins their disks up.
     MeasureShares {
@@ -1248,6 +1255,7 @@ impl Request {
                 | Request::Disks
                 | Request::Shares
                 | Request::Snapshots { .. }
+                | Request::Doubles { .. }
                 | Request::MeasureShares { .. }
                 | Request::Users
                 | Request::UserShares
@@ -1289,6 +1297,27 @@ impl Request {
                 | Request::VmImages
         )
     }
+}
+
+/// Files of the shares that are on several data disks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoublesInfo {
+    /// Whether it is being looked now.
+    pub running: bool,
+    /// Whether those that are the same are removed.
+    pub cleaning: bool,
+    /// Whether every share was looked through.
+    pub whole: bool,
+    /// How many are alike, and still there twice.
+    pub same: u64,
+    /// How many differ.
+    pub different: u64,
+    /// How many were removed, and how much room that made.
+    pub removed: u64,
+    /// In bytes.
+    pub freed: u64,
+    /// The first of them, in words.
+    pub files: Vec<String>,
 }
 
 /// A file opened by the server for the client.
@@ -1395,6 +1424,8 @@ pub enum Response {
     OpenFiles(crate::open_files::OpenFiles),
     /// The answer to [`Request::Remotes`].
     Remotes(Box<crate::remotes::RemotesInfo>),
+    /// The answer to [`Request::Doubles`].
+    Doubles(DoublesInfo),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
     /// The answer to [`Request::SpinUp`].

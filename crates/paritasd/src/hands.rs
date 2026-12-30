@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::cache::{Moved, TreeFile, Went};
+use crate::cache::{Double, Moved, TreeFile, Went};
 use crate::undelete::Deleted;
 
 /// A path, which need not be text: each byte as the character of that number.
@@ -58,6 +58,13 @@ enum Job {
         link_to: Option<Raw>,
         verify: bool,
     },
+    /// [`crate::cache::end_double`].
+    EndDouble {
+        first: Raw,
+        second: Raw,
+        rel: Raw,
+        clean: bool,
+    },
     /// [`crate::cache::clear_temp`].
     ClearTemp(Raw),
     /// [`crate::shares::make_share_dir`].
@@ -86,6 +93,7 @@ enum Answer {
     Is(bool),
     Moved(Went),
     Skipped(String),
+    Double(Option<Double>),
     Tree(Vec<(Raw, u64, (u64, u64))>, Vec<Raw>),
     /// The system's number for what went wrong, if it has one, and the words.
     Failed(Option<i32>, String),
@@ -243,6 +251,27 @@ mod sys {
             }
         }
 
+        /// [`crate::cache::end_double`].
+        pub fn end_double(
+            &self,
+            first: &Path,
+            second: &Path,
+            rel: &Path,
+            clean: bool,
+            stop: &dyn Fn() -> bool,
+        ) -> Result<Option<Double>> {
+            let job = Job::EndDouble {
+                first: Raw::of(first),
+                second: Raw::of(second),
+                rel: Raw::of(rel),
+                clean,
+            };
+            match self.have(job, stop)? {
+                Answer::Double(what) => Ok(what),
+                _ => Err(unexpected()),
+            }
+        }
+
         /// [`crate::cache::clear_temp`].
         pub fn clear_temp(&self, root: &Path) -> Result<()> {
             self.done(Job::ClearTemp(Raw::of(root)))
@@ -338,6 +367,14 @@ mod sys {
                     Moved::Skipped(why) => Answer::Skipped(why),
                 }
             }
+            Job::EndDouble {
+                first,
+                second,
+                rel,
+                clean,
+            } => Answer::Double(cache::end_double(
+                &first.0, &second.0, &rel.0, clean, &stops,
+            )?),
             Job::ClearTemp(root) => {
                 cache::clear_temp(&root.0)?;
                 Answer::Done

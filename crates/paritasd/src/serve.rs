@@ -33,6 +33,7 @@ mod apart;
 mod changing;
 mod checksums;
 mod counting;
+mod doubles;
 mod emptying;
 mod erasing;
 mod fsck;
@@ -1281,6 +1282,9 @@ struct Shared<'a> {
     /// Held while files are moved between disks: by the mover for its whole
     /// run, and by the emptying of a disk for each file.
     moving: Mutex<()>,
+    /// The files on several disks, and whether to look for them.
+    doubles: Mutex<crate::control::DoublesInfo>,
+    doubles_wanted: AtomicBool,
     /// Whether the thread emptying a disk is at work.
     emptying_busy: AtomicBool,
     /// Whether the files of a disk are being compared with their checksums.
@@ -1380,6 +1384,7 @@ fn run_mover_when_due(shared: &Shared<'_>) {
         if asked || due {
             shared.run_mover(if asked { "asked" } else { "schedule" });
         }
+        shared.look_for_doubles(started.elapsed() > TRIM_AFTER);
         // Not while everything starts, nor often looked at.
         if started.elapsed() > TRIM_AFTER && looked.is_none_or(|at| at.elapsed() > TRIM_AFTER) {
             looked = Some(Instant::now());
@@ -1410,9 +1415,6 @@ fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Checks that `path` is a disk that is not in use (and not one of
-/// `in_use`) and blank, or may be erased: one a new member or the cache may
-/// be made of.
 /// The folder of `share` on the one of `disks` that has its file `rel`.
 fn already_on(disks: &[(usize, PathBuf)], share: &str, rel: &Path) -> Option<PathBuf> {
     let mut its = disks.iter().map(|(_, point)| point.join(share));
@@ -1422,6 +1424,9 @@ fn already_on(disks: &[(usize, PathBuf)], share: &str, rel: &Path) -> Option<Pat
     })
 }
 
+/// Checks that `path` is a disk that is not in use (and not one of
+/// `in_use`) and blank, or may be erased: one a new member or the cache may
+/// be made of.
 fn usable_disk(
     path: &Path,
     erase: bool,
@@ -2435,6 +2440,7 @@ impl Shared<'_> {
                 return Response::Undelete(Box::new(self.undelete_page(&filter)));
             }
             Request::UndeleteAct { act } => self.undelete_act(act),
+            Request::Doubles { action } => return self.doubles(&action),
             Request::EmptyRecycleBin { share } => self.empty_bin(&share),
             Request::RenameShare { name, to } => self.rename_share(&name, &to),
             Request::CheckFilesystem {
@@ -4727,6 +4733,8 @@ pub fn serve(
             cache_unprotected: Mutex::new(None),
             mover_wanted: AtomicBool::new(false),
             moving: Mutex::new(()),
+            doubles: Mutex::default(),
+            doubles_wanted: AtomicBool::new(false),
             emptying_busy: AtomicBool::new(false),
             sums_busy: AtomicBool::new(false),
             undeleting: Mutex::default(),
@@ -5303,6 +5311,7 @@ impl Idle<'_> {
             Request::MeasureShares { .. }
             | Request::Undelete { .. }
             | Request::UndeleteAct { .. }
+            | Request::Doubles { .. }
             | Request::EmptyRecycleBin { .. }
             | Request::RenameShare { .. }
             | Request::CheckFilesystem { .. }

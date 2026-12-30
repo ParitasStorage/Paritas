@@ -13,7 +13,7 @@ files first, then what cannot be changed once others run it, then what people
 meet in their first week. An entry not named there comes later. A new entry that
 can lose files goes to the next milestone, whatever else is in it.
 
-Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.11 with its corrections since 2026-12-27. What was to be done
+Read through and ranked again 2026-12-23. The beta, 0.9.9, is out since 2026-12-25, and 0.9.13 with its corrections since 2026-12-30. What was to be done
 before it is done, and what is left of each is in its entry. The work for 0.9.10, 1.0.0 and 1.1.0 was listed anew on
 2026-12-25, in tables in the roadmap. **For 1.0.0**, of this list:
 
@@ -39,6 +39,11 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   the machine is reset. Moving files (the mover, emptying a disk, a share's move to another array, bringing deleted files back) is done by a process of its own
   since then (`hands.rs`, tried by `stuck-test.sh`). Left in the server, each for moments only: the File Explorer's copies, snapshots, checksums, counting what
   shares hold. They should go the same way. It takes a crash of the server, or `kill -9`, in such a moment; it is the last to be ended when memory runs out.
+
+## Moving files
+
+- **Files on two disks are found with a command only** (`paritas share doubles`, since 0.9.13), and by the server once. The page
+  could list them, show both, and let the user choose.
 
 ## Performance
 
