@@ -42,10 +42,7 @@ impl<'de> Deserialize<'de> for Raw {
         let text = String::deserialize(from)?;
         let bytes: Result<Vec<u8>, _> = text.chars().map(|c| u8::try_from(u32::from(c))).collect();
         let bytes = bytes.map_err(|_| serde::de::Error::custom("not a path"))?;
-        #[cfg(unix)]
         let path: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
-        #[cfg(not(unix))]
-        let path = std::ffi::OsString::from(String::from_utf8_lossy(&bytes).into_owned());
         Ok(Raw(path.into()))
     }
 }
@@ -102,10 +99,8 @@ enum Line {
     Stop,
 }
 
-#[cfg(target_os = "linux")]
 pub use sys::*;
 
-#[cfg(target_os = "linux")]
 mod sys {
     use super::*;
     use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
@@ -453,7 +448,7 @@ mod sys {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
