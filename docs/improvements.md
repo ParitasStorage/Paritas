@@ -552,7 +552,8 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
     taken out they are lost; on the cache they take room until their time is past.
   - **Their settings are for the shares one by one**, and at most hourly.
 - **Deleted files come back from XFS only** (`paritas undelete`, *Tools › Deleted Files*, 2026-12-30). Left: ext4 and Btrfs;
-  disks outside the array; names from small folders, which the log may still have; files in thousands of pieces, whose list is
+  disks outside the array; the names from small folders that something was written over (the others are read since
+  2026-12-31), which the log may still have: such a file may be shown with the name of an older one that had its number; files in thousands of pieces, whose list is
   elsewhere; and the rest of the entry below.
 - **No recovery of deleted or formatted-over files** (roadmap, added
   2026-12-20). Parity does not help here: deleting a file updates parity

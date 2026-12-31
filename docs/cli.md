@@ -129,7 +129,7 @@ them back.** Parity does not help here, as it follows what is deleted; look firs
 
 What cannot be known: the size of a file is lost with some of them, and the zeros at its end are left off then, which hardly any kind of file
 minds. A file deleted straight from a folder with a few files only may have lost its name: it comes to `Without a Name`, called by its number and what its
-contents look like. A file that is written over with the same room given free again looks whole and is not: open what you got back. Files that were
+contents look like, or has the name of an older deleted file that had the same number. A file that is written over with the same room given free again looks whole and is not: open what you got back. Files that were
 deleted within half a minute after they were made, and those in thousands of pieces, are not found. The page has the same under *Tools › Deleted Files*.
 
 ### `paritas create --parity <DISK>...|--without-parity --data <DISK>... [--region-size <SIZE>] [--force]`

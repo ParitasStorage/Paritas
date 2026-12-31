@@ -3,9 +3,10 @@
 //! A deleted file's inode is marked free, and its size and the number of its
 //! pieces are set to 0; the list of the pieces stays in it until the inode is
 //! used again. A name taken out of a folder leaves the entry's room free,
-//! with the name and the lower half of the inode's number still in it. Only
-//! a small folder, kept in its own inode, closes up at once: names from there
-//! are gone.
+//! with the name and the lower half of the inode's number still in it. A small
+//! folder, kept in its own inode, closes up at once; but behind what it is
+//! now, the end of what it was is left, also in a deleted one, and even where
+//! a file uses the inode since.
 //!
 //! Where a whole folder is deleted, XFS may give the room of its inodes free
 //! too, and no list has them any more. They are still there, mostly as they
@@ -122,6 +123,13 @@ impl Shape {
     fn inode_at(&self, ag: u64, in_ag: u64) -> u64 {
         let per_block = 1 << self.inodes_per_block_log;
         self.block_at(ag, in_ag / per_block) + in_ag % per_block * self.inode as u64
+    }
+
+    /// Whether an inode may have that number.
+    fn may_be_inode(&self, number: u64) -> bool {
+        let bits = self.ag_block_log + self.inodes_per_block_log;
+        let block = (number & ((1 << bits) - 1)) >> self.inodes_per_block_log;
+        number >= self.root && number >> bits < self.ags && block < self.ag_blocks
     }
 
     /// The size of a header in front of the tree blocks of a group.
@@ -394,8 +402,8 @@ fn folder_block(shape: &Shape, block: &[u8], into: &mut Folder) {
     }
 }
 
-/// Reads a small folder, which is in its inode.
-fn small_folder(shape: &Shape, data: &[u8], into: &mut Folder) {
+/// Reads a small folder, which is in its inode. Returns where its entries end.
+fn small_folder(shape: &Shape, data: &[u8], into: &mut Folder) -> usize {
     let long = data.get(1).is_some_and(|n| *n > 0);
     let wide = if long { 8 } else { 4 };
     into.parent = Some(be(data, 2, wide));
@@ -403,7 +411,7 @@ fn small_folder(shape: &Shape, data: &[u8], into: &mut Folder) {
     for _ in 0..data.first().copied().unwrap_or(0) {
         let len = be(data, at, 1) as usize;
         let Some(name) = data.get(at + 3..at + 3 + len).filter(|n| !n.is_empty()) else {
-            return;
+            return at;
         };
         let name = String::from_utf8_lossy(name).into_owned();
         let of = Of::read(shape, data, at + 3 + len);
@@ -411,6 +419,50 @@ fn small_folder(shape: &Shape, data: &[u8], into: &mut Folder) {
         into.live.push((be(data, at, wide), name, of));
         at += wide;
     }
+    at
+}
+
+/// Reads the names that a small folder left in its inode from `at` on, where
+/// nothing is now, or something else is.
+fn left_of_small(shape: &Shape, data: &[u8], mut at: usize, into: &mut Folder) {
+    while at < data.len() {
+        match small_entry(shape, data, at) {
+            Some((inode, name, of, size)) => {
+                into.gone.push((inode as u32, name, of));
+                at += size;
+            }
+            None => at += 1,
+        }
+    }
+}
+
+/// Reads one entry of a small folder at `at`, if there is one: garbage must
+/// not pass for it.
+fn small_entry(shape: &Shape, data: &[u8], at: usize) -> Option<(u64, String, Of, usize)> {
+    let len = usize::from(*data.get(at)?);
+    // Where it would be in a block, behind the header and the two dots.
+    let place = be(data.get(at + 1..at + 3)?, 0, 2);
+    if len == 0 || place < 48 || place % 8 != 0 {
+        return None;
+    }
+    let name = std::str::from_utf8(data.get(at + 3..at + 3 + len)?).ok()?;
+    if name.contains(|c: char| c.is_control() || c == '/') {
+        return None;
+    }
+    let mut end = at + 3 + len;
+    let of = Of::read(shape, data, end);
+    if shape.kinds {
+        if of == Of::Unknown {
+            return None;
+        }
+        end += 1;
+    }
+    // Numbers are short, or, if one of the folder's is not, all long.
+    let (inode, wide) = [4, 8].into_iter().find_map(|wide| {
+        let inode = be(data.get(end..end + wide)?, 0, wide);
+        shape.may_be_inode(inode).then_some((inode, wide))
+    })?;
+    Some((inode, name.to_owned(), of, end + wide - at))
 }
 
 /// The deleted files that the filesystem on `disk` still knows, by path; if
@@ -638,9 +690,6 @@ impl<D: Read + Seek> Search<'_, D> {
         let is_folder = mode & 0o170000 == 0o040000;
         // What says that it is there says what it is, too.
         let is_file = mode & 0o170000 == 0o100000;
-        if !is_folder && (!is_free || !(is_file || mode == 0)) {
-            return;
-        }
         // Attributes, if it has any, come after the list.
         let list = &inode[self.shape.fork(version)..];
         let attributes = be(inode, 82, 1) as usize * 8;
@@ -650,10 +699,21 @@ impl<D: Read + Seek> Search<'_, D> {
         };
         if is_folder && format == 1 {
             let folder = self.folders.entry(number).or_default();
-            small_folder(&self.shape, list, folder);
+            let end = small_folder(&self.shape, list, folder);
+            left_of_small(&self.shape, list, end, folder);
             if is_free {
                 folder.is_gone();
             }
+            return;
+        }
+        // It may have been a small folder before.
+        let mut before = Folder::default();
+        left_of_small(&self.shape, list, 0, &mut before);
+        if !before.gone.is_empty() {
+            let folder = self.folders.entry(number).or_default();
+            folder.gone.append(&mut before.gone);
+        }
+        if !is_folder && (!is_free || !(is_file || mode == 0)) {
             return;
         }
         if mode != 0 && format != 2 {
@@ -853,6 +913,47 @@ mod tests {
                 (202, "third one of them.mkv")
             ]
         );
+    }
+
+    /// As read from a disk: a folder of five photos was deleted whole, and its
+    /// inode used again for a file, whose list is over the first name.
+    #[test]
+    fn names_that_a_small_folder_left() {
+        let mut list = vec![0; 336];
+        list[10..18].copy_from_slice(&[8, 0, 0x78, 0xa0, 1, 0x47, 0x20, 0xc3]);
+        list[18..27].copy_from_slice(b"\xa4.jpg\x01\x02\0\0");
+        list[27] = 0x8e;
+        let mut at = 28;
+        for n in 2..=5_u8 {
+            list[at..at + 3].copy_from_slice(&[14, 0, 0x60 + 0x20 * (n - 1)]);
+            let name = format!("photo {n} \u{e4}.jpg");
+            list[at + 3..at + 17].copy_from_slice(name.as_bytes());
+            list[at + 17..at + 22].copy_from_slice(&[1, 2, 0, 0, 0x8d + n]);
+            at += 22;
+        }
+        let mut shape = shape();
+        shape.ag_block_log = 22;
+        let mut folder = Folder::default();
+        left_of_small(&shape, &list, 0, &mut folder);
+        let gone: Vec<(u32, &str)> = folder
+            .gone
+            .iter()
+            .map(|(i, n, _)| (*i, n.as_str()))
+            .collect();
+        assert_eq!(
+            gone,
+            [
+                (0x0200_008f, "photo 2 \u{e4}.jpg"),
+                (0x0200_0090, "photo 3 \u{e4}.jpg"),
+                (0x0200_0091, "photo 4 \u{e4}.jpg"),
+                (0x0200_0092, "photo 5 \u{e4}.jpg"),
+            ]
+        );
+        for garbage in [0, 0x20, 0x41, 0xff] {
+            let mut folder = Folder::default();
+            left_of_small(&shape, &[garbage; 336], 0, &mut folder);
+            assert!(folder.gone.is_empty());
+        }
     }
 
     /// A folder's inode was used again, for a file, which was deleted too.
