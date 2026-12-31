@@ -120,8 +120,8 @@ impl Shared<'_> {
                     "{} file(s) of the shares are on more than one data disk: {}. The cause may be \
                      a power cut while the mover ran, with a version before 0.9.13. No file is \
                      lost. The share shows the one on the first of the disks, and the other may \
-                     be out of date. `paritas share doubles` lists them, and `paritas share \
-                     doubles --clean` removes the second one where both are the same.",
+                     be out of date. The Shares page lists them (`paritas share doubles`), and \
+                     removes the second one where both are the same.",
                     info.same + info.different,
                     info.files
                         .iter()

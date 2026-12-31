@@ -262,6 +262,20 @@ impl RemoteShare {
         format!("//{}/{}{folder}", self.host, self.share)
     }
 
+    /// The same as people write it, with the port if it is not the usual one:
+    /// `//nas:1445/films/new`.
+    pub fn address(&self) -> String {
+        let source = self.source();
+        let Some(port) = self.port else {
+            return source;
+        };
+        let host = match self.host.contains(':') {
+            true => format!("[{}]", self.host),
+            false => self.host.clone(),
+        };
+        format!("//{host}:{port}{}", &source[2 + self.host.len()..])
+    }
+
     /// The options of the mount. Who may do what is for the other computer
     /// to say: here everybody who gets to the folder may use it.
     fn options(&self, credentials: Option<&Path>) -> String {
@@ -829,6 +843,24 @@ impl Remotes {
         if list.is_empty() || self.unavailable().is_some() {
             return;
         }
+        // Those due a look, all at once: each of a computer that is gone is
+        // waited for as long as the first.
+        {
+            let Ok(_one) = self.one.try_lock() else {
+                return;
+            };
+            let now = Instant::now();
+            std::thread::scope(|threads| {
+                for share in &list {
+                    let looked = self.with(&share.name, |s| s.looked);
+                    if looked.is_none_or(|at| now - at >= LOOK_EVERY)
+                        && self.programs.mounted(&self.point(&share.name))
+                    {
+                        threads.spawn(|| self.look(&share.name));
+                    }
+                }
+            });
+        }
         for share in &list {
             let name = &share.name;
             // One that is being changed now is left alone.
@@ -837,11 +869,8 @@ impl Remotes {
             };
             let now = Instant::now();
             let seen = self.with(name, |s| s.clone());
-            if self.programs.mounted(&self.point(name)) {
-                if seen.looked.is_none_or(|at| now - at >= LOOK_EVERY) {
-                    self.look(name);
-                }
-            } else if share.automatic
+            if !self.programs.mounted(&self.point(name))
+                && share.automatic
                 && !seen.off
                 && seen.next.is_none_or(|at| now >= at)
                 && !self.system_ends()

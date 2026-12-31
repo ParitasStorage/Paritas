@@ -225,6 +225,15 @@ pub enum Request {
         /// Its number.
         id: u64,
     },
+    /// One of these requests about files, done with one user's rights only
+    /// (see [`crate::acting`]): listing, reading, uploading, changing, and
+    /// undoing what was done for them.
+    FilesAs {
+        /// The Paritas user.
+        user: String,
+        /// The request.
+        ask: Box<Request>,
+    },
     /// Open a file to read: answered with [`Response::Opened`] and the
     /// file itself, passed over the socket.
     OpenFile {
@@ -1249,6 +1258,9 @@ impl Request {
     /// Whether answering it changes nothing (on the disks or in the
     /// settings), so what was read from the disks can be reused.
     pub fn only_reads(&self) -> bool {
+        if let Request::FilesAs { ask, .. } = self {
+            return ask.only_reads();
+        }
         matches!(
             self,
             Request::Status

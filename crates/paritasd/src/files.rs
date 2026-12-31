@@ -63,8 +63,8 @@ pub const MOUNTABLE: [(&str, &str); 8] = [
 /// A place files are browsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRoot {
-    /// How requests name it: `share/<name>`, `disk/<n>`, `unassigned/<name>`, or
-    /// `remote/<name>`.
+    /// How requests name it: `share/<name>`, `disk/<n>`, `unassigned/<name>`,
+    /// `remote/<name>`, or `own/<share>/<user>` (a user's own folder).
     pub place: String,
     /// What it is called: the share's name, `Disk 2`, or the disk's label.
     pub label: String,
@@ -176,6 +176,16 @@ pub enum UndoStep {
     },
 }
 
+impl UndoStep {
+    /// Whether it puts something back from the trash.
+    pub fn from_trash(&self) -> bool {
+        match self {
+            UndoStep::Back { from, .. } => from.path.split('/').next() == Some(TRASH_DIR),
+            UndoStep::Remove { .. } => false,
+        }
+    }
+}
+
 /// A copy, move or deletion asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOp {
@@ -255,6 +265,10 @@ pub struct FileJob {
     /// The trash folders holding what it deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trash: Vec<Loc>,
+    /// Whom it was done for, if with one person's rights only (see
+    /// [`crate::acting`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// The longest path accepted, in bytes.
@@ -295,6 +309,14 @@ pub fn check_path(path: &str) -> Result<PathBuf, String> {
         out.push(part);
     }
     Ok(out)
+}
+
+/// The share and the user that `own/<share>/<user>` names: a user's own folder
+/// in the share that has them (see
+/// [`crate::shares::SharesFile::user_shares`]).
+pub fn own_folder(place: &str) -> Option<(&str, &str)> {
+    let (share, user) = place.strip_prefix("own/")?.split_once('/')?;
+    (check_name(share).is_ok() && check_name(user).is_ok()).then_some((share, user))
 }
 
 /// The `n`th name kept beside `name` (from 1): `movie (1).mp4`,
@@ -446,6 +468,9 @@ pub struct FileJobs {
     uploads: Mutex<Vec<PendingUpload>>,
     mounts: Mutex<Vec<String>>,
     file: Option<PathBuf>,
+    /// In a process that does one of them for the server: how that is told.
+    #[cfg(target_os = "linux")]
+    wire: Option<crate::errands::Wire>,
 }
 
 /// An upload not finished, to resume.
@@ -509,7 +534,33 @@ impl FileJobs {
             uploads: Mutex::new(saved.uploads),
             mounts: Mutex::new(saved.mounts),
             file,
+            #[cfg(target_os = "linux")]
+            wire: None,
         }
+    }
+
+    /// The one job that this process does for the server, told of on `wire`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_one(job: FileJob, wire: crate::errands::Wire) -> FileJobs {
+        let jobs = FileJobs::new(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        jobs.jobs.lock().unwrap().push((job, stop));
+        FileJobs {
+            wire: Some(wire),
+            ..jobs
+        }
+    }
+
+    /// Tells the server of job `id`, in a process that does it.
+    fn tell(&self, id: u64, keep: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(wire) = &self.wire
+            && let Some(job) = self.list().into_iter().find(|j| j.id == id)
+        {
+            wire.tell(job, keep);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (id, keep);
     }
 
     /// Writes the file, if there is one.
@@ -523,6 +574,7 @@ impl FileJobs {
         let Ok(text) = serde_json::to_string_pretty(&saved) else {
             return;
         };
+        let _rooted = crate::acting::rooted();
         let _ = crate::record::save(file, text.as_bytes());
     }
 
@@ -546,16 +598,14 @@ impl FileJobs {
         }
     }
 
-    /// Cancels every transfer with another computer, and waits until they
-    /// have ended: they hold folders of the array, which is to stop.
-    pub fn end_transfers(&self, wait: std::time::Duration) {
+    /// Cancels every job that holds folders of the array, which is to stop,
+    /// and waits until they have ended.
+    pub fn end_all(&self, wait: std::time::Duration) {
         let asked = std::time::Instant::now();
         loop {
             let going = {
                 let jobs = self.jobs.lock().unwrap();
-                let all = jobs
-                    .iter()
-                    .filter(|(j, _)| j.kind == OpKind::Transfer && j.state == JobState::Running);
+                let all = jobs.iter().filter(|(j, _)| j.state == JobState::Running);
                 all.map(|(_, stop)| stop.store(true, Ordering::SeqCst))
                     .count()
             };
@@ -589,6 +639,7 @@ impl FileJobs {
                     undo_until: None,
                     undo: Vec::new(),
                     trash: Vec::new(),
+                    by: crate::acting::name(),
                 },
                 stop.clone(),
             ));
@@ -613,6 +664,11 @@ impl FileJobs {
 
     /// Changes job `id`.
     pub fn update(&self, id: u64, change: impl FnOnce(&mut FileJob)) {
+        self.change(id, change);
+        self.tell(id, false);
+    }
+
+    fn change(&self, id: u64, change: impl FnOnce(&mut FileJob)) {
         let mut jobs = self.jobs.lock().unwrap();
         if let Some((j, _)) = jobs.iter_mut().find(|(j, _)| j.id == id) {
             change(j);
@@ -621,7 +677,8 @@ impl FileJobs {
 
     /// Changes job `id`, and keeps the change in the file.
     pub fn update_saved(&self, id: u64, change: impl FnOnce(&mut FileJob)) {
-        self.update(id, change);
+        self.change(id, change);
+        self.tell(id, true);
         self.save();
     }
 
@@ -811,6 +868,7 @@ pub use sys::*;
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
+    use crate::errands::{self, Work};
     use std::ffi::{CStr, CString, OsStr};
     use std::io::{self, Read, Write};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -945,9 +1003,12 @@ mod sys {
     /// Gives `name` in `dir` the owner and group of `dir`, and permissions
     /// fitting it: a file is read-write for those `dir` lets write
     /// (`0664` in a share's `2775` folder, `0600` in a `0700` one), a
-    /// folder as `dir` itself.
+    /// folder as `dir` itself. What is done for one person (see
+    /// [`crate::acting`]) is theirs, as over SMB, and of the group of `dir`.
     fn fit(dir: BorrowedFd, name: &CStr, is_dir: bool) -> io::Result<()> {
         let parent = fstat(dir)?;
+        let theirs = crate::acting::limited().is_some();
+        let owner = if theirs { u32::MAX } else { parent.st_uid };
         let p = parent.st_mode & 0o7777;
         let mode = if is_dir {
             (p & 0o2777) | 0o700
@@ -955,15 +1016,19 @@ mod sys {
             (p & 0o666) | 0o600
         };
         // SAFETY: C strings; the descriptors are open.
-        check(unsafe {
+        let given = check(unsafe {
             libc::fchownat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                parent.st_uid,
+                owner,
                 parent.st_gid,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
-        })?;
+        });
+        // They cannot give it a group they are not in: then it keeps theirs.
+        if !theirs {
+            given?;
+        }
         chmod_in(dir, name, mode)
     }
 
@@ -1065,11 +1130,25 @@ mod sys {
     /// An open place.
     struct Place {
         root: FileRoot,
+        /// The share it is in, and its folder there ("" for the whole share).
+        share: Option<(String, PathBuf)>,
         fd: OwnedFd,
         mount_root: PathBuf,
     }
 
     fn open_place(mount_root: &Path, place: &str) -> Result<Place, String> {
+        if let Some((share, user)) = own_folder(place) {
+            return open_own(mount_root, place, share, user);
+        }
+        // For one person: the shares. The rest is the server's.
+        if !place.starts_with("share/")
+            && let Some(who) = crate::acting::limited()
+        {
+            return Err(format!("{place} is not for {}", who.name()));
+        }
+        // Reached through the first process's root, which root alone may;
+        // what is in it is then opened with this thread's rights.
+        let _rooted = crate::acting::rooted();
         let root = roots_in(
             &std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default(),
             mount_root,
@@ -1093,11 +1172,40 @@ mod sys {
                 io::Error::last_os_error()
             ));
         }
+        let share = root.place.strip_prefix("share/");
         Ok(Place {
+            share: share.map(|s| (s.to_string(), PathBuf::new())),
             root,
             // SAFETY: a new descriptor.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             mount_root: mount_root.to_path_buf(),
+        })
+    }
+
+    /// A user's own folder in `share`, open: for themself only.
+    fn open_own(mount_root: &Path, place: &str, share: &str, user: &str) -> Result<Place, String> {
+        if crate::acting::name().is_some_and(|who| who != user) {
+            return Err(format!("{place} is for {user} only"));
+        }
+        let whole = open_place(mount_root, &format!("share/{share}"))?;
+        let name = cstr(Path::new(user)).map_err(|e| e.to_string())?;
+        let fd = open_in(
+            whole.fd.as_fd(),
+            &name,
+            libc::O_DIRECTORY | libc::O_RDONLY,
+            0,
+        )
+        .map_err(|e| whole.err(Path::new(user), e))?;
+        Ok(Place {
+            root: FileRoot {
+                place: place.into(),
+                label: user.into(),
+                path: whole.root.path.join(user),
+                ..whole.root
+            },
+            share: Some((share.into(), user.into())),
+            fd,
+            mount_root: whole.mount_root,
         })
     }
 
@@ -1251,11 +1359,6 @@ mod sys {
 
         fn is_disk(&self) -> bool {
             self.root.place.starts_with("disk/")
-        }
-
-        /// The share's name, for a share.
-        fn share(&self) -> Option<&str> {
-            self.root.place.strip_prefix("share/")
         }
 
         /// Refuses putting something in folder `folder` of an array disk's
@@ -1522,6 +1625,7 @@ mod sys {
     }
 
     fn p_free(p: &Place) -> u64 {
+        let _rooted = crate::acting::rooted();
         crate::update::space(&crate::shares::host_path(&p.root.path)).map_or(u64::MAX, |(f, _)| f)
     }
 
@@ -1976,6 +2080,21 @@ mod sys {
         jobs: &Arc<FileJobs>,
         op: FileOp,
     ) -> Result<String, String> {
+        let what = prepare(mount_root, &op)?.what;
+        let (id, stop) = jobs.start(op.kind, what.clone());
+        errands::send(mount_root, jobs, id, stop, Work::Op(op))?;
+        Ok(format!("{what} (job {id})"))
+    }
+
+    /// A job that has been looked at, ready to be done.
+    struct Prepared {
+        what: String,
+        src: Place,
+        items: Vec<PathBuf>,
+        dest: Option<(Place, PathBuf)>,
+    }
+
+    fn prepare(mount_root: &Path, op: &FileOp) -> Result<Prepared, String> {
         if op.items.is_empty() {
             return Err("choose something first".into());
         }
@@ -2052,30 +2171,79 @@ mod sys {
                 )
             }
         };
-        let (id, stop) = jobs.start(op.kind, what.clone());
-        let jobs2 = jobs.clone();
-        let conflict = op.conflict;
-        let kind = op.kind;
-        let permanent = op.permanent;
-        std::thread::Builder::new()
-            .name("paritas-files".into())
-            .spawn(move || {
-                let ctl = Ctl {
-                    jobs: &jobs2,
-                    id,
-                    stop: &stop,
-                    durable: false,
-                };
-                let result = run_job(&ctl, kind, &src, &items, dest.as_ref(), conflict, permanent);
-                let (state, message) = match result {
+        Ok(Prepared {
+            what,
+            src,
+            items,
+            dest,
+        })
+    }
+
+    /// Does `work`, job `id`, in the process made for it (see
+    /// [`crate::errands`]).
+    pub(crate) fn do_work(
+        mount_root: &Path,
+        jobs: &FileJobs,
+        id: u64,
+        stop: &AtomicBool,
+        work: Work,
+    ) {
+        let ctl = Ctl {
+            jobs,
+            id,
+            stop,
+            durable: false,
+        };
+        let (state, message) = match work {
+            Work::Op(op) => {
+                let result = prepare(mount_root, &op)
+                    .map_err(|e| (io::ErrorKind::Other, e))
+                    .and_then(|p| {
+                        let dest = p.dest.as_ref();
+                        run_job(
+                            &ctl,
+                            op.kind,
+                            &p.src,
+                            &p.items,
+                            dest,
+                            op.conflict,
+                            op.permanent,
+                        )
+                    });
+                match result {
                     Ok(m) => (JobState::Done, m),
                     Err(e) if e.0 == io::ErrorKind::Interrupted => (JobState::Cancelled, e.1),
                     Err(e) => (JobState::Failed, e.1),
-                };
-                jobs2.end(id, state, message);
-            })
-            .map_err(|e| format!("cannot start the job: {e}"))?;
-        Ok(format!("{what} (job {id})"))
+                }
+            }
+            Work::Undo(steps) => undo_steps(&ctl, mount_root, &steps),
+            Work::Fetch {
+                place,
+                temp,
+                url,
+                name,
+                conflict,
+            } => {
+                let result = resume_upload(mount_root, &place, &temp)
+                    .and_then(|(file, _)| Ok((file, open_place(mount_root, &place)?)))
+                    .and_then(|(file, p)| fetch(&ctl, &p, &url, std::fs::File::from(file)))
+                    .and_then(|()| finish_upload(mount_root, &place, &temp, &name, conflict));
+                match result {
+                    Ok(got) => {
+                        jobs.update(id, |j| j.items_done = j.items_total);
+                        (JobState::Done, format!("{got} downloaded"))
+                    }
+                    Err(e) => {
+                        let _ = abort_upload(mount_root, &place, &temp);
+                        match stop.load(Ordering::SeqCst) {
+                            true => (JobState::Cancelled, "cancelled".to_string()),
+                            false => (JobState::Failed, e),
+                        }
+                    }
+                }
+            }
+        };
+        jobs.end(id, state, message);
     }
 
     fn short_list(items: &[PathBuf]) -> String {
@@ -2289,12 +2457,12 @@ mod sys {
     /// Where `rel` in `src` really is: for a share, its path on each disk
     /// holding a part of it; otherwise itself.
     fn holders(src: &Place, rel: &Path) -> Vec<(Place, PathBuf)> {
-        let Some(share) = src.share() else {
+        let Some((share, folder)) = &src.share else {
             return open_place(&src.mount_root, &src.root.place)
                 .map(|p| vec![(p, rel.to_path_buf())])
                 .unwrap_or_default();
         };
-        let on_disk = Path::new(share).join(rel);
+        let on_disk = Path::new(share).join(folder).join(rel);
         array_disks(&src.mount_root)
             .into_iter()
             .filter(|d| kind_beneath(d.fd.as_fd(), &on_disk).is_some())
@@ -2306,10 +2474,22 @@ mod sys {
     /// `<top>/.paritas-trash/<trash>/<k>/`), noting how to put it back.
     fn trash_item(ctl: &Ctl, src: &Place, rel: &Path, trash: &str, k: usize) -> io::Result<()> {
         ctl.stopped()?;
+        let (dir, name) = src.parent(rel).map_err(io::Error::other)?;
+        if let Some(who) = crate::acting::limited() {
+            // The trash is the server's, so root moves it there: only what
+            // they could take away themself. A folder must be theirs to
+            // change too, as with any move out of where it is.
+            let st = stat_in(dir.as_fd(), &name)?;
+            let is_dir = kind_of(st.st_mode) == EntryKind::Dir;
+            if !who.may_take(&fstat(dir.as_fd())?, &st) || (is_dir && !who.may_change(&st)) {
+                return Err(io::Error::from_raw_os_error(libc::EACCES));
+            }
+        }
+        let rooted = crate::acting::rooted();
         let holders = holders(src, rel);
         if holders.is_empty() {
             // Not on any disk mounted: deleted as it is seen.
-            let (dir, name) = src.parent(rel).map_err(io::Error::other)?;
+            drop(rooted);
             return delete_item(ctl, dir.as_fd(), &name);
         }
         for (p, on_disk) in holders {
@@ -2426,50 +2606,46 @@ mod sys {
     /// what it deleted or moved, names back what it renamed, deletes what
     /// it copied. Returns what was started.
     pub fn undo_job(mount_root: &Path, jobs: &Arc<FileJobs>, id: u64) -> Result<String, String> {
+        let by = jobs.list().into_iter().find(|j| j.id == id);
+        let by = by.and_then(|j| j.by);
+        if crate::acting::name().is_some_and(|who| by.as_deref() != Some(&who)) {
+            return Err(format!("there is no job {id} of yours"));
+        }
         let (steps, what) = jobs.take_undo(id)?;
         let what = format!("Undoing: {what}");
         let (undo_id, stop) = jobs.start(OpKind::Undo, what.clone());
-        let jobs2 = jobs.clone();
-        let root = mount_root.to_path_buf();
-        std::thread::Builder::new()
-            .name("paritas-undo".into())
-            .spawn(move || {
-                let ctl = Ctl {
-                    jobs: &jobs2,
-                    id: undo_id,
-                    stop: &stop,
-                    durable: false,
-                };
-                let mut failed = Vec::new();
-                // Last done, first undone.
-                for step in steps.iter().rev() {
-                    if ctl.stopped().is_err() {
-                        failed.push("cancelled before the end".to_string());
-                        break;
-                    }
-                    let result = match step {
-                        UndoStep::Back { from, to } => put_back(&ctl, &root, from, to),
-                        UndoStep::Remove { at } => open_loc(&root, at).and_then(|(p, rel)| {
-                            let (dir, name) = p.parent(&rel)?;
-                            delete_item(&ctl, dir.as_fd(), &name).map_err(|e| p.err(&rel, e))
-                        }),
-                    };
-                    if let Err(e) = result {
-                        failed.push(e);
-                    }
-                }
-                let (state, message) = if failed.is_empty() {
-                    (JobState::Done, "undone".to_string())
-                } else {
-                    (
-                        JobState::Failed,
-                        format!("undone in part: {}", failed.join("; ")),
-                    )
-                };
-                jobs2.end(undo_id, state, message);
-            })
-            .map_err(|e| format!("cannot start the job: {e}"))?;
+        jobs.update_saved(undo_id, |j| j.by = by);
+        errands::send(mount_root, jobs, undo_id, stop, Work::Undo(steps))?;
         Ok(format!("{what} (job {undo_id})"))
+    }
+
+    fn undo_steps(ctl: &Ctl, root: &Path, steps: &[UndoStep]) -> (JobState, String) {
+        let mut failed = Vec::new();
+        // Last done, first undone.
+        for step in steps.iter().rev() {
+            if ctl.stopped().is_err() {
+                failed.push("cancelled before the end".to_string());
+                break;
+            }
+            // From the trash, which is the server's: as it went there.
+            let _rooted = step.from_trash().then(crate::acting::rooted);
+            let result = match step {
+                UndoStep::Back { from, to } => put_back(ctl, root, from, to),
+                UndoStep::Remove { at } => open_loc(root, at).and_then(|(p, rel)| {
+                    let (dir, name) = p.parent(&rel)?;
+                    delete_item(ctl, dir.as_fd(), &name).map_err(|e| p.err(&rel, e))
+                }),
+            };
+            if let Err(e) = result {
+                failed.push(e);
+            }
+        }
+        if failed.is_empty() {
+            (JobState::Done, "undone".to_string())
+        } else {
+            let why = format!("undone in part: {}", failed.join("; "));
+            (JobState::Failed, why)
+        }
     }
 
     /// The array's disks holding `path` (in part, for a folder) of share
@@ -2528,33 +2704,36 @@ mod sys {
                 )
             }
         };
-        let mut fds = [0; 2];
-        // SAFETY: an array of two descriptors.
-        check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })
-            .map_err(|e| e.to_string())?;
-        // SAFETY: new descriptors, owned here.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        std::thread::Builder::new()
-            .name("paritas-zip".into())
-            .spawn(move || {
-                let mut zip = zip::ZipWriter::new_stream(std::fs::File::from(write));
-                for rel in &rels {
-                    let Ok((dir, name)) = p.parent(rel) else {
-                        continue;
-                    };
-                    let inside = PathBuf::from(rel.file_name().unwrap_or_default());
-                    if let Err(e) = zip_item(&mut zip, dir.as_fd(), &name, &inside) {
-                        // The zip ends cut short: the browser's download fails.
-                        eprintln!("zip of {}/{}: {e}", p.root.label, rel.display());
-                        return;
-                    }
-                }
-                if let Err(e) = zip.finish() {
-                    eprintln!("zip of {}: {e}", p.root.label);
-                }
-            })
+        let read = errands::zip(mount_root, place, items)
             .map_err(|e| format!("cannot start making the zip: {e}"))?;
         Ok((read, name))
+    }
+
+    /// Writes the zip to `out`, in the process made for it. If something
+    /// cannot be read, it ends cut short: the browser's download fails.
+    pub(crate) fn write_zip(
+        mount_root: &Path,
+        place: &str,
+        items: &[String],
+        out: std::fs::File,
+    ) -> Result<(), String> {
+        let p = open_place(mount_root, place)?;
+        let mut zip = zip::ZipWriter::new_stream(out);
+        for item in items {
+            let rel = check_path(item)?;
+            let Ok((dir, name)) = p.parent(&rel) else {
+                continue;
+            };
+            let inside = PathBuf::from(rel.file_name().unwrap_or_default());
+            if let Err(e) = zip_item(&mut zip, dir.as_fd(), &name, &inside) {
+                // Dropped, it would write its end.
+                std::mem::forget(zip);
+                return Err(format!("zip: {}", p.err(&rel, e)));
+            }
+        }
+        zip.finish()
+            .map(drop)
+            .map_err(|e| format!("zip of {}: {e}", p.root.label))
     }
 
     type Zip = zip::ZipWriter<zip::write::StreamWriter<std::fs::File>>;
@@ -2642,7 +2821,7 @@ mod sys {
             return Err("give an http:// or https:// address".into());
         }
         let name = url_name(url);
-        let (file, temp) = start_upload(mount_root, place, path, &name, 0)?;
+        let (_, temp) = start_upload(mount_root, place, path, &name, 0)?;
         let p = open_place(mount_root, place)?;
         let where_to = if path.trim_matches('/').is_empty() {
             p.root.label.clone()
@@ -2651,46 +2830,16 @@ mod sys {
         };
         let what = format!("Downloading {name} to {where_to}");
         let (id, stop) = jobs.start(OpKind::Fetch, what.clone());
-        let (jobs2, root, place, url) = (
-            jobs.clone(),
-            mount_root.to_path_buf(),
-            place.to_string(),
-            url.to_string(),
-        );
-        std::thread::Builder::new()
-            .name("paritas-fetch".into())
-            .spawn(move || {
-                let ctl = Ctl {
-                    jobs: &jobs2,
-                    id,
-                    stop: &stop,
-                    durable: false,
-                };
-                let result = fetch(&ctl, &p, &url, std::fs::File::from(file))
-                    .and_then(|()| finish_upload(&root, &place, &temp, &name, conflict));
-                let (state, message) = match result {
-                    Ok(got) => (JobState::Done, format!("{got} downloaded")),
-                    Err(e) => {
-                        let _ = abort_upload(&root, &place, &temp);
-                        let cancelled = stop.load(Ordering::SeqCst);
-                        (
-                            if cancelled {
-                                JobState::Cancelled
-                            } else {
-                                JobState::Failed
-                            },
-                            if cancelled {
-                                "cancelled".to_string()
-                            } else {
-                                e
-                            },
-                        )
-                    }
-                };
-                jobs2.update(id, |j| j.items_done = j.items_total);
-                jobs2.end(id, state, message);
-            })
-            .map_err(|e| format!("cannot start the job: {e}"))?;
+        let work = Work::Fetch {
+            place: place.into(),
+            temp: temp.clone(),
+            url: url.into(),
+            name,
+            conflict,
+        };
+        errands::send(mount_root, jobs, id, stop, work).inspect_err(|_| {
+            let _ = abort_upload(mount_root, place, &temp);
+        })?;
         Ok(format!("{what} (job {id})"))
     }
 
@@ -3186,6 +3335,21 @@ mod tests {
         assert!(clear_bin(&share, None, &|| true).is_err());
         assert!(dir.join("outside/c").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_users_own_folder() {
+        assert_eq!(own_folder("own/homes/anna"), Some(("homes", "anna")));
+        for not in [
+            "share/homes",
+            "own/homes",
+            "own/homes/",
+            "own/homes/..",
+            "own/../anna",
+            "own/homes/anna/x",
+        ] {
+            assert_eq!(own_folder(not), None, "{not}");
+        }
     }
 
     #[test]

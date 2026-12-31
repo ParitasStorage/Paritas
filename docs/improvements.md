@@ -29,21 +29,23 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
 
 - ***Repair* can put old contents back where parity is out of date** (found by reading, 2026-12-30). With two or more parity rows that all missed the
   same write, they agree with each other and with the old contents: the one that differs is the data disk with the new ones, which is then
-  "fixed". Only `--policy rewrite` is right there, and the page does not have it. The server resyncs after an unclean stop, so that this should not
-  come up; where it did (see the notes of 0.9.13), *Repair* must not be the advice. Wanted: *Make Parity Anew* on the page, and a word on this beside *Repair*.
+  "fixed". Only `--policy rewrite` is right there (on the page since 2026-12-31: *Make parity anew*, with a word beside each on when it is right). The server resyncs after an unclean stop, so that this should not
+  come up; where it did (see the notes of 0.9.13), *Repair* must not be the advice. Wanted: that a repair notices this by itself, such as by asking when many regions all blame
+  one data disk.
 
 ## The server's own files
 
 - **A server that is killed while it reads or writes its own disks cannot end** (found 2026-12-30). A thread of it waits for an answer
   that only it could give, the kernel keeps the devices as long as that thread is there, and the next server waits for them: all hangs until
   the machine is reset. Moving files (the mover, emptying a disk, a share's move to another array, bringing deleted files back) is done by a process of its own
-  since then (`hands.rs`, tried by `stuck-test.sh`). Left in the server, each for moments only: the File Explorer's copies, snapshots, checksums, counting what
-  shares hold. They should go the same way. It takes a crash of the server, or `kill -9`, in such a moment; it is the last to be ended when memory runs out.
+  since then (`hands.rs`, tried by `stuck-test.sh`), and since 2026-12-31 the File Explorer's copies, moves, deletions, downloads and zips, each by
+  one of its own (`errands.rs`, tried by `copying-test.sh`). Left in the server, each for moments only: snapshots, checksums, counting what
+  shares hold, and writing an image to a disk (which reads it from a share). They should go the same way. It takes a crash of the server, or `kill -9`, in such a moment; it is the last to be ended when memory runs out.
 
 ## Moving files
 
-- **Files on two disks are found with a command only** (`paritas share doubles`, since 0.9.13), and by the server once. The page
-  could list them, show both, and let the user choose.
+- **Files on two disks that differ are not settled on the page** (`paritas share doubles`, since 0.9.13; on the Shares page since
+  2026-12-31, which removes the second ones of those that are the same). It could show both, and let the user choose.
 
 ## Performance
 
@@ -590,11 +592,12 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   size` walk its folders (2026-12-23), and the count is forgotten when the array
   stops. XFS project quotas could give it at once, at the cost of setting them up
   for each share's folder.
-- **Every file is the administrator's.** The file browser works as root:
-  anyone logged in to the web page can read, change and delete every file
-  in every share, whatever the share's SMB permissions say. That is the
-  one-administrator model (*One web password, no users*); with several
-  web users, it should act as the user, within their share permissions.
+- **Every file is an administrator's.** For them the file browser works as root, whatever the
+  share's SMB permissions say. For someone logged in as *user*, the server takes on their user number
+  and the `users` group (since 2026-12-31, `acting.rs`), as Samba does. Not as over SMB for them: a share's
+  recycle bin and snapshots are not offered as such, a deletion goes to the trash for ten minutes and
+  not to the recycle bin, and access lists (ACLs) count for all but a deletion, which goes by the
+  folder's plain permissions.
 - **Undo lasts ten minutes, and the trash takes space meanwhile.** What is
   deleted waits in `.paritas-trash` at the top of its disk, so deleting to
   free space frees it only ten minutes later (or at once, with *Delete at
@@ -767,10 +770,12 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   another device as this server's exit node or its routes; limits on what the
   other devices reach here but for Tailscale's own access rules; and plain
   WireGuard for those who want no coordination server.
-- **One web password, no users.** There is one administrator password, and since
-  2026-12-24 a second step (codes of an authenticator app, and recovery codes). Not there: passkeys,
-  a browser that is remembered, several users, roles (a read-only user, who must not get
-  the Console), or the system's own accounts (PAM). A wrong clock on the server makes the codes
+- **Logins to the web page: what is not there.** Besides the administrator's password, since
+  2026-12-31 a user can have a login of their own, as administrator, viewer or user; each can turn on a
+  second step (codes of an authenticator app, and recovery codes). Not there: passkeys, a browser that is
+  remembered, groups, roles made to measure (a user has the File Explorer only, not one container
+  or VM), a list of who is logged in and who did what (the log names them), the same password for SMB and the
+  page, or the system's own accounts (PAM). A viewer sees the paths of files found damaged. A wrong clock on the server makes the codes
   wrong: a recovery code or the console helps then.
 - **Web sessions live in memory.** Restarting `paritas web` logs everyone
   out; fine for one administrator.

@@ -36,6 +36,8 @@ pub mod download;
 pub mod elsewhere;
 pub mod empty;
 pub mod erase;
+#[cfg(target_os = "linux")]
+pub mod errands;
 pub mod error;
 pub mod exports;
 pub mod files;
@@ -96,8 +98,10 @@ pub mod vm_templates;
 pub mod vm_tools;
 pub mod vm_usb;
 pub mod vms;
+pub mod web_users;
 
 pub mod acme;
+pub mod acting;
 mod aligned;
 pub mod allowlist;
 mod chunkio;

@@ -5,7 +5,7 @@
 
 use paritasd::files::{
     Conflict, EntryKind, FileEntry, FileJob, FileJobs, FileOp, FileRoot, JobState, Loc, OpKind,
-    UndoStep, check_name, check_path, keep_both_name,
+    TRASH_DIR, UndoStep, check_name, check_path, keep_both_name,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -235,7 +235,9 @@ impl DemoFiles {
     }
 
     fn place(&self, place: &str) -> Result<(), String> {
-        if self.roots().iter().any(|r| r.place == place) {
+        if paritasd::files::own_folder(place).is_some()
+            || self.roots().iter().any(|r| r.place == place)
+        {
             Ok(())
         } else {
             Err(format!("{place} is not mounted"))
@@ -323,7 +325,13 @@ impl DemoFiles {
         items
     }
 
-    pub fn rename(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+    pub fn rename(
+        &self,
+        who: Option<&str>,
+        place: &str,
+        path: &str,
+        name: &str,
+    ) -> Result<String, String> {
         self.place(place)?;
         check_name(name)?;
         let rel = check_path(path)?.to_string_lossy().replace('\\', "/");
@@ -354,6 +362,8 @@ impl DemoFiles {
                 to: loc(&rel),
             }],
         );
+        let id = self.jobs.list().first().map_or(0, |j| j.id);
+        self.jobs.update(id, |j| j.by = who.map(String::from));
         Ok(message)
     }
 
@@ -398,10 +408,11 @@ impl DemoFiles {
     }
 
     /// Undoes job `id`.
-    pub fn undo(&self, id: u64) -> Result<String, String> {
+    pub fn undo(&self, who: Option<&str>, id: u64) -> Result<String, String> {
         let (steps, what) = self.jobs.take_undo(id)?;
         let what = format!("Undoing: {what}");
         let (undo_id, _) = self.jobs.start(OpKind::Undo, what.clone());
+        self.jobs.update(undo_id, |j| j.by = who.map(String::from));
         let mut tree = self.tree.lock().unwrap();
         let mut failed = Vec::new();
         let mut done = 0;
@@ -492,7 +503,7 @@ impl DemoFiles {
         Ok(out)
     }
 
-    pub fn op(&self, op: FileOp) -> Result<String, String> {
+    pub fn op(&self, who: Option<&str>, op: FileOp) -> Result<String, String> {
         self.place(&op.place)?;
         if op.items.is_empty() {
             return Err("choose something first".into());
@@ -553,6 +564,7 @@ impl DemoFiles {
             }
         );
         let (id, _) = self.jobs.start(op.kind, what.clone());
+        self.jobs.update(id, |j| j.by = who.map(String::from));
         let mut skipped = Vec::new();
         let mut done = 0;
         let mut undo = Vec::new();
@@ -563,7 +575,7 @@ impl DemoFiles {
         for (k, rel) in items.iter().enumerate() {
             match op.kind {
                 OpKind::Delete if !op.permanent => {
-                    let kept = format!("{id}/{k}");
+                    let kept = format!("{TRASH_DIR}/{id}/{k}");
                     done += Self::relocate(&mut tree, (&op.place, rel), ("trash", &kept), false);
                     undo.push(UndoStep::Back {
                         from: loc("trash", &kept),
@@ -691,7 +703,7 @@ mod tests {
         assert_eq!(top.last().unwrap().name, "readme.txt");
         f.make_folder("share/media", "", "new").unwrap();
         assert!(f.make_folder("share/media", "", "new").is_err());
-        f.rename("share/media", "new", "newer").unwrap();
+        f.rename(None, "share/media", "new", "newer").unwrap();
         let op = |kind, items: &[&str], to: &str, conflict| FileOp {
             kind,
             place: "share/media".into(),
@@ -701,18 +713,22 @@ mod tests {
             conflict,
             permanent: false,
         };
-        f.op(op(OpKind::Copy, &["readme.txt"], "newer", Conflict::Refuse))
-            .unwrap();
+        f.op(
+            None,
+            op(OpKind::Copy, &["readme.txt"], "newer", Conflict::Refuse),
+        )
+        .unwrap();
         assert!(
-            f.op(op(OpKind::Copy, &["readme.txt"], "newer", Conflict::Refuse))
-                .is_err()
+            f.op(
+                None,
+                op(OpKind::Copy, &["readme.txt"], "newer", Conflict::Refuse)
+            )
+            .is_err()
         );
-        f.op(op(
-            OpKind::Copy,
-            &["readme.txt"],
-            "newer",
-            Conflict::KeepBoth,
-        ))
+        f.op(
+            None,
+            op(OpKind::Copy, &["readme.txt"], "newer", Conflict::KeepBoth),
+        )
         .unwrap();
         let names: Vec<String> = f
             .list("share/media", "newer")
@@ -721,21 +737,24 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, ["readme (1).txt", "readme.txt"]);
-        f.op(op(OpKind::Move, &["photos"], "newer", Conflict::Refuse))
-            .unwrap();
+        f.op(
+            None,
+            op(OpKind::Move, &["photos"], "newer", Conflict::Refuse),
+        )
+        .unwrap();
         assert_eq!(f.list("share/media", "newer/photos/2024").unwrap().len(), 2);
-        f.op(op(OpKind::Delete, &["newer"], "", Conflict::Refuse))
+        f.op(None, op(OpKind::Delete, &["newer"], "", Conflict::Refuse))
             .unwrap();
         assert!(f.list("share/media", "newer").is_err());
         // The rename and the four jobs; the deletion is undone.
         let jobs = f.jobs();
         assert_eq!(jobs.len(), 5);
         assert!(jobs.iter().all(|j| j.undo_until.is_some()));
-        f.undo(jobs[0].id).unwrap();
+        f.undo(None, jobs[0].id).unwrap();
         assert_eq!(f.list("share/media", "newer/photos/2024").unwrap().len(), 2);
-        assert!(f.undo(jobs[0].id).is_err(), "undone once only");
+        assert!(f.undo(None, jobs[0].id).is_err(), "undone once only");
         // The move undone: the photos are back.
-        f.undo(jobs[1].id).unwrap();
+        f.undo(None, jobs[1].id).unwrap();
         assert_eq!(f.list("share/media", "photos/2024").unwrap().len(), 2);
         let disks = f.locate("share/media", "films/Night Train.mp4").unwrap();
         assert_eq!(disks[0].place, "disk/1");

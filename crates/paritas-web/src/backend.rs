@@ -115,24 +115,39 @@ pub trait Backend: Send + Sync {
     fn file_roots(&self) -> Result<Vec<paritasd::files::FileRoot>, String> {
         Err(FILES_HERE.into())
     }
+    // `who`, below: the Paritas user it is done for, with their rights to
+    // files and no more; `None` for whoever may do everything.
     /// The entries of folder `path` in `place`.
     fn list_files(
         &self,
+        _who: Option<&str>,
         _place: &str,
         _path: &str,
     ) -> Result<Vec<paritasd::files::FileEntry>, String> {
         Err(FILES_HERE.into())
     }
     /// Makes folder `name` in folder `path`.
-    fn make_folder(&self, _place: &str, _path: &str, _name: &str) -> Result<String, String> {
+    fn make_folder(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _path: &str,
+        _name: &str,
+    ) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
     /// Renames `path` to `name`.
-    fn rename_file(&self, _place: &str, _path: &str, _name: &str) -> Result<String, String> {
+    fn rename_file(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _path: &str,
+        _name: &str,
+    ) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
     /// Starts a copy, move or deletion.
-    fn file_op(&self, _op: paritasd::files::FileOp) -> Result<String, String> {
+    fn file_op(&self, _who: Option<&str>, _op: paritasd::files::FileOp) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
     /// The copies, moves and deletions.
@@ -144,13 +159,19 @@ pub trait Backend: Send + Sync {
         Err(FILES_HERE.into())
     }
     /// Opens file `path` to read: the file, its name and size.
-    fn open_file(&self, _place: &str, _path: &str) -> Result<(crate::Reader, String, u64), String> {
+    fn open_file(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _path: &str,
+    ) -> Result<(crate::Reader, String, u64), String> {
         Err(FILES_HERE.into())
     }
     /// Starts an upload of `name` into `path`: a file to fill, and its
     /// temporary path, for [`Backend::finish_upload`].
     fn start_upload(
         &self,
+        _who: Option<&str>,
         _place: &str,
         _path: &str,
         _name: &str,
@@ -161,6 +182,7 @@ pub trait Backend: Send + Sync {
     /// Names an upload once filled: the name it got.
     fn finish_upload(
         &self,
+        _who: Option<&str>,
         _place: &str,
         _temp: &str,
         _name: &str,
@@ -169,16 +191,26 @@ pub trait Backend: Send + Sync {
         Err(FILES_HERE.into())
     }
     /// Removes an upload that did not finish.
-    fn abort_upload(&self, _place: &str, _temp: &str) -> Result<String, String> {
+    fn abort_upload(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _temp: &str,
+    ) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
     /// Opens an upload not finished to add to it: the file, at its end,
     /// and its size so far.
-    fn resume_upload(&self, _place: &str, _temp: &str) -> Result<(std::fs::File, u64), String> {
+    fn resume_upload(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _temp: &str,
+    ) -> Result<(std::fs::File, u64), String> {
         Err(FILES_HERE.into())
     }
     /// Undoes a job, within ten minutes of it.
-    fn undo_file_job(&self, _id: u64) -> Result<String, String> {
+    fn undo_file_job(&self, _who: Option<&str>, _id: u64) -> Result<String, String> {
         Err(FILES_HERE.into())
     }
     /// The array's disks holding `path` of share `place`.
@@ -190,7 +222,12 @@ pub trait Backend: Send + Sync {
         Err(FILES_HERE.into())
     }
     /// A zip of `items`, made as it is read, and its name.
-    fn open_zip(&self, _place: &str, _items: &[String]) -> Result<(crate::Reader, String), String> {
+    fn open_zip(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _items: &[String],
+    ) -> Result<(crate::Reader, String), String> {
         Err(FILES_HERE.into())
     }
     /// Starts downloading `url` into folder `path`.
@@ -852,6 +889,11 @@ pub trait Backend: Send + Sync {
     fn undelete_act(&self, _act: paritasd::undelete::Act) -> Result<String, String> {
         Err(HARDWARE_HERE.into())
     }
+    /// The files on several disks: `find` looks for them, `clean` removes the
+    /// second one where both are the same, `show` says what came of it.
+    fn doubles(&self, _action: &str) -> Result<paritasd::control::DoublesInfo, String> {
+        Err(HARDWARE_HERE.into())
+    }
     /// The files in use (Tools › Open Files).
     fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
         Err(HARDWARE_HERE.into())
@@ -949,6 +991,17 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+    }
+
+    /// `ask`, done with `who`'s rights only, if it is for one person.
+    fn files_as(who: Option<&str>, ask: Request) -> Request {
+        match who {
+            None => ask,
+            Some(user) => Request::FilesAs {
+                user: user.into(),
+                ask: Box::new(ask),
+            },
         }
     }
 
@@ -1156,13 +1209,15 @@ mod socket {
 
         fn list_files(
             &self,
+            who: Option<&str>,
             place: &str,
             path: &str,
         ) -> Result<Vec<paritasd::files::FileEntry>, String> {
-            match self.ask(&Request::ListFiles {
+            let ask = Request::ListFiles {
                 place: place.into(),
                 path: path.into(),
-            })? {
+            };
+            match self.ask(&files_as(who, ask))? {
                 Some(Response::Files(f)) => Ok(f),
                 Some(Response::Error(why)) => Err(why),
                 Some(other) => Err(unexpected(&other)),
@@ -1170,24 +1225,42 @@ mod socket {
             }
         }
 
-        fn make_folder(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
-            self.done(&Request::MakeFolder {
+        fn make_folder(
+            &self,
+            who: Option<&str>,
+            place: &str,
+            path: &str,
+            name: &str,
+        ) -> Result<String, String> {
+            let ask = Request::MakeFolder {
                 place: place.into(),
                 path: path.into(),
                 name: name.into(),
-            })
+            };
+            self.done(&files_as(who, ask))
         }
 
-        fn rename_file(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
-            self.done(&Request::RenameFile {
+        fn rename_file(
+            &self,
+            who: Option<&str>,
+            place: &str,
+            path: &str,
+            name: &str,
+        ) -> Result<String, String> {
+            let ask = Request::RenameFile {
                 place: place.into(),
                 path: path.into(),
                 name: name.into(),
-            })
+            };
+            self.done(&files_as(who, ask))
         }
 
-        fn file_op(&self, op: paritasd::files::FileOp) -> Result<String, String> {
-            self.done(&Request::FileOp { op })
+        fn file_op(
+            &self,
+            who: Option<&str>,
+            op: paritasd::files::FileOp,
+        ) -> Result<String, String> {
+            self.done(&files_as(who, Request::FileOp { op }))
         }
 
         fn file_jobs(&self) -> Result<Vec<paritasd::files::FileJob>, String> {
@@ -1205,67 +1278,85 @@ mod socket {
 
         fn open_file(
             &self,
+            who: Option<&str>,
             place: &str,
             path: &str,
         ) -> Result<(crate::Reader, String, u64), String> {
-            let o = self.opened(&Request::OpenFile {
+            let ask = Request::OpenFile {
                 place: place.into(),
                 path: path.into(),
-            })?;
+            };
+            let o = self.opened(&files_as(who, ask))?;
             let file = o.file.take().ok_or("the server passed no file")?;
             Ok((Box::new(std::fs::File::from(file)), o.name, o.bytes))
         }
 
         fn start_upload(
             &self,
+            who: Option<&str>,
             place: &str,
             path: &str,
             name: &str,
             bytes: u64,
         ) -> Result<(std::fs::File, String), String> {
-            let o = self.opened(&Request::StartUpload {
+            let ask = Request::StartUpload {
                 place: place.into(),
                 path: path.into(),
                 name: name.into(),
                 bytes,
-            })?;
+            };
+            let o = self.opened(&files_as(who, ask))?;
             let file = o.file.take().ok_or("the server passed no file")?;
             Ok((std::fs::File::from(file), o.name))
         }
 
         fn finish_upload(
             &self,
+            who: Option<&str>,
             place: &str,
             temp: &str,
             name: &str,
             conflict: paritasd::files::Conflict,
         ) -> Result<String, String> {
-            self.done(&Request::FinishUpload {
+            let ask = Request::FinishUpload {
                 place: place.into(),
                 temp: temp.into(),
                 name: name.into(),
                 conflict,
-            })
+            };
+            self.done(&files_as(who, ask))
         }
 
-        fn abort_upload(&self, place: &str, temp: &str) -> Result<String, String> {
-            self.done(&Request::AbortUpload {
+        fn abort_upload(
+            &self,
+            who: Option<&str>,
+            place: &str,
+            temp: &str,
+        ) -> Result<String, String> {
+            let ask = Request::AbortUpload {
                 place: place.into(),
                 temp: temp.into(),
-            })
+            };
+            self.done(&files_as(who, ask))
         }
 
-        fn resume_upload(&self, place: &str, temp: &str) -> Result<(std::fs::File, u64), String> {
-            let o = self.opened(&Request::ResumeUpload {
+        fn resume_upload(
+            &self,
+            who: Option<&str>,
+            place: &str,
+            temp: &str,
+        ) -> Result<(std::fs::File, u64), String> {
+            let ask = Request::ResumeUpload {
                 place: place.into(),
                 temp: temp.into(),
-            })?;
+            };
+            let o = self.opened(&files_as(who, ask))?;
             let file = o.file.take().ok_or("the server passed no file")?;
             Ok((std::fs::File::from(file), o.bytes))
         }
 
-        fn undo_file_job(&self, id: u64) -> Result<String, String> {
-            self.done(&Request::UndoFileJob { id })
+        fn undo_file_job(&self, who: Option<&str>, id: u64) -> Result<String, String> {
+            self.done(&files_as(who, Request::UndoFileJob { id }))
         }
 
         fn locate_file(
@@ -1287,13 +1378,15 @@ mod socket {
 
         fn open_zip(
             &self,
+            who: Option<&str>,
             place: &str,
             items: &[String],
         ) -> Result<(crate::Reader, String), String> {
-            let o = self.opened(&Request::OpenZip {
+            let ask = Request::OpenZip {
                 place: place.into(),
                 items: items.to_vec(),
-            })?;
+            };
+            let o = self.opened(&files_as(who, ask))?;
             let file = o.file.take().ok_or("the server passed no file")?;
             Ok((Box::new(std::fs::File::from(file)), o.name))
         }
@@ -1767,6 +1860,16 @@ mod socket {
 
         fn undelete_act(&self, act: paritasd::undelete::Act) -> Result<String, String> {
             self.done(&Request::UndeleteAct { act })
+        }
+
+        fn doubles(&self, action: &str) -> Result<paritasd::control::DoublesInfo, String> {
+            let action = action.to_owned();
+            match self.ask(&Request::Doubles { action })? {
+                Some(Response::Doubles(info)) => Ok(info),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
         }
 
         fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {

@@ -12,6 +12,8 @@ struct Fake {
     away: Arc<Mutex<bool>>,
     busy: Arc<Mutex<bool>>,
     ends: Arc<Mutex<bool>>,
+    /// How long it is waited for the other computer while it is away.
+    patience: Arc<Mutex<Duration>>,
 }
 
 impl Programs for Fake {
@@ -60,6 +62,8 @@ impl Programs for Fake {
         }
         if line.contains(" stat ") {
             if away {
+                let patience = *self.patience.lock().unwrap();
+                std::thread::sleep(patience);
                 return Err(String::new());
             }
             return Ok("4096 1000 250\n".into());
@@ -97,6 +101,7 @@ fn system(name: &str) -> (Fake, Remotes) {
         away: Arc::default(),
         busy: Arc::default(),
         ends: Arc::default(),
+        patience: Arc::default(),
     };
     let config = root.join("remotes.json");
     let remotes = Remotes::with_programs(Some(config), Path::new("/mnt"), Box::new(fake.clone()));
@@ -243,6 +248,28 @@ fn taken_off_and_forgotten() {
     let _ = std::fs::remove_dir_all(&fake.root);
 }
 
+/// All the shares of a computer that is gone are found silent in the time it
+/// takes for one.
+#[test]
+fn those_of_one_computer_are_looked_at_together() {
+    let (fake, remotes) = system("together");
+    for n in 0..8 {
+        let name = format!("Films {n}");
+        remotes.save(RemoteShare { name, ..films() }, None).unwrap();
+    }
+    *fake.away.lock().unwrap() = true;
+    *fake.patience.lock().unwrap() = Duration::from_millis(500);
+    for n in 0..8 {
+        remotes.with(&format!("Films {n}"), |s| s.looked = None);
+    }
+    let start = Instant::now();
+    remotes.keep_up(&mut |_, _, _| {});
+    assert!(start.elapsed() < Duration::from_secs(2), "one by one");
+    let info = remotes.info();
+    assert!(info.shares.iter().all(|s| s.state == State::Silent));
+    let _ = std::fs::remove_dir_all(&fake.root);
+}
+
 #[test]
 fn one_that_is_away_is_told_once_and_again_when_back() {
     let (fake, remotes) = system("away");
@@ -298,6 +325,7 @@ fn what_may_be_given() {
     })
     .unwrap();
     assert_eq!(s.source(), "//NAS/My Films/new/2026");
+    assert_eq!(s.address(), s.source());
     assert_eq!((s.domain.as_str(), s.user.as_str()), ("HOME", "anna"));
     assert!(ok(&|s| s.host = "smb://nas/".into()).is_ok_and(|s| s.host == "nas"));
     // A port of its own; an IPv6 address has colons, too.
@@ -306,6 +334,7 @@ fn what_may_be_given() {
         (s.host.as_str(), s.port, s.source().as_str()),
         ("nas", Some(1445), "//nas/films")
     );
+    assert_eq!(s.address(), "//nas:1445/films");
     assert!(s.options(None).ends_with(",port=1445"));
     assert!(ok(&|s| s.host = "nas:445".into()).is_ok_and(|s| s.port.is_none()));
     assert!(

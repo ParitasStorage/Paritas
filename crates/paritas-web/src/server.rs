@@ -400,6 +400,7 @@ async fn handle(
                         body: &body,
                         remote: Some(remote),
                         background,
+                        who: None,
                     })
                 })
                 .await
@@ -682,6 +683,7 @@ async fn upload(
         body,
         remote: Some(remote),
         background: false,
+        who: None,
     };
     let allowed = {
         let app = app.clone();

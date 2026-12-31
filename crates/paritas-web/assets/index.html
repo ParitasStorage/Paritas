@@ -29,7 +29,9 @@
 <script src="/network.js" defer></script>
 <script src="/drives.js" defer></script>
 <script src="/open-files.js" defer></script>
+<script src="/doubles.js" defer></script>
 <script src="/undelete.js" defer></script>
+<script src="/people.js" defer></script>
 <script src="/arrays.js" defer></script>
 <script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
@@ -55,6 +57,10 @@
     <form id="login-form" hidden>
       <h1 id="login-title">Log in</h1>
       <p class="dialog-note" id="login-demo" hidden>This is the demo: the password is <code>demo</code>.</p>
+      <div id="login-name-row" hidden>
+        <label for="login-name">Name <span class="muted">(empty: the administrator)</span></label>
+        <input type="text" id="login-name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32">
+      </div>
       <label for="login-password">Password</label>
       <input type="password" id="login-password" autocomplete="current-password" required>
       <div id="login-code-row" hidden>
@@ -207,6 +213,8 @@
     <p id="notice-text"></p>
     <button type="button" class="icon-button" id="notice-close" aria-label="Dismiss">×</button>
   </section>
+  <p class="callout info" id="role-note" hidden>You are logged in as a viewer: you see how the server is, and cannot
+    change anything.</p>
   <!-- A network change waiting to be confirmed: on every page -->
   <section class="callout warn net-pending" id="net-pending" role="status" hidden>
     <p><strong>Keep the new network settings?</strong> <span id="net-pending-text"></span></p>
@@ -959,6 +967,20 @@
       <p class="note">A share is a folder of the same name on each disk, seen as one at
         <code>/mnt/user/&lt;share&gt;</code>. Each file lives whole on one disk.</p>
     </section>
+    <section class="panel" id="doubles-panel" hidden>
+      <div class="panel-head">
+        <h2>Files on Two Disks</h2>
+        <div class="panel-actions">
+          <button type="button" class="button small secondary" id="doubles-find" title="Looks at every folder: it can take minutes, and spins the disks up">Look for Them</button>
+          <button type="button" class="button small danger-outline" id="doubles-clean" hidden>Remove the Second Ones…</button>
+        </div>
+      </div>
+      <p class="note">A power cut could leave a file on two disks, before version 0.9.13. The share shows the one on the first
+        disk only: the other takes up room, and gets no changes.</p>
+      <progress id="doubles-bar" aria-label="Looking for files on two disks" hidden></progress>
+      <p id="doubles-said" role="status" hidden></p>
+      <ul class="mono" id="doubles-files" hidden></ul>
+    </section>
   </div>
 
   <!-- Tools › Mirror Backup -->
@@ -1222,6 +1244,7 @@
             <tr>
               <th scope="col">User</th>
               <th scope="col">Shares over SMB</th>
+              <th scope="col">Web login</th>
               <th scope="col"><span class="visually-hidden">Actions</span></th>
             </tr>
           </thead>
@@ -1229,7 +1252,8 @@
         </table>
       </div>
       <p class="note">Users sign in to SMB shares with their name and password. They
-        cannot log in to the server itself.</p>
+        cannot log in to the server itself. With a web login of their own they can log in to this
+        page too, and do there what you choose for them.</p>
     </section>
     <section class="panel" id="user-shares-panel" hidden>
       <h2>A share for each user</h2>
@@ -1253,6 +1277,23 @@
     </section>
     <section class="panel locked" data-locked hidden>
       <p>Log in to see and manage users.</p>
+    </section>
+  </div>
+
+  <!-- For someone with a login of their own -->
+  <div class="page" data-page="my-login" hidden>
+    <div class="page-head">
+      <h1>My Login</h1>
+    </div>
+    <section class="panel settings-form">
+      <h2 id="my-login-name"></h2>
+      <p id="my-login-role"></p>
+      <p class="note">This password is for this page only: the one for the shares over SMB is another, which the
+        administrator changes.</p>
+      <div class="form-actions">
+        <button type="button" class="button small secondary" id="my-password">Change password…</button>
+        <button type="button" class="button small secondary" id="my-two-step"></button>
+      </div>
     </section>
   </div>
 
@@ -3663,6 +3704,9 @@
         <span>Only report it, and change nothing (choose this to look into the cause first)</span></label>
       <label class="confirm"><input type="radio" name="check-policy" value="repair">
         <span>Repair it: fix the disk found to be wrong where it can be told, otherwise rewrite parity</span></label>
+      <label class="confirm"><input type="radio" name="check-policy" value="rewrite">
+        <span>Make parity anew: leave the data as it is, and change parity to agree with it</span></label>
+      <p class="dialog-note" id="check-means"></p>
     </fieldset>
     <p class="form-error" id="check-error" role="alert"></p>
     <div class="dialog-actions">
@@ -4130,6 +4174,32 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="cert-submit">Use It</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="person-dialog" aria-labelledby="person-title">
+  <form id="person-form" novalidate>
+    <h2 id="person-title">Web Login</h2>
+    <label for="person-role">On this page they are</label>
+    <select id="person-role">
+      <option value="off">Not let in</option>
+      <option value="user">User</option>
+      <option value="viewer">Viewer</option>
+      <option value="administrator">Administrator</option>
+    </select>
+    <p class="dialog-note" id="person-means"></p>
+    <div id="person-passwords">
+      <label for="person-password">Password</label>
+      <input type="password" id="person-password" autocomplete="new-password" minlength="8">
+      <label for="person-again">Again</label>
+      <input type="password" id="person-again" autocomplete="new-password" minlength="8">
+      <p class="dialog-note" id="person-password-note"></p>
+    </div>
+    <p class="form-error" id="person-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="person-cancel">Cancel</button>
+      <button type="submit" class="button primary" id="person-save">Save</button>
     </div>
   </form>
 </dialog>

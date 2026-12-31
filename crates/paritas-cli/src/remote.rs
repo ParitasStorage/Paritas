@@ -483,7 +483,7 @@ fn print_remote(s: &paritasd::remotes::RemoteStatus) {
         true => "read only",
         false => "read and write",
     };
-    println!("  {} as {user}, {mode}", s.settings.source());
+    println!("  {} as {user}, {mode}", s.settings.address());
     let state = match s.state {
         State::Connected => format!(
             "connected, {} free of {}",

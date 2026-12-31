@@ -591,6 +591,15 @@ mod sys {
 
     /// The lease's state on `fd`: whether it is still a write lease (no one
     /// has opened the file since it was taken).
+    fn lease(fd: &OwnedFd) -> std::io::Result<()> {
+        ignore_lease_signal();
+        // SAFETY: fcntl on an open descriptor.
+        match unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
     fn lease_held(fd: &OwnedFd) -> bool {
         // SAFETY: fcntl on an open descriptor.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETLEASE) == libc::F_WRLCK }
@@ -903,14 +912,15 @@ mod sys {
             )));
         }
         // Not waiting, should a pipe be there by now.
-        let source = open(
-            &src,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0,
-        )?;
-        // SAFETY: fcntl on an open descriptor.
-        if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
-            let e = std::io::Error::last_os_error();
+        let how = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let source = match open(&src, how, 0) {
+            // Somebody else has a lease on it, such as Samba.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(Moved::Skipped(format!("{}: in use", rel.display())));
+            }
+            opened => opened?,
+        };
+        if let Err(e) = lease(&source) {
             return Ok(Moved::Skipped(match e.raw_os_error() {
                 Some(libc::EAGAIN) | Some(libc::EBUSY) => format!("{}: in use", rel.display()),
                 _ => format!("{}: cannot be locked for the move: {e}", rel.display()),
@@ -1053,8 +1063,7 @@ mod sys {
             let why = format!("{}: {why}", rel.display());
             Ok(Some(Moved::Skipped(why)))
         };
-        // SAFETY: fcntl on an open descriptor.
-        if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
+        if lease(&source).is_err() {
             return later("in use");
         }
         let as_seen = || -> std::io::Result<bool> {
@@ -1743,6 +1752,27 @@ mod linux_tests {
             Moved::Done(w) => Some(w.bytes),
             Moved::Skipped(_) => None,
         }
+    }
+
+    /// The same, tried again for a second if the file is in use: a program that
+    /// another test starts has all open files for a moment.
+    fn move_one(
+        from: &Path,
+        to: &Path,
+        rel: &Path,
+        link_to: Option<&Path>,
+        verify: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Moved> {
+        for _ in 0..20 {
+            match super::move_one(from, to, rel, link_to, verify, stop)? {
+                Moved::Skipped(why) if why.ends_with("in use") => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                moved => return Ok(moved),
+            }
+        }
+        super::move_one(from, to, rel, link_to, verify, stop)
     }
 
     #[test]

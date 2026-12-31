@@ -1690,7 +1690,7 @@ does not ask.
 
 `paritas serve` has to run; parity disks cannot be taken out.
 
-### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off]`
+### `paritas user list | add <NAME> [--stdin] | password <NAME> [--stdin] | remove <NAME> | shares [--in <SHARE> | --off] | web [<NAME> --role <ROLE> | <NAME> --off]`
 
 The users who may use the shares over SMB. Each is a system account
 without a home folder or login shell (they cannot log in to the server),
@@ -1715,6 +1715,16 @@ running, and otherwise changes the system directly.
   **`--off`** turns it off (the folders and their files stay). Off at
   first: users see only the shares they are given. Also on the web page's
   **Users**.
+- **`web`** shows who may log in to the web page with a name of their own.
+  **`web <NAME> --role <ROLE>`** lets a user do so, as `administrator`
+  (everything, as with the web password), `viewer` (sees how the server is and
+  changes nothing: no Console, no logs, no files, nothing with passwords or keys
+  in it) or `user` (the files of the shares they may use over SMB, with the same
+  rights, and nothing else). Their password there is another than the one for
+  SMB; it is asked for if they have none yet, or with `--new-password` or
+  `--stdin`, and a new one ends their two-step login. **`web <NAME> --off`**
+  takes the login away, at once. `remove` does too. The logins are kept in
+  `web-users.json` beside the web password's file (`--password-file`).
 
 ### `paritas docker show | enable [--on auto|cache|usb|<DISK>] | disable | updates [--on | --off] | images | registry list | set <ADDRESS> [OPTIONS] | remove <ADDRESS> | prune [--all] [--yes]`
 

@@ -53,9 +53,10 @@
 //! | `GET /api/shares` | `{"running":true,"shares":[…]}` ([`ShareStatus`]). Logged in. |
 //! | `POST /api/share` | A [`ShareConfig`]: creates a share or changes its settings. Logged in. |
 //! | `POST /api/share/remove` | `{"name":"media"}`: removes an empty share; with `"delete_files":true`, one with files, deleting them. Logged in. |
-//! | `GET /api/users` | `{"users":["alice",…],"user_shares":"home"}`: who may use the shares, and the share holding each one's own folder (`null`: none). Logged in. |
+//! | `GET /api/users` | `{"users":["alice",…],"user_shares":"home","web":[{"name":"alice","role":"viewer","two_step":false}]}`: who may use the shares, the share holding each one's own folder (`null`: none), and who has a login here. Logged in. |
 //! | `POST /api/user/add`, `/api/user/password` | `{"name":"alice","password":"…"}`. Logged in. |
 //! | `POST /api/user/remove` | `{"name":"alice"}`. Logged in. |
+//! | `POST /api/user/web` | `{"name":"alice","role":"viewer","password":"…"}` lets a user log in here too, as `administrator`, `viewer` or `user` (see [`paritasd::web_users`]); without a password, they keep theirs. The role `off` takes the login away. Logged in. |
 //! | `POST /api/user/shares` | `{"share":"home"}` gives each user a share of their own, a folder in that share; `{"share":null}` none. Logged in. |
 //! | `GET /api/system` | `{"system":{…}}` ([`SystemInfo`](paritasd::system::SystemInfo)): host name, time zone, network, SSH keys, interfaces, time zones. Logged in. |
 //! | `GET /api/hardware` | `{"hardware":{…}}` ([`Hardware`](paritasd::hardware::Hardware)): the system (processor, memory, board, firmware, sensors) and its PCI and USB devices with their drivers. Logged in. |
@@ -131,6 +132,8 @@
 //! | `POST /api/share/bin/restore` | `{"share":"media","items":[".recycle/films/a.mkv"]}`: puts them back where they were deleted. Logged in. |
 //! | `GET /api/share/snapshots?share=media` | `{"snapshots":{…}}` ([`ShareSnapshots`](paritasd::snapshots::ShareSnapshots)): how it was at earlier times. Logged in. |
 //! | `POST /api/share/snapshots` | `{"share":"media","action":"take","label":"Before the move"}`, or `"action":"remove","time":1765500000`. Logged in. |
+//! | `GET /api/share/doubles` | `{"doubles":{…}}` ([`DoublesInfo`](paritasd::control::DoublesInfo)): the files of the shares that several disks have, as last looked for. Logged in. |
+//! | `POST /api/share/doubles` | `{"action":"find"}` looks for them in the background; `clean` removes the second one where both are the same. Logged in. |
 //! | `POST /api/share/bin/empty` | `{"share":"media"}`: deletes all in its recycle bin for good. Logged in. |
 //! | `POST /api/shares/measure` | `{"shares":["media"]}`, or none for every share: counts what they hold, in the background; `GET /api/shares` then has it. Logged in. |
 //! | `POST /api/change`, `/api/change/cancel` | `{"member":"disk2","disk":"/dev/sdx","erase":false}`: changes the disk of a member in use; `{}`. Logged in. |
@@ -207,11 +210,14 @@ mod demo_usage;
 mod demo_vms;
 pub mod diagnostics;
 mod qr;
+mod roles;
 mod server;
 pub mod tls;
 
-use auth::{Auth, Login};
+use auth::{Auth, Login, Seen};
 pub use backend::{Backend, SocketBackend, StatusResult};
+use paritasd::web_users::{Role, may};
+use roles::user_of;
 pub use server::Web;
 
 const INDEX: &str = include_str!("../assets/index.html");
@@ -244,7 +250,9 @@ const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
 const OPEN_FILES_JS: &str = include_str!("../assets/open-files.js");
+const DOUBLES_JS: &str = include_str!("../assets/doubles.js");
 const UNDELETE_JS: &str = include_str!("../assets/undelete.js");
+const PEOPLE_JS: &str = include_str!("../assets/people.js");
 const HARDWARE_JS: &str = include_str!("../assets/hardware.js");
 const ASSIGN_JS: &str = include_str!("../assets/assign.js");
 const ACTIONS_JS: &str = include_str!("../assets/actions.js");
@@ -320,6 +328,9 @@ pub struct HttpRequest<'a> {
     /// Sent by the page on its own (polling), not for something a person
     /// did: it does not keep the session alive.
     pub background: bool,
+    /// The name of whoever is logged in, if they have one: for the log, found
+    /// out by [`App::gate`], never taken from the request.
+    pub who: Option<&'a str>,
 }
 
 /// An answer, before it is sent.
@@ -344,6 +355,8 @@ pub struct Reply {
 /// A part of a file being uploaded into a folder.
 #[derive(Debug)]
 pub(crate) struct Upload {
+    /// For whom, with their rights only.
+    who: Option<String>,
     place: String,
     path: String,
     name: String,
@@ -572,7 +585,8 @@ fn log(req: &HttpRequest, what: &str) {
     let from = req
         .remote
         .map_or_else(String::new, |a| format!(" from {}", a.ip()));
-    eprintln!("paritas web: {what}{from}");
+    let who = req.who.map_or_else(String::new, |w| format!(" by {w}"));
+    eprintln!("paritas web: {what}{who}{from}");
 }
 
 /// The web interface's logic, apart from HTTP itself.
@@ -650,17 +664,30 @@ impl<'a> App<'a> {
             return Reply::error(403, "use http://localhost/ to reach this page");
         }
         let path = req.url.split(['?', '#']).next().unwrap_or("");
-        match req.method {
-            "GET" | "HEAD" => self.get(path, req),
+        let body = match req.method {
+            "GET" | "HEAD" => Value::Null,
             "POST" => match self.check_post(req) {
-                Err(reply) => reply,
-                Ok(body) => self.post(path, req, &body),
+                Err(reply) => return reply,
+                Ok(body) => body,
             },
-            _ => Reply::error(405, "use GET or POST"),
+            _ => return Reply::error(405, "use GET or POST"),
+        };
+        let seen = match self.gate(req, path, &body) {
+            Ok(seen) => seen,
+            Err(reply) => return reply,
+        };
+        let req = &HttpRequest {
+            who: seen.as_ref().and_then(|s| s.who.as_deref()),
+            ..*req
+        };
+        if req.method == "POST" {
+            self.post(path, req, &body, seen.as_ref())
+        } else {
+            self.get(path, req, seen.as_ref())
         }
     }
 
-    fn get(&self, path: &str, req: &HttpRequest) -> Reply {
+    fn get(&self, path: &str, req: &HttpRequest, seen: Option<&Seen>) -> Reply {
         match path {
             "/" | "/index.html" => Reply::new(200, "text/html; charset=utf-8", INDEX),
             "/app.js" => Reply::new(200, "text/javascript; charset=utf-8", APP_JS),
@@ -694,6 +721,8 @@ impl<'a> App<'a> {
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
             "/open-files.js" => Reply::new(200, "text/javascript; charset=utf-8", OPEN_FILES_JS),
+            "/doubles.js" => Reply::new(200, "text/javascript; charset=utf-8", DOUBLES_JS),
+            "/people.js" => Reply::new(200, "text/javascript; charset=utf-8", PEOPLE_JS),
             "/undelete.js" => Reply::new(200, "text/javascript; charset=utf-8", UNDELETE_JS),
             "/hardware.js" => Reply::new(200, "text/javascript; charset=utf-8", HARDWARE_JS),
             "/assign.js" => Reply::new(200, "text/javascript; charset=utf-8", ASSIGN_JS),
@@ -808,6 +837,13 @@ impl<'a> App<'a> {
                     }
                 }
             },
+            "/api/share/doubles" => match self.logged_in(req) {
+                None => Reply::error(401, "log in first"),
+                Some(_) => match self.backend.doubles("show") {
+                    Ok(d) => Reply::json(200, json!({ "doubles": d })),
+                    Err(why) => Reply::error(502, &why),
+                },
+            },
             "/api/open-files" => match self.logged_in(req) {
                 None => Reply::error(401, "log in first"),
                 Some(_) => match self.backend.open_files() {
@@ -882,7 +918,7 @@ impl<'a> App<'a> {
                 Reply::error(401, "log in first")
             }
             "/api/files/roots" => match self.backend.file_roots() {
-                Ok(r) => Reply::json(200, json!({ "roots": r })),
+                Ok(r) => Reply::json(200, json!({ "roots": self.roots_for(seen, r) })),
                 Err(why) => Reply::error(502, &why),
             },
             "/api/files/list" => {
@@ -891,13 +927,16 @@ impl<'a> App<'a> {
                 else {
                     return Reply::error(400, "give place");
                 };
-                match self.backend.list_files(place, path) {
+                match self.backend.list_files(user_of(seen), place, path) {
                     Ok(e) => Reply::json(200, json!({ "entries": e })),
                     Err(why) => Reply::error(409, &why),
                 }
             }
             "/api/files/jobs" => match self.backend.file_jobs() {
-                Ok(j) => Reply::json(200, json!({ "jobs": j, "now": unix_now() })),
+                Ok(j) => {
+                    let j = self.jobs_for(seen, j);
+                    Reply::json(200, json!({ "jobs": j, "now": unix_now() }))
+                }
                 Err(why) => Reply::error(502, &why),
             },
             "/api/files/where" => {
@@ -921,7 +960,7 @@ impl<'a> App<'a> {
                 let Some(place) = place.filter(|_| !items.is_empty()) else {
                     return Reply::error(400, "give place and item");
                 };
-                match self.backend.open_zip(place, &items) {
+                match self.backend.open_zip(user_of(seen), place, &items) {
                     Ok((file, name)) => {
                         log(
                             req,
@@ -941,7 +980,7 @@ impl<'a> App<'a> {
                 let (Some(place), Some(id)) = (param(&q, "place"), param(&q, "id")) else {
                     return Reply::error(400, "give place and id");
                 };
-                match self.backend.resume_upload(place, id) {
+                match self.backend.resume_upload(user_of(seen), place, id) {
                     Ok((_, received)) => {
                         Reply::json(200, json!({ "id": id, "received": received }))
                     }
@@ -953,7 +992,7 @@ impl<'a> App<'a> {
                 let (Some(place), Some(path)) = (param(&q, "place"), param(&q, "path")) else {
                     return Reply::error(400, "give place and path");
                 };
-                match self.backend.open_file(place, path) {
+                match self.backend.open_file(user_of(seen), place, path) {
                     Ok((file, name, bytes)) => {
                         let shown = param(&q, "inline") == Some("1");
                         let kind = match inline_type(&name) {
@@ -1128,7 +1167,11 @@ impl<'a> App<'a> {
                 Some(_) => match self.backend.users() {
                     Ok(users) => Reply::json(
                         200,
-                        json!({ "users": users, "user_shares": self.backend.user_shares().ok().flatten() }),
+                        json!({
+                            "users": users,
+                            "user_shares": self.backend.user_shares().ok().flatten(),
+                            "web": self.auth.users().unwrap_or_default(),
+                        }),
                     ),
                     Err(why) => Reply::error(502, &why),
                 },
@@ -1202,6 +1245,7 @@ impl<'a> App<'a> {
             | "/api/user/password"
             | "/api/user/remove"
             | "/api/user/shares"
+            | "/api/user/web"
             | "/api/files/folder"
             | "/api/files/rename"
             | "/api/files/op"
@@ -1569,7 +1613,8 @@ impl<'a> App<'a> {
         if !off {
             let password = body["password"].as_str().unwrap_or("");
             let from = req.remote.map(|r| r.ip());
-            match self.auth.knows_password(from, password) {
+            let session = req.cookie.and_then(session_cookie).unwrap_or("");
+            match self.auth.knows_password(session, from, password) {
                 Ok(Login::Ok { .. }) => {}
                 Ok(Login::TooMany) => {
                     return Reply::error(429, "too many failed attempts; wait a minute");
@@ -1689,16 +1734,19 @@ impl<'a> App<'a> {
 
     /// Closes the consoles whose login has ended.
     pub(crate) fn reap_consoles(&self) {
-        self.consoles
-            .reap(|owner| self.auth.session_seen(owner, false).is_some());
+        self.consoles.reap(|owner| {
+            self.auth
+                .session_seen(owner, false)
+                .is_some_and(|s| s.role == Role::Administrator)
+        });
     }
 
+    /// The CSRF token of the session of `req`, if it may send it.
     fn logged_in(&self, req: &HttpRequest) -> Option<String> {
-        if !self.logins_allowed() {
-            return None;
-        }
-        self.auth
-            .session_seen(req.cookie.and_then(session_cookie)?, !req.background)
+        let seen = self.seen(req)?;
+        let path = req.url.split(['?', '#']).next().unwrap_or("");
+        let change = !matches!(req.method, "GET" | "HEAD");
+        may(seen.role, change, path).then_some(seen.csrf)
     }
 
     fn session_info(&self, req: &HttpRequest) -> Reply {
@@ -1706,18 +1754,24 @@ impl<'a> App<'a> {
             Ok(set) => set,
             Err(why) => return Reply::error(500, &why),
         };
-        let csrf = self.logged_in(req);
+        let seen = self.seen(req);
+        let csrf = seen.as_ref().map(|s| &s.csrf);
         let mut info = json!({
             "logged_in": csrf.is_some(),
             "csrf": &csrf,
             "password_set": password_set,
+            // Whether the login asks for a name: not which ones there are.
+            "names": self.auth.users().is_ok_and(|u| !u.is_empty()),
             "login_allowed": self.logins_allowed(),
             "tls": self.tls,
             "demo": self.demo,
         });
-        if csrf.is_some() {
-            // One that cannot be read is on: it keeps others out.
-            info["two_step"] = self.auth.two_step().unwrap_or(true).into();
+        if let (Some(seen), Some(session)) = (&seen, req.cookie.and_then(session_cookie)) {
+            let of = self.session_of(seen, session);
+            info["two_step"] = of["two_step"].clone();
+            info["user"] = of["name"].clone();
+            info["role"] = of["role"].clone();
+            info["may"] = of["may"].clone();
         }
         Reply::json(200, info)
     }
@@ -1746,7 +1800,7 @@ impl<'a> App<'a> {
 
     /// Whether `req`, an upload whose body is not read yet, comes from
     /// this page, logged in.
-    pub(crate) fn upload_checks(&self, req: &HttpRequest) -> Result<(), Reply> {
+    pub(crate) fn upload_checks(&self, req: &HttpRequest) -> Result<Seen, Reply> {
         if let Some(origin) = req.origin {
             let scheme = if self.tls { "https" } else { "http" };
             let expected = req.host.map(|h| format!("{scheme}://{h}"));
@@ -1754,16 +1808,17 @@ impl<'a> App<'a> {
                 return Err(Reply::error(403, "request from another site refused"));
             }
         }
-        let Some(csrf) = self.logged_in(req) else {
+        let path = req.url.split(['?', '#']).next().unwrap_or("");
+        let Some(seen) = self.gate(req, path, &Value::Null)? else {
             return Err(Reply::error(401, "log in first"));
         };
-        if !req.csrf.is_some_and(|t| auth::same(t, &csrf)) {
+        if !Self::csrf_right(req, &seen) {
             return Err(Reply::error(
                 403,
                 "missing or wrong CSRF token; reload the page",
             ));
         }
-        Ok(())
+        Ok(seen)
     }
 
     /// Starts receiving a part of a file uploaded into a folder, `bytes`
@@ -1776,7 +1831,8 @@ impl<'a> App<'a> {
         req: &HttpRequest,
         bytes: u64,
     ) -> Result<(std::fs::File, Upload), Reply> {
-        self.upload_checks(req)?;
+        let seen = self.upload_checks(req)?;
+        let who = user_of(Some(&seen));
         let q = query(req.url);
         let (Some(place), Some(name)) = (param(&q, "place"), param(&q, "name")) else {
             return Err(Reply::error(400, "give place and name"));
@@ -1797,7 +1853,7 @@ impl<'a> App<'a> {
             Some(id) => {
                 let (file, received) = self
                     .backend
-                    .resume_upload(place, id)
+                    .resume_upload(who, place, id)
                     .map_err(|e| Reply::error(404, &e))?;
                 if received != offset {
                     return Err(Reply::json(
@@ -1813,13 +1869,14 @@ impl<'a> App<'a> {
             }
             None if offset == 0 => self
                 .backend
-                .start_upload(place, path, name, size)
+                .start_upload(who, place, path, name, size)
                 .map_err(|e| Reply::error(409, &e))?,
             None => return Err(Reply::error(400, "give the upload's id")),
         };
         Ok((
             file,
             Upload {
+                who: who.map(String::from),
                 place: place.into(),
                 path: path.into(),
                 name: name.into(),
@@ -1855,11 +1912,19 @@ impl<'a> App<'a> {
         if received < up.size {
             return Reply::json(200, json!({ "id": up.temp, "received": received }));
         }
-        match self
-            .backend
-            .finish_upload(&up.place, &up.temp, &up.name, up.conflict)
-        {
+        match self.backend.finish_upload(
+            up.who.as_deref(),
+            &up.place,
+            &up.temp,
+            &up.name,
+            up.conflict,
+        ) {
             Ok(got) => {
+                let by = self.seen(req).and_then(|s| s.who);
+                let req = &HttpRequest {
+                    who: by.as_deref(),
+                    ..*req
+                };
                 log(req, &format!("upload {} to {}/{}", got, up.place, up.path));
                 Reply::json(
                     200,
@@ -1938,7 +2003,9 @@ impl<'a> App<'a> {
         )
     }
 
-    fn post(&self, path: &str, req: &HttpRequest, body: &Value) -> Reply {
+    fn post(&self, path: &str, req: &HttpRequest, body: &Value, seen: Option<&Seen>) -> Reply {
+        // For whom files are changed, with their rights only.
+        let who = user_of(seen);
         if path == "/api/login" {
             return self.login(req, body);
         }
@@ -1974,6 +2041,7 @@ impl<'a> App<'a> {
                 | "/api/user/password"
                 | "/api/user/remove"
                 | "/api/user/shares"
+                | "/api/user/web"
                 | "/api/files/folder"
                 | "/api/files/rename"
                 | "/api/files/op"
@@ -2078,6 +2146,7 @@ impl<'a> App<'a> {
                 | "/api/share/bin/restore"
                 | "/api/share/snapshots"
                 | "/api/share/bin/empty"
+                | "/api/share/doubles"
                 | "/api/system/clock"
                 | "/api/notifications/read"
                 | "/api/notifications/clear"
@@ -2192,7 +2261,8 @@ impl<'a> App<'a> {
                         Err(e) => Err(e),
                     }
                 } else {
-                    self.auth.two_step_end(from, password)
+                    let session = req.cookie.and_then(session_cookie).unwrap_or("");
+                    self.auth.two_step_end(session, from, password)
                 };
                 match done {
                     Ok(Login::Ok { .. }) => {
@@ -2465,8 +2535,15 @@ impl<'a> App<'a> {
                     return Reply::error(400, "give name");
                 };
                 log(req, &format!("remove user {name:?}"));
+                // Their login first: another with the name must not get it.
+                if !self.demo
+                    && let Err(why) = self.auth.forget_user(name)
+                {
+                    return Reply::error(500, &why);
+                }
                 Reply::done(self.backend.remove_user(name))
             }
+            "/api/user/web" => self.set_web_user(req, body),
             "/api/files/folder" | "/api/files/rename" => {
                 let (Some(place), Some(name)) = (body["place"].as_str(), body["name"].as_str())
                 else {
@@ -2475,10 +2552,10 @@ impl<'a> App<'a> {
                 let at = body["path"].as_str().unwrap_or("");
                 if path == "/api/files/folder" {
                     log(req, &format!("make folder {name:?} in {place}/{at}"));
-                    Reply::done(self.backend.make_folder(place, at, name))
+                    Reply::done(self.backend.make_folder(who, place, at, name))
                 } else {
                     log(req, &format!("rename {place}/{at} to {name:?}"));
-                    Reply::done(self.backend.rename_file(place, at, name))
+                    Reply::done(self.backend.rename_file(who, place, at, name))
                 }
             }
             "/api/files/op" => {
@@ -2503,14 +2580,14 @@ impl<'a> App<'a> {
                         op.place
                     ),
                 );
-                Reply::done(self.backend.file_op(op))
+                Reply::done(self.backend.file_op(who, op))
             }
             "/api/files/undo" => {
                 let Some(id) = body["id"].as_u64() else {
                     return Reply::error(400, "give id");
                 };
                 log(req, &format!("undo file job {id}"));
-                Reply::done(self.backend.undo_file_job(id))
+                Reply::done(self.backend.undo_file_job(who, id))
             }
             "/api/files/fetch" => {
                 let (Some(place), Some(url)) = (body["place"].as_str(), body["url"].as_str())
@@ -2545,7 +2622,7 @@ impl<'a> App<'a> {
                 let (Some(place), Some(id)) = (body["place"].as_str(), body["id"].as_str()) else {
                     return Reply::error(400, "give place and id");
                 };
-                Reply::done(self.backend.abort_upload(place, id))
+                Reply::done(self.backend.abort_upload(who, place, id))
             }
             "/api/files/cancel" => {
                 let Some(id) = body["id"].as_u64() else {
@@ -2656,6 +2733,19 @@ impl<'a> App<'a> {
                 };
                 log(req, "set when disks spin down");
                 Reply::done(self.backend.set_spin_down(disks, minutes))
+            }
+            "/api/share/doubles" => {
+                let action = match body["action"].as_str() {
+                    Some(a @ ("find" | "clean")) => a,
+                    _ => return Reply::error(400, "give action: find or clean"),
+                };
+                if action == "clean" {
+                    log(req, "remove the second ones of files on two disks");
+                }
+                match self.backend.doubles(action) {
+                    Ok(_) => Reply::done(Ok("looking for files on two disks".into())),
+                    Err(why) => Reply::error(409, &why),
+                }
             }
             "/api/share/bin/restore" | "/api/share/bin/empty" => {
                 let Some(share) = body["share"].as_str() else {
@@ -3305,9 +3395,14 @@ impl<'a> App<'a> {
         };
         let from = req.remote.map(|r| r.ip());
         let code = body["code"].as_str();
-        match self.auth.login_from(from, password, code) {
+        // Without a name: the administrator, with the web password.
+        let name = body["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        match self.auth.login_as(from, name, password, code) {
             Ok(Login::Ok { session, csrf }) => {
-                log(req, "logged in");
+                log(&HttpRequest { who: name, ..*req }, "logged in");
                 Reply::json(200, json!({ "logged_in": true, "csrf": csrf })).with_cookie(cookie(
                     &session,
                     12 * 60 * 60,
@@ -3316,7 +3411,14 @@ impl<'a> App<'a> {
             }
             Ok(Login::Wrong) => {
                 log(req, "failed login");
-                Reply::error(401, "wrong password")
+                Reply::error(
+                    401,
+                    if name.is_some() {
+                        "wrong name or password"
+                    } else {
+                        "wrong password"
+                    },
+                )
             }
             Ok(Login::CodeNeeded) => Reply::json(
                 401,

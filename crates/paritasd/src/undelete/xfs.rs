@@ -278,21 +278,41 @@ fn pieces(shape: &Shape, list: &[u8], count: Option<usize>) -> Vec<Piece> {
     found
 }
 
+/// What a name is of, as its entry says. An inode's number is given again, so
+/// that names of a folder and of a file may lead to the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Folder,
+    Other,
+    /// The filesystem is too old to say.
+    Unknown,
+}
+
+impl Of {
+    fn read(shape: &Shape, data: &[u8], at: usize) -> Of {
+        match data.get(at).filter(|_| shape.kinds) {
+            Some(2) => Of::Folder,
+            Some(1 | 3..=7) => Of::Other,
+            _ => Of::Unknown,
+        }
+    }
+}
+
 /// The entries of a folder.
 #[derive(Default)]
 struct Folder {
     parent: Option<u64>,
     /// Names there are, with their inodes.
-    live: Vec<(u64, String)>,
+    live: Vec<(u64, String, Of)>,
     /// Names that were: with the lower half of the inode's number.
-    gone: Vec<(u32, String)>,
+    gone: Vec<(u32, String, Of)>,
 }
 
 impl Folder {
     /// All of a deleted folder's names are deleted.
     fn is_gone(&mut self) {
         let live = std::mem::take(&mut self.live);
-        let gone = live.into_iter().map(|(i, n)| (i as u32, n));
+        let gone = live.into_iter().map(|(i, n, of)| (i as u32, n, of));
         self.gone.extend(gone);
     }
 }
@@ -309,6 +329,11 @@ fn entry(shape: &Shape, block: &[u8], at: usize) -> Option<(u64, String, usize, 
     let name = String::from_utf8_lossy(name).into_owned();
     let tag = be(block, at + size - 2, 2) as usize;
     Some((be(block, at, 8), name, size, tag))
+}
+
+/// How long the name of the entry at `at` is.
+fn name_len(block: &[u8], at: usize) -> usize {
+    be(block, at + 8, 1) as usize
 }
 
 /// Reads a block of a folder's entries.
@@ -336,7 +361,10 @@ fn folder_block(shape: &Shape, block: &[u8], into: &mut Folder) {
             match name.as_str() {
                 "." => {}
                 ".." => into.parent = Some(inode),
-                _ => into.live.push((inode, name)),
+                _ => {
+                    let of = Of::read(shape, block, at + 9 + name_len(block, at));
+                    into.live.push((inode, name, of));
+                }
             }
             at += size;
             continue;
@@ -355,7 +383,8 @@ fn folder_block(shape: &Shape, block: &[u8], into: &mut Folder) {
             });
             match found {
                 Some((inode, name, size, _)) if name != "." && name != ".." => {
-                    into.gone.push((inode as u32, name));
+                    let of = Of::read(shape, block, inside + 9 + name_len(block, inside));
+                    into.gone.push((inode as u32, name, of));
                     inside += size;
                 }
                 _ => inside += 8,
@@ -377,8 +406,9 @@ fn small_folder(shape: &Shape, data: &[u8], into: &mut Folder) {
             return;
         };
         let name = String::from_utf8_lossy(name).into_owned();
+        let of = Of::read(shape, data, at + 3 + len);
         at += 3 + len + usize::from(shape.kinds);
-        into.live.push((be(data, at, wide), name));
+        into.live.push((be(data, at, wide), name, of));
         at += wide;
     }
 }
@@ -515,7 +545,7 @@ impl<D: Read + Seek> Search<'_, D> {
         let mut done: HashSet<(u64, u32)> = HashSet::new();
         loop {
             let folders = self.folders.iter();
-            let names = folders.flat_map(|(f, all)| all.gone.iter().map(|(low, _)| (*f, *low)));
+            let names = folders.flat_map(|(f, all)| all.gone.iter().map(|(low, ..)| (*f, *low)));
             let new: Vec<(u64, u32)> = names.filter(|n| !done.contains(n)).collect();
             if new.is_empty() {
                 return;
@@ -684,28 +714,33 @@ impl<D: Read + Seek> Search<'_, D> {
 fn name(shape: &Shape, folders: &HashMap<u64, Folder>, files: &mut [Deleted]) {
     // A folder's name is in the one it is in; a deleted one's too.
     let mut names: HashMap<u64, (u64, &str)> = HashMap::new();
-    let mut gone: HashMap<u32, Vec<(u64, &str)>> = HashMap::new();
+    let mut gone: HashMap<u32, Vec<(u64, &str, Of)>> = HashMap::new();
     for (number, folder) in folders {
-        for (inode, name) in &folder.live {
-            names.insert(*inode, (*number, name));
+        for (inode, name, of) in &folder.live {
+            if *of != Of::Other {
+                names.insert(*inode, (*number, name));
+            }
         }
-        for (low, name) in &folder.gone {
-            gone.entry(*low).or_default().push((*number, name));
+        for (low, name, of) in &folder.gone {
+            gone.entry(*low).or_default().push((*number, name, *of));
         }
     }
-    let deleted = |inode: u64| -> Option<(u64, &str)> {
+    let deleted = |inode: u64, not: Of| -> Option<(u64, &str)> {
         let all = gone.get(&(inode as u32))?;
+        let mut all = all.iter().filter(|(.., of)| *of != not).peekable();
+        let first = all.peek().copied();
         // The upper half is not known: likely that of the folder.
-        let near = all.iter().find(|(f, _)| f >> 32 == inode >> 32);
-        near.or(all.first()).copied()
+        let near = all.find(|(f, ..)| f >> 32 == inode >> 32);
+        near.or(first).map(|(f, name, _)| (*f, *name))
     };
     for file in files {
-        let Some((mut at, name)) = deleted(file.inode) else {
+        let Some((mut at, name)) = deleted(file.inode, Of::Folder) else {
             continue;
         };
         let mut path = vec![name.to_owned()];
         while at != shape.root && path.len() < DEEPEST {
-            let Some((parent, name)) = names.get(&at).copied().or_else(|| deleted(at)) else {
+            let Some((parent, name)) = names.get(&at).copied().or_else(|| deleted(at, Of::Other))
+            else {
                 path.push(format!("folder {at}"));
                 break;
             };
@@ -801,8 +836,15 @@ mod tests {
         let mut folder = Folder::default();
         folder_block(&shape(), &block, &mut folder);
         assert_eq!(folder.parent, Some(128));
-        assert_eq!(folder.live, [((5 << 32) | 203, "stays.mkv".to_string())]);
-        let gone: Vec<(u32, &str)> = folder.gone.iter().map(|(i, n)| (*i, n.as_str())).collect();
+        assert_eq!(
+            folder.live,
+            [((5 << 32) | 203, "stays.mkv".to_string(), Of::Unknown)]
+        );
+        let gone: Vec<(u32, &str)> = folder
+            .gone
+            .iter()
+            .map(|(i, n, _)| (*i, n.as_str()))
+            .collect();
         assert_eq!(
             gone,
             [
@@ -811,6 +853,42 @@ mod tests {
                 (202, "third one of them.mkv")
             ]
         );
+    }
+
+    /// A folder's inode was used again, for a file, which was deleted too.
+    #[test]
+    fn a_folder_is_not_called_by_a_files_name() {
+        let gone = |list: &[(u32, &str, Of)]| Folder {
+            gone: list
+                .iter()
+                .map(|(i, n, of)| (*i, n.to_string(), *of))
+                .collect(),
+            ..Folder::default()
+        };
+        let mut folders = HashMap::new();
+        folders.insert(
+            128,
+            gone(&[(200, "backup.tar", Of::Other), (200, "photos", Of::Folder)]),
+        );
+        folders.insert(200, gone(&[(201, "a.jpg", Of::Other)]));
+        let file = |inode| Deleted {
+            inode,
+            path: None,
+            kind: None,
+            size: None,
+            bytes: 0,
+            overwritten: 0,
+            cut: false,
+            pieces: Vec::new(),
+        };
+        let mut files = [file(201), file(200)];
+        name(&shape(), &folders, &mut files);
+        assert_eq!(files[0].path.as_deref(), Some("photos/a.jpg"));
+        assert_eq!(files[1].path.as_deref(), Some("backup.tar"));
+        // Its own name is not there any more: it is not guessed.
+        folders.insert(128, gone(&[(200, "backup.tar", Of::Other)]));
+        name(&shape(), &folders, &mut files);
+        assert_eq!(files[0].path.as_deref(), Some("folder 200/a.jpg"));
     }
 
     #[test]

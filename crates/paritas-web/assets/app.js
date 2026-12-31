@@ -492,6 +492,7 @@ function setBanner(tone, title, detail) {
 
 const PAGES = {
   dashboard: { title: 'Dashboard' },
+  'my-login': { title: 'My Login' },
   // The tabs of a page (see TABS) are pages of their own, under one entry
   // of the menu.
   storage: { title: 'Storage › Array' },
@@ -909,8 +910,9 @@ let routeArg = null;
 // name on their pages.
 let pageArg = null;
 
-function showRoute() {
-  const wanted = location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
+// The page an address such as #/disk/disk1 is of, and what follows it.
+function routeOf(hash) {
+  const wanted = hash.replace(/^#\/?/, '').replace(/\/+$/, '');
   let page = wanted;
   let arg = null;
   if (wanted.startsWith('disk/')) {
@@ -927,11 +929,20 @@ function showRoute() {
       arg = decodeURIComponent(wanted.slice(prefix.length));
     }
   }
+  return [page, arg];
+}
+
+function showRoute() {
+  const [page, arg] = routeOf(location.hash);
   if (OLD_ROUTES[page]) {
     location.replace(`#/${OLD_ROUTES[page]}`);
     return;
   }
   route = PAGES[page] ? page : 'dashboard';
+  if (window.paritasPeople && !window.paritasPeople.mayOpen(route)) {
+    location.replace(`#/${window.paritasPeople.home()}`);
+    return;
+  }
   closeBell();
   closeSide();
   const changedDisk = route === 'disk' && arg !== routeArg;
@@ -970,6 +981,7 @@ function showRoute() {
   if (window.paritasNetwork) window.paritasNetwork.show();
   if (window.paritasDrives) window.paritasDrives.show();
   if (window.paritasOpenFiles) window.paritasOpenFiles.show();
+  if (window.paritasDoubles) window.paritasDoubles.show();
   if (window.paritasUndelete) window.paritasUndelete.show();
   if (window.paritasArrays) window.paritasArrays.show();
   if (window.paritasRemotes) window.paritasRemotes.show();
@@ -1234,6 +1246,7 @@ async function checkAction(action) {
   if (action === 'start') {
     $('check-error').textContent = '';
     $('check-form').querySelector('input[value="report"]').checked = true;
+    showCheckMeans();
     $('check-dialog').showModal();
     return;
   }
@@ -1260,6 +1273,18 @@ async function checkAction(action) {
   showNotice(ok ? 'ok' : 'crit', capitalise(ok ? reply.done : reply.error || 'The parity check request failed.'));
   refresh();
 }
+
+// Which of the two ways to change something is right depends on what went wrong,
+// which only the person knows.
+const CHECK_MEANS = {
+  report: '',
+  repair: 'For a disk that gives wrong data. Not after a power cut or a crash: parity may then be what is out of date, and files just written would get their old contents back.',
+  rewrite: 'For parity that is out of date, such as after a power cut or a crash. Not if a disk gives wrong data: parity would then agree with the damage, and could not repair it any more.',
+};
+function showCheckMeans() {
+  $('check-means').textContent = CHECK_MEANS[$('check-form').querySelector('input[name="check-policy"]:checked').value];
+}
+for (const choice of document.querySelectorAll('input[name="check-policy"]')) choice.addEventListener('change', showCheckMeans);
 
 async function submitCheck(event) {
   event.preventDefault();
@@ -1475,6 +1500,10 @@ let session = { logged_in: false, csrf: null, password_set: false, login_allowed
 // status poll, a page's own read, or an action.
 const nativeFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
+  if (window.paritasPeople && !window.paritasPeople.mayAsk(typeof input === 'string' ? input : input.url, init?.method)) {
+    // The server would say the same.
+    return new Response(JSON.stringify({ error: 'your login may not do this' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+  }
   const response = await nativeFetch(input, init);
   const url = typeof input === 'string' ? input : input.url;
   if (response.status === 401 && session.logged_in && !/\/api\/(login|session)$/.test(url)) endSession();
@@ -1504,6 +1533,8 @@ async function loadSession() {
     return;
   }
   hideGate();
+  window.paritasPeople?.apply();
+  if (window.paritasPeople && !window.paritasPeople.mayOpen(route)) showRoute();
   lastRendered = '';
   renderLocks();
   if (lastStatus) render(lastStatus);
@@ -1540,7 +1571,10 @@ function renderAccountItems() {
   const running = lastStatus && lastStatus.running;
   $('operations').hidden = !(session.logged_in && running);
   // The page is shown only once logged in (otherwise the sign-in screen).
-  account.replaceChildren(el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'));
+  account.replaceChildren(
+    ...(session.user ? [el('a', { href: '#/my-login', className: 'button secondary', title: 'My Login' }, session.user)] : []),
+    el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'),
+  );
   $('mode').textContent = 'Logged in · updates every 2 seconds';
 }
 
@@ -1738,12 +1772,13 @@ function showGate(message) {
   $('login-form').hidden = !canLogIn || !session.password_set;
   $('setup-form').hidden = !canLogIn || session.password_set;
   $('login-demo').hidden = !session.demo;
+  $('login-name-row').hidden = !session.names;
   if (session && session.login_allowed === false) {
     $('gate-message').textContent =
       'Logging in from the network needs HTTPS: open this page with https://, ' +
       'start the web interface with HTTPS (paritas web --tls on), or reach it through an SSH tunnel.';
   }
-  const field = !$('login-form').hidden ? $('login-password') : !$('setup-form').hidden ? $('setup-code') : null;
+  const field = !$('login-form').hidden ? $(session.names ? 'login-name' : 'login-password') : !$('setup-form').hidden ? $('setup-code') : null;
   if (field) field.focus();
 }
 
@@ -1759,7 +1794,7 @@ function openLogin(message) {
 async function submitLogin(event) {
   event.preventDefault();
   const asked = !$('login-code-row').hidden;
-  const [ok, body] = await post('/api/login', { password: $('login-password').value, ...(asked ? { code: $('login-code').value } : {}) });
+  const [ok, body] = await post('/api/login', { ...($('login-name').value.trim() ? { name: $('login-name').value.trim() } : {}), password: $('login-password').value, ...(asked ? { code: $('login-code').value } : {}) });
   // The password stays while its code is typed.
   $('login-code').value = '';
   $('login-code-row').hidden = ok || !body.code_needed;
@@ -3391,7 +3426,7 @@ async function refreshUsers() {
       return;
     }
     const body = await response.json();
-    renderUsers(body.users || []);
+    renderUsers(body.users || [], body.web || []);
     renderUserShares(body.user_shares ?? null);
   } catch {
     // The status poll reports a lost connection.
@@ -3438,9 +3473,9 @@ $('user-shares-form').addEventListener('submit', async (event) => {
   refreshUsers();
 });
 
-function renderUsers(users) {
+function renderUsers(users, logins) {
   if (!session.logged_in) return;
-  const key = JSON.stringify([users, lastShares.map((s) => c0(s).smb)]);
+  const key = JSON.stringify([users, logins, lastShares.map((s) => c0(s).smb)]);
   $('users-panel').hidden = false;
   lastUsers = users;
   setMark('users', users.length ? String(users.length) : '', '');
@@ -3448,7 +3483,7 @@ function renderUsers(users) {
   lastUsersKey = key;
   if (!users.length) {
     $('users').replaceChildren(
-      el('tr', {}, el('td', { colSpan: 3, className: 'muted' }, 'No users yet: add one to sign in to SMB shares.')),
+      el('tr', {}, el('td', { colSpan: 4, className: 'muted' }, 'No users yet: add one to sign in to SMB shares.')),
     );
     return;
   }
@@ -3467,12 +3502,14 @@ function renderUsers(users) {
       password.dataset.userPassword = u;
       const remove = el('button', { type: 'button', className: 'button small' }, 'Remove');
       remove.dataset.userRemove = u;
+      const [login, change] = window.paritasPeople.cell(logins, u);
       return el(
         'tr',
         {},
         el('th', { scope: 'row' }, u),
         el('td', { className: access.length ? 'wrap' : 'wrap muted' }, access.join(', ') || 'None'),
-        el('td', { className: 'actions' }, password, remove),
+        login,
+        el('td', { className: 'actions' }, change, password, remove),
       );
     }),
   );
@@ -4006,7 +4043,7 @@ function drawReleases() {
       );
       const actions = el('span', { className: 'release-actions' });
       if (r.notes) {
-        const notes = el('button', { type: 'button', className: 'button small secondary' }, 'Release Notes');
+        const notes = el('button', { type: 'button', className: 'button small secondary reads' }, 'Release Notes');
         notes.addEventListener('click', () => openRelease(r));
         actions.append(notes);
       }
@@ -5418,6 +5455,11 @@ let timer = null;
 async function refresh() {
   clearTimeout(timer);
   if (!session.logged_in) return;
+  // Someone with files only: nothing of the server is polled.
+  if (window.paritasPeople && !window.paritasPeople.mayAsk('/api/status')) {
+    $('mode').textContent = 'Logged in';
+    return;
+  }
   try {
     const response = await fetch('/api/status', { cache: 'no-store' });
     let body = null;

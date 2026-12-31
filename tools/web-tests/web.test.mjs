@@ -1654,6 +1654,39 @@ test('a disk that parity had held back is made larger', async () => {
   await d.until('/It can use 5.5 TiB now/.test(document.getElementById("grow-body").innerText)', 'left as it is');
 });
 
+test('files on two disks are looked for, and the second ones removed', async () => {
+  await d.go('shares');
+  await d.until('document.getElementById("doubles-find").checkVisibility()');
+  assert.equal(await d.js('document.getElementById("doubles-clean").checkVisibility()'), false);
+  await d.click('#doubles-find');
+  await d.until('document.getElementById("doubles-bar").checkVisibility()');
+  await d.until('document.querySelectorAll("#doubles-files li").length === 2');
+  assert.match(await d.text('#doubles-said'), /^1 file looks the same.*1 file differs/);
+  await d.click('#doubles-clean');
+  assert.match(d.asked, /same to the last byte/);
+  await d.until('/^1 file removed, 1\\.3 GiB free again\\. 1 file differs/.test(document.getElementById("doubles-said").textContent)');
+  assert.equal(await d.js('document.getElementById("doubles-clean").checkVisibility()'), false);
+  assert.match(await d.text('#doubles-files'), /list\.m3u.*different/);
+});
+
+test('a check says which way of making parity agree is right when', async () => {
+  await d.go('storage/settings');
+  await d.js('checkAction("start")');
+  await d.until('document.getElementById("check-dialog").open');
+  assert.equal(await d.js('document.querySelector("input[name=check-policy]:checked").value'), 'report');
+  assert.equal(await d.text('#check-means'), '');
+  await d.click('input[name="check-policy"][value="repair"]');
+  assert.match(await d.text('#check-means'), /Not after a power cut/);
+  await d.click('input[name="check-policy"][value="rewrite"]');
+  assert.match(await d.text('#check-means'), /out of date/);
+  // What the server is asked for.
+  await d.js('window.realPost = post; post = async (url, body) => { window.asked = [url, body.action, body.policy]; return [true, { done: "started" }]; }');
+  await d.click('#check-submit');
+  await d.until('!document.getElementById("check-dialog").open');
+  assert.deepEqual(await d.js('window.asked'), ['/api/check', 'start', 'rewrite']);
+  await d.js('post = window.realPost');
+});
+
 test('scheduled parity checks keep to quiet hours', async () => {
   await d.go('storage/settings');
   await d.until('document.getElementById("check-every")');
@@ -2041,6 +2074,88 @@ test('a disk is added while the array is used', async () => {
     await other.click('#assign-apply');
     await other.until('/Folding in/.test(document.getElementById("assign-slots").innerText)');
     assert.equal(await other.js('lastStatus.running'), true);
+    assert.deepEqual(other.errors, []);
+  } finally {
+    await other.close();
+  }
+});
+
+test('people log in with a name, and the page has what they may use', async () => {
+  const other = await Demo.open();
+  const visible = (selector) => other.js(`[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.checkVisibility()).map((e) => e.innerText.trim())`);
+  const enter = async (name, password) => {
+    await other.set('login-name', name);
+    await other.set('login-password', password);
+    await other.js('document.getElementById("login-form").requestSubmit()');
+  };
+  const loginAs = async (name, password) => {
+    await other.click('#logout');
+    await other.until('!session.logged_in && !document.getElementById("login-form").hidden && !document.getElementById("login-name-row").hidden');
+    await enter(name, password);
+    await other.until('session.logged_in && !document.body.classList.contains("gated")');
+  };
+  try {
+    // The name is asked for once somebody has one.
+    await other.load();
+    await other.until('!document.getElementById("login-form").hidden');
+    assert.equal(await other.js('document.getElementById("login-name-row").hidden'), true);
+    await other.login();
+    await other.js('post("/api/user/shares", { share: "media" }).then(() => 1)');
+    await other.go('users');
+    for (const [name, role] of [['alice', 'viewer'], ['bob', 'user']]) {
+      await other.until(`[...document.querySelectorAll("#users tr")].some((r) => r.innerText.startsWith("${name}"))`);
+      await other.js(`[...document.querySelectorAll("#users tr")].find((r) => r.innerText.startsWith("${name}")).querySelector("button").click()`);
+      await other.until('document.getElementById("person-dialog").open');
+      await other.set('person-role', role);
+      await other.set('person-password', `${name} is here`);
+      await other.set('person-again', 'something else');
+      await other.click('#person-save');
+      assert.match(await other.text('#person-error'), /differ/);
+      await other.set('person-again', `${name} is here`);
+      await other.click('#person-save');
+      await other.until('!document.getElementById("person-dialog").open');
+      await other.until(`new RegExp("${name}[^]*${role}", "i").test(document.getElementById("users").innerText)`);
+    }
+
+    // A viewer sees everything's state, and nothing to change it with.
+    await loginAs('alice', 'alice is here');
+    assert.deepEqual(await visible('#role-note'), ['You are logged in as a viewer: you see how the server is, and cannot change anything.']);
+    const menu = await other.js('[...document.querySelectorAll("#menu li:not(.not-theirs) > a")].map((a) => a.dataset.route)');
+    assert.ok(menu.includes('storage') && menu.includes('shares'), menu.join());
+    for (const page of ['users', 'files', 'console', 'settings/system', 'settings/logs']) assert.ok(!menu.includes(page), page);
+    for (const page of ['storage', 'storage/settings', 'storage/unassigned', 'shares', 'docker/containers', 'docker/images', 'vms', 'notifications', 'settings/update', 'disk/disk1']) {
+      await other.go(page);
+      await other.until(`location.hash === "#/${page}" && document.querySelector(".page:not([hidden])").innerText.length > 100`);
+      await sleep(600);
+      const buttons = await visible('.page button.button');
+      assert.deepEqual(buttons.filter((b) => !/^(Release Notes|Show all \d+)$/.test(b)), [], page);
+      assert.equal(await other.js('[...document.querySelectorAll(".page:not([hidden]) :is(input, select, textarea)")].filter((e) => e.checkVisibility() && !e.disabled && e.type !== "search" && !/unused$/.test(e.id)).length'), 0, page);
+    }
+    // Not by its address either, nor by asking the server past the page.
+    await other.go('users');
+    await other.until('location.hash === "#/dashboard"');
+    assert.equal(await other.js('nativeFetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json", "X-Paritas-CSRF": session.csrf }, body: "{}" }).then((r) => r.status)'), 403);
+    assert.equal(await other.js('nativeFetch("/api/users").then((r) => r.status)'), 403);
+
+    // Someone with files only: theirs, and the shares.
+    await loginAs('bob', 'bob is here');
+    await other.until('location.hash.startsWith("#/files") && document.querySelectorAll("#fb-places a").length === 2');
+    assert.deepEqual(await visible('#fb-places a'), ['bob', 'media']);
+    assert.deepEqual(await visible('#status-pill, #bell'), []);
+    await other.go('files/share%2Fmedia');
+    await other.until('/readme\\.txt/.test(document.getElementById("fb-list").innerText)');
+    await other.click('#fb-upload');
+    assert.doesNotMatch((await visible('[role="menu"], .fb-menu')).join(), /URL/);
+    // They change their own password, and it is the one that counts.
+    await other.go('my-login');
+    await other.until('document.getElementById("my-password").checkVisibility()');
+    assert.match(await other.text('#my-login-role'), /^User\. /);
+    assert.equal(await other.js('post("/api/password", { current: "bob is here", new: "bob is still here" }).then(([ok]) => ok)'), true);
+    await loginAs('bob', 'bob is still here');
+    await other.click('#logout');
+    await other.until('!session.logged_in && !document.getElementById("login-name-row").hidden');
+    await enter('bob', 'bob is here');
+    await other.until('document.getElementById("login-error").textContent !== ""');
     assert.deepEqual(other.errors, []);
   } finally {
     await other.close();

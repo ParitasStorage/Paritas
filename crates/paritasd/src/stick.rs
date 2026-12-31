@@ -542,6 +542,7 @@ impl Part {
             Part::Web => [
                 "paritas/web-password",
                 "paritas/web-password.two-step",
+                "paritas/web-users.json",
                 "paritas/acme.json",
                 "state/web-ui.json",
             ]

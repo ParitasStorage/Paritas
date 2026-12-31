@@ -389,6 +389,35 @@ fn answer_files(
     req: Request,
 ) -> std::result::Result<Response, Box<Request>> {
     use crate::files;
+    let req = match req {
+        Request::FilesAs { user, ask } => {
+            let for_one = matches!(
+                *ask,
+                Request::ListFiles { .. }
+                    | Request::MakeFolder { .. }
+                    | Request::RenameFile { .. }
+                    | Request::FileOp { .. }
+                    | Request::OpenFile { .. }
+                    | Request::StartUpload { .. }
+                    | Request::FinishUpload { .. }
+                    | Request::AbortUpload { .. }
+                    | Request::ResumeUpload { .. }
+                    | Request::UndoFileJob { .. }
+                    | Request::OpenZip { .. }
+            );
+            if !for_one {
+                return Ok(Response::Error("not a request for one person".into()));
+            }
+            // Until it is answered: a job goes on with their rights in a
+            // thread of its own.
+            let _acting = match crate::acting::begin(&user) {
+                Ok(acting) => acting,
+                Err(why) => return Ok(Response::Error(why)),
+            };
+            return answer_files(options, *ask);
+        }
+        other => other,
+    };
     let is_file_request = matches!(
         req,
         Request::FileRoots
@@ -2570,6 +2599,7 @@ impl Shared<'_> {
             | Request::ListFiles { .. }
             | Request::MakeFolder { .. }
             | Request::RenameFile { .. }
+            | Request::FilesAs { .. }
             | Request::FileOp { .. }
             | Request::FileJobs
             | Request::CancelFileJob { .. }
@@ -3084,7 +3114,7 @@ impl Shared<'_> {
     fn stop_docker_and_vms(&self) -> Vec<String> {
         let (docker, vms) = (&self.options.docker, &self.options.vms);
         self.options.transfers.set_ending(true);
-        self.options.files.end_transfers(Duration::from_secs(15));
+        self.options.files.end_all(Duration::from_secs(15));
         docker.cancel_start();
         vms.cancel_start();
         let _turn = self.options.guests.lock().unwrap();
@@ -5493,6 +5523,7 @@ impl Idle<'_> {
             | Request::ListFiles { .. }
             | Request::MakeFolder { .. }
             | Request::RenameFile { .. }
+            | Request::FilesAs { .. }
             | Request::FileOp { .. }
             | Request::FileJobs
             | Request::CancelFileJob { .. }

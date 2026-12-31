@@ -274,7 +274,7 @@
     const diskTop = isDiskTop(place, path);
     $('fb-new-folder').disabled = !r || diskTop;
     $('fb-upload').disabled = !r || diskTop;
-    $('fb-empty-bin').hidden = !inBin();
+    $('fb-empty-bin').hidden = !(inBin() && can('/api/share/bin/empty'));
     $('fb-new-folder').hidden = inBin() || isLocked();
     $('fb-upload').hidden = inBin() || isLocked();
     renderNote(r);
@@ -289,6 +289,8 @@
 
   // A share's recycle bin: what was deleted over SMB.
   const BIN = '.recycle';
+  // Whether the login may send this request: what it may not is not offered.
+  const can = (url, method = 'POST') => !window.paritasPeople || window.paritasPeople.mayAsk(url, method);
   const inBin = () => (place || '').startsWith('share/') && (path === BIN || path.startsWith(`${BIN}/`));
 
   // How a share was at earlier times: a folder for each, named by its time in
@@ -403,6 +405,7 @@
 
   function renderPlaces() {
     const groups = [
+      ['own/', 'Yours', 'share'],
       ['share/', 'Shares', 'share'],
       ['snapshots/', 'Snapshots', 'share'],
       ['disk/', 'Array disks', 'disk'],
@@ -733,7 +736,7 @@
     const bar = $('fb-selbar');
     const old = inSnapshots();
     bar.querySelector('[data-fb-act="rename"]').hidden = sel.length !== 1 || inBin() || isLocked();
-    bar.querySelector('[data-fb-act="putback"]').hidden = !(inBin() || (old && path));
+    bar.querySelector('[data-fb-act="putback"]').hidden = !((inBin() && can('/api/share/bin/restore')) || (old && path));
     for (const act of ['move', 'delete']) bar.querySelector(`[data-fb-act="${act}"]`).hidden = isLocked();
     bar.querySelector('[data-fb-act="download"]').hidden = !sel.some((e) => e.kind === 'file' || e.kind === 'dir');
     renderDetails();
@@ -764,7 +767,7 @@
       if (e.kind !== 'dir') row('Size', `${human(e.bytes)} (${e.bytes.toLocaleString()} bytes)`);
       row('Modified', when(e.modified));
       row('Location', `${r ? r.path : place}/${join(path, e.name)}`);
-      if (place.startsWith('share/')) row(e.kind === 'dir' ? 'On disks' : 'On disk', onDisks(join(path, e.name)));
+      if (place.startsWith('share/') && can('/api/files/where', 'GET')) row(e.kind === 'dir' ? 'On disks' : 'On disk', onDisks(join(path, e.name)));
     } else if (sel.length > 1) {
       const files = sel.filter((e) => e.kind !== 'dir');
       body.push(el('p', { className: 'fb-details-name' }, `${sel.length} items`));
@@ -1095,7 +1098,7 @@
     if (!pl) {
       $('fb-choose-path').replaceChildren(el('li', {}, el('span', { className: 'fb-pill' }, 'Places')));
       list.replaceChildren(
-        ...roots.filter((r) => !r.place.startsWith('snapshots/') && !r.read_only).map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), r.place.startsWith('share/') ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
+        ...roots.filter((r) => !r.place.startsWith('snapshots/') && !r.read_only).map((r) => chooseItem(r.label, () => chooseAt(r.place, ''), /^(share|own)\//.test(r.place) ? 'share' : r.place.startsWith('disk/') ? 'disk' : 'usb')),
       );
       return;
     }
@@ -1663,12 +1666,12 @@
       items.push([one ? 'Download as a zip' : 'Download as one zip', () => download(sel), !one]);
     }
     const old = inSnapshots();
-    if (inBin() || (old && path)) items.push(['Put Back', () => putBack(sel)]);
+    if ((inBin() && can('/api/share/bin/restore')) || (old && path)) items.push(['Put Back', () => putBack(sel)]);
     if (one && !isLocked()) items.push(['Rename…', () => openName('rename', one)]);
     items.push(['Copy to…', () => openChoose('copy')]);
     if (!isLocked()) items.push(['Move to…', () => openChoose('move')]);
     items.push(null);
-    if (one && isDiskImage(one)) items.push(['Write to a disk…', () => openWrite(one)], null);
+    if (one && isDiskImage(one) && can('/api/files/write')) items.push(['Write to a disk…', () => openWrite(one)], null);
     if (!isLocked()) items.push(['Delete…', askDelete], null);
     items.push(['Details', () => setDetails(true)]);
     showMenu(x, y, items);
@@ -1682,7 +1685,7 @@
             ['New folder…', () => openName('folder'), true],
             ['Upload files…', () => $('fb-file-input').click()],
             ['Upload a folder…', () => $('fb-folder-input').click()],
-            ['Download from a URL…', openUrl],
+            ...(can('/api/files/fetch') ? [['Download from a URL…', openUrl]] : []),
             null,
           ]
         : []),
@@ -1915,7 +1918,7 @@
     showMenu(x, y, [
       ['Upload files…', () => $('fb-file-input').click(), true],
       ['Upload a folder…', () => $('fb-folder-input').click()],
-      ['Download from a URL…', openUrl],
+      ...(can('/api/files/fetch') ? [['Download from a URL…', openUrl]] : []),
     ]);
   });
   $('fb-view').addEventListener('click', (ev) => viewMenu(...below(ev.currentTarget)));

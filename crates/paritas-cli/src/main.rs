@@ -98,6 +98,32 @@ enum UserCommand {
         #[arg(long)]
         off: bool,
     },
+    /// Show who may log in to the web page with a name of their own, or let a
+    /// user do so. The password is the web page's, not the one for SMB; it is
+    /// asked for if they have none yet.
+    Web {
+        /// Their name (one of `paritas user list`); without it, everyone with
+        /// such a login is shown.
+        #[arg(requires = "what")]
+        name: Option<String>,
+        /// What they may do: `administrator` everything, `viewer` see how the
+        /// server is and change nothing, `user` use the files of the shares
+        /// they may use over SMB, and nothing else.
+        #[arg(long, group = "what", requires = "name")]
+        role: Option<String>,
+        /// Take their login away (they stay a user of the shares).
+        #[arg(long, group = "what", requires = "name")]
+        off: bool,
+        /// Set a new password, which ends their two-step login too.
+        #[arg(long, requires = "role")]
+        new_password: bool,
+        /// Read the new password from standard input.
+        #[arg(long, requires = "role")]
+        stdin: bool,
+        /// The web page's password file, which the logins are kept beside.
+        #[arg(long, default_value = paritas_web::auth::DEFAULT_PASSWORD_FILE)]
+        password_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -765,6 +791,9 @@ enum Command {
         /// Held while it is there.
         lock: Option<PathBuf>,
     },
+    /// A process that copies files for a server, which starts it itself.
+    #[command(hide = true)]
+    Errand,
     /// Get deleted files back from a data disk, as long as nothing else was
     /// written where they were. The disk is only read; they are written to a
     /// share on another disk. Needs paritas serve.
@@ -1033,6 +1062,7 @@ fn main() -> ExitCode {
         Command::Sas { action } => sas::sas_cmd(action),
         Command::ReleaseDevices => release_devices(),
         Command::Hands { lock } => hands(lock),
+        Command::Errand => errand(),
         Command::Checksums { action } => sums::sums_cmd(action),
         Command::Undelete { action } => undelete::undelete_cmd(action),
         Command::Swap {
@@ -1880,6 +1910,16 @@ fn release_devices() -> CmdResult {
 #[cfg(target_os = "linux")]
 fn hands(lock: Option<PathBuf>) -> CmdResult {
     Ok(paritasd::hands::run(lock.as_deref())?)
+}
+
+#[cfg(target_os = "linux")]
+fn errand() -> CmdResult {
+    Ok(paritasd::errands::run()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn errand() -> CmdResult {
+    release_devices()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3605,7 +3645,86 @@ fn read_new_password(stdin: bool, whose: &str) -> Result<String, Box<dyn std::er
     Ok(first)
 }
 
+/// Shows the logins kept beside `password_file`, or gives `name` one.
+fn user_web(
+    password_file: &Path,
+    name: Option<&str>,
+    role: Option<&str>,
+    new_password: bool,
+    stdin: bool,
+) -> CmdResult {
+    use paritasd::web_users::{Role, WebUsers, change, file_beside, forget};
+    let file = file_beside(password_file);
+    let all = WebUsers::load(&file)?;
+    let Some(name) = name else {
+        if all.users.is_empty() {
+            println!("nobody has a login of their own; the web password is the administrator's");
+        }
+        for u in all.infos() {
+            let codes = if u.two_step { "  two-step login" } else { "" };
+            println!("{:<20} {:<14}{codes}", u.name, u.role.name());
+        }
+        return Ok(());
+    };
+    let Some(role) = role else {
+        let had = forget(&file, name)?;
+        println!(
+            "{name} {} on the web page",
+            if had {
+                "has no login any more"
+            } else {
+                "had no login"
+            }
+        );
+        return Ok(());
+    };
+    let role = Role::parse(role)?;
+    if all.get(name).is_none() && !paritas_users()?.iter().any(|u| u == name) {
+        return Err(format!("there is no user {name}: add them with `paritas user add`").into());
+    }
+    let hash = if new_password || stdin || all.get(name).is_none() {
+        let password = read_new_password(stdin, name)?;
+        paritas_web::auth::check_new_password(&password)?;
+        Some(paritas_web::auth::hash_password(&password)?)
+    } else {
+        None
+    };
+    change(&file, |all| all.put(name, role, hash))?;
+    println!("{name} can log in to the web page as {}", role.name());
+    Ok(())
+}
+
+/// The users of the shares: from the server if it runs, or this system.
+fn paritas_users() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    match ask_server(&Request::Users)? {
+        Some(Response::Users(users)) => Ok(users),
+        Some(Response::Error(why)) => Err(why.into()),
+        Some(_) => Err("the server gave another answer".into()),
+        #[cfg(target_os = "linux")]
+        None => Ok(paritasd::users::list()?),
+        #[cfg(not(target_os = "linux"))]
+        None => Err("users are Linux's only".into()),
+    }
+}
+
 fn user_cmd(action: UserCommand) -> CmdResult {
+    if let UserCommand::Web {
+        name,
+        role,
+        new_password,
+        stdin,
+        password_file,
+        ..
+    } = &action
+    {
+        return user_web(
+            password_file,
+            name.as_deref(),
+            role.as_deref(),
+            *new_password,
+            *stdin,
+        );
+    }
     // Through the server if it runs, so that it can update the shares;
     // otherwise directly.
     let request = match &action {
@@ -3629,6 +3748,7 @@ fn user_cmd(action: UserCommand) -> CmdResult {
         UserCommand::Shares { share, .. } => Request::SetUserShares {
             share: share.clone(),
         },
+        UserCommand::Web { .. } => unreachable!("done above"),
     };
     match ask_server(&request)? {
         Some(Response::Users(users)) => {

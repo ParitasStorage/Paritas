@@ -98,6 +98,7 @@ fn nothing_without_a_login() {
             "demo",
             "logged_in",
             "login_allowed",
+            "names",
             "password_set",
             "tls"
         ]
@@ -1788,6 +1789,10 @@ fn deleted_files_are_found_and_brought_back() {
 fn the_files_in_use() {
     let demo = Demo::new();
     let app = app(&demo, true);
+    assert_eq!(app.respond(&get("/doubles.js")).status, 200);
+    assert_eq!(app.respond(&get("/api/share/doubles")).status, 401);
+    let doubles = json(&get_in(&app, "/api/share/doubles"))["doubles"].clone();
+    assert_eq!(doubles["whole"], false, "not looked for yet");
     assert_eq!(app.respond(&get("/open-files.js")).status, 200);
     assert_eq!(app.respond(&get("/api/open-files")).status, 401);
     let open = json(&get_in(&app, "/api/open-files"))["open"].clone();
@@ -3024,4 +3029,310 @@ fn the_allowlists_keep_who_sets_them() {
     }
     let bad = r#"{"enabled":true,"open":[],"networks":["0.0.0.0/0"]}"#;
     assert_eq!(send("192.168.1.9", bad).status, 400);
+}
+
+/// The demo gives people logins too, though it keeps no file, and only its
+/// own login stays as it is.
+#[test]
+fn people_in_the_demo() {
+    let demo = Demo::new();
+    let app = app(&demo, true);
+    let admin = login(&app);
+    let send = |who: &(String, String), url: &str, body: &str| {
+        app.respond(&HttpRequest {
+            cookie: Some(&who.0),
+            csrf: Some(&who.1),
+            ..post(url, body)
+        })
+    };
+    let give = r#"{"name":"bob","role":"user","password":"bobs own"}"#;
+    assert_eq!(send(&admin, "/api/user/web", give).status, 200);
+    let r = app.respond(&post(
+        "/api/login",
+        r#"{"name":"bob","password":"bobs own"}"#,
+    ));
+    let cookie = r.set_cookie.clone().unwrap();
+    let csrf = json(&r)["csrf"].as_str().unwrap().to_owned();
+    let bob = (cookie.split(';').next().unwrap().to_string(), csrf);
+    let new = r#"{"current":"bobs own","new":"bobs new one"}"#;
+    assert_eq!(send(&bob, "/api/password", new).status, 200);
+    let body = json!({ "current": PASSWORD, "new": "another one" }).to_string();
+    assert_ne!(send(&admin, "/api/password", &body).status, 200);
+    login(&app);
+    let off = r#"{"name":"bob","role":"off"}"#;
+    assert_eq!(send(&admin, "/api/user/web", off).status, 200);
+    assert_eq!(send(&bob, "/api/logout", "{}").status, 401);
+}
+
+/// Logins with a name: each does what its role may, and nothing else.
+#[test]
+fn people_with_a_login() {
+    let demo = Demo::new();
+    let dir = std::env::temp_dir().join(format!("paritas-people-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("web-password");
+    std::fs::write(&file, hash_password(PASSWORD).unwrap()).unwrap();
+    let app = App::new(
+        &demo,
+        Auth::new(PasswordSource::File(file)),
+        true,
+        false,
+        false,
+    );
+    let send = |who: &(String, String), url: &str, body: Option<&str>| -> Reply {
+        let base = match body {
+            Some(body) => post(url, body),
+            None => get(url),
+        };
+        app.respond(&HttpRequest {
+            cookie: Some(&who.0),
+            csrf: Some(&who.1),
+            ..base
+        })
+    };
+    let log_in = |name: &str, password: &str| -> Result<(String, String), u16> {
+        let body = json!({ "name": name, "password": password }).to_string();
+        let r = app.respond(&post("/api/login", &body));
+        if r.status != 200 {
+            return Err(r.status);
+        }
+        let cookie = r.set_cookie.clone().unwrap();
+        let csrf = json(&r)["csrf"].as_str().unwrap().to_owned();
+        Ok((cookie.split(';').next().unwrap().into(), csrf))
+    };
+    let admin = login(&app);
+    let session = json(&send(&admin, "/api/session", None));
+    assert_eq!(session["role"], "administrator");
+    assert_eq!(session["user"], Value::Null);
+
+    // Only Paritas users, with a password that is long enough.
+    let give = |body: &str| send(&admin, "/api/user/web", Some(body)).status;
+    assert_eq!(
+        give(r#"{"name":"nobody","role":"user","password":"long enough"}"#),
+        404
+    );
+    assert_ne!(give(r#"{"name":"bob","role":"user"}"#), 200);
+    assert_ne!(
+        give(r#"{"name":"bob","role":"user","password":"short"}"#),
+        200
+    );
+    assert_eq!(
+        give(r#"{"name":"bob","role":"king","password":"long enough"}"#),
+        400
+    );
+    assert_eq!(log_in("bob", "long enough"), Err(401));
+    assert_eq!(
+        send(
+            &admin,
+            "/api/user/add",
+            Some(r#"{"name":"carl","password":"smb pass"}"#)
+        )
+        .status,
+        200
+    );
+    for (name, role) in [("alice", "viewer"), ("bob", "user"), ("carl", "user")] {
+        let body = json!({ "name": name, "role": role, "password": format!("{name}s own") });
+        assert_eq!(give(&body.to_string()), 200, "{name}");
+    }
+    assert_eq!(log_in("bob", PASSWORD), Err(401), "not the web password");
+    let viewer = log_in("alice", "alices own").unwrap();
+    let bob = log_in("bob", "bobs own").unwrap();
+    let carl = log_in("carl", "carls own").unwrap();
+    let me = json(&send(&bob, "/api/session", None));
+    assert_eq!((&me["user"], &me["role"]), (&json!("bob"), &json!("user")));
+
+    // Every request there is, as its source names them: refused at the gate
+    // unless the role may send it.
+    let source = include_str!("lib.rs");
+    let mut paths: Vec<&str> = source
+        .split('"')
+        .filter(|s| s.starts_with("/api/") && !s.contains(['`', ' ', '\n']))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let open = ["/api/session", "/api/login", "/api/setup"];
+    assert!(paths.len() > 150, "{}", paths.len());
+    for path in paths {
+        for (who, role) in [(&viewer, Role::Viewer), (&bob, Role::User)] {
+            if !may(role, false, path) && !open.contains(&path) {
+                assert_eq!(send(who, path, None).status, 403, "{role:?} {path}");
+            }
+            if !may(role, true, path) && !open.contains(&path) {
+                assert_eq!(send(who, path, Some("{}")).status, 403, "{role:?} {path}");
+            }
+        }
+    }
+    assert_eq!(send(&viewer, "/api/status", None).status, 200);
+    assert_eq!(send(&viewer, "/api/disk/disk1", None).status, 200);
+
+    // The files of the shares they may use over SMB: bob writes media, carl
+    // reads it, and neither knows of backup, of a disk, or of a share that is
+    // not shared.
+    let places = |who| -> Vec<(String, bool)> {
+        json(&send(who, "/api/files/roots", None))["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["place"].as_str().unwrap().into(),
+                    r["read_only"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(places(&bob), [("share/media".to_string(), false)]);
+    assert_eq!(places(&carl), [("share/media".to_string(), true)]);
+    let list =
+        |who, place: &str| send(who, &format!("/api/files/list?place={place}&path="), None).status;
+    for who in [&bob, &carl] {
+        assert_eq!(list(who, "share%2Fmedia"), 200);
+        for other in [
+            "share%2Fbackup",
+            "share%2Fisos",
+            "disk%2F1",
+            "unassigned%2FOLD_LAPTOP",
+            "share%2Fmedia%2F..%2Fbackup",
+            "share%2F",
+            "",
+        ] {
+            assert_eq!(list(who, other), 403, "{other}");
+        }
+        assert_eq!(send(who, "/api/files/list", None).status, 400);
+        // The first of two places does not hide the second.
+        let two = "/api/files/list?place=share%2Fmedia&place=share%2Fbackup&path=";
+        let r = send(who, two, None);
+        assert_eq!(
+            json(&r)["entries"],
+            json(&send(
+                who,
+                "/api/files/list?place=share%2Fmedia&path=",
+                None
+            ))["entries"]
+        );
+    }
+    let folder = |who, place: &str, name: &str| {
+        let body = json!({ "place": place, "path": "", "name": name }).to_string();
+        send(who, "/api/files/folder", Some(&body)).status
+    };
+    assert_eq!(folder(&bob, "share/media", "bobs"), 200);
+    assert_eq!(folder(&bob, "share/backup", "bobs"), 403);
+    assert_eq!(folder(&carl, "share/media", "carls"), 403);
+
+    // Copies and moves: both ends count.
+    let op = |who, kind: &str, from: &str, to: Option<&str>| {
+        let op = json!({
+            "kind": kind, "place": from, "items": ["readme.txt"],
+            "to_place": to, "to_path": "bobs", "conflict": "keep-both", "by": "alice",
+        });
+        send(who, "/api/files/op", Some(&json!({ "op": op }).to_string())).status
+    };
+    assert_eq!(op(&bob, "copy", "share/media", Some("share/backup")), 403);
+    assert_eq!(op(&bob, "copy", "share/backup", Some("share/media")), 403);
+    assert_eq!(op(&bob, "move", "disk/1", Some("share/media")), 403);
+    assert_eq!(op(&bob, "write", "share/media", None), 403);
+    assert_eq!(op(&carl, "copy", "share/media", None), 403);
+    assert_eq!(op(&carl, "delete", "share/media", None), 403);
+    assert_eq!(op(&bob, "copy", "share/media", None), 200);
+
+    // A job is its owner's, whatever the request said, and nobody else's but
+    // the administrator's.
+    let jobs = |who| {
+        json(&send(who, "/api/files/jobs", None))["jobs"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let mine = jobs(&bob);
+    assert!(
+        !mine.is_empty() && mine.iter().all(|j| j["by"] == "bob"),
+        "{mine:?}"
+    );
+    assert!(jobs(&carl).is_empty());
+    assert!(jobs(&admin).len() >= mine.len());
+    let id = json!({ "id": mine[0]["id"] }).to_string();
+    assert_eq!(send(&carl, "/api/files/undo", Some(&id)).status, 404);
+    assert_eq!(send(&carl, "/api/files/cancel", Some(&id)).status, 404);
+
+    // They undo what they did, a deletion and a renaming too, and not after
+    // they may no longer change the share.
+    let latest = |who| json!({ "id": jobs(who)[0]["id"] }).to_string();
+    assert_eq!(op(&bob, "delete", "share/media", None), 200);
+    assert_eq!(jobs(&bob)[0]["kind"], "delete");
+    assert_eq!(
+        send(&bob, "/api/files/undo", Some(&latest(&bob))).status,
+        200
+    );
+    assert_eq!(jobs(&bob)[0]["message"], "undone");
+    let rename = r#"{"place":"share/media","path":"bobs","name":"bobs things"}"#;
+    assert_eq!(send(&bob, "/api/files/rename", Some(rename)).status, 200);
+    assert_eq!(jobs(&bob)[0]["kind"], "rename");
+    assert_eq!(
+        send(&bob, "/api/files/undo", Some(&latest(&bob))).status,
+        200
+    );
+
+    // Their own folder, once users have one; nobody else's.
+    assert_eq!(folder(&bob, "own/backup/bob", "x"), 403);
+    let shares = r#"{"share":"backup"}"#;
+    assert_eq!(send(&admin, "/api/user/shares", Some(shares)).status, 200);
+    assert_eq!(
+        places(&bob),
+        [
+            ("own/backup/bob".to_string(), false),
+            ("share/media".to_string(), false)
+        ]
+    );
+    assert_eq!(folder(&bob, "own/backup/bob", "x"), 200);
+    for other in ["own/backup/carl", "own/media/bob", "own/backup/bob/x"] {
+        assert_eq!(folder(&bob, other, "x"), 403, "{other}");
+    }
+    assert_eq!(folder(&bob, "share/backup", "x"), 403);
+
+    // Uploads are checked before their body is read.
+    let upload = |who: &(String, String), place: &str| {
+        let url = format!("/api/files/upload?place={place}&path=&name=x.txt&size=1");
+        app.file_upload_start(
+            &HttpRequest {
+                cookie: Some(&who.0),
+                csrf: Some(&who.1),
+                ..post(&url, "")
+            },
+            1,
+        )
+        .err()
+        .map(|r| r.status)
+    };
+    assert_eq!(upload(&carl, "share%2Fmedia"), Some(403));
+    assert_eq!(upload(&bob, "share%2Fbackup"), Some(403));
+    assert_ne!(upload(&bob, "share%2Fmedia"), Some(403));
+    assert_eq!(upload(&viewer, "share%2Fmedia"), Some(403));
+
+    // Their own password, which ends no other login; not the administrator's.
+    let bob2 = log_in("bob", "bobs own").unwrap();
+    let new = r#"{"current":"bobs own","new":"bobs new one"}"#;
+    assert_eq!(send(&bob, "/api/password", Some(new)).status, 200);
+    assert_eq!(json(&send(&bob2, "/api/session", None))["logged_in"], false);
+    for who in [&admin, &bob, &carl, &viewer] {
+        assert_eq!(json(&send(who, "/api/session", None))["logged_in"], true);
+    }
+    assert_eq!(log_in("bob", "bobs own"), Err(401));
+    login(&app);
+
+    // Another role takes effect, and a login taken away ends at once; one of
+    // a user removed does not come back with the name.
+    assert_eq!(give(r#"{"name":"alice","role":"user"}"#), 200);
+    let r = send(&viewer, "/api/session", None);
+    assert_eq!(json(&r)["logged_in"], false);
+    assert_eq!(give(r#"{"name":"carl","role":"off"}"#), 200);
+    assert_eq!(send(&carl, "/api/files/roots", None).status, 401);
+    let users = json(&send(&admin, "/api/users", None));
+    assert_eq!(users["web"].as_array().unwrap().len(), 2);
+    assert!(!users.to_string().contains("argon2"));
+    let name = r#"{"name":"bob"}"#;
+    assert_eq!(send(&admin, "/api/user/remove", Some(name)).status, 200);
+    assert_eq!(json(&send(&bob, "/api/session", None))["logged_in"], false);
+    assert_eq!(log_in("bob", "bobs new one"), Err(401));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

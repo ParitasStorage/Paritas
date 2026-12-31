@@ -1,6 +1,7 @@
-//! Logging in to the web interface: one administrator password, stored as
-//! an argon2id hash, and sessions kept in memory (restarting `paritas web`
-//! logs everyone out). If it is turned on, logging in takes a code of an
+//! Logging in to the web interface: the administrator's password, stored as
+//! an argon2id hash, people with a name and a password of their own
+//! ([`paritasd::web_users`]), and sessions kept in memory (restarting
+//! `paritas web` logs everyone out). If it is turned on, logging in takes a code of an
 //! authenticator app too ([`paritasd::totp`]), or one of the recovery codes
 //! given then, each of which works once.
 
@@ -10,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use paritasd::web_users::{self, Role, WebUsers};
 
 /// Where `paritas web-password` stores the password's hash by default.
 pub const DEFAULT_PASSWORD_FILE: &str = "/etc/paritas/web-password";
@@ -126,6 +129,9 @@ fn source_of(ip: Option<std::net::IpAddr>) -> Option<[u8; 8]> {
         },
     }
 }
+
+/// Why the demo's own login cannot be changed.
+const DEMOS_OWN: &str = "the demo's login stays as it is";
 
 /// Where the password comes from.
 #[derive(Clone, Debug)]
@@ -246,11 +252,31 @@ pub fn same(a: &str, b: &str) -> bool {
 #[derive(Debug)]
 struct Session {
     csrf: String,
+    /// Who logged in; `None`: the administrator, with the web password.
+    who: Option<String>,
     /// The hash of the password it was logged in with: another password,
     /// set anywhere, ends it.
     hash: String,
     created: Instant,
     last_seen: Instant,
+}
+
+/// A live session, as a request finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    /// Its CSRF token.
+    pub csrf: String,
+    /// Whose it is; `None`: the administrator's, with the web password.
+    pub who: Option<String>,
+    /// What they may do, as it is set now.
+    pub role: Role,
+}
+
+/// What a login is checked against.
+struct Account {
+    hash: String,
+    role: Role,
+    two_step: Option<TwoStep>,
 }
 
 /// The result of a login attempt.
@@ -297,10 +323,14 @@ pub struct Auth {
     /// How long a session lasts without a request; `None`: until the
     /// server restarts (and no [`LIFETIME`] either).
     idle: Mutex<Option<Duration>>,
-    /// The step of the last code used: none works twice.
-    last_step: Mutex<Option<u64>>,
-    /// When wrong codes were given with the right password.
-    wrong_codes: Mutex<VecDeque<Instant>>,
+    /// The step of the last code used, for each login: none works twice.
+    last_step: Mutex<HashMap<Option<String>, u64>>,
+    /// When wrong codes were given with the right password, for each login:
+    /// nobody can lock another out.
+    wrong_codes: Mutex<HashMap<Option<String>, VecDeque<Instant>>>,
+    /// The people with a login of their own, without a file to keep them in
+    /// (the demo).
+    kept: Mutex<WebUsers>,
 }
 
 impl Auth {
@@ -313,8 +343,9 @@ impl Auth {
             checking: Mutex::new(()),
             setting_up: Mutex::new(None),
             idle: Mutex::new(Some(IDLE)),
-            last_step: Mutex::new(None),
+            last_step: Mutex::default(),
             wrong_codes: Mutex::default(),
+            kept: Mutex::default(),
         }
     }
 
@@ -343,6 +374,130 @@ impl Auth {
                 Err(e) => Err(format!("{}: {e}", path.display())),
             },
         }
+    }
+
+    /// The people with a login of their own, as they are kept now.
+    fn people(&self) -> Result<WebUsers, String> {
+        match &self.source {
+            PasswordSource::File(path) => WebUsers::load(&web_users::file_beside(path)),
+            PasswordSource::Fixed(_) => Ok(self.kept.lock().unwrap().clone()),
+        }
+    }
+
+    /// Changes them; not at all if `change` fails.
+    fn change_people<T>(
+        &self,
+        change: impl FnOnce(&mut WebUsers) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match &self.source {
+            PasswordSource::File(path) => web_users::change(&web_users::file_beside(path), change),
+            PasswordSource::Fixed(_) => {
+                let mut kept = self.kept.lock().unwrap();
+                let mut all = kept.clone();
+                let result = change(&mut all)?;
+                *kept = all;
+                Ok(result)
+            }
+        }
+    }
+
+    /// What `who` logs in with, as it is kept now; `None` if they have no
+    /// login (any more). `codes`: with their second step, which an error in
+    /// reading it does not leave out.
+    fn account(&self, who: Option<&str>, codes: bool) -> Result<Option<Account>, String> {
+        let Some(name) = who else {
+            let Some(hash) = self.hash()? else {
+                return Ok(None);
+            };
+            return Ok(Some(Account {
+                hash,
+                role: Role::Administrator,
+                two_step: if codes { self.two_step_kept()? } else { None },
+            }));
+        };
+        Ok(self.people()?.get(name).map(|u| Account {
+            hash: u.hash.clone(),
+            role: u.role,
+            two_step: u.secret.clone().map(|secret| TwoStep {
+                secret,
+                recovery: u.recovery.clone(),
+            }),
+        }))
+    }
+
+    /// Refuses changing the login of the demo itself, which stays as it is
+    /// told on the page.
+    fn not_the_demos_own(&self, who: Option<&str>) -> Result<(), String> {
+        if who.is_none() && matches!(self.source, PasswordSource::Fixed(_)) {
+            return Err(DEMOS_OWN.into());
+        }
+        Ok(())
+    }
+
+    /// Whose session `session` is.
+    fn who_of(&self, session: &str) -> Result<Option<String>, String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|s| s.who.clone())
+            .ok_or_else(|| "log in again".into())
+    }
+
+    /// Keeps `two_step` for `who`.
+    fn keep_two_step(&self, who: Option<&str>, two_step: Option<&TwoStep>) -> Result<(), String> {
+        let Some(name) = who else {
+            let PasswordSource::File(path) = &self.source else {
+                return Err(DEMOS_OWN.into());
+            };
+            return match two_step {
+                Some(kept) => write_secret(&two_step_file(path), &kept.text()),
+                None => two_step_off(path).map(|_| ()),
+            };
+        };
+        self.change_people(|all| {
+            let user = all.get_mut(name).ok_or("log in again")?;
+            user.secret = two_step.map(|t| t.secret.clone());
+            user.recovery = two_step.map_or(Vec::new(), |t| t.recovery.clone());
+            Ok(())
+        })
+    }
+
+    /// The people with a login of their own.
+    pub fn users(&self) -> Result<Vec<web_users::WebUserInfo>, String> {
+        self.people().map(|all| all.infos())
+    }
+
+    /// Gives `name` a login with `role`, and `password` if one is given; they
+    /// are logged out where they were.
+    pub fn set_user(&self, name: &str, role: Role, password: Option<&str>) -> Result<(), String> {
+        let hash = match password {
+            Some(p) => {
+                check_new_password(p)?;
+                Some(hash_password(p)?)
+            }
+            None => None,
+        };
+        self.change_people(|all| all.put(name, role, hash))?;
+        self.end_sessions_of(name);
+        Ok(())
+    }
+
+    /// Takes `name`'s login away: whether they had one.
+    pub fn forget_user(&self, name: &str) -> Result<bool, String> {
+        let had = match &self.source {
+            PasswordSource::File(path) => web_users::forget(&web_users::file_beside(path), name)?,
+            PasswordSource::Fixed(_) => self.change_people(|all| Ok(all.remove(name)))?,
+        };
+        self.end_sessions_of(name);
+        Ok(had)
+    }
+
+    fn end_sessions_of(&self, name: &str) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.who.as_deref() != Some(name));
     }
 
     /// Whether a password has been set.
@@ -446,24 +601,44 @@ impl Auth {
         password: &str,
         code: Option<&str>,
     ) -> Result<Login, String> {
-        self.try_login(from, password, Code::Given(code))
+        self.login_as(from, None, password, code)
     }
 
-    /// Whether someone at `from`, who is logged in, knows the `password`: a
-    /// wrong one counts as a failed login.
+    /// The same for the person named `who`, or the administrator (`None`).
+    pub fn login_as(
+        &self,
+        from: Option<std::net::IpAddr>,
+        who: Option<&str>,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<Login, String> {
+        self.try_login(from, who, password, Code::Given(code))
+    }
+
+    /// Whether whoever has the session `session`, at `from`, knows its
+    /// `password`: a wrong one counts as a failed login.
     pub fn knows_password(
         &self,
+        session: &str,
         from: Option<std::net::IpAddr>,
         password: &str,
     ) -> Result<Login, String> {
-        let r = self.try_login(from, password, Code::NotAsked)?;
+        let who = self.who_of(session)?;
+        let r = self.try_login(from, who.as_deref(), password, Code::NotAsked)?;
         if let Login::Ok { session, .. } = &r {
             self.logout(session);
         }
         Ok(r)
     }
 
-    /// Whether two-step login is on.
+    /// Whether two-step login is on for whoever has the session `session`.
+    pub fn two_step_of(&self, session: &str) -> Result<bool, String> {
+        let who = self.who_of(session)?;
+        let account = self.account(who.as_deref(), true)?;
+        Ok(account.is_some_and(|a| a.two_step.is_some()))
+    }
+
+    /// Whether two-step login is on for the administrator.
     pub fn two_step(&self) -> Result<bool, String> {
         Ok(self.two_step_kept()?.is_some())
     }
@@ -477,7 +652,8 @@ impl Auth {
 
     /// Turns two-step login on, from session `session` of someone at `from`
     /// who gives the `password`, and a `code` their app made from `secret`:
-    /// the recovery codes, to be kept somewhere. Every other session ends.
+    /// the recovery codes, to be kept somewhere. Every other session of theirs
+    /// ends.
     pub fn two_step_on(
         &self,
         session: &str,
@@ -486,13 +662,12 @@ impl Auth {
         secret: &str,
         code: &str,
     ) -> Result<Result<Vec<String>, Login>, String> {
-        let PasswordSource::File(path) = &self.source else {
-            return Err("the demo's login stays as it is".into());
-        };
         if !paritasd::totp::is_secret(secret) {
             return Err("that is not a secret of this server's".into());
         }
-        let checked = match self.try_login(from, password, Code::NotAsked)? {
+        let who = self.who_of(session)?;
+        self.not_the_demos_own(who.as_deref())?;
+        let checked = match self.try_login(from, who.as_deref(), password, Code::NotAsked)? {
             Login::Ok { session, .. } => session,
             other => return Ok(Err(other)),
         };
@@ -505,36 +680,41 @@ impl Auth {
             secret: secret.to_string(),
             recovery: codes.iter().map(|c| recovery_hash(c)).collect(),
         };
-        write_secret(&two_step_file(path), &kept.text())?;
-        *self.last_step.lock().unwrap() = Some(step);
-        self.sessions.lock().unwrap().retain(|id, _| id == session);
+        self.keep_two_step(who.as_deref(), Some(&kept))?;
+        self.last_step.lock().unwrap().insert(who.clone(), step);
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|id, s| id == session || s.who != who);
         Ok(Ok(codes))
     }
 
-    /// Turns two-step login off, for someone logged in at `from` who gives
-    /// the `password`.
+    /// Turns two-step login off, for whoever has the session `session`, at
+    /// `from`, and gives the `password`.
     pub fn two_step_end(
         &self,
+        session: &str,
         from: Option<std::net::IpAddr>,
         password: &str,
     ) -> Result<Login, String> {
-        let PasswordSource::File(path) = &self.source else {
-            return Err("the demo's login stays as it is".into());
-        };
-        let r = self.try_login(from, password, Code::NotAsked)?;
+        let who = self.who_of(session)?;
+        self.not_the_demos_own(who.as_deref())?;
+        let r = self.try_login(from, who.as_deref(), password, Code::NotAsked)?;
         if let Login::Ok { session, .. } = &r {
             self.logout(session);
-            two_step_off(path)?;
+            self.keep_two_step(who.as_deref(), None)?;
         }
         Ok(r)
     }
 
     /// Whether `code` is the app's now, or a recovery code not used yet,
     /// which it then is.
-    fn code_right(&self, mut kept: TwoStep, code: &str) -> Result<bool, String> {
-        let mut last = self.last_step.lock().unwrap();
-        if let Some(step) = paritasd::totp::step_of(&kept.secret, code, unix_now(), *last) {
-            *last = Some(step);
+    fn code_right(&self, who: Option<&str>, mut kept: TwoStep, code: &str) -> Result<bool, String> {
+        let mut steps = self.last_step.lock().unwrap();
+        let who_key = who.map(String::from);
+        let last = steps.get(&who_key).copied();
+        if let Some(step) = paritasd::totp::step_of(&kept.secret, code, unix_now(), last) {
+            steps.insert(who_key, step);
             return Ok(true);
         }
         let hash = recovery_hash(code);
@@ -542,15 +722,14 @@ impl Auth {
             return Ok(false);
         };
         kept.recovery.remove(at);
-        if let PasswordSource::File(path) = &self.source {
-            write_secret(&two_step_file(path), &kept.text())?;
-        }
+        self.keep_two_step(who, Some(&kept))?;
         Ok(true)
     }
 
     fn try_login(
         &self,
         from: Option<std::net::IpAddr>,
+        who: Option<&str>,
         password: &str,
         code: Code<'_>,
     ) -> Result<Login, String> {
@@ -560,25 +739,34 @@ impl Auth {
         if self.too_many(now, source) {
             return Ok(Login::TooMany);
         }
-        let Some(hash) = self.hash()? else {
-            return Ok(Login::NoPassword);
+        let Some(account) = self.account(who, matches!(code, Code::Given(_)))? else {
+            if who.is_none() {
+                return Ok(Login::NoPassword);
+            }
+            // As long as a wrong password takes, and the same answer: it does
+            // not tell which names there are.
+            hash_password(password)?;
+            self.failures.lock().unwrap().push_back((now, source));
+            return Ok(Login::Wrong);
         };
+        let hash = account.hash;
         if !verify_password(&hash, password)? {
             self.failures.lock().unwrap().push_back((now, source));
             return Ok(Login::Wrong);
         }
         if let Code::Given(code) = code
-            && let Some(kept) = self.two_step_kept()?
+            && let Some(kept) = account.two_step
         {
             let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
                 return Ok(Login::CodeNeeded);
             };
             let mut wrong = self.wrong_codes.lock().unwrap();
+            let wrong = wrong.entry(who.map(String::from)).or_default();
             wrong.retain(|t| now.duration_since(*t) < WRONG_CODES_WINDOW);
             if wrong.len() >= MAX_WRONG_CODES {
                 return Ok(Login::TooMany);
             }
-            if !self.code_right(kept, code)? {
+            if !self.code_right(who, kept, code)? {
                 wrong.push_back(now);
                 self.failures.lock().unwrap().push_back((now, source));
                 return Ok(Login::WrongCode);
@@ -600,6 +788,7 @@ impl Auth {
             session.clone(),
             Session {
                 csrf: csrf.clone(),
+                who: who.map(String::from),
                 hash,
                 created: now,
                 last_seen: now,
@@ -610,34 +799,39 @@ impl Auth {
 
     /// The CSRF token of a live session, which this request keeps alive.
     pub fn session(&self, session: &str) -> Option<String> {
-        self.session_seen(session, true)
+        self.session_seen(session, true).map(|s| s.csrf)
     }
 
-    /// The CSRF token of a live session; `used` (a person did something,
+    /// A live session, and whose it is; `used` (a person did something,
     /// rather than the page asking on its own) keeps it alive.
-    pub fn session_seen(&self, session: &str, used: bool) -> Option<String> {
+    pub fn session_seen(&self, session: &str, used: bool) -> Option<Seen> {
         let now = Instant::now();
         // Not known whether the password is still the same: refused, but
         // not ended.
-        let hash = self.hash().ok()?;
+        let who = self.who_of(session).ok()?;
+        let account = self.account(who.as_deref(), false).ok()?;
         let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get_mut(session) {
-            Some(s) if self.live(s, now) && hash.as_ref() == Some(&s.hash) => {
+        match (sessions.get_mut(session), account) {
+            (Some(s), Some(account)) if self.live(s, now) && account.hash == s.hash => {
                 if used {
                     s.last_seen = now;
                 }
-                Some(s.csrf.clone())
+                Some(Seen {
+                    csrf: s.csrf.clone(),
+                    who,
+                    role: account.role,
+                })
             }
-            Some(_) => {
+            (Some(_), _) => {
                 sessions.remove(session);
                 None
             }
-            None => None,
+            (None, _) => None,
         }
     }
 
     /// Changes the password, from session `session` of someone at `from`
-    /// who gives the `current` one: every other session ends. A wrong one
+    /// who gives the `current` one: every other session of theirs ends. A wrong one
     /// counts as a failed login.
     pub fn change_password(
         &self,
@@ -646,12 +840,11 @@ impl Auth {
         current: &str,
         new: &str,
     ) -> Result<Login, String> {
-        let PasswordSource::File(path) = &self.source else {
-            return Err("the demo's password stays as it is".into());
-        };
+        let who = self.who_of(session)?;
+        self.not_the_demos_own(who.as_deref())?;
         check_new_password(new)?;
         let _setting_up = self.setting_up.lock().unwrap();
-        let checked = match self.try_login(from, current, Code::NotAsked)? {
+        let checked = match self.try_login(from, who.as_deref(), current, Code::NotAsked)? {
             Login::Ok { session, .. } => session,
             other => return Ok(other),
         };
@@ -662,8 +855,17 @@ impl Auth {
         if !sessions.contains_key(session) {
             return Err("log in again".into());
         }
-        write_password_file(path, &hash)?;
-        sessions.retain(|id, _| id == session);
+        match &who {
+            None => match &self.source {
+                PasswordSource::File(path) => write_password_file(path, &hash)?,
+                PasswordSource::Fixed(_) => return Err(DEMOS_OWN.into()),
+            },
+            Some(name) => self.change_people(|all| {
+                all.get_mut(name).ok_or("log in again")?.hash = hash.clone();
+                Ok(())
+            })?,
+        }
+        sessions.retain(|id, s| id == session || s.who != who);
         let csrf = sessions
             .get_mut(session)
             .map(|s| {
@@ -798,8 +1000,8 @@ mod tests {
                 .unwrap_err()
                 .contains("--two-step-off")
         );
-        assert_eq!(a.two_step_end(None, "wrong").unwrap(), Login::Wrong);
-        session(a.two_step_end(None, "another one").unwrap());
+        assert_eq!(a.two_step_end(&mine, None, "wrong").unwrap(), Login::Wrong);
+        session(a.two_step_end(&mine, None, "another one").unwrap());
         assert!(!two_step_off(&path).unwrap());
         session(a.login("another one").unwrap());
         std::fs::remove_file(&path).unwrap();

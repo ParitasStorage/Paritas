@@ -238,6 +238,8 @@ mod sys {
         if !list()?.iter().any(|u| u == name) {
             return Err(format!("there is no Paritas user {name}"));
         }
+        // First: another with this name must not get their login.
+        crate::web_users::forget(crate::web_users::DEFAULT_FILE.as_ref(), name)?;
         // One made before numbers were kept has the highest yet, maybe.
         keep_highest(highest_given(&passwd()?)?)?;
         if installed("smbpasswd") {

@@ -247,7 +247,13 @@ main > *, .page > *, .stack > * { min-width: 0; }
 .side.collapsed .mark.dot.warn { background: var(--warn); }
 .side.collapsed .mark.dot.crit { background: var(--crit); }
 .panel-head > .button, [data-page="storage/assign"] .panel-head .button { white-space: nowrap; }
-.side-menu li.filtered-out { display: none; }
+.side-menu li.filtered-out, .side-menu li.not-theirs { display: none; }
+/* A viewer: without what would only be refused (see people.js) */
+[data-role="viewer"] main .page:not([data-page="my-login"]) .button:not(a, .reads, [data-hw-refresh], #disk-history-more),
+[data-role="viewer"] main .button.not-theirs,
+[data-role="viewer"] :is(#dash-start, #empty-panel, #sas-take-form, #update-file-form, #bell-read),
+[data-role="viewer"] main input[type="checkbox"][aria-label^="Select "] { display: none; }
+main a.not-theirs { color: inherit; text-decoration: none; cursor: default; }
 
 /* Collapsed: an icon rail, names on hover */
 .side.collapsed { --side-width: 4.4rem; }

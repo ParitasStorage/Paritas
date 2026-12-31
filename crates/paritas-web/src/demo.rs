@@ -138,6 +138,10 @@ struct State {
     shares: Option<Vec<(ShareConfig, bool)>>,
     /// The users; `None` until first changed.
     users: Option<Vec<String>>,
+    /// The files on two disks: since when they are looked for, whether the
+    /// second ones are removed then, and whether they were.
+    doubles: Option<(Instant, bool)>,
+    doubles_removed: bool,
     /// The share holding each user's own folder, if users have one.
     user_shares: Option<String>,
     /// The system's settings, once changed, and whether root has a password.
@@ -856,22 +860,35 @@ impl Backend for Demo {
 
     fn list_files(
         &self,
+        _who: Option<&str>,
         place: &str,
         path: &str,
     ) -> Result<Vec<paritasd::files::FileEntry>, String> {
         self.files.list(place, path)
     }
 
-    fn make_folder(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
+    fn make_folder(
+        &self,
+        _who: Option<&str>,
+        place: &str,
+        path: &str,
+        name: &str,
+    ) -> Result<String, String> {
         self.files.make_folder(place, path, name)
     }
 
-    fn rename_file(&self, place: &str, path: &str, name: &str) -> Result<String, String> {
-        self.files.rename(place, path, name)
+    fn rename_file(
+        &self,
+        who: Option<&str>,
+        place: &str,
+        path: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        self.files.rename(who, place, path, name)
     }
 
-    fn file_op(&self, op: paritasd::files::FileOp) -> Result<String, String> {
-        self.files.op(op)
+    fn file_op(&self, who: Option<&str>, op: paritasd::files::FileOp) -> Result<String, String> {
+        self.files.op(who, op)
     }
 
     fn file_jobs(&self) -> Result<Vec<paritasd::files::FileJob>, String> {
@@ -882,7 +899,12 @@ impl Backend for Demo {
         self.files.cancel(id)
     }
 
-    fn open_file(&self, place: &str, path: &str) -> Result<(crate::Reader, String, u64), String> {
+    fn open_file(
+        &self,
+        _who: Option<&str>,
+        place: &str,
+        path: &str,
+    ) -> Result<(crate::Reader, String, u64), String> {
         let (name, data) = self.files.contents(place, path)?;
         let bytes = data.len() as u64;
         Ok((Box::new(std::io::Cursor::new(data)), name, bytes))
@@ -890,6 +912,7 @@ impl Backend for Demo {
 
     fn start_upload(
         &self,
+        _who: Option<&str>,
         _place: &str,
         _path: &str,
         _name: &str,
@@ -898,8 +921,8 @@ impl Backend for Demo {
         Err("the demo keeps no uploads".into())
     }
 
-    fn undo_file_job(&self, id: u64) -> Result<String, String> {
-        self.files.undo(id)
+    fn undo_file_job(&self, who: Option<&str>, id: u64) -> Result<String, String> {
+        self.files.undo(who, id)
     }
 
     fn locate_file(
@@ -910,7 +933,12 @@ impl Backend for Demo {
         self.files.locate(place, path)
     }
 
-    fn open_zip(&self, _place: &str, _items: &[String]) -> Result<(crate::Reader, String), String> {
+    fn open_zip(
+        &self,
+        _who: Option<&str>,
+        _place: &str,
+        _items: &[String],
+    ) -> Result<(crate::Reader, String), String> {
         Err("the demo makes no zips: folders download on a real server".into())
     }
 
@@ -3124,6 +3152,38 @@ impl Backend for Demo {
 
     fn undelete_act(&self, act: paritasd::undelete::Act) -> Result<String, String> {
         self.undelete.act(act)
+    }
+
+    fn doubles(&self, action: &str) -> Result<paritasd::control::DoublesInfo, String> {
+        if self.status()?.is_none() {
+            return Err("the array is stopped".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        if action != "show" {
+            state.doubles = Some((Instant::now(), action == "clean"));
+        }
+        let mut info = paritasd::control::DoublesInfo::default();
+        let Some((since, cleaning)) = state.doubles else {
+            return Ok(info);
+        };
+        info.cleaning = cleaning;
+        info.running = since.elapsed() < std::time::Duration::from_secs(2);
+        if info.running {
+            return Ok(info);
+        }
+        info.whole = true;
+        info.different = 1;
+        info.files =
+            vec!["media/music/list.m3u: disk1 (the one in the share) and disk2, different".into()];
+        if cleaning && !state.doubles_removed {
+            state.doubles_removed = true;
+            (info.removed, info.freed) = (1, 1_430_000_000);
+        } else if !state.doubles_removed {
+            info.same = 1;
+            info.files
+                .insert(0, "media/films/harbour.mkv: disk1 and disk3, alike".into());
+        }
+        Ok(info)
     }
 
     fn open_files(&self) -> Result<paritasd::open_files::OpenFiles, String> {
