@@ -278,12 +278,9 @@ impl RemoteShare {
 
     /// The options of the mount. Who may do what is for the other computer
     /// to say: here everybody who gets to the folder may use it.
-    fn options(&self, credentials: Option<&Path>) -> String {
+    fn options(&self, login: &str) -> String {
         let mut o: Vec<String> = vec![if self.read_only { "ro" } else { "rw" }.into()];
-        o.push(match credentials {
-            Some(file) => format!("credentials={}", file.display()),
-            None => "guest".into(),
-        });
+        o.push(login.to_owned());
         o.extend(
             [
                 "soft",
@@ -313,6 +310,23 @@ impl RemoteShare {
     }
 }
 
+/// A guest by name, as Windows comes. Samba gives one without any name no
+/// right to the files they made: they could write each only once.
+const GUEST: &str = "username=guest,password=";
+/// One without a name, where that name is refused.
+const NOBODY: &str = "guest";
+
+/// What `mount.cifs` said was the matter.
+fn code_of(said: &str) -> Option<u32> {
+    let (_, rest) = said.split_once("mount error(")?;
+    rest.split_once(')')?.0.parse().ok()
+}
+
+/// Whether that means that this user may not.
+fn not_let_in(code: Option<u32>) -> bool {
+    matches!(code, Some(1 | 13 | 126 | 127 | 128 | 129))
+}
+
 /// Whether the other computer refused the user, from [`why`]'s words.
 fn refused(why: &str) -> bool {
     why.contains(" refused the user ")
@@ -325,17 +339,14 @@ fn ended(said: &str) -> bool {
 
 /// Why it was not mounted, in words, from what `mount.cifs` said.
 fn why(share: &RemoteShare, said: &str) -> String {
-    let code = said
-        .split_once("mount error(")
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .and_then(|(n, _)| n.parse::<u32>().ok());
+    let code = code_of(said);
     let host = &share.host;
     match code {
-        Some(1 | 13 | 126 | 127 | 128 | 129) if share.user.is_empty() => format!(
+        _ if not_let_in(code) && share.user.is_empty() => format!(
             "{host} does not let guests use {}: give a user and their password",
             share.share
         ),
-        Some(1 | 13 | 126 | 127 | 128 | 129) => format!(
+        _ if not_let_in(code) => format!(
             "{host} refused the user or the password, or {} may not use {}",
             share.user, share.share
         ),
@@ -685,11 +696,21 @@ impl Remotes {
             }
             self.programs.write(file, &text)?;
         }
-        let (source, options) = (share.source(), share.options(credentials));
-        let args = [
-            "-k", "5", PATIENCE, "mount", "-t", "cifs", "-o", &options, &source, &shown,
-        ];
-        let result = self.programs.run("timeout", &args);
+        let source = share.source();
+        let mount = |login: &str| {
+            let options = share.options(login);
+            let args = [
+                "-k", "5", PATIENCE, "mount", "-t", "cifs", "-o", &options, &source, &shown,
+            ];
+            self.programs.run("timeout", &args)
+        };
+        let result = match credentials {
+            Some(file) => mount(&format!("credentials={}", file.display())),
+            None => mount(GUEST).or_else(|e| match not_let_in(code_of(&e)) {
+                true => mount(NOBODY),
+                false => Err(e),
+            }),
+        };
         if let Some(file) = credentials {
             let file = self.programs.host(file);
             let _ = std::fs::remove_file(crate::record::tmp_of(&file));

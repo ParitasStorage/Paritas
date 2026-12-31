@@ -12,6 +12,8 @@ struct Fake {
     away: Arc<Mutex<bool>>,
     busy: Arc<Mutex<bool>>,
     ends: Arc<Mutex<bool>>,
+    /// Guests are let in without a name only.
+    nameless: Arc<Mutex<bool>>,
     /// How long it is waited for the other computer while it is away.
     patience: Arc<Mutex<Duration>>,
 }
@@ -43,6 +45,9 @@ impl Programs for Fake {
                 if !text.contains("password=it's, me\n") {
                     return Err(said("mount error(13): Permission denied"));
                 }
+            }
+            if *self.nameless.lock().unwrap() && options.contains("username=guest") {
+                return Err(said("mount error(13): Permission denied"));
             }
             if !args[args.len() - 2].starts_with("//nas/films") {
                 return Err(said("mount error(2): No such file or directory"));
@@ -101,6 +106,7 @@ fn system(name: &str) -> (Fake, Remotes) {
         away: Arc::default(),
         busy: Arc::default(),
         ends: Arc::default(),
+        nameless: Arc::default(),
         patience: Arc::default(),
     };
     let config = root.join("remotes.json");
@@ -335,7 +341,7 @@ fn what_may_be_given() {
         ("nas", Some(1445), "//nas/films")
     );
     assert_eq!(s.address(), "//nas:1445/films");
-    assert!(s.options(None).ends_with(",port=1445"));
+    assert!(s.options(GUEST).ends_with(",port=1445"));
     assert!(ok(&|s| s.host = "nas:445".into()).is_ok_and(|s| s.port.is_none()));
     assert!(
         ok(&|s| s.host = "fd00::9".into()).is_ok_and(|s| s.host == "fd00::9" && s.port.is_none())
@@ -360,6 +366,33 @@ fn what_may_be_given() {
     assert!(ok(&|s| (s.encrypt, s.version) = (true, Version::V1)).is_err());
     // A guest has no password.
     assert!(ok(&|s| s.user.clear()).is_ok_and(|s| s.password.is_empty()));
+}
+
+/// A guest comes by the name `guest`, and without one where that is refused.
+#[test]
+fn guests_have_a_name() {
+    let (fake, remotes) = system("guests");
+    let mounts = || {
+        let mut ran = fake.ran.lock().unwrap();
+        let all = ran.drain(..).filter(|l| l.contains(" mount "));
+        all.map(|l| l.contains("username=guest,password=,"))
+            .collect::<Vec<_>>()
+    };
+    let share = |name: &str| RemoteShare {
+        name: name.into(),
+        host: "nas".into(),
+        share: "films".into(),
+        ..RemoteShare::default()
+    };
+    remotes.save(share("one"), None).unwrap();
+    assert_eq!(mounts(), [true]);
+    *fake.nameless.lock().unwrap() = true;
+    remotes.save(share("two"), None).unwrap();
+    assert_eq!(mounts(), [true, false]);
+    // Another reason is not tried twice.
+    *fake.away.lock().unwrap() = true;
+    let _ = remotes.save(share("three"), None);
+    assert_eq!(mounts(), [true]);
 }
 
 /// As the system goes down, what does not answer is taken off, systemd's own
