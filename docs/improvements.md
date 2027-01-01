@@ -292,6 +292,15 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   parity check under way went on where it was. Not tried: SATA disks with
   their write caches on, and a VM with its host's caches off. The test
   USB sticks may not honour flushes as disks do.
+- **What pools cannot do yet** (2027-01-01: `paritas pool`, *Storage › Pools*). Left:
+  - Docker's data and the virtual machines' disks cannot be put in one, only shares.
+  - A pool needs an array beside it, which has to be started.
+  - Files that are damaged on every disk are named in the system's log only.
+  - Which disks are in a pool is not drawn under *Disk Connections*, nor are its disks spun down.
+  - *File Checksums* leaves pools out, which have their own; *Deleted Files* cannot look for files there.
+  - A disk that missed a few minutes is filled again whole. Btrfs itself could bring it up to date faster, by a check, but would use it meanwhile.
+  - Compression, and quotas for shares.
+- **Syslog is not encrypted** (2027-01-01: *Settings › Notification Delivery*): no TLS (RFC 5425), only UDP and TCP.
 - **What shares of other computers cannot do yet** (2026-12-27: `paritas remote-share`, *Shares › Remote Shares*). Left:
   - SMB only, no NFS.
   - The shares that the other computer has are not listed to choose from: the name has to be typed.

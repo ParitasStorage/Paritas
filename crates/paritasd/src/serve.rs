@@ -40,6 +40,7 @@ mod fsck;
 mod growing;
 mod mirroring;
 mod mounting;
+mod pooling;
 mod recycling;
 mod sending;
 mod snapping;
@@ -1303,6 +1304,11 @@ struct Shared<'a> {
     cache_found: Mutex<(Option<PathBuf>, Option<String>)>,
     /// What is known of its two disks, if they mirror each other.
     mirror: Mutex<mirroring::Live>,
+    /// What is known of the pools, by UUID.
+    pools: Mutex<BTreeMap<String, pooling::Live>>,
+    /// Held while `pools.json` is changed, and while a pool is.
+    pools_file: Mutex<()>,
+    pool_act: Mutex<()>,
     /// The bytes on the cache waiting to be moved to the array, and when
     /// they were counted.
     cache_unprotected: Mutex<Option<(Instant, u64)>>,
@@ -1428,20 +1434,19 @@ fn run_mover_when_due(shared: &Shared<'_>) {
 /// Lists of unassigned disks leave them out, as they do the array's disks and
 /// the boot stick.
 fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
+    let mut pools = crate::pools::configured_disks(shares_file);
     let Some(config) = SharesFile::load(shares_file).ok().and_then(|f| f.cache) else {
-        return Vec::new();
+        return pools;
     };
     let parts: Vec<PathBuf> = match config.mirror {
-        Some(_) => crate::mirror::parts(&config.uuid)
+        Some(_) => crate::pools::newest(crate::mirror::parts(&config.uuid))
             .into_iter()
             .map(|p| p.path)
             .collect(),
         None => crate::cache::find(&config.uuid).into_iter().collect(),
     };
-    parts
-        .iter()
-        .filter_map(|p| crate::cache::whole_disk(p))
-        .collect()
+    pools.extend(parts.iter().filter_map(|p| crate::cache::whole_disk(p)));
+    pools
 }
 
 /// The folder of `share` on the one of `disks` that has its file `rel`.
@@ -1466,7 +1471,7 @@ fn usable_disk(
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if cache.contains(&path) {
         return Err(format!(
-            "{} is the cache's disk: stop using it as the cache first (paritas cache remove)",
+            "{} is a disk of the cache or of a pool: it is taken out there first",
             path.display()
         ));
     }
@@ -1673,13 +1678,14 @@ impl Shared<'_> {
             return Err("there is a cache already: remove it first (paritas cache remove)".into());
         }
         let members = self.array_disks();
-        let disk = usable_disk(disk, erase, &members, &[])?;
+        let spare = configured_cache_disks(&self.shares_file);
+        let disk = usable_disk(disk, erase, &members, &spare)?;
         let second = match mirror {
             Some(m) => Some(usable_disk(
                 m,
                 erase,
                 &members,
-                std::slice::from_ref(&disk),
+                &[spare, vec![disk.clone()]].concat(),
             )?),
             None => None,
         };
@@ -2375,6 +2381,10 @@ impl Shared<'_> {
             } => self
                 .mirror_on(&disk, instead.as_deref(), erase)
                 .inspect_err(|e| eprintln!("paritasd: the cache was not mirrored: {e}")),
+            Request::Pools => return Response::Pools(self.list_pools()),
+            Request::ActOnPool { pool, act } => self
+                .act_on_pool(&pool, &act)
+                .inspect_err(|e| eprintln!("paritasd: the pool {pool}: {e}")),
             Request::RemoveCache { force } => self.remove_cache(force),
             Request::SetCacheSettings { min_free, mover_at } => {
                 self.set_cache_settings(min_free, mover_at)
@@ -2707,6 +2717,14 @@ impl Shared<'_> {
 
     fn status(&self) -> ArrayStatus {
         let mut status = self.status_of(&self.main);
+        if status.emptying.is_none() {
+            // A share on its way into a pool is of no array.
+            let moved = self.emptying();
+            let pooled = |s: &crate::empty::EmptyStatus| {
+                self.arrays().iter().all(|one| one.array.uuid() != s.array)
+            };
+            status.emptying = moved.filter(pooled).map(Box::new);
+        }
         let beside = self.beside.read().unwrap().clone();
         if !beside.is_empty() {
             let file = crate::arrays::file_beside(&self.shares_file);
@@ -2976,6 +2994,12 @@ impl Shared<'_> {
                 known.push((serial, (name.into(), disk)));
             }
         }
+        for (name, disk) in self.pool_disks() {
+            let health = options.health.lock().unwrap().get(&name).cloned();
+            if let Some(serial) = health.and_then(|h| h.serial) {
+                known.push((serial, (name, disk)));
+            }
+        }
         let serials: Vec<String> = known.iter().map(|(s, _)| s.clone()).collect();
         let schedule = &options.self_test_schedule;
         let now = now_secs();
@@ -3140,6 +3164,7 @@ impl Shared<'_> {
         // The cache is named in the shares' file, which may be one of those.
         self.refill_settings();
         self.mount_cache(events);
+        self.mount_pools(events);
     }
 
     fn format(
@@ -3261,6 +3286,7 @@ impl Shared<'_> {
         let mut out: Vec<PathBuf> = self.user_root().into_iter().collect();
         out.extend(self.disk_mounts().into_iter().map(|(_, at)| at));
         out.extend(self.cache_point());
+        out.extend(self.mounted_pools().into_iter().map(|(_, at)| at));
         out
     }
 
@@ -3316,6 +3342,18 @@ impl Shared<'_> {
                         },
                         false,
                     )
+                });
+            }
+        }
+        for (pool, point) in self.mounted_pools() {
+            for name in crate::shares::folders_on(&point) {
+                shares.entry(name.clone()).or_insert_with(|| {
+                    let config = ShareConfig {
+                        name,
+                        pool: Some(pool.uuid.clone()),
+                        ..ShareConfig::default()
+                    };
+                    (config, false)
                 });
             }
         }
@@ -3382,8 +3420,25 @@ impl Shared<'_> {
                 min_free: None,
             });
         }
+        for (pool, point) in self.mounted_pools() {
+            let dir = point.join(&config.name);
+            let create = disks_writable && config.pool.as_ref() == Some(&pool.uuid);
+            if create {
+                crate::shares::make_share_dir(&dir)?;
+            } else if !crate::shares::host_path(&dir).is_dir() {
+                continue;
+            }
+            branches.push(Branch {
+                path: dir,
+                create,
+                min_free: None,
+            });
+        }
         if branches.is_empty() && self.array_of(config).is_none() {
-            return Err("the array it belongs to is not in use".into());
+            return Err(match config.pool {
+                Some(_) => "the pool it belongs to is not in use".into(),
+                None => "the array it belongs to is not in use".into(),
+            });
         }
         Ok(branches)
     }
@@ -3588,7 +3643,15 @@ impl Shared<'_> {
         errors.clear();
         for (config, _) in shares {
             let point = user_root.join(&config.name);
-            let result = self.branches(&config).and_then(|branches| {
+            let result = self.branches(&config);
+            let result = result.inspect_err(|_| {
+                if crate::shares::is_mount_point(&point) {
+                    if let Err(e) = crate::shares::show_nothing(&point) {
+                        eprintln!("paritasd: share {}: {e}", config.name);
+                    }
+                }
+            });
+            let result = result.and_then(|branches| {
                 if crate::shares::is_mount_point(&point) {
                     crate::shares::update(&config, &branches, &point).map(|()| false)
                 } else {
@@ -3620,6 +3683,7 @@ impl Shared<'_> {
         let errors = self.share_errors.lock().unwrap().clone();
         let disks = self.mounted_disks();
         let cache = self.cache_point();
+        let pools = self.mounted_pools();
         shares
             .into_iter()
             .map(|(config, configured)| {
@@ -3630,7 +3694,16 @@ impl Shared<'_> {
                     .is_some_and(|c| crate::shares::host_path(&c.join(&config.name)).is_dir());
                 let (size, counting) = self.sizes.of(&config.name);
                 let mut error = errors.get(&config.name).cloned();
-                if !on_cache && self.array_of(&config).is_none() {
+                if let Some(uuid) = &config.pool {
+                    if !on_cache && !pools.iter().any(|(p, _)| p.uuid == *uuid) {
+                        // Mounted, and nothing can be written there.
+                        mount_point = None;
+                        error = Some(match self.pools_kept().get(uuid) {
+                            Some(pool) => format!("its pool {} is not in use", pool.name),
+                            None => "its pool is not known here".into(),
+                        });
+                    }
+                } else if !on_cache && self.array_of(&config).is_none() {
                     // Mounted, with no disk in it.
                     mount_point = None;
                     let known = crate::arrays::ArraysFile::load(&crate::arrays::file_beside(
@@ -3656,6 +3729,14 @@ impl Shared<'_> {
                                     crate::shares::host_path(&d.join(&config.name)).is_dir()
                                 })
                                 .map(|(slot, _)| member_name(Member::Data(*slot))),
+                        )
+                        .chain(
+                            pools
+                                .iter()
+                                .filter(|(_, d)| {
+                                    crate::shares::host_path(&d.join(&config.name)).is_dir()
+                                })
+                                .map(|(pool, _)| pool.name.clone()),
                         )
                         .collect(),
                     space: mount_point.as_deref().and_then(crate::fs::space),
@@ -3711,6 +3792,23 @@ impl Shared<'_> {
         }
         if self.mount_root.is_none() {
             return Err("shares need the disks mounted (paritas serve without --no-mount)".into());
+        }
+        if let Some(name) = config.pool.clone() {
+            let file =
+                crate::pools::PoolsFile::load(&crate::pools::file_beside(&self.shares_file))?;
+            let pool = file.get(&name);
+            let pool = pool.ok_or_else(|| format!("there is no pool {name}"))?;
+            if self.pool_point(pool).is_none() {
+                return Err(format!("the pool {} is not in use", pool.name));
+            }
+            if config.cache != crate::cache::CacheMode::No {
+                return Err(
+                    "a share in a pool does not use the cache: a pool is fast itself".into(),
+                );
+            }
+            config.pool = Some(pool.uuid.clone());
+            // Neither means anything there.
+            (config.array, config.disks) = (None, None);
         }
         // Given by name or UUID, kept by UUID; the first one needs none, so
         // that a version for one array reads the settings as they always were.
@@ -3792,6 +3890,7 @@ impl Shared<'_> {
             .cache_point()
             .into_iter()
             .chain(disks.iter().map(|(_, d)| d.clone()))
+            .chain(self.mounted_pools().into_iter().map(|(_, d)| d))
             .map(|d| d.join(name))
             .filter(|d| crate::shares::host_path(d).is_dir())
             .collect();
@@ -3874,6 +3973,13 @@ impl Shared<'_> {
                     .is_none_or(|s| s.contents.is_some() || s.unknown || s.error.is_some())
             })
             .map(|slot| member_name(Member::Data(slot)))
+            .chain(
+                self.pools_kept()
+                    .pools
+                    .iter()
+                    .filter(|p| self.pool_point(p).is_none())
+                    .map(|p| format!("the pool {}", p.name)),
+            )
             .collect()
     }
 
@@ -3932,6 +4038,7 @@ impl Shared<'_> {
             .cache_point()
             .into_iter()
             .chain(self.mounted_disks().into_iter().map(|(_, d)| d))
+            .chain(self.mounted_pools().into_iter().map(|(_, d)| d))
             .map(|d| crate::shares::host_path(&d))
             .collect();
         if let Some(taken) = places
@@ -4055,8 +4162,14 @@ impl Shared<'_> {
         while self.mirror_busy() && since.elapsed() < Duration::from_secs(20) {
             thread::sleep(Duration::from_millis(200));
         }
+        if let Err(why) = self.unmount_pools() {
+            self.mount_pools(&mut |_| {});
+            self.sync_shares(&mut |_| {});
+            return Err(why);
+        }
         if let Some(point) = self.cache_point() {
             if let Err(why) = unmount_busy(&point) {
+                self.mount_pools(&mut |_| {});
                 self.sync_shares(&mut |_| {});
                 return Err(why);
             }
@@ -4073,6 +4186,7 @@ impl Shared<'_> {
                     let _ = self.probe_and_mount(slot, path);
                 }
                 self.mount_cache(&mut |_| {});
+                self.mount_pools(&mut |_| {});
                 self.sync_shares(&mut |_| {});
                 return Err(why);
             }
@@ -4760,6 +4874,9 @@ pub fn serve(
             smb_shares: Mutex::new(Vec::new()),
             cache_found: Mutex::new((None, None)),
             mirror: Mutex::default(),
+            pools: Mutex::default(),
+            pools_file: Mutex::default(),
+            pool_act: Mutex::default(),
             cache_unprotected: Mutex::new(None),
             mover_wanted: AtomicBool::new(false),
             moving: Mutex::new(()),
@@ -4804,6 +4921,10 @@ pub fn serve(
                             read_disk_health(name.into(), &disk, options);
                             in_use.push(disk);
                         }
+                        for (name, disk) in shared.pool_disks() {
+                            read_disk_health(name, &disk, options);
+                            in_use.push(disk);
+                        }
                         read_other_health(&in_use, options);
                         let read = Instant::now();
                         while read.elapsed() < interval && !shared.finished.load(Ordering::SeqCst) {
@@ -4822,6 +4943,7 @@ pub fn serve(
                 s.spawn(move || transfer_when_due(shared));
                 s.spawn(move || emptying::run(shared));
                 s.spawn(move || mirroring::run(shared));
+                s.spawn(move || pooling::run(shared));
                 s.spawn(move || mounting::run(shared));
                 s.spawn(move || sending::run(shared));
                 s.spawn(move || checksums::run(shared));
@@ -5558,6 +5680,8 @@ impl Idle<'_> {
             | Request::MirrorCache { .. }
             | Request::RemoveCache { .. }
             | Request::SetCacheSettings { .. }
+            | Request::Pools
+            | Request::ActOnPool { .. }
             | Request::Mover { .. }
             | Request::Empty { .. }
             | Request::TakeOut { .. } => Err(ARRAY_STOPPED.into()),
@@ -6622,7 +6746,8 @@ fn watch(shared: &Shared<'_>) {
         }
         let counted = shared.array_disks().into_iter();
         let history = &shared.options.history;
-        history.count_disks(counted.chain(shared.cache_disks()));
+        let pools = shared.pool_disks().into_iter().map(|(_, d)| d);
+        history.count_disks(counted.chain(shared.cache_disks()).chain(pools));
         for event in shared.options.spin_down.look(&disks) {
             match event {
                 crate::spindown::Event::SpunDown(name) => {
@@ -7151,7 +7276,9 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                     // What is mounted in a disk holds it as well, with no
                     // program to end.
                     let disks = shared.disk_mounts().into_iter().map(|(_, at)| at);
-                    for point in disks.chain(shared.cache_point()).filter(|_| now) {
+                    let pools = shared.mounted_pools().into_iter().map(|(_, at)| at);
+                    let fast = shared.cache_point().into_iter().chain(pools);
+                    for point in disks.chain(fast).filter(|_| now) {
                         for inside in crate::fs::mounts_inside(&point) {
                             eprintln!(
                                 "paritasd: the system goes down: releasing {}",

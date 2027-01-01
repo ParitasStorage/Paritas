@@ -501,6 +501,7 @@ const PAGES = {
   // #/storage/actions/<guide>
   'storage/actions': { title: 'Storage › Actions' },
   'storage/settings': { title: 'Storage › Settings' },
+  'storage/pools': { title: 'Storage › Pools' },
   'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
   'shares/remote': { title: 'Shares › Remote Shares', menu: 'shares' },
@@ -985,6 +986,7 @@ function showRoute() {
   if (window.paritasUndelete) window.paritasUndelete.show();
   if (window.paritasArrays) window.paritasArrays.show();
   if (window.paritasRemotes) window.paritasRemotes.show();
+  if (window.paritasPools) window.paritasPools.show();
   if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasMirror) window.paritasMirror.show();
   if (window.paritasUps) window.paritasUps.show();
@@ -1576,6 +1578,7 @@ function renderAccountItems() {
     el('button', { type: 'button', className: 'button secondary', id: 'logout' }, 'Log out'),
   );
   $('mode').textContent = 'Logged in · updates every 2 seconds';
+  paritasQuick.show();
 }
 
 // POSTs JSON; returns [ok, body]. A lost session reloads to the sign-in screen.
@@ -3002,6 +3005,13 @@ let lastSharesKey = '';
 // before. They are in the share all the same, and can be brought over.
 function strayDisks(s) {
   const all = arraysOf(lastStatus && lastStatus.running ? lastStatus.status : null);
+  const on = s.on_disks || [];
+  if (s.config.pool) {
+    const its = paritasPools.nameOf(s.config.pool);
+    return its ? on.filter((d) => d !== its) : [];
+  }
+  const pooled = on.filter((d) => paritasPools.known().some((p) => p.pool.name === d));
+  if (pooled.length) return pooled;
   if (all.length < 2) return [];
   const own = s.config.array ? all.find((a) => a.array_uuid === s.config.array) : all[0];
   if (!own) return [];
@@ -3026,7 +3036,7 @@ function strayFiles(s) {
   }
   const strays = strayDisks(s);
   if (!strays.length) return null;
-  return small(`Also has files on ${strays.join(', ')}, of another array. `, session.logged_in ? button('Move Them Here…', 'plan') : null);
+  return small(`Also has files on ${strays.join(', ')}, where it does not belong. `, session.logged_in ? button('Move Them Here…', 'plan') : null);
 }
 
 async function gather(button) {
@@ -3044,8 +3054,8 @@ async function gather(button) {
     }
     if (!e || e.share !== share) [ok, body] = [false, { error: 'the plan was dropped' }];
     else if (e.plan.problems.length) [ok, body] = [false, { error: e.plan.problems.join('; ') }];
-    else if (!e.plan.files) [ok, body] = [true, { done: `no file of ${share} is outside its array` }];
-    else if (window.confirm(`Move ${plural(e.plan.files, 'file', 'files')} (${human(e.plan.bytes)}) of ${share} into its array?\n\nThe share can be used meanwhile. Each copy is read back and compared before the original is deleted.`)) [ok, body] = await post('/api/empty', { action: 'start' });
+    else if (!e.plan.files) [ok, body] = [true, { done: `no file of ${share} is anywhere else` }];
+    else if (window.confirm(`Move ${plural(e.plan.files, 'file', 'files')} (${human(e.plan.bytes)}) of ${share} to where it belongs?\n\nThe share can be used meanwhile. Each copy is read back and compared before the original is deleted.`)) [ok, body] = await post('/api/empty', { action: 'start' });
     else [ok, body] = [true, null];
     if (!(e && e.share === share && ok && body && /being moved/.test(body.done || ''))) await post('/api/empty', { action: 'stop' });
   }
@@ -3058,7 +3068,7 @@ async function gather(button) {
 
 function renderShares(body) {
   const now = disksNow();
-  const key = JSON.stringify([body, session.logged_in, now && now.emptying && now.emptying.share ? now.emptying : null, arraysOf(lastStatus?.running ? lastStatus.status : null).map((a) => a.array_uuid)]);
+  const key = JSON.stringify([body, session.logged_in, paritasPools.known().map((p) => [p.pool.uuid, p.pool.name]), now && now.emptying && now.emptying.share ? now.emptying : null, arraysOf(lastStatus?.running ? lastStatus.status : null).map((a) => a.array_uuid)]);
   if (key === lastSharesKey) return;
   lastSharesKey = key;
   lastShares = body.shares || [];
@@ -3100,7 +3110,7 @@ function renderShares(body) {
       } else {
         place = el('td', { className: 'crit-text' }, s.error ? `Not mounted: ${s.error}` : 'Not mounted');
       }
-      const rules = [ALLOCATIONS[c.allocation] || c.allocation];
+      const rules = [c.pool ? 'every disk of the pool has a part' : ALLOCATIONS[c.allocation] || c.allocation];
       if (c.keep_together) rules.push('folders kept together');
       if (c.min_free) rules.push(`leave ${human(c.min_free)} free`);
       if (c.snapshots) rules.push(`snapshots: ${paritasSnapshots.words(c.snapshots)}`);
@@ -3189,6 +3199,7 @@ let editingShare = null;
 // Which disks a share may use, with its array where there are several.
 function shareDisks(c) {
   const status = lastStatus?.status;
+  if (c.pool) return `The pool ${paritasPools.nameOf(c.pool) || 'it belongs to, which is not in use now'}`;
   const disks = c.disks ? c.disks.map((n) => `disk ${n}`).join(', ') : 'All disks';
   if (!c.array && !status?.beside?.length) return disks;
   const array = c.array ? arraysOf(status).find((a) => a.array_uuid === c.array) : status;
@@ -3256,8 +3267,11 @@ function openShare(name) {
   if (c.array && !arrays.some((a) => a.array_uuid === c.array)) {
     picks.push(el('option', { value: c.array }, 'An array that is not in use now'));
   }
+  // Pools are places for a share as arrays are.
+  for (const p of paritasPools.known()) picks.push(el('option', { value: `pool:${p.pool.uuid}` }, `${p.pool.name} (a pool)`));
+  if (c.pool && !paritasPools.nameOf(c.pool)) picks.push(el('option', { value: `pool:${c.pool}` }, 'A pool that is not in use now'));
   $('share-array').replaceChildren(...picks);
-  $('share-array').value = c.array && c.array !== lastStatus?.status?.array_uuid ? c.array : '';
+  $('share-array').value = c.pool ? `pool:${c.pool}` : c.array && c.array !== lastStatus?.status?.array_uuid ? c.array : '';
   $('share-array-field').hidden = picks.length < 2;
   fillDiskPicks(c.disks);
   $('share-error').textContent = '';
@@ -3286,6 +3300,15 @@ function syncSmb() {
 function fillDiskPicks(chosen) {
   const status = lastStatus?.status;
   const id = $('share-array').value;
+  // None of this means anything in a pool.
+  const pooled = id.startsWith('pool:');
+  $('share-in-pool').hidden = !pooled;
+  for (const part of document.querySelectorAll('#share-dialog .array-only')) part.hidden = pooled;
+  if (pooled) {
+    $('share-all').checked = true;
+    $('share-cache').value = 'no';
+    $('share-together').checked = false;
+  }
   const array = id ? (status?.beside || []).find((a) => a.array_uuid === id) : status;
   $('share-disks').replaceChildren(
     ...(array?.devices || []).map((d) => {
@@ -3328,7 +3351,8 @@ async function submitShare(event) {
     keep_together: $('share-together').checked,
     min_free: Math.round(gib * 2 ** 30),
     disks,
-    array: $('share-array').value || null,
+    array: $('share-array').value.startsWith('pool:') ? null : $('share-array').value || null,
+    pool: $('share-array').value.startsWith('pool:') ? $('share-array').value.slice(5) : null,
     snapshots: paritasSnapshots.chosen(),
     smb: {
       security: $('share-smb').value,
@@ -4874,6 +4898,15 @@ function fillNotify() {
   levelOptions($('mail-level'), e ? e.level : 'warning');
   showDelivery($('mail-delivery'), 'email');
   syncMailPort();
+  const log = s.syslog;
+  $('syslog-on').checked = Boolean(log);
+  $('syslog-fields').hidden = !log;
+  $('syslog-server').value = log ? log.server : '';
+  $('syslog-transport').value = log ? log.transport : 'udp';
+  $('syslog-port').value = log && log.port ? log.port : '';
+  $('syslog-facility').value = log ? log.facility : 'daemon';
+  levelOptions($('syslog-level'), log ? log.level : 'info');
+  showDelivery($('syslog-delivery'), 'syslog');
   $('push-list').replaceChildren(...s.push.map(pushRow));
   $('push-none').hidden = s.push.length > 0;
   $('usage-warning').value = s.usage_warning;
@@ -4906,6 +4939,7 @@ function setNotifyDirty(dirty) {
 function notifyChanged(event) {
   if (event.target.id === 'push-kind') return;
   if (event.target.id === 'mail-on') $('mail-fields').hidden = !$('mail-on').checked;
+  if (event.target.id === 'syslog-on') $('syslog-fields').hidden = !$('syslog-on').checked;
   if (event.target.id === 'mail-security') syncMailPort();
   syncWhenSent();
   setNotifyDirty(true);
@@ -4950,9 +4984,18 @@ function readNotify() {
     }
     return p;
   });
+  const syslog = $('syslog-on').checked
+    ? {
+        server: $('syslog-server').value.trim(),
+        port: $('syslog-port').value.trim() ? Number($('syslog-port').value) : null,
+        transport: $('syslog-transport').value,
+        facility: $('syslog-facility').value,
+        level: $('syslog-level').value,
+      }
+    : null;
   const quiet = $('quiet-on').checked ? { from: $('quiet-from').value, to: $('quiet-to').value } : null;
   const digest = $('digest-on').checked ? $('digest-at').value : null;
-  return { email, push, usage_warning: number('usage-warning'), usage_alert: number('usage-alert'), quiet, digest, authority: $('notify-authority').value.trim() ? `${$('notify-authority').value.trim()}\n` : null };
+  return { email, push, syslog, usage_warning: number('usage-warning'), usage_alert: number('usage-alert'), quiet, digest, authority: $('notify-authority').value.trim() ? `${$('notify-authority').value.trim()}\n` : null };
 }
 
 async function applyNotify(event) {
@@ -4985,6 +5028,7 @@ async function testNotify(button) {
     if (response.ok && notifyInfo) {
       notifyInfo.deliveries = (await response.json()).notify.deliveries;
       showDelivery($('mail-delivery'), 'email');
+      showDelivery($('syslog-delivery'), 'syslog');
       for (const row of $('push-list').querySelectorAll('.push-item')) {
         const p = { service: row.dataset.service };
         for (const input of row.querySelectorAll('[data-field]')) p[input.dataset.field] = input.value.trim();

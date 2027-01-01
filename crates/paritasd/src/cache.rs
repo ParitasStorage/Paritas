@@ -39,10 +39,17 @@ pub const TEMP_DIR: &str = ".paritas-mover";
 /// anything in it: at the start and end of a run, when no copy is under
 /// way.
 pub fn clear_temp(root: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(root.join(TEMP_DIR)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    let clear = |at: &Path| match std::fs::remove_dir_all(at.join(TEMP_DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    // In a pool each share has one of its own.
+    for share in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if crate::pools::is_volume(&share.path()) {
+            clear(&share.path())?;
+        }
     }
+    clear(root)
 }
 
 /// What a share does with the cache.
@@ -539,6 +546,7 @@ mod sys {
     use std::ffi::{CString, OsStr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::Component;
 
     fn c(path: &Path) -> std::io::Result<CString> {
@@ -882,9 +890,14 @@ mod sys {
             )));
         }
         // In the mover's folder at the top of the destination's filesystem
-        // (`to` is a share's folder there): one file moves at a time.
-        let temp_dir = to.parent().unwrap_or(to).join(super::TEMP_DIR);
-        if let Err(e) = std::fs::create_dir(&temp_dir) {
+        // (`to` is a share's folder there): one file moves at a time. A share
+        // that is a volume of its own cannot be renamed into from there.
+        let top = match crate::pools::is_volume(to) {
+            true => to,
+            false => to.parent().unwrap_or(to),
+        };
+        let temp_dir = top.join(super::TEMP_DIR);
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&temp_dir) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(e);
             }
@@ -1319,16 +1332,16 @@ mod sys {
     /// [`prepare`], with a partition of `bytes`, if given, and the rest of the
     /// disk left alone: as large as the other half of a mirror.
     pub fn prepare_sized(disk: &Path, bytes: Option<u64>) -> Result<PathBuf, String> {
+        prepare_named(disk, bytes, PARTITION_NAME)
+    }
+
+    /// The same, with a name for the partition.
+    pub fn prepare_named(disk: &Path, bytes: Option<u64>, name: &str) -> Result<PathBuf, String> {
         use crate::device::BlockDevice;
         const MIB: u64 = 1 << 20;
         let dev = BlockDevice::open(disk, true).map_err(|e| e.to_string())?;
         let bs = dev.logical_block_size() as u64;
-        let too_small = || {
-            format!(
-                "{} is too small for the cache (at least 1 GiB)",
-                disk.display()
-            )
-        };
+        let too_small = || format!("{} is too small (at least 1 GiB)", disk.display());
         let end = MIB + room(&dev);
         let end = bytes.map_or(end, |b| end.min(MIB + b / MIB * MIB));
         if end < MIB + (1 << 30) {
@@ -1347,7 +1360,7 @@ mod sys {
                 unique_guid: crate::random::uuid_v4(),
                 first_lba: MIB / bs,
                 last_lba: end / bs - 1,
-                name: PARTITION_NAME.into(),
+                name: name.into(),
             }],
         )
         .map_err(fail)?;

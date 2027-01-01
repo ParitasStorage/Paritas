@@ -523,7 +523,7 @@ impl Part {
             return false;
         };
         match self {
-            Part::Shares => name == "paritas/shares.json",
+            Part::Shares => ["paritas/shares.json", "paritas/pools.json"].contains(&name),
             Part::Users => {
                 ["users/passwd", "users/shadow", "users/numbers"].contains(&name)
                     || name.starts_with("samba/")

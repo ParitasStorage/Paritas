@@ -1,6 +1,6 @@
 # ADR 0009: Storage Pools Beside the Arrays
 
-- **Status:** Proposed (2026-12-31); the first question under *To Be Decided* comes before any code
+- **Status:** Accepted (2027-01-01): Btrfs; steps 1 to 5 are built, but for what is named under *As Built*
 - **Date:** 2026-12-31
 
 ## Context
@@ -53,8 +53,24 @@ is a place, whatever makes it.
 | 4 | Snapshots by Btrfs | M |
 | 5 | The page, the wiki, and the full-system test with failing disks and power cuts | M |
 
-## To Be Decided
+## Decided by the Maintainer
 
-1. **Btrfs or ZFS** (above).
-2. Whether pools of three copies are wanted from the start. Proposed: yes, it is one more choice in a list.
-3. Whether the mirrored cache becomes a pool in the end. Proposed: not now.
+1. Btrfs (2027-01-01).
+
+Taken as proposed: pools of two or three copies from the start, and the mirrored cache stays what it is.
+
+## As Built
+
+- `pools.rs` has the rules, and `serve/pooling.rs` the work. What is kept of a pool is in `pools.json` beside `shares.json`: its disks by
+  Btrfs' number and ID, those that missed something, and the work to be done, which so goes on after a restart.
+- **Which disks are trusted.** A disk that was away is noted before the pool is used without it, and erased and filled again when it is back. If
+  nobody could note it, Btrfs' own count on each disk tells, as long as most disks agree. With two disks that differ nobody can say whose files are wanted: the pool
+  is not mounted, and that is said.
+- **Two disks with one ID.** One that takes another's place takes over its ID. If the old one is put in again, the one that is further is the pool's.
+- **The kernel goes on** with filling, spreading and taking out when the server dies. The next server waits for that.
+- **Each share in a pool is a volume of its own,** so that a snapshot is made at once and of one moment. Files cannot be renamed from one volume to another, so
+  the mover prepares its copies in the share (`.paritas-mover`), not at the top of the disk.
+- **A share whose disks are all away** shows an empty folder that takes nothing (`/mnt/user/.nothing`), for arrays too: so it has its files again in place, also for
+  a container that uses it.
+- `tools/vm-tests/pool-test.sh` tries it with loop devices, and the part `pools` of the OS's boot test with disks that are pulled out, and a power cut.
+- **Not yet:** see *What pools cannot do yet* in [improvements.md](../improvements.md).

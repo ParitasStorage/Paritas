@@ -1694,6 +1694,7 @@ fn arrays_by_themselves() {
     let demo = Demo::new();
     let app = app(&demo, true);
     assert_eq!(app.respond(&get("/arrays.js")).status, 200);
+    assert_eq!(app.respond(&get("/quick.js")).status, 200);
     assert_eq!(app.respond(&get("/api/arrays")).status, 401);
     let list = || json(&get_in(&app, "/api/arrays"))["arrays"].clone();
     let main = &list()[0];

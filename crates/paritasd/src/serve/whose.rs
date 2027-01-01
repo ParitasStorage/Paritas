@@ -120,7 +120,11 @@ impl Shared<'_> {
     }
 
     /// The array that `share` belongs to, if that is served now.
+    /// None for one in a pool.
     pub(super) fn array_of(&self, share: &ShareConfig) -> Option<Arc<One>> {
+        if share.pool.is_some() {
+            return None;
+        }
         match &share.array {
             None => Some(Arc::clone(&self.main)),
             Some(uuid) => self
@@ -236,10 +240,11 @@ impl Shared<'_> {
         self.members().into_iter().map(|(_, p)| p).collect()
     }
 
-    /// Those, and the cache's as it is mounted.
+    /// Those, and the cache's and the pools' as they are mounted.
     pub(super) fn disks_in_use(&self) -> Vec<PathBuf> {
         let mut disks = self.array_disks();
         disks.extend(self.cache_disks());
+        disks.extend(self.pool_disks().into_iter().map(|(_, d)| d));
         disks
     }
 
@@ -247,6 +252,15 @@ impl Shared<'_> {
     /// disk is written to.
     pub(super) fn disks_to_spare(&self) -> Vec<PathBuf> {
         let mut disks = self.disks_in_use();
+        disks.extend(configured_cache_disks(&self.shares_file));
+        disks
+    }
+
+    /// The disks of the cache and of the pools, also of those that could not be
+    /// mounted.
+    pub(super) fn disks_beside(&self) -> Vec<PathBuf> {
+        let mut disks = self.cache_disks();
+        disks.extend(self.pool_disks().into_iter().map(|(_, d)| d));
         disks.extend(configured_cache_disks(&self.shares_file));
         disks
     }

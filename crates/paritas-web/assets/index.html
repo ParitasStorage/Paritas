@@ -33,6 +33,8 @@
 <script src="/undelete.js" defer></script>
 <script src="/people.js" defer></script>
 <script src="/arrays.js" defer></script>
+<script src="/quick.js" defer></script>
+<script src="/pools.js" defer></script>
 <script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
 <script src="/ups.js" defer></script>
@@ -117,7 +119,8 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-storage" title="Storage"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01"/></svg><span class="side-text">Storage</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-storage-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-storage">
         <li><a href="#/storage" data-route="storage" data-keywords="status disks parity start stop format members boot startup automatic autostart wait missing assign assignment roles slots create cache ssd nvme mover pool mirror trim"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span><span class="mark" id="mark-cache" hidden></span></a></li>
-        <li><a href="#/storage/actions" data-route="storage/actions" data-keywords="guide wizard walk through help how to replace failing failed broken disk drive add new grow expand larger bigger upgrade capacity shrink remove take out second parity cache"><span class="side-text">Actions</span></a></li>
+        <li><a href="#/storage/actions" data-route="storage/actions" data-keywords="guide wizard walk through help create make new array how to replace failing failed broken disk drive add new grow expand larger bigger upgrade capacity shrink remove take out second parity cache"><span class="side-text">Actions</span></a></li>
+        <li><a href="#/storage/pools" data-route="storage/pools" data-keywords="pool btrfs mirror raid raid1 copies zfs fast ssd nvme scrub check create new"><span class="side-text">Pools</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
         <li><a href="#/storage/settings" data-route="storage/settings" data-keywords="spin up staggered sequential power watts limit supply psu parity check checksums silent damage bit rot bitrot corruption hash sha-256 scrub verify schedule mismatch smart self-test extended spin down standby sleep idle power noise"><span class="side-text">Settings</span><span class="mark" id="mark-check" hidden></span></a></li>
       </ul>
@@ -167,7 +170,7 @@
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="allowlist firewall whitelist block open port ipv6 public network who may reach tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
-        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp push ntfy gotify pushover telegram discord slack full disk quiet hours night digest daily summary"><span class="side-text">Notification Delivery</span></a></li>
+        <li><a href="#/settings/notifications" data-route="settings/notifications" data-keywords="email mail smtp syslog log server push ntfy gotify pushover telegram discord slack full disk quiet hours night digest daily summary"><span class="side-text">Notification Delivery</span></a></li>
         <li><a href="#/settings/update" data-route="settings/update" data-keywords="upgrade version release install previous rollback"><span class="side-text">Update</span><span class="mark" id="mark-update" hidden></span></a></li>
         <li><a href="#/settings/logs" data-route="settings/logs" data-keywords="log journal syslog crash errors warnings boot"><span class="side-text">Logs</span></a></li>
         <li><a href="#/settings/diagnostics" data-route="settings/diagnostics" data-keywords="diagnostics report bug issue github support troubleshooting help problem download redacted"><span class="side-text">Diagnostics</span></a></li>
@@ -185,6 +188,15 @@
     <a class="status-pill" id="status-pill" href="#/storage" title="Array health">
       <span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Connecting…</span>
     </a>
+    <div class="bell-wrap" id="quick-wrap" hidden>
+      <button type="button" class="bell quick" id="quick" aria-haspopup="true" aria-expanded="false" aria-controls="quick-menu" title="Quick Actions">
+        <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span class="quick-name">Quick Actions</span>
+      </button>
+      <div class="bell-menu quick-menu" id="quick-menu" role="region" aria-label="Quick Actions" hidden>
+        <div id="quick-list"></div>
+      </div>
+    </div>
     <button type="button" class="theme-switch" id="theme-switch" title="Theme: as the system" aria-label="Theme: as the system">
       <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" id="theme-icon"></svg>
     </button>
@@ -859,6 +871,30 @@
   </div>
 
   <!-- Storage › Unassigned Disks -->
+  <div class="page" data-page="storage/pools" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Pools</h1>
+      </div>
+      <div class="panel-actions">
+        <button type="button" class="button primary" id="pool-new" hidden>New Pool…</button>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to see the pools.</p>
+    </section>
+    <p class="callout warn" id="pools-error" hidden></p>
+    <section class="panel" id="pools-none" hidden>
+      <h2>No Pool Yet</h2>
+      <p>A pool is several disks as one, with everything on two or three of them. It reads from several disks at
+        once, notices damaged files and puts them right by itself: for virtual machines, containers, databases and
+        what is worked on. An array holds more on the same disks and lets them sleep: for films, backups and what
+        is kept.</p>
+    </section>
+    <div class="stack" id="pools-list"></div>
+  </div>
+
   <div class="page" data-page="storage/unassigned" hidden>
     <div class="page-head">
       <div>
@@ -2332,7 +2368,7 @@
       </a>
       <a class="card" href="#/settings/notifications">
         <span class="card-title">Notification Delivery</span>
-        <span class="card-text">Email and push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), and when a disk counts as full</span>
+        <span class="card-text">Email, push services (ntfy, Gotify, Pushover, Telegram, Discord, Slack), syslog, and when a disk counts as full</span>
       </a>
       <a class="card" href="#/settings/update">
         <span class="card-title">Update</span>
@@ -2589,6 +2625,45 @@
         </div>
         <div id="push-list" class="push-list"></div>
         <p class="note" id="push-none">None yet: add one above.</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Syslog</h2>
+          <label class="switch"><input type="checkbox" id="syslog-on"> Send to a syslog server</label>
+        </div>
+        <div id="syslog-fields" class="field-grid" hidden>
+          <label for="syslog-server">Server</label>
+          <input type="text" id="syslog-server" autocomplete="off" spellcheck="false" placeholder="logs.home.arpa">
+          <label for="syslog-transport">Protocol</label>
+          <select id="syslog-transport">
+            <option value="udp">UDP</option>
+            <option value="tcp">TCP</option>
+          </select>
+          <label for="syslog-port">Port</label>
+          <input type="number" id="syslog-port" min="1" max="65535" placeholder="514">
+          <label for="syslog-facility">Facility</label>
+          <div>
+            <select id="syslog-facility">
+              <option>user</option>
+              <option>daemon</option>
+              <option>local0</option>
+              <option>local1</option>
+              <option>local2</option>
+              <option>local3</option>
+              <option>local4</option>
+              <option>local5</option>
+              <option>local6</option>
+              <option>local7</option>
+            </select>
+            <p class="field-note">What the server files them under. Messages are as in RFC 5424, from
+              <code>paritas</code>, and not encrypted: for a server in your own network. Over UDP
+              nobody notices if one is lost.</p>
+          </div>
+          <label for="syslog-level">Send</label>
+          <select id="syslog-level" class="level-select"></select>
+          <p class="delivery field-wide" id="syslog-delivery"></p>
+        </div>
       </section>
 
       <section class="panel">
@@ -4016,6 +4091,13 @@
     <h2 id="share-title">New share</h2>
     <label for="share-name">Name</label>
     <input type="text" id="share-name" autocomplete="off" spellcheck="false" maxlength="64" required>
+    <div id="share-array-field" hidden>
+      <label for="share-array">Where it is</label>
+      <select id="share-array"></select>
+      <p class="dialog-note" id="share-in-pool" hidden>Everything in it is on two or three disks of the pool, at
+        once: there is nothing to choose about disks, nor the cache.</p>
+    </div>
+    <div class="array-only">
     <label for="share-allocation">New files go to</label>
     <select id="share-allocation">
       <option value="most-free">The disk with the most free space</option>
@@ -4036,10 +4118,6 @@
         <option value="prefer">Kept on the cache, its files on the data disks brought over</option>
       </select>
     </div>
-    <div id="share-array-field" hidden>
-      <label for="share-array">Array</label>
-      <select id="share-array"></select>
-    </div>
     <label for="share-minfree">Leave free on each disk (GiB)</label>
     <input type="number" id="share-minfree" min="0" step="any" value="0">
     <fieldset>
@@ -4047,6 +4125,7 @@
       <label class="confirm"><input type="checkbox" id="share-all" checked> <span>All disks, including ones added later</span></label>
       <div class="disk-picks" id="share-disks"></div>
     </fieldset>
+    </div>
     <h3>Network</h3>
     <label for="share-smb">SMB (Windows, macOS and Linux file sharing)</label>
     <select id="share-smb">
@@ -4384,6 +4463,32 @@
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button primary" id="fb-choose-submit">Copy here</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="pool-dialog" aria-labelledby="pool-title">
+  <form id="pool-form">
+    <h2 id="pool-title">New Pool</h2>
+    <p class="muted" id="pool-intro"></p>
+    <div id="pool-name-field">
+      <label for="pool-name">Name</label>
+      <input type="text" id="pool-name" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Fast">
+    </div>
+    <div id="pool-copies-field">
+      <label for="pool-copies">Everything is on</label>
+      <select id="pool-copies">
+        <option value="2">2 disks: any one may fail</option>
+        <option value="3">3 disks: any two may fail</option>
+      </select>
+    </div>
+    <div class="guide-choices" id="pool-disks" role="group" aria-label="Disks"></div>
+    <p class="note" id="pool-room"></p>
+    <label class="confirm" id="pool-erase-field" hidden><input type="checkbox" id="pool-erase"> <span id="pool-erase-text"></span></label>
+    <p class="form-error" id="pool-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="pool-submit">Create Pool</button>
     </div>
   </form>
 </dialog>

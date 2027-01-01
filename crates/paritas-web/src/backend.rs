@@ -439,6 +439,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, String> {
         Err("the arrays are not known here".into())
     }
+    /// The pools, and those on connected disks that are not known.
+    fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
+        Err("pools are not known here".into())
+    }
+    /// Makes a pool, or does something to one.
+    fn act_on_pool(&self, _pool: &str, _act: paritasd::pools::PoolAct) -> Result<String, String> {
+        Err("pools are not known here".into())
+    }
     /// The shares of other computers mounted here.
     fn remotes(&self) -> Result<paritasd::remotes::RemotesInfo, String> {
         Err(paritasd::remotes::NOT_MANAGED.into())
@@ -1888,6 +1896,22 @@ mod socket {
                 Some(other) => Err(unexpected(&other)),
                 None => Err(NOT_RUNNING.into()),
             }
+        }
+
+        fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
+            match self.ask(&Request::Pools)? {
+                Some(Response::Pools(p)) => Ok(p),
+                Some(Response::Error(why)) => Err(why),
+                Some(other) => Err(unexpected(&other)),
+                None => Err(NOT_RUNNING.into()),
+            }
+        }
+
+        fn act_on_pool(&self, pool: &str, act: paritasd::pools::PoolAct) -> Result<String, String> {
+            self.done(&Request::ActOnPool {
+                pool: pool.into(),
+                act,
+            })
         }
 
         fn act_on_array(

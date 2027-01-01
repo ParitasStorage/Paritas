@@ -12,6 +12,7 @@ mod empty;
 mod erase;
 mod machines;
 mod mirror;
+mod pools;
 mod remote;
 mod sas;
 mod sums;
@@ -297,7 +298,7 @@ enum ShareCommand {
         /// The shares; every one if none is named.
         names: Vec<String>,
     },
-    /// Bring a share's files into the array it belongs to, from the disks of
+    /// Bring a share's files into the array or the pool it belongs to, from the disks of
     /// another: shows what would be moved, and `paritas empty start` does it.
     Gather {
         /// The share's name.
@@ -327,6 +328,10 @@ enum ShareCommand {
         /// (paritas array): new files go to that one's disks only.
         #[arg(long, value_name = "ARRAY")]
         array: Option<String>,
+        /// The pool it belongs to instead (paritas pool), or "none": back to an
+        /// array.
+        #[arg(long, value_name = "POOL|none", conflicts_with = "array")]
+        pool: Option<String>,
         /// What it does with the cache: no (new files go to the data
         /// disks), yes (to the cache first, moved to the array by the
         /// mover), only (to the cache, and kept there) or prefer (kept on
@@ -900,6 +905,12 @@ enum Command {
     /// Look for disks put in since (rescans every SCSI and SATA
     /// controller). Linux only.
     Rescan,
+    /// Pools: several disks as one Btrfs filesystem, with everything on two or
+    /// three of them, beside the arrays.
+    Pool {
+        #[command(subcommand)]
+        action: Option<pools::PoolAction>,
+    },
     /// Several arrays on one server: which there are, and which are served.
     Array {
         #[command(subcommand)]
@@ -1084,6 +1095,7 @@ fn main() -> ExitCode {
         Command::SpinDown { action } => spin_down(action),
         Command::SpinUp { change } => spin_up(change),
         Command::Array { action } => arrays::run(action),
+        Command::Pool { action } => pools::run(action),
         Command::Startup {
             automatic,
             wait,
@@ -1373,6 +1385,7 @@ fn done(response: Response) -> CmdResult {
         | Response::Shares(_)
         | Response::Users(_)
         | Response::Arrays(_)
+        | Response::Pools(_)
         | Response::OpenFiles(_)
         | Response::Undelete(_)
         | Response::Doubles(_)
@@ -3397,13 +3410,14 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                 if c.cache != paritasd::cache::CacheMode::No {
                     how.push_str(&format!(", cache {}", c.cache.name()));
                 }
-                let may = c.disks.as_ref().map_or_else(
-                    || "all disks".to_owned(),
-                    |d| {
+                let may = match (&c.pool, &c.disks) {
+                    (Some(_), _) => "a pool".to_owned(),
+                    (None, None) => "all disks".to_owned(),
+                    (None, Some(d)) => {
                         let d: Vec<String> = d.iter().map(|n| n.to_string()).collect();
                         format!("disks {}", d.join(","))
-                    },
-                );
+                    }
+                };
                 let place = match (&s.mount_point, &s.space, &s.error) {
                     (Some(p), Some(space), _) => format!(
                         "{}, {} free of {}",
@@ -3468,6 +3482,7 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
             min_free,
             disks,
             array,
+            pool,
             cache,
             smb,
             smb_hidden,
@@ -3503,7 +3518,12 @@ fn share_cmd(action: ShareCommand) -> CmdResult {
                 config.cache = paritasd::cache::CacheMode::parse(&c)?;
             }
             if let Some(a) = array {
-                config.array = Some(a);
+                (config.array, config.pool) = (Some(a), None);
+            }
+            match pool.as_deref() {
+                None => {}
+                Some("none") => config.pool = None,
+                Some(name) => config.pool = Some(name.to_owned()),
             }
             if let Some(d) = disks {
                 config.disks = if d.trim() == "all" {

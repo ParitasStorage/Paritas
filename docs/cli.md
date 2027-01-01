@@ -1154,6 +1154,31 @@ disks of all of them, but no longer than 20 seconds for an array of which nothin
 `add` starts the array at once, if the server runs its arrays. An array that lacks a
 disk it had when it was last stopped is not started; the others are, and that is told. Needs `paritas serve`.
 
+### `paritas pool [list | create <NAME> <DISK>... [--copies 2|3] [--erase] | adopt <POOL> | add <POOL> <DISK> [--erase] | replace <POOL> <NUMBER> <DISK> [--erase] | take-out <POOL> <NUMBER> | check <POOL> [--every <DAYS>] | stop <POOL> | rename <POOL> <NAME> | delete <POOL> --confirm <NAME>]`
+
+Pools: several disks as one Btrfs filesystem, with everything on two of them, or three, whichever they are. A pool stands beside the arrays; a share is
+in one or the other (`paritas share set <NAME> --pool <POOL>`). Without an action, or with `list`, it shows each pool: where it is mounted
+(`/mnt/pools/<NAME>`), its room, how many of its disks may fail now without loss, its disks with their numbers, what is being done, and its shares. Also on
+**Storage › Pools**. Needs `paritas serve` with an array started.
+
+| Action | Description |
+| --- | --- |
+| `create` | Makes one of the disks, which are erased; `--erase` is needed for those that are not blank. Disks may differ in size: with two copies, a disk counts for no more than the others together. |
+| `adopt` | Uses a pool that is on connected disks and not known here, such as after the settings were lost, or from another server, with the shares in it. `list` shows such pools. |
+| `add` | One more disk. The files are spread over it in the background. |
+| `replace` | Puts a disk, at least as large, in the place of another, by its number. What is on it is copied from the others, and read from the old one only where no other has it. Also for one that is gone. |
+| `take-out` | Puts what is on a disk on the others, and takes it out. Also for one that is gone, where no new disk is coming. Refused if fewer than `--copies` would be left, or the files do not fit. |
+| `check` | Reads everything, compares it with its checksums, and puts what is wrong on one disk right from another. `--every` sets how often that is done by itself (30 days at first; `0`: never), while no parity check runs. |
+| `stop` | Ends what is being done. Filling a disk that lacks files goes on at the next start of the array all the same. |
+| `rename`, `delete` | `delete` erases its disks; no share may be in it. |
+
+Work on a pool is done in the background, goes on after a restart, and the pool can be used meanwhile.
+
+**A disk that was away** missed what was written since, and is never used as it is: it is filled again from the others, whole, as soon as it is back. Which one that is,
+is kept in `pools.json` beside `shares.json`. With too few disks the pool is not mounted, and its shares take no files until the disks are back; it is mounted by itself then.
+
+**There is no pool with parity of its own.** Btrfs has RAID 5 and 6, which can lose files in a power cut. An array is for that.
+
 ### `paritas spin-up [--at-once <N>] [--limit <WATTS>] [--warn <WATTS>] [--server <WATTS>] [--spinning <WATTS>] [--starting <WATTS>] [--ups <BOOL>]`
 
 Has the array's disks spin up in turn. A disk takes about three times its usual power while it comes up to speed, and
@@ -1244,6 +1269,7 @@ server, the commands read and change the files directly.
 | `push remove <NUMBER>` | Remove a push destination, numbered as `show` lists them. |
 | `when [--quiet <FROM-TO>] [--digest <TIME>]` | When they are sent, in the server's local time. `--quiet 22:00-07:00`: between these only alerts are; the rest comes together when they end. `--digest 08:00`: information comes once a day at that time, together; warnings and alerts do not wait for it. `off` turns either off, and sends what waits. |
 | `disk-full [--warning <PCT>] [--alert <PCT>]` | When a data disk counts as full: a warning (default 90) and an alert (default 98); 0 turns either off. Told once each time a disk crosses the level, not again until it has dropped 2 points below it. |
+| `syslog --server <HOST> [--port <PORT>] [--transport udp\|tcp] [--facility <NAME>] [--level <LEVEL>]`, `syslog --off` | Send to a syslog server (RFC 5424), port 514 over UDP unless set otherwise. Info is sent with the severity *informational*, a warning with *warning* and an alert with *alert*, as from `paritas`. The facility is `user`, `daemon` (at first) or `local0` to `local7`. Not encrypted; over UDP nobody notices if one is lost. Settings not given are kept. |
 | `trust <FILE>\|--off` | Trust a certificate authority of your own (its certificate, PEM), beside the public ones: for a mail server, ntfy or Gotify at home. `--off`: the public ones only. |
 | `test` | Send a test to every destination and say how each went. A destination that gets it is sent what waits for it at once. |
 
@@ -1456,6 +1482,7 @@ disk (and is lost at stop).
 | `--min-free <SIZE>` | Do not choose a disk with less than this free for new files, such as `20G`; set it above the largest file you write. Default 0. A write that runs out of space on its disk is moved to another. |
 | `--disks <LIST>` | The disks new files may go to, such as `1,2,4` or `disk1,disk3`; `all` (the default) includes disks added later. Files already on other disks are still seen in the share. |
 | `--array <ARRAY>` | The array it belongs to, by name or UUID, where there are several (see `paritas array`). New files go to the disks of that one only, and `--disks` can name no others. The first array without it. Files that are on the disks already are not moved. |
+| `--pool <POOL>\|none` | The pool it belongs to instead of an array (see `paritas pool`); `none`: back to the array. It uses neither `--disks` nor the cache then. Files that are there already stay where they are until `paritas share gather`. |
 | `--cache no\|yes\|only\|prefer` | What it does with the cache (see `paritas cache`). **no** (the default): new files go to the data disks. **yes**: to the cache first, while it has more than its minimum free, then to the data disks as without it; the mover moves them to the array. **only**: to the cache, and kept there (not protected by parity; a write fails once the cache is full). **prefer**: to the cache, kept there, and the mover brings the share's files on the data disks over while the cache has room. Files already on the cache are seen in the share whatever this is. |
 | `--smb off\|public\|secure\|private` | Share it over SMB (Windows, macOS and Linux file sharing). **public**: anyone on the network reads and writes, without signing in. **secure**: anyone reads; the `--smb-write` users write. **private**: only the `--smb-read` users read and the `--smb-write` users read and write. Default off. |
 | `--smb-hidden yes\|no` | Leave it out of the list of shares clients browse (it can still be opened by name). |

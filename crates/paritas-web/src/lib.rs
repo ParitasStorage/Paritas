@@ -121,6 +121,8 @@
 //! | `POST /api/allowlist` | An [`AllowlistSettings`](paritasd::allowlist::AllowlistSettings), all of it. 409 if it would shut out who asks. Logged in. |
 //! | `GET /api/arrays` | `{"arrays":[…]}` ([`ArrayInfo`](paritasd::arrays::ArrayInfo)): the arrays, started or not. Reads each disk's label. Logged in. |
 //! | `POST /api/arrays/act` | `{"array":"…","action":"start"}`, `stop`, `rename`, `add` (both with `"name"`) or `forget`. Logged in. |
+//! | `GET /api/pools` | `{"pools":[…]}` ([`PoolStatus`](paritasd::pools::PoolStatus)): the pools, and those on connected disks that are not known here. Logged in. |
+//! | `POST /api/pools` | `{"pool":"Fast","act":{"act":"create","disks":["/dev/sdb","/dev/sdc"],"copies":2}}`: a [`PoolAct`](paritasd::pools::PoolAct). Logged in. |
 //! | `GET /api/remotes` | `{"remotes":{…}}` ([`RemotesInfo`](paritasd::remotes::RemotesInfo)): shares of other computers mounted here. Logged in. |
 //! | `POST /api/remotes` | `{"share":{…},"was":"…"}`: a [`RemoteShare`](paritasd::remotes::RemoteShare), new or in place of `was`, kept and mounted. Logged in. |
 //! | `POST /api/remotes/act` | `{"name":"…","action":{"what":"connect"}}`, `disconnect` or `forget`, with `"force":true` even if in use. Logged in. |
@@ -198,6 +200,7 @@ mod demo_grow;
 mod demo_hardware;
 mod demo_history;
 mod demo_mirror;
+mod demo_pools;
 mod demo_remotes;
 mod demo_sas;
 mod demo_snapshots;
@@ -247,6 +250,8 @@ const ERASE_JS: &str = include_str!("../assets/erase.js");
 const STICK_JS: &str = include_str!("../assets/stick.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
 const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
+const POOLS_JS: &str = include_str!("../assets/pools.js");
+const QUICK_JS: &str = include_str!("../assets/quick.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
 const OPEN_FILES_JS: &str = include_str!("../assets/open-files.js");
@@ -718,6 +723,8 @@ impl<'a> App<'a> {
             "/stick.js" => Reply::new(200, "text/javascript; charset=utf-8", STICK_JS),
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
             "/arrays.js" => Reply::new(200, "text/javascript; charset=utf-8", ARRAYS_JS),
+            "/pools.js" => Reply::new(200, "text/javascript; charset=utf-8", POOLS_JS),
+            "/quick.js" => Reply::new(200, "text/javascript; charset=utf-8", QUICK_JS),
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
             "/open-files.js" => Reply::new(200, "text/javascript; charset=utf-8", OPEN_FILES_JS),
@@ -1079,14 +1086,15 @@ impl<'a> App<'a> {
                 }
             },
             "/api/packages" | "/api/tailscale" | "/api/allowlist" | "/api/spinup"
-            | "/api/remotes" | "/api/transfers" | "/api/checksums" | "/api/sas" | "/api/ups"
-            | "/api/usage" | "/api/vms" | "/api/vms/images" | "/api/mirror" => {
+            | "/api/pools" | "/api/remotes" | "/api/transfers" | "/api/checksums" | "/api/sas"
+            | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images" | "/api/mirror" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/pools" => self.backend.pools().map(|p| json!({ "pools": p })),
                     "/api/remotes" => self.backend.remotes().map(|r| json!({ "remotes": r })),
                     "/api/spinup" => self.backend.spin_up().map(|s| json!({ "spinup": s })),
                     "/api/allowlist" => self.backend.allowlist().map(|a| json!({ "allowlist": a })),
@@ -2084,6 +2092,7 @@ impl<'a> App<'a> {
                 | "/api/remotes/act"
                 | "/api/undelete"
                 | "/api/arrays/act"
+                | "/api/pools"
                 | "/api/allowlist"
                 | "/api/spinup"
                 | "/api/ups"
@@ -3102,6 +3111,18 @@ impl<'a> App<'a> {
                 let was = body["was"].as_str().map(str::to_owned);
                 log(req, &format!("mount the remote share {}", share.name));
                 Reply::done(self.backend.save_remote(share, was))
+            }
+            "/api/pools" => {
+                let Some(pool) = body["pool"].as_str() else {
+                    return Reply::error(400, "give the pool's name");
+                };
+                let act: paritasd::pools::PoolAct =
+                    match serde_json::from_value(body["act"].clone()) {
+                        Ok(act) => act,
+                        Err(e) => return Reply::error(400, &format!("act: {e}")),
+                    };
+                log(req, &format!("pool {pool}: {act:?}"));
+                Reply::done(self.backend.act_on_pool(pool, act))
             }
             "/api/arrays/act" => {
                 let (Some(array), Some(action)) = (body["array"].as_str(), body["action"].as_str())

@@ -61,6 +61,7 @@ pub mod open_files;
 pub mod pace;
 pub mod packages;
 pub mod plans;
+pub mod pools;
 pub mod prefs;
 pub mod quiet;
 pub mod record;

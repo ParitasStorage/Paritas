@@ -96,6 +96,8 @@ struct Place {
     point: PathBuf,
     /// What the kernel calls it.
     device: Option<String>,
+    /// Whether it is a pool, whose shares Btrfs keeps as they were by itself.
+    pool: bool,
 }
 
 impl Place {
@@ -110,6 +112,41 @@ impl Place {
         first
             .map(|f| f.is_some())
             .map_err(|e| format!("{} cannot be read: {e}", self.name))
+    }
+
+    /// Whether `share` is a volume of its own here.
+    fn its_own(&self, share: &str) -> bool {
+        self.pool && crate::pools::is_volume(&self.top.join(share))
+    }
+
+    /// Takes a snapshot of such a one.
+    fn take_own(&self, share: &str, name: &str) -> std::result::Result<(), String> {
+        let folder = Path::new(snapshots::DIR).join(share);
+        snapshots::folder_for(&self.top, share).map_err(|e| e.to_string())?;
+        let to = self.point.join(folder).join(name);
+        crate::pools::snapshot(&self.point.join(share), &to)
+    }
+
+    /// Deletes the volumes among what is to be deleted: at once, where it would
+    /// be file by file.
+    fn sweep_own(&self) {
+        let gone = Path::new(snapshots::DIR).join(snapshots::GONE);
+        let Some(entries) = (self.pool)
+            .then(|| std::fs::read_dir(self.top.join(&gone)).ok())
+            .flatten()
+        else {
+            return;
+        };
+        let volumes = entries
+            .flatten()
+            .filter(|e| crate::pools::is_top(&e.path()));
+        for e in volumes {
+            // If not, file by file.
+            let at = self.point.join(&gone).join(e.file_name());
+            if let Err(e) = crate::pools::delete_volume(&at) {
+                eprintln!("paritasd: {}: {e}", self.name);
+            }
+        }
     }
 
     /// The times of the snapshots of `share` here.
@@ -322,6 +359,7 @@ impl Shared<'_> {
             top: host_path(&point),
             point,
             device: device.map(device_name),
+            pool: false,
         };
         let mut places = Vec::new();
         // One that is being given up is still mounted, and not used any more.
@@ -334,6 +372,12 @@ impl Shared<'_> {
             let device = devices.iter().find(|(s, _)| *s == slot);
             let name = member_name(Member::Data(slot));
             places.push(place(name, point, device.map(|(_, d)| d.as_path())));
+        }
+        for (pool, point) in self.mounted_pools() {
+            places.push(Place {
+                pool: true,
+                ..place(format!("the pool {}", pool.name), point, None)
+            });
         }
         places
     }
@@ -432,10 +476,11 @@ impl Shared<'_> {
     /// `time`. Its files are looked at only on disks that something was
     /// written to since this was last found.
     fn like_snapshot(&self, share: &str, time: u64, looks: &mut Looks) -> bool {
-        if !looks.trusted.contains(share) {
-            return false;
-        }
+        let trusted = looks.trusted.contains(share);
         for place in self.snapshot_places() {
+            if !trusted && !place.its_own(share) && place.has(share) != Ok(false) {
+                return false;
+            }
             let Ok(there) = place.has(share) else {
                 return false;
             };
@@ -443,6 +488,13 @@ impl Shared<'_> {
                 return false;
             }
             if !there {
+                continue;
+            }
+            if place.its_own(share) {
+                let was = place.point.join(snapshots::DIR).join(share);
+                if !crate::pools::unchanged(&place.point.join(share), &was.join(name_of(time))) {
+                    return false;
+                }
                 continue;
             }
             let count = place.device.as_deref().and_then(crate::fs::changes);
@@ -511,6 +563,15 @@ impl Shared<'_> {
             let last = before.filter(|t| p.times(share).contains(t));
             let was = last.map(name_of);
             let was = was.as_deref().zip(last);
+            if p.its_own(share) {
+                match p.take_own(share, &name) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        let _ = self.drop_snapshot(share, began);
+                        return Err(format!("{}: {e}", p.name).into());
+                    }
+                }
+            }
             let mut go = || self.snapshots_go_on();
             let done = snapshots::take(&p.top, share, &name, was, snapshots::REFLINK, &mut go);
             match done {
@@ -553,10 +614,14 @@ impl Shared<'_> {
                 snapshots::DEEPEST
             ),
         };
-        let done = format!(
-            "a snapshot of share {share} was taken: {} files new or changed, {} as they were{deep}",
-            taken.copied, taken.same
-        );
+        let done = match places.iter().all(|p| p.its_own(share)) {
+            true => format!("a snapshot of share {share} was taken"),
+            false => format!(
+                "a snapshot of share {share} was taken: {} files new or changed, {} as they \
+                 were{deep}",
+                taken.copied, taken.same
+            ),
+        };
         if taken.too_deep > 0 {
             eprintln!("paritasd: {done}");
         }
@@ -604,6 +669,7 @@ impl Shared<'_> {
         }
         let mut problem = None;
         for p in self.snapshot_places() {
+            p.sweep_own();
             let done = snapshots::sweep(&p.top, &mut || self.snapshots_go_on());
             if done.is_err() && !self.snapshots_go_on() {
                 // Goes on when it may.
@@ -784,6 +850,7 @@ mod tests {
             point: top.clone(),
             top,
             device: None,
+            pool: false,
         };
         let p = place(top.clone());
         assert_eq!((p.has("media"), p.has("films")), (Ok(false), Ok(false)));

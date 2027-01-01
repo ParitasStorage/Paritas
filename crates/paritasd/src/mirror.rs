@@ -176,6 +176,15 @@ pub fn shown(text: &str) -> Vec<Shown> {
         .collect()
 }
 
+/// How much `btrfs filesystem show --raw` says is on its disk `number`.
+pub fn used_of(text: &str, number: u32) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let words: Vec<&str> = l.trim().strip_prefix("devid")?.split_whitespace().collect();
+        let used = words.iter().position(|w| *w == "used")?;
+        (words.first()?.parse() == Ok(number)).then(|| words.get(used + 1)?.parse().ok())?
+    })
+}
+
 /// How far `btrfs replace status -1` says it is, in percent; `None` if none is
 /// under way.
 pub fn replaced(text: &str) -> Option<f64> {
@@ -376,6 +385,8 @@ mod tests {
         assert_eq!((s[0].number, s[0].bytes), (1, 2_147_483_648));
         assert_eq!((s[1].number, s[1].path.clone()), (2, None));
         assert_eq!(s.len(), 2);
+        assert_eq!(used_of(text, 1), Some(1_145_831_424));
+        assert_eq!((used_of(text, 2), used_of(text, 3)), (Some(0), None));
         let going = "12.9% done, 0 write errs, 0 uncorr. read errs";
         assert_eq!(replaced(going), Some(12.9));
         assert_eq!(

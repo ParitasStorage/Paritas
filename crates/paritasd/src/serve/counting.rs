@@ -60,7 +60,8 @@ impl Shared<'_> {
                 self.mounted_disks()
                     .into_iter()
                     .map(|(slot, at)| (member_name(Member::Data(slot)), at)),
-            );
+            )
+            .chain(self.mounted_pools().into_iter().map(|(p, at)| (p.name, at)));
         for (place, at) in places {
             let folder = crate::shares::host_path(&at.join(share));
             if !folder.is_dir() {

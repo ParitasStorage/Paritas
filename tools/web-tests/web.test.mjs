@@ -1129,8 +1129,10 @@ test('the storage pages: tabs, one page of settings, and the old addresses', asy
   assert.equal(await d.js('document.querySelector("#menu [aria-current]").dataset.route'), 'storage');
   await d.js('location.hash = "#/storage/spindown"');
   await d.until('location.hash === "#/storage/settings" && !document.querySelector(\'[data-page="storage/settings"]\').hidden');
+  // Its panels come one by one.
+  await d.until('/File Checksums[^]*Disk Self-Tests/.test(document.querySelector(\'[data-page="storage/settings"]\').innerText)');
   assert.match(await d.js('document.querySelector(\'[data-page="storage/settings"]\').innerText'), /Parity Check[^]*File Checksums[^]*Disk Self-Tests[^]*Spin Down/);
-  assert.equal(await d.js('document.querySelectorAll("#menu-storage li").length'), 4);
+  assert.equal(await d.js('document.querySelectorAll("#menu-storage li").length'), 5);
   assert.equal(await d.js('[...document.querySelectorAll("#menu > li")].map((l) => l.querySelector(".side-text").textContent).join()'), 'Dashboard,Storage,Shares,Users,Docker,VMs,Notifications,Tools,Settings');
   await d.js('location.hash = "#/hardware/usb"');
   await d.until('document.querySelector("#menu [aria-current]")?.dataset.route === "hardware"');
@@ -1354,7 +1356,7 @@ test('a share uses the disks of its array, by their own numbers', async () => {
     return JSON.stringify(out);
   })()`);
   assert.deepEqual(JSON.parse(asked), {
-    one: [true, 'Disk 1=1 Disk 3=3 Disk 4=4'],
+    one: [false, 'Disk 1=1 Disk 3=3 Disk 4=4'],
     two: [false, 'Disk 1=1 Disk 3=3 Disk 4=4'],
     fast: 'Disk 6=6 Disk 7=7',
     words: ['All disks of Main', 'disk 7 (Fast)', 'All disks of an array that is not in use now'],
@@ -1402,7 +1404,7 @@ test('a share with files in another array has them moved, once that is agreed to
     rows: ['disk 1', ''],
     moving: 'Moving its files here: 1.0 KiB of 3.0 KiB',
     sent: ['plan films', 'start'],
-    asked: ['Move 3 files (3.0 KiB) of films into its array?'],
+    asked: ['Move 3 files (3.0 KiB) of films to where it belongs?'],
   });
   await d.go('storage');
 });
@@ -1531,6 +1533,188 @@ test('the arrays are listed, each started and stopped by itself, and a further o
   assert.equal(await d.js('document.getElementById("assign-apply").innerText'), 'Create array');
   await d.js('document.getElementById("assign-back").click()');
   await d.until('!document.getElementById("assign-intro-array").hidden');
+});
+
+test('a new array is begun on the Actions page', async () => {
+  await d.go('storage/actions');
+  await d.until('/Create a New Array/.test(document.querySelector("#actions-body").innerText)');
+  await d.js('document.querySelector(\'#actions-body a[href="#/storage/actions/array"]\').click()');
+  await d.until('!document.getElementById("assign-intro-another").hidden');
+  assert.match(await d.text('#assign-slots'), /Parity P[^]*Data disk 1/);
+  await d.js('document.getElementById("assign-back").click()');
+  // By its address, as the menu's search opens it.
+  await d.go('storage/actions/array');
+  await d.until('!document.getElementById("assign-intro-another").hidden');
+  await d.js('document.getElementById("assign-back").click()');
+  await d.until('!document.getElementById("assign-intro-array").hidden');
+});
+
+test('quick actions stop and start arrays and the server, from every page', async () => {
+  await d.go('files');
+  const words = () => d.js('[...document.querySelectorAll("#quick-list button strong")].map((b) => b.innerText).join("|")');
+  const open = async () => {
+    await d.js('document.getElementById("quick").click()');
+    await d.until('document.querySelector("#quick-list button")');
+  };
+  await open();
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/quick.png`);
+  assert.equal(await words(), 'Stop Array…|Reboot…|Shut Down…');
+  assert.equal(await d.js('document.activeElement.innerText.split("\\n")[0]'), 'Stop Array…');
+  await d.js('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+  assert.equal(await d.js('document.getElementById("quick-menu").hidden'), true);
+  // On a phone too it is wholly on the screen.
+  await d.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: true });
+  await open();
+  const at = JSON.parse(await d.js('JSON.stringify(document.getElementById("quick-menu").getBoundingClientRect())'));
+  await d.js('document.getElementById("quick").click()');
+  await d.size(1440, 950);
+  assert.ok(at.left >= 0 && at.right <= 390 && at.top >= 40, JSON.stringify(at));
+  // What each asks the server for, with several arrays too.
+  const sent = JSON.parse(await d.js(`(async () => {
+    const keep = [window.fetch, post];
+    const sent = [];
+    const more = [
+      { uuid: 'a-1', name: 'Main', disks: [1], connected: 2, members: 2, served: true },
+      { uuid: 'b-2', name: 'Fast', disks: [6], connected: 2, members: 2, served: true },
+      { uuid: 'c-3', name: 'Old', disks: [9], connected: 2, members: 2, served: false },
+      { uuid: 'd-4', name: null, disks: [1], connected: 1, members: 2, served: false },
+    ];
+    const wait = () => new Promise((r) => setTimeout(r, 300));
+    const press = async (words) => {
+      document.getElementById('quick').click();
+      await wait();
+      const all = [...document.querySelectorAll('#quick-list button')];
+      sent.push(all.map((b) => b.querySelector('strong').innerText).join('|'));
+      all.find((b) => b.innerText.startsWith(words)).click();
+      await wait();
+    };
+    try {
+      window.fetch = (u, i) => (u === '/api/arrays' ? Promise.resolve(new Response(JSON.stringify({ arrays: more }))) : keep[0](u, i));
+      post = async (url, body) => { sent.push([url, body]); return [true, { done: 'done' }]; };
+      await press('Stop Fast');
+      await press('Start Old');
+      await press('Reboot');
+      await press('Shut Down');
+    } finally {
+      [window.fetch, post] = keep;
+    }
+    return JSON.stringify(sent);
+  })()`));
+  const all = 'Stop All Arrays…|Stop Fast…|Start Old|Reboot…|Shut Down…';
+  assert.deepEqual(sent, [
+    all, ['/api/arrays/act', { action: 'stop', array: 'b-2' }],
+    all, ['/api/arrays/act', { action: 'start', array: 'c-3' }],
+    all, ['/api/system/restart', {}],
+    all, ['/api/system/off', {}],
+  ]);
+  assert.match(d.asked, /Shut the server down now\?/);
+  await open();
+  await d.js('document.querySelector("#quick-list button").click()');
+  assert.equal(await d.js('document.getElementById("stop-dialog").open'), true);
+  await d.js('document.getElementById("stop-form").requestSubmit()');
+  await d.until('lastStatus && !lastStatus.running');
+  await open();
+  assert.match(await words(), /^Start Array\|/);
+  await d.js('document.querySelector("#quick-list button").click()');
+  await d.until('lastStatus && lastStatus.running');
+});
+
+test('a pool is made, checked, given a disk, used by a share and deleted', async () => {
+  await d.go('storage/pools');
+  await d.until('document.querySelectorAll("#pools-list .panel").length === 1');
+  const page = () => d.js('document.getElementById("pools-list").innerText');
+  assert.match(await page(), /Fast[^]*Protected[^]*Everything is on 2 disks\. Any one disk may fail without loss\.[^]*Disk 1[^]*nvme2n1[^]*No share is in it yet: choose it for one\. Last checked[^]*in order/);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/pools.png`);
+  const press = (pool, act, n = 0) => d.js(`document.querySelectorAll('[data-pool="${pool}"] [data-act="${act}"]')[${n}].click()`);
+  const pick = (path) => d.js(`document.querySelector('#pool-disks input[value="${path}"]').click()`);
+  const off = () => d.js('document.getElementById("pool-submit").disabled');
+
+  await d.js('document.getElementById("pool-new").click()');
+  await d.until('document.querySelectorAll("#pool-disks input").length > 3');
+  await d.js('(() => { const n = document.getElementById("pool-name"); n.value = "Tank"; n.dispatchEvent(new Event("input", { bubbles: true })); })()');
+  await pick('/dev/sdh');
+  assert.equal(await off(), true);
+  await pick('/dev/sdl');
+  assert.match(await d.text('#pool-room'), /^Room for 1\.8 TiB\. Any one disk may fail\.$/);
+  assert.equal(await off(), false);
+  // One that is not blank is erased only if that is agreed to.
+  await pick('/dev/sdi');
+  assert.match(await d.text('#pool-erase-text'), /^Erase \/dev\/sdi: everything on it is lost\.$/);
+  assert.equal(await off(), true);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/pool-new.png`);
+  await pick('/dev/sdi');
+  await d.js('document.getElementById("pool-form").requestSubmit()');
+  await d.until('document.querySelector("[data-pool=Tank]")');
+  assert.equal(await d.js('document.getElementById("pool-dialog").open'), false);
+
+  await press('Tank', 'add');
+  await d.until('document.querySelectorAll("#pool-disks input").length');
+  assert.equal(await d.js('document.querySelector(\'#pool-disks input[value="/dev/sdh"]\')'), null);
+  await pick('/dev/sdn');
+  await d.js('document.getElementById("pool-form").requestSubmit()');
+  await d.until('/Spreading the files over its disks: \\d+%/.test(document.querySelector("[data-pool=Tank]").innerText)');
+  assert.equal(await d.js('document.querySelector("[data-pool=Tank] [data-act=delete]")'), null);
+  await d.until('document.querySelector("[data-pool=Tank] [data-act=delete]")');
+  // A disk that is too small for the place cannot be chosen.
+  await press('Tank', 'replace', 2);
+  await d.until('document.querySelectorAll("#pool-disks input").length');
+  assert.equal(await d.js('document.querySelector(\'#pool-disks input[value="/dev/sdi"]\').disabled'), true);
+  await d.js('document.querySelector("#pool-dialog [data-close]").click()');
+
+  // A share in it.
+  await d.go('shares');
+  await d.until('document.querySelector("[data-share-edit=backup]")');
+  await d.until('paritasPools.known().length === 2');
+  await d.js('document.querySelector("[data-share-edit=backup]").click()');
+  await d.js('(() => { const s = document.getElementById("share-array"); s.value = "pool:demo-tank"; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
+  assert.equal(await d.js('document.querySelector("#share-dialog .array-only").hidden'), true);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/pool-share.png`);
+  await d.js('document.getElementById("share-form").requestSubmit()');
+  await d.until('/The pool Tank/.test(document.getElementById("shares").innerText)');
+  await d.go('storage/pools');
+  await d.until('/Shares in it: backup/.test(document.getElementById("pools-list").innerText)');
+  // Not deleted while a share is in it, and with its name only.
+  const answers = (text) => d.js(`window.prompt = () => ${JSON.stringify(text)}`);
+  await answers('Tank');
+  await press('Tank', 'delete');
+  await d.until('/Shares are in it: backup/.test(document.getElementById("notice-text").textContent)');
+  await d.go('shares');
+  await d.until('document.querySelector("[data-share-edit=backup]")');
+  await d.js('document.querySelector("[data-share-edit=backup]").click()');
+  await d.js('(() => { const s = document.getElementById("share-array"); s.value = ""; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
+  assert.equal(await d.js('document.querySelector("#share-dialog .array-only").hidden'), false);
+  await d.js('document.getElementById("share-form").requestSubmit()');
+  await d.until('!/The pool Tank/.test(document.getElementById("shares").innerText)');
+  await d.go('storage/pools');
+  await d.until('/No share is in it yet/.test(document.querySelector("[data-pool=Tank]")?.innerText)');
+  await answers('tonk');
+  await press('Tank', 'delete');
+  await d.until('/Give its name/.test(document.getElementById("notice-text").textContent)');
+  await answers('Tank');
+  await press('Tank', 'delete');
+  await d.until('!document.querySelector("[data-pool=Tank]")');
+});
+
+test('notifications go to a syslog server', async () => {
+  await d.go('settings/notifications');
+  await d.until('!document.getElementById("notify-form").hidden');
+  assert.equal(await d.js('document.getElementById("syslog-fields").hidden'), true);
+  await d.js(`(() => {
+    const on = document.getElementById('syslog-on');
+    on.click();
+    const set = (id, v) => { const f = document.getElementById(id); f.value = v; f.dispatchEvent(new Event('change', { bubbles: true })); };
+    set('syslog-server', 'logs.home.arpa');
+    set('syslog-transport', 'tcp');
+    set('syslog-port', '1514');
+    set('syslog-facility', 'local3');
+  })()`);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/syslog.png`, '#syslog-fields');
+  await d.js('document.getElementById("notify-apply").click()');
+  await d.until('document.getElementById("notify-apply").disabled && notifyInfo.settings.syslog');
+  const kept = JSON.parse(await d.js('(async () => JSON.stringify((await (await fetch("/api/notify")).json()).notify.settings.syslog))()'));
+  assert.deepEqual(kept, { server: 'logs.home.arpa', port: 1514, transport: 'tcp', facility: 'local3', level: 'info' });
+  await d.js('document.getElementById("syslog-on").click(); document.getElementById("notify-apply").click()');
+  await d.until('!notifyInfo.settings.syslog');
 });
 
 test('deleted files are looked for, chosen and brought back', async () => {
@@ -1841,7 +2025,7 @@ nodeTest('a guide replaces the missing disk', { timeout: 300000 }, async () => {
   await own.load();
   await own.login();
   await own.load('storage/actions');
-  await own.until('document.querySelectorAll("#actions-body .card").length === 6');
+  await own.until('document.querySelectorAll("#actions-body .card").length === 7');
   await own.go('storage/actions/replace');
   await own.until(`${step()} === "Which Disk?"`);
   await own.js('document.querySelector("#actions-body input[value=\\"disk 3\\"]").click()');

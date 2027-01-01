@@ -75,6 +75,10 @@ pub struct Plan {
 /// that a version that knows only of disks waits, and moves nothing.
 const NO_SLOT: usize = 100_000;
 
+/// The number in the place of a disk's for a pool, where a share is moved into
+/// one.
+pub const POOL_SLOT: usize = 200_000;
+
 /// The emptying of a disk, or the move of a share into its array.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyStatus {
@@ -153,8 +157,8 @@ impl EmptyStatus {
         }
     }
 
-    /// The files of `share`, wherever they are, brought into the array with the
-    /// UUID `array`, which it belongs to; to be planned.
+    /// The files of `share`, wherever they are, brought into the array or the
+    /// pool with the UUID `array`, which it belongs to; to be planned.
     pub fn for_share(array: String, share: &str) -> EmptyStatus {
         EmptyStatus {
             disk: format!("share {share}"),
@@ -361,7 +365,11 @@ impl Planner {
             *self.out.entry(share.name.clone()).or_default() += size;
             return;
         };
-        *here.to.entry(format!("disk {}", slot + 1)).or_default() += size;
+        let name = match slot {
+            POOL_SLOT => "the pool".to_string(),
+            _ => format!("disk {}", slot + 1),
+        };
+        *here.to.entry(name).or_default() += size;
         if let Some(r) = self.rooms.iter_mut().find(|r| r.slot == slot) {
             r.free = r.free.saturating_sub(size);
         }

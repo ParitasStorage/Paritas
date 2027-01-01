@@ -286,6 +286,54 @@ pub struct Push {
     pub level: Level,
 }
 
+/// How syslog messages are sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// A datagram for each: nobody says if one is lost.
+    #[default]
+    Udp,
+    /// A connection, each message with its length before it (RFC 6587).
+    Tcp,
+}
+
+/// The facilities a message can be given as, by their numbers.
+pub const FACILITIES: [(&str, u8); 10] = [
+    ("user", 1),
+    ("daemon", 3),
+    ("local0", 16),
+    ("local1", 17),
+    ("local2", 18),
+    ("local3", 19),
+    ("local4", 20),
+    ("local5", 21),
+    ("local6", 22),
+    ("local7", 23),
+];
+
+/// A syslog server, such as rsyslog, Graylog, Splunk or a firewall's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Syslog {
+    /// Its name or address.
+    pub server: String,
+    /// Its port; 514 if not given.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// How messages are sent.
+    #[serde(default)]
+    pub transport: Transport,
+    /// What kind of sender they are filed under: one of [`FACILITIES`].
+    #[serde(default = "default_facility")]
+    pub facility: String,
+    /// The lowest level sent.
+    #[serde(default)]
+    pub level: Level,
+}
+
+fn default_facility() -> String {
+    "daemon".into()
+}
+
 /// Where notifications go, and when disks count as full.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -295,6 +343,9 @@ pub struct Settings {
     /// Push destinations.
     #[serde(default)]
     pub push: Vec<Push>,
+    /// A syslog server, if set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syslog: Option<Syslog>,
     /// A disk this full (percent) is a warning; 0 never.
     #[serde(default = "default_usage_warning")]
     pub usage_warning: u8,
@@ -339,6 +390,7 @@ impl Default for Settings {
         Settings {
             email: None,
             push: Vec::new(),
+            syslog: None,
             usage_warning: default_usage_warning(),
             usage_alert: default_usage_alert(),
             quiet: None,
@@ -391,6 +443,18 @@ impl Settings {
             }
             if e.username.is_empty() != e.password.is_empty() {
                 return Err("email: give both a user name and a password, or neither".into());
+            }
+        }
+        if let Some(s) = &self.syslog {
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+            if s.server.is_empty() || !s.server.chars().all(plain) {
+                return Err(format!("syslog: '{}' is not a server's name", s.server));
+            }
+            if s.port == Some(0) {
+                return Err("syslog: the port cannot be 0".into());
+            }
+            if !FACILITIES.iter().any(|(name, _)| *name == s.facility) {
+                return Err(format!("syslog: '{}' is not a facility", s.facility));
             }
         }
         for p in &self.push {
@@ -807,6 +871,89 @@ pub fn send_push(
     }
 }
 
+/// A time as syslog has it: `2026-12-12T14:05:09Z`.
+fn syslog_time(secs: u64) -> String {
+    let text = format_time(secs);
+    let minute = text.trim_end_matches(" UTC").replace(' ', "T");
+    format!("{minute}:{:02}Z", secs % 60)
+}
+
+/// `n` as a syslog message (RFC 5424), on one line: many servers keep a line
+/// for each.
+fn syslog_message(s: &Syslog, host: &str, n: &Notification) -> String {
+    let facility = FACILITIES.iter().find(|(name, _)| *name == s.facility);
+    let severity = match n.level {
+        Level::Alert => 1,
+        Level::Warning => 4,
+        Level::Info => 6,
+    };
+    let priority = facility.map_or(3, |(_, n)| *n) * 8 + severity;
+    // A host's name has no spaces there.
+    let host: String = host
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(255)
+        .collect();
+    let host = if host.is_empty() { "-" } else { &host };
+    let text = match n.body.trim() {
+        "" => n.subject.clone(),
+        body => format!("{}: {body}", n.subject),
+    };
+    let text: Vec<&str> = text.split_whitespace().collect();
+    // The mark says that the text is UTF-8.
+    format!(
+        "<{priority}>1 {} {host} paritas - {} - \u{feff}{}",
+        syslog_time(n.time),
+        n.level.name(),
+        text.join(" ")
+    )
+}
+
+/// Sends `n` to a syslog server.
+pub fn send_syslog(s: &Syslog, host: &str, n: &Notification) -> Result<(), String> {
+    use std::io::Write;
+    use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            "no answer in time".to_owned()
+        }
+        std::io::ErrorKind::ConnectionRefused => "it takes no connections on that port".to_owned(),
+        _ => format!("network error: {e}"),
+    };
+    let port = s.port.unwrap_or(514);
+    let all = (s.server.as_str(), port).to_socket_addrs();
+    let all: Vec<_> = all.map_or(Vec::new(), |a| a.collect());
+    let mut message = syslog_message(s, host, n);
+    let mut why = "its address was not found (DNS)".to_owned();
+    for to in all {
+        let sent = match s.transport {
+            Transport::Udp => {
+                // Every server takes this much (RFC 5426).
+                let mut end = message.len().min(2048);
+                while !message.is_char_boundary(end) {
+                    end -= 1;
+                }
+                message.truncate(end);
+                let own = if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                UdpSocket::bind(own)
+                    .and_then(|socket| socket.send_to(message.as_bytes(), to))
+                    .map(drop)
+            }
+            Transport::Tcp => TcpStream::connect_timeout(&to, SEND_TIMEOUT).and_then(|mut c| {
+                c.set_write_timeout(Some(SEND_TIMEOUT))?;
+                c.write_all(format!("{} {message}", message.len()).as_bytes())?;
+                c.flush()?;
+                c.shutdown(std::net::Shutdown::Write)
+            }),
+        };
+        match sent {
+            Ok(()) => return Ok(()),
+            Err(e) => why = failed(e),
+        }
+    }
+    Err(why)
+}
+
 /// Sends `n` by email.
 pub fn send_email(
     e: &Email,
@@ -882,8 +1029,12 @@ pub fn destinations(settings: &Settings) -> Vec<(String, Level)> {
         .iter()
         .map(|e| ("email".to_owned(), e.level))
         .chain(settings.push.iter().map(|p| (p.service.label(), p.level)))
+        .chain(settings.syslog.iter().map(|s| (SYSLOG.to_owned(), s.level)))
         .collect()
 }
+
+/// How the syslog server is shown among the destinations.
+const SYSLOG: &str = "syslog";
 
 /// Sends `n` to each destination in `settings` that takes its level (all
 /// of them if `every`). Returns how each went.
@@ -917,6 +1068,9 @@ fn deliver_to(
                         s.spawn(move || send_email(e, host, n, authority)),
                     ));
                 }
+            }
+            if let Some(to) = settings.syslog.as_ref().filter(|_| label == SYSLOG) {
+                sends.push((label.clone(), s.spawn(move || send_syslog(to, host, n))));
             }
             for p in settings.push.iter().filter(|p| &p.service.label() == label) {
                 sends.push((
@@ -1650,12 +1804,7 @@ impl Notifier {
         new.check()?;
         new.save(path)?;
         // Destinations removed or changed no longer report old results.
-        let labels: Vec<String> = new
-            .email
-            .iter()
-            .map(|_| "email".to_owned())
-            .chain(new.push.iter().map(|p| p.service.label()))
-            .collect();
+        let labels: Vec<String> = destinations(&new).into_iter().map(|(l, _)| l).collect();
         self.state
             .lock()
             .unwrap()
@@ -1691,7 +1840,7 @@ impl Notifier {
         };
         let results = deliver(&settings, &host, &n, true);
         if results.is_empty() {
-            return Err("nowhere to send to: set up email or a push service first".into());
+            return Err("nowhere to send to: set up email, a push service or syslog first".into());
         }
         self.record(&results);
         // A failing destination that works again gets what it missed now.
@@ -2786,6 +2935,70 @@ mod tests {
         assert!(ok(&s).is_ok());
         s.usage_warning = 99;
         assert!(ok(&s).unwrap_err().contains("below"));
+    }
+
+    #[test]
+    fn to_a_syslog_server() {
+        let n = Notification {
+            id: 1,
+            time: 1_797_084_309,
+            level: Level::Warning,
+            subject: "Disk 2 is hot".into(),
+            body: "It has 52 \u{b0}C.\nLook at its fan.".into(),
+            read: false,
+            unsent: Vec::new(),
+            later: None,
+        };
+        let mut to = Syslog {
+            server: "127.0.0.1".into(),
+            facility: "local3".into(),
+            ..Syslog::default()
+        };
+        let said = "<156>1 2026-12-12T14:05:09Z tower paritas - warning - \u{feff}Disk 2 is hot: \
+                    It has 52 \u{b0}C. Look at its fan.";
+        assert_eq!(syslog_message(&to, "tower", &n), said);
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wait = Some(std::time::Duration::from_secs(5));
+        server.set_read_timeout(wait).unwrap();
+        to.port = Some(server.local_addr().unwrap().port());
+        send_syslog(&to, "tower", &n).unwrap();
+        let mut buf = [0; 4096];
+        let got = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..got], said.as_bytes());
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        to.transport = Transport::Tcp;
+        to.port = Some(server.local_addr().unwrap().port());
+        let settings = Settings {
+            syslog: Some(to),
+            ..Settings::default()
+        };
+        settings.check().unwrap();
+        let sent = deliver(&settings, "tower", &n, false);
+        assert_eq!(
+            (sent[0].destination.as_str(), &sent[0].error),
+            ("syslog", &None)
+        );
+        let mut text = String::new();
+        let mut from = server.accept().unwrap().0;
+        std::io::Read::read_to_string(&mut from, &mut text).unwrap();
+        assert_eq!(text, format!("{} {said}", said.len()));
+        // Nobody there: said, and tried again later as any other.
+        drop(server);
+        assert!(deliver(&settings, "tower", &n, false)[0].error.is_some());
+
+        for (server, facility) in [("", "daemon"), ("a b", "daemon"), ("nas", "kern")] {
+            let syslog = Syslog {
+                server: server.into(),
+                facility: facility.into(),
+                ..Syslog::default()
+            };
+            let settings = Settings {
+                syslog: Some(syslog),
+                ..Settings::default()
+            };
+            assert!(settings.check().is_err(), "{server} {facility}");
+        }
     }
 
     #[test]

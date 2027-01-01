@@ -72,6 +72,28 @@ pub enum NotifyCommand {
         #[command(subcommand)]
         action: PushCommand,
     },
+    /// Send notifications to a syslog server. Settings not given are kept.
+    Syslog {
+        /// Stop sending them there.
+        #[arg(long, conflicts_with_all = ["server", "port", "transport", "facility", "level"])]
+        off: bool,
+        /// The server's name or address.
+        #[arg(long)]
+        server: Option<String>,
+        /// Its port, if not 514.
+        #[arg(long)]
+        port: Option<u16>,
+        /// How messages are sent.
+        #[arg(long, value_parser = ["udp", "tcp"])]
+        transport: Option<String>,
+        /// What the server files them under: user, daemon, or local0 to
+        /// local7.
+        #[arg(long)]
+        facility: Option<String>,
+        /// The least level sent.
+        #[arg(long, value_parser = ["info", "warning", "alert"])]
+        level: Option<String>,
+    },
     /// When a data disk counts as full, in percent: a warning, then an
     /// alert (0: never).
     DiskFull {
@@ -434,6 +456,46 @@ pub fn notify_cmd(action: NotifyCommand) -> CmdResult {
             }
             save(s)
         }
+        NotifyCommand::Syslog {
+            off,
+            server,
+            port,
+            transport,
+            facility,
+            level: l,
+        } => {
+            let mut s = settings()?;
+            if off {
+                s.syslog = None;
+                return save(s);
+            }
+            if s.syslog.is_none() && server.is_none() {
+                return Err("give --server to set up syslog".into());
+            }
+            let to = s.syslog.get_or_insert_with(|| notify::Syslog {
+                facility: "daemon".into(),
+                ..notify::Syslog::default()
+            });
+            if let Some(v) = server {
+                to.server = v;
+            }
+            if port.is_some() {
+                to.port = port;
+            }
+            if let Some(v) = transport {
+                to.transport = match v.as_str() {
+                    "tcp" => notify::Transport::Tcp,
+                    _ => notify::Transport::Udp,
+                };
+            }
+            if let Some(v) = facility {
+                to.facility = v;
+            }
+            if let Some(v) = l {
+                to.level = level(&v);
+            }
+            save(s)
+        }
         NotifyCommand::When { quiet, digest } => {
             let mut s = settings()?;
             match quiet.as_deref() {
@@ -542,6 +604,20 @@ fn print_settings(info: &notify::NotifyInfo) {
         pct(s.usage_warning),
         pct(s.usage_alert)
     );
+    match &s.syslog {
+        Some(to) => println!(
+            "syslog:    {} port {} over {}, as {}, from {}",
+            to.server,
+            to.port.unwrap_or(514),
+            match to.transport {
+                notify::Transport::Udp => "UDP",
+                notify::Transport::Tcp => "TCP",
+            },
+            to.facility,
+            to.level.name()
+        ),
+        None => println!("syslog:    off"),
+    }
     match &s.quiet {
         Some(q) => println!("quiet:     from {} to {}: alerts only", q.from, q.to),
         None => println!("quiet:     never"),

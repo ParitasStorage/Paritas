@@ -48,6 +48,7 @@ impl Shared<'_> {
                     .into_iter()
                     .map(|(slot, at)| (member_name(Member::Data(slot)), at)),
             )
+            .chain(self.mounted_pools().into_iter().map(|(p, at)| (p.name, at)))
             .collect()
     }
 

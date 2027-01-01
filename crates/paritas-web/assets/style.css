@@ -885,6 +885,36 @@ button.bell { border: none; background: none; cursor: pointer; font: inherit; }
 .bell-all { display: block; text-align: center; padding-top: 0.5rem; border-top: 1px solid var(--border); color: var(--accent); font-weight: 600; font-size: 0.9rem; text-decoration: none; }
 .bell-all:hover { text-decoration: underline; }
 
+/* Quick Actions, as the bell's menu. */
+.quick { gap: 0.4rem; padding: 0.35rem 0.55rem; font-size: 0.85rem; font-weight: 600; }
+.quick-menu { width: min(300px, calc(100vw - 1.5rem)); padding: 0.4rem; }
+.quick-menu .note { margin: 0.4rem 0.6rem; }
+.quick-menu [role="group"] + [role="group"] { margin-top: 0.35rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }
+.quick-item {
+  display: block;
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.quick-item:hover, .quick-item:focus-visible { background: var(--off-bg); }
+.quick-item:focus-visible { outline: 2px solid var(--busy); outline-offset: -2px; }
+.quick-item strong { display: block; font-size: 0.92rem; }
+.quick-item small { color: var(--muted); }
+.quick-item.danger strong { color: var(--crit); }
+@media (max-width: 760px) {
+  .quick { padding: 0.35rem; }
+  .quick-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* At the edge of the screen, wherever its button is. */
+  #quick-wrap { position: static; }
+  .quick-menu { top: 3.4rem; right: 0.75rem; }
+}
+
 /* Creating the array */
 dialog.wide { width: min(860px, calc(100vw - 2rem)); }
 /* Storage › Assign Disks: one row a slot, a disk chosen in each empty one */

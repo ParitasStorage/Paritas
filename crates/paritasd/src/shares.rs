@@ -97,6 +97,9 @@ pub struct ShareConfig {
     /// only. The first one if `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub array: Option<String>,
+    /// The pool it belongs to instead, by UUID (see [`crate::pools`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     /// The data disks it may use, by number (1 for disk 1); all of its array
     /// if `None`.
     #[serde(default)]
@@ -348,6 +351,19 @@ mod sys {
         host_path(&point.join(".mergerfs"))
     }
 
+    fn get(point: &Path, key: &str) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let file = control_file(point);
+        let c_path = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
+        let c_key = std::ffi::CString::new(format!("user.mergerfs.{key}")).ok()?;
+        let mut buf = vec![0_u8; 64 << 10];
+        let (to, most) = (buf.as_mut_ptr().cast(), buf.len());
+        // SAFETY: valid C strings and a buffer of the given length.
+        let n = unsafe { libc::getxattr(c_path.as_ptr(), c_key.as_ptr(), to, most) };
+        buf.truncate(usize::try_from(n).ok()?);
+        String::from_utf8(buf).ok()
+    }
+
     fn set(point: &Path, key: &str, value: &str) -> Result<(), String> {
         use std::os::unix::ffi::OsStrExt;
         let file = control_file(point);
@@ -445,7 +461,14 @@ mod sys {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let path = host_path(dir);
         let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
-        match std::fs::DirBuilder::new().mode(0o755).create(&path) {
+        // In a pool each is a volume of its own, for snapshots of it alone.
+        let made = match dir.parent().is_some_and(in_pool) && !path.exists() {
+            true => crate::mirror::btrfs(&["subvolume", "create", &dir.to_string_lossy()])
+                .map(drop)
+                .map_err(std::io::Error::other),
+            false => std::fs::DirBuilder::new().mode(0o755).create(&path),
+        };
+        match made {
             Ok(()) => {
                 let gid = crate::exports::lookup_id("/etc/group", "users").unwrap_or(100);
                 std::os::unix::fs::chown(&path, Some(0), Some(gid)).map_err(fail)?;
@@ -455,6 +478,12 @@ mod sys {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(fail(e)),
         }
+    }
+
+    /// Whether `place` is where a pool is mounted.
+    fn in_pool(place: &Path) -> bool {
+        let above = place.parent().and_then(Path::file_name);
+        above == Some(std::ffi::OsStr::new(crate::pools::POOLS_DIR))
     }
 
     /// The share folders at the top of the filesystem mounted on `disk`.
@@ -483,15 +512,41 @@ mod sys {
         start_mergerfs(&options, &list, point)
     }
 
+    /// The folder, beside the shares, that one shows whose disks are all away.
+    const NOTHING: &str = ".nothing";
+
+    /// Has the share mounted on `point` show an empty folder, where nothing can
+    /// be written, before its disks go away. Without any folder there it could
+    /// not be given others later, and would have to be mounted anew, which a
+    /// container that uses it does not see.
+    pub fn show_nothing(point: &Path) -> Result<(), String> {
+        let nothing = point.parent().unwrap_or(point).join(NOTHING);
+        make_dir(&nothing)?;
+        set(point, "branches", &read_only_list(&[nothing])?)
+    }
+
     /// Shows the folders `there` as one, read-only, on `point`: a share's
     /// snapshots on each disk. What is mounted there already is brought up to
     /// date.
     pub fn show_read_only(name: &str, there: &[PathBuf], point: &Path) -> Result<(), String> {
-        // Each read-only, not the whole: that would refuse a change of the
-        // branches as well.
+        // Each read-only, which refuses new files and deletions. Writing to a
+        // file that is there it does not: that the whole mount refuses. It
+        // would refuse a change of the branches as well, which seldom is.
         let list = read_only_list(there)?;
+        let whole = |how: &str| {
+            let options = format!("remount,bind,{how}");
+            let options = ["-o".as_ref(), options.as_ref(), point.as_os_str()];
+            crate::fs::host_run("mount", &options)
+        };
         if is_mount_point(point) {
-            return set(point, "branches", &list);
+            if is_read_only(point) {
+                if get(point, "branches").as_deref() == Some(&list) {
+                    return Ok(());
+                }
+                whole("rw")?;
+            }
+            let done = set(point, "branches", &list);
+            return whole("ro").and(done);
         }
         if let Some(above) = point.parent() {
             make_dir(above)?;
@@ -501,7 +556,19 @@ mod sys {
         let options = format!(
             "cache.files=off,noforget,inodecalc=path-hash,fsname=share:snapshots-of-{name}"
         );
-        start_mergerfs(&options, &list, point)
+        start_mergerfs(&options, &list, point)?;
+        whole("ro").inspect_err(|_| drop(crate::fs::unmount(point)))
+    }
+
+    /// Whether what is mounted on `point` is read-only as a whole.
+    fn is_read_only(point: &Path) -> bool {
+        let info = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+        let line = info.lines().find(|l| {
+            let at = l.split(' ').nth(4).map(crate::fs::unescape);
+            at.is_some_and(|at| Path::new(&at) == point)
+        });
+        let options = line.and_then(|l| l.split(' ').nth(5));
+        options.is_some_and(|o| o.split(',').any(|o| o == "ro"))
     }
 
     /// How systemd is asked to start a share. At a shutdown it does not end it:

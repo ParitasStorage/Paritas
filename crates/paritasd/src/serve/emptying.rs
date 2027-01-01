@@ -70,8 +70,16 @@ impl Shared<'_> {
     /// The emptying of a disk of this array, if there is one.
     pub(super) fn emptying(&self) -> Option<EmptyStatus> {
         let all = self.arrays();
-        all.iter()
-            .find_map(|one| self.options.emptying.status(&one.array.uuid()))
+        let found = all
+            .iter()
+            .find_map(|one| self.options.emptying.status(&one.array.uuid()));
+        // A share may be moved into a pool.
+        found.or_else(|| {
+            let pools = self.pools_kept().pools;
+            pools
+                .iter()
+                .find_map(|p| self.options.emptying.status(&p.uuid))
+        })
     }
 
     /// The slot of the disk that gets no new files, being emptied.
@@ -110,9 +118,13 @@ impl Shared<'_> {
         let shares = self.share_configs()?;
         let config = shares.iter().find(|(c, _)| c.name == share);
         let (config, _) = config.ok_or_else(|| format!("there is no share {share}"))?;
-        let one = self
-            .array_of(config)
-            .ok_or_else(|| format!("the array of the share {share} is not started"))?;
+        let into = match &config.pool {
+            Some(_) => self.pool_of(config).map(|(p, _)| p.uuid),
+            None => self.array_of(config).map(|one| one.array.uuid()),
+        };
+        let into = into.ok_or_else(|| {
+            format!("the array or the pool that the share {share} belongs to is not in use")
+        })?;
         if let Some(s) = self.emptying().filter(EmptyStatus::accepted) {
             return Err(match s.phase {
                 Phase::Moving => {
@@ -127,10 +139,10 @@ impl Shared<'_> {
         if self.emptying_busy.load(Ordering::SeqCst) && self.options.emptying.cancelled() {
             return Err("still ending the last one: try again in a moment".into());
         }
-        let new = EmptyStatus::for_share(one.array.uuid(), share);
+        let new = EmptyStatus::for_share(into, share);
         self.options.emptying.set(Some(new))?;
         Ok(format!(
-            "looking for the files of {share} outside its array"
+            "looking for the files of {share} that are not where it belongs"
         ))
     }
 
@@ -209,8 +221,8 @@ impl Shared<'_> {
         }
         let said = match &s.share {
             Some(share) => format!(
-                "the files of {share} are being moved into its array, in the background: it can be \
-                 used meanwhile"
+                "the files of {share} are being moved to where it belongs, in the background: it can \
+                 be used meanwhile"
             ),
             None => format!(
                 "{} is being emptied, in the background, and gets no new files",
@@ -281,6 +293,17 @@ impl Shared<'_> {
     fn emptying_disks(&self, s: &EmptyStatus) -> (Vec<PathBuf>, Vec<(usize, PathBuf)>) {
         let mounted = self.mounted_disks();
         let share = s.share.as_ref().and_then(|_| self.emptied_shares(s).pop());
+        let has = |share: &ShareConfig, at: &Path| host_path(&at.join(&share.name)).is_dir();
+        if let Some(share) = share.as_ref().filter(|c| c.pool.is_some()) {
+            let Some((_, into)) = self.pool_of(share) else {
+                return (Vec::new(), Vec::new());
+            };
+            let disks = mounted.into_iter().map(|(_, p)| p);
+            let pools = self.mounted_pools().into_iter().map(|(_, p)| p);
+            let all = self.cache_point().into_iter().chain(disks).chain(pools);
+            let from = all.filter(|p| *p != into && has(share, p)).collect();
+            return (from, vec![(crate::empty::POOL_SLOT, into)]);
+        }
         let into = match &share {
             Some(share) => self.array_of(share),
             None if s.share.is_none() => Some(self.whose(s.slot)),
@@ -303,6 +326,13 @@ impl Shared<'_> {
                 None => *slot == s.slot,
             })
             .map(|(_, p)| p.clone())
+            // Out of a pool, too.
+            .chain(
+                self.mounted_pools()
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .filter(|p| share.as_ref().is_some_and(|share| has(share, p))),
+            )
             .collect();
         let to = mounted
             .into_iter()
@@ -532,14 +562,9 @@ impl Shared<'_> {
             return Pass::Stopped;
         };
         let (from, targets) = self.emptying_disks(&s);
-        let into = || {
-            self.emptied_shares(&s)
-                .pop()
-                .and_then(|c| self.array_of(&c))
-        };
-        if (from.is_empty() && s.share.is_none()) || (s.share.is_some() && into().is_none()) {
+        if (from.is_empty() && s.share.is_none()) || (s.share.is_some() && targets.is_empty()) {
             let what = match s.share {
-                Some(_) => "its array is not started".into(),
+                Some(_) => "where it belongs is not in use".into(),
                 None => format!("{} is not mounted", s.disk),
             };
             self.emptying_waiting(Some(what));
@@ -700,16 +725,15 @@ impl Shared<'_> {
                 }
                 notifier.notify(
                     crate::notify::Level::Info,
-                    format!("The share {share} is in its array"),
-                    format!("{moved}. None of its files is on another array's disks any more."),
+                    format!("The share {share} is where it belongs"),
+                    format!("{moved}. None of its files is anywhere else any more."),
                 );
             } else {
                 notifier.notify(
                     crate::notify::Level::Warning,
                     format!("The share {share} was not moved wholly"),
                     format!(
-                        "{moved}, and {} stay on another array's disks: {}. They are in the share all \
-                         the same. Close what uses them, and try again on the Shares page.",
+                        "{moved}, and {} stay where they were: {}. They are in the share all the same. Close what uses them, and try again on the Shares page.",
                         s.left_count,
                         s.left[..s.left.len().min(5)].join("; ")
                     ),

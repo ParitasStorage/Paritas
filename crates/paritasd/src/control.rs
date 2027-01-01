@@ -735,6 +735,16 @@ pub enum Request {
         #[serde(default)]
         name: Option<String>,
     },
+    /// The pools, and those on connected disks that are not known here (see
+    /// [`crate::pools`]).
+    Pools,
+    /// Make a pool, or do something to one.
+    ActOnPool {
+        /// What it is called, or its UUID.
+        pool: String,
+        /// What is done.
+        act: crate::pools::PoolAct,
+    },
     /// Who may reach the server (see [`crate::allowlist`]).
     Allowlist,
     /// Change who may reach the server.
@@ -1224,6 +1234,7 @@ impl Request {
                 | Request::ActOnRemote { .. }
                 | Request::SetAllowlist { .. }
                 | Request::ActOnArray { .. }
+                | Request::ActOnPool { .. }
                 | Request::SetSpinUp { .. }
                 | Request::TailscaleLogin { .. }
                 | Request::TailscaleLogout
@@ -1264,6 +1275,7 @@ impl Request {
         matches!(
             self,
             Request::Status
+                | Request::Pools
                 | Request::Disks
                 | Request::Shares
                 | Request::Snapshots { .. }
@@ -1444,6 +1456,8 @@ pub enum Response {
     SpinUp(Box<crate::spinup::SpinUpInfo>),
     /// The answer to [`Request::Allowlist`].
     Allowlist(Box<crate::allowlist::AllowlistInfo>),
+    /// The answer to [`Request::Pools`].
+    Pools(Vec<crate::pools::PoolStatus>),
     /// The answer to [`Request::Arrays`].
     Arrays(Vec<crate::arrays::ArrayInfo>),
     /// The answer to [`Request::MirrorReceiving`].

@@ -579,6 +579,7 @@ pub struct Demo {
     vms: crate::demo_vms::DemoVms,
     tailscale: crate::demo_tailscale::DemoTailscale,
     remotes: crate::demo_remotes::DemoRemotes,
+    pools: crate::demo_pools::DemoPools,
     undelete: crate::demo_undelete::DemoUndelete,
     /// What the array was called by the user; *Main* before.
     array_name: Mutex<Option<String>>,
@@ -831,6 +832,15 @@ impl Demo {
 }
 
 impl Demo {
+    /// The shares in pools, each with its pool's UUID.
+    fn pooled_shares(&self) -> Vec<(String, String)> {
+        let shares = self.shares().ok().flatten().unwrap_or_default();
+        shares
+            .into_iter()
+            .filter_map(|s| Some((s.config.pool?, s.config.name)))
+            .collect()
+    }
+
     /// The unassigned disk at `disk`, if the cache can be on it.
     fn disk_for_cache(&self, disk: &Path, erase: bool) -> Result<DiskInfo, String> {
         let spares = self.disks()?;
@@ -1414,7 +1424,8 @@ impl Backend for Demo {
         let state = self.state.lock().unwrap();
         let mut spares = Demo::spares(&state, self.cache.disk().as_deref());
         let second = self.cache.second_disk();
-        spares.retain(|d| Some(&d.path) != second.as_ref());
+        let pooled = self.pools.disks();
+        spares.retain(|d| Some(&d.path) != second.as_ref() && !pooled.contains(&d.path));
         Ok(spares)
     }
 
@@ -1656,6 +1667,7 @@ impl Backend for Demo {
             snapshots: Default::default(),
             transfers: Default::default(),
             cache: Default::default(),
+            pools: Default::default(),
             emptying: Default::default(),
             growing: Default::default(),
         };
@@ -1772,7 +1784,10 @@ impl Backend for Demo {
                         })
                         .map(|(_, d)| d)
                         .collect();
-                    let mut on_disks: Vec<String> = if configured {
+                    let pool = config.pool.as_deref().and_then(|p| self.pools.name_of(p));
+                    let mut on_disks: Vec<String> = if let Some(name) = pool {
+                        vec![name]
+                    } else if configured {
                         usable.iter().map(|d| d.name.clone()).collect()
                     } else {
                         vec!["disk 1".into()]
@@ -2524,6 +2539,18 @@ impl Backend for Demo {
             served: running.is_some(),
             devices: members.iter().filter_map(|m| m.disk.clone()).collect(),
         }])
+    }
+
+    fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
+        if self.status()?.is_none() {
+            return Err("the array is stopped: start it first".into());
+        }
+        Ok(self.pools.list(&self.pooled_shares()))
+    }
+
+    fn act_on_pool(&self, pool: &str, act: paritasd::pools::PoolAct) -> Result<String, String> {
+        let spares = self.disks()?;
+        self.pools.act(pool, &act, &spares, &self.pooled_shares())
     }
 
     fn act_on_array(

@@ -592,6 +592,7 @@
   const firstParity = () => hasArray() && (noParity() || (chosen('parity').started && members().filter(isParity).length === 1));
 
   const GUIDES = [
+    { id: 'array', title: 'Create a New Array', get text() { return hasArray() ? 'Another set of disks with parity of its own, beside the one there is: for SSDs, or files that are kept apart.' : 'Choose the disks that hold your files, and those whose parity protects them.'; }, go: () => (hasArray() ? paritasAssign.make() : (location.hash = '#/storage/assign')), not: () => (hasArray() && !running() ? 'Start the array first.' : ''), instead: ['Another is made beside it while it runs: ', link('#/storage', 'start it'), ' first.'] },
     { id: 'replace', title: 'Replace a Failing Disk', get text() { return `A disk is missing, or getting worse. ${noParity() ? 'A new one takes its place, with its files if it still works.' : 'Its files stay available while a new one takes its place.'}`; }, steps: replaceSteps },
     { id: 'add', title: 'Add a Disk', text: 'More room for files: a new data disk beside the others.', steps: () => addSteps(false) },
     { id: 'larger', title: 'Move to a Larger Disk', get text() { return `A small disk makes way for a larger one, with its files.${noParity() ? '' : ' Parity goes first.'}`; }, steps: largerSteps },
@@ -611,18 +612,24 @@
   function overview() {
     $('actions-title').textContent = 'Actions';
     $('actions-crumbs').replaceChildren(link('#/storage', 'Storage'), ' ', el('span', { ariaHidden: 'true' }, '›'));
-    if (!hasArray()) {
-      return [callout('info', p('There is no array yet. ', link('#/storage/assign', 'Create it'), ' first: then these lead you through what comes later.'))];
-    }
     return [
-      note('Each leads you step by step, tells you what it does before it does it, and goes on where it was if you come back later.'),
+      note(!hasArray() ? 'There is no array yet: with the first one, more of these are here, for what comes later.' : 'Each leads you step by step, tells you what it does before it does it, and goes on where it was if you come back later.'),
       el(
         'nav',
         { className: 'cards', ariaLabel: 'Actions' },
-        ...GUIDES.map((g) => {
+        ...GUIDES.filter((g) => hasArray() || g.id === 'array').map((g) => {
           const not = g.not && g.not();
           const tag = begun(g.id) ? el('span', { className: 'badge busy' }, 'Begun') : not ? el('span', { className: 'badge off' }, not) : null;
-          return el('a', { className: 'card', href: `#/storage/actions/${g.id}` }, el('span', { className: 'card-title' }, g.title, tag ? ' ' : null, tag), el('span', { className: 'card-text' }, g.text));
+          const card = el('a', { className: 'card', href: `#/storage/actions/${g.id}` }, el('span', { className: 'card-title' }, g.title, tag ? ' ' : null, tag), el('span', { className: 'card-text' }, g.text));
+          // Straight to the disks, with nothing between that the browser's Back
+          // would have to pass.
+          if (g.go && !not) {
+            card.addEventListener('click', (event) => {
+              event.preventDefault();
+              g.go();
+            });
+          }
+          return card;
         }),
       ),
     ];
@@ -633,7 +640,11 @@
     $('actions-crumbs').replaceChildren(link('#/storage', 'Storage'), ' › ', link('#/storage/actions', 'Actions'), ' ', el('span', { ariaHidden: 'true' }, '›'));
     document.title = `${g.title} · Storage › Actions · Paritas`;
     const not = g.not && g.not();
-    if (!hasArray()) return overview().slice(-1);
+    if (g.go && !not) {
+      setTimeout(g.go, 0);
+      return [];
+    }
+    if (!hasArray()) return overview();
     if (not) return [callout('info', p(not, ' ', ...(g.instead || [])), problem || null), buttons(button('Back to Actions', () => (location.hash = '#/storage/actions'), 'secondary'))];
     // Stopped, and not by what is being done here.
     if (!running() && !busy) return [callout('warn', p('The array is stopped. ', link('#/storage', 'Start it'), ' to go on.')), problem ? el('p', { className: 'form-error', role: 'alert' }, problem) : null];
@@ -738,5 +749,5 @@
     problem = '';
   });
 
-  window.paritasActions = { show, names: () => GUIDES.map((g) => [`storage/actions/${g.id}`, g.title]) };
+  window.paritasActions = { show, names: () => GUIDES.filter((g) => !g.go).map((g) => [`storage/actions/${g.id}`, g.title]) };
 })();

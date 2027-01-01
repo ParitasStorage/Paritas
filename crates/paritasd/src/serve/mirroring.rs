@@ -74,7 +74,8 @@ impl Shared<'_> {
         let mirror = config.mirror.clone().unwrap_or_default();
         let since = Instant::now();
         let parts = loop {
-            let parts = mirror::parts(&config.uuid);
+            // Not one that another took the place of, and that is back.
+            let parts = crate::pools::newest(mirror::parts(&config.uuid));
             let there = |id: &String| parts.iter().any(|p| p.id == *id);
             let mut wanted = mirror
                 .ids
@@ -455,7 +456,7 @@ impl Shared<'_> {
         let members = self.array_disks();
         let mirror = config.mirror.clone();
         let old = instead.map(|i| std::fs::canonicalize(i).unwrap_or(i.into()));
-        let disk = usable_disk(disk, erase, &members, &self.cache_disks())?;
+        let disk = usable_disk(disk, erase, &members, &self.disks_beside())?;
         let at = point.to_string_lossy();
         let shown = mirror::shown(&mirror::btrfs(&["filesystem", "show", "--raw", &at])?);
         let need = shown.iter().map(|d| d.bytes).max().unwrap_or(0);

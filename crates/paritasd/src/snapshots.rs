@@ -330,9 +330,11 @@ pub struct Taken {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use tree::GONE;
+#[cfg(target_os = "linux")]
 pub use tree::{
-    Cloner, DEEPEST, Go, Moves, REFLINK, called_by_hand, discard, follow, name_by_hand, renamed,
-    sweep, take, unchanged_since,
+    Cloner, DEEPEST, Go, Moves, REFLINK, called_by_hand, discard, folder_for, follow, name_by_hand,
+    renamed, sweep, take, unchanged_since,
 };
 
 #[cfg(target_os = "linux")]
@@ -357,7 +359,7 @@ mod tree {
     /// Where one is while it is made, and where what is removed is until it
     /// is deleted: in [`DIR`], and only for root.
     const NEW: &str = ".new";
-    const GONE: &str = ".gone";
+    pub(crate) const GONE: &str = ".gone";
 
     /// Folders in more folders than this are left out. Each level takes open
     /// files and memory, and whoever may write to a share decides how many
@@ -737,18 +739,26 @@ mod tree {
         copy.folder(&from, &to, was.as_ref(), 0)?;
         // SAFETY: an open descriptor.
         check(unsafe { libc::syncfs(to.as_raw_fd()) })?;
+        let shown = folder_for(top, share)?;
+        std::fs::rename(&unfinished, &whole)?;
+        shown.sync_all()?;
+        Ok(copy.taken)
+    }
+
+    /// Makes the folder of the snapshots of `share` on the disk mounted at `top`,
+    /// if it is not there.
+    pub fn folder_for(top: &Path, share: &str) -> io::Result<File> {
+        let of_it = own_folders(top)?.join(share);
         std::fs::create_dir_all(&of_it)?;
         let shown = File::open(&of_it)?;
         // Whoever may look into the share may look into them, and nobody else;
         // Samba goes by this folder's rights too.
-        let st = stat_of(&from)?;
+        let st = stat_of(&File::open(top.join(share))?)?;
         // SAFETY: an open descriptor.
         check(unsafe { libc::fchown(shown.as_raw_fd(), st.st_uid, st.st_gid) })?;
         // SAFETY: as above.
         check(unsafe { libc::fchmod(shown.as_raw_fd(), st.st_mode & 0o555 | 0o200) })?;
-        std::fs::rename(&unfinished, &whole)?;
-        shown.sync_all()?;
-        Ok(copy.taken)
+        Ok(shown)
     }
 
     /// Removes the snapshot `called` of `share` on the disk mounted at `top`,

@@ -131,7 +131,7 @@ impl Shared<'_> {
         let (one, member) = self.member(member)?;
         let one = &*one;
         let members = self.array_disks();
-        let cache = self.cache_disks();
+        let cache = self.disks_beside();
         let disk = usable_disk(disk, erase, &members, &cache)?;
         if let Member::Data(slot) = member {
             if self.closed_slot() == Some(slot) {
