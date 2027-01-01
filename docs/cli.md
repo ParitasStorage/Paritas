@@ -1753,7 +1753,7 @@ running, and otherwise changes the system directly.
   takes the login away, at once. `remove` does too. The logins are kept in
   `web-users.json` beside the web password's file (`--password-file`).
 
-### `paritas docker show | enable [--on auto|cache|usb|<DISK>] | disable | updates [--on | --off] | images | registry list | set <ADDRESS> [OPTIONS] | remove <ADDRESS> | prune [--all] [--yes]`
+### `paritas docker show | enable [--on auto|cache|usb|<DISK>|pool:<POOL>] | disable | updates [--on | --off] | images | registry list | set <ADDRESS> [OPTIONS] | remove <ADDRESS> | prune [--all] [--yes]`
 
 Docker, on the Paritas OS (elsewhere, use the system's own Docker: these
 commands then say so). Docker runs while the array is started. Its
@@ -1779,6 +1779,9 @@ of a project takes of the processor (of all its cores together) and the memory. 
     only a cache on two disks survives losing one. In `/mnt/cache/.paritas/docker`, with the
     projects' folders in the share `appdata`, whose new files stay on the cache too while
     Docker's data is there, whatever the share is set to: the mover leaves them alone.
+  - **`pool:<POOL>`**: in a pool (see `paritas pool`), fast and on two or three disks at once, in
+    `/mnt/pools/<POOL>/.paritas/docker`. The share `appdata` belongs to the pool meanwhile, whatever it is set to.
+    While the pool is not in use Docker does not start, and nowhere else; it does by itself once the pool is back.
   - **`usb`**: on the boot stick, in a filesystem image of its own
     (`docker.img` at the stick's top, ext4, mounted on
     `/run/paritas/docker`; the stick's FAT cannot hold Docker's data):
@@ -1935,9 +1938,9 @@ is a file on one data disk (`vms/<name>/disk.qcow2`), protected by parity
 like the rest, which takes space as it is filled. `list` also says what each that is on
 takes of the server's processor (of all its cores together) and memory, as the web page does.
 
-- **`enable [--on auto | disk2]`** lets them run, with their disks on the
-  data disk with the most free space (chosen once, then kept) or the one
-  given; it cannot be changed while there are machines with disks.
+- **`enable [--on auto | disk2 | pool:<POOL>]`** lets them run, with their disks on the
+  data disk with the most free space (chosen once, then kept), the one
+  given, or in a pool, which is the fastest (the share `vms` belongs to it then); it cannot be changed while there are machines with disks.
   **`disable`** shuts them down.
 - **`create <NAME>`** makes one, and **`set <NAME>`** changes one that is
   off. The hardware: `--os linux | windows` (Windows gets a SATA disk and

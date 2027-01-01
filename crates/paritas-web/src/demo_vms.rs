@@ -26,6 +26,8 @@ struct State {
     enabled: bool,
     array: bool,
     location: Location,
+    /// The pool their disks are on, if on one.
+    pool: Option<String>,
     machines: BTreeMap<String, Machine>,
     /// The packages installed.
     installed: Vec<String>,
@@ -65,6 +67,7 @@ impl Default for DemoVms {
             enabled: true,
             array: true,
             location: Location::Auto,
+            pool: None,
             installed: Vec::new(),
             tools: false,
             machines: BTreeMap::from([
@@ -219,9 +222,18 @@ impl DemoVms {
             unavailable: None,
             enabled: s.enabled,
             ready,
-            location: s.location.value(),
-            disk: Some(format!("disk {}", slot + 1)),
-            folder: ready.then(|| format!("/mnt/disk{}/vms", slot + 1)),
+            location: match &s.pool {
+                Some(pool) => format!("{}{pool}", paritasd::pools::WORD),
+                None => s.location.value(),
+            },
+            disk: Some(match &s.pool {
+                Some(pool) => format!("the pool {pool}"),
+                None => format!("disk {}", slot + 1),
+            }),
+            folder: ready.then(|| match &s.pool {
+                Some(pool) => format!("/mnt/pools/{pool}/vms"),
+                None => format!("/mnt/disk{}/vms", slot + 1),
+            }),
             accelerated: true,
             cpus: 8,
             memory_mib: 32 << 10,
@@ -302,11 +314,16 @@ impl DemoVms {
     pub fn set(&self, enabled: Option<bool>, location: Option<String>) -> Result<String, String> {
         let mut s = self.0.lock().unwrap();
         if let Some(words) = location {
-            let new = Location::parse(&words)?;
-            if new != s.location && !s.machines.is_empty() {
+            let pool = words.strip_prefix(paritasd::pools::WORD);
+            let pool = pool.map(str::to_owned);
+            let new = match pool {
+                Some(_) => s.location,
+                None => Location::parse(&words)?,
+            };
+            if (new, &pool) != (s.location, &s.pool) && !s.machines.is_empty() {
                 return Err("there are virtual machines with disks where they are now".into());
             }
-            s.location = new;
+            (s.location, s.pool) = (new, pool);
         }
         s.enabled = enabled.unwrap_or(s.enabled);
         if !s.enabled {

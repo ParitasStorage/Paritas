@@ -293,7 +293,7 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
   their write caches on, and a VM with its host's caches off. The test
   USB sticks may not honour flushes as disks do.
 - **What pools cannot do yet** (2027-01-01: `paritas pool`, *Storage › Pools*). Left:
-  - Docker's data and the virtual machines' disks cannot be put in one, only shares.
+  - Docker's data and the machines' disks are not moved when another place is chosen: Docker begins afresh there.
   - A pool needs an array beside it, which has to be started.
   - Files that are damaged on every disk are named in the system's log only.
   - Which disks are in a pool is not drawn under *Disk Connections*, nor are its disks spun down.

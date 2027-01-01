@@ -120,6 +120,10 @@ pub struct DockerConfig {
     /// For [`Location::Auto`]: the data disk chosen, kept while it is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<usize>,
+    /// The pool it is on, by UUID, whatever `location` says (see
+    /// [`crate::pools`]): a version that knows no pools can read the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     /// Projects not started with Docker.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub manual: BTreeSet<String>,
@@ -1237,13 +1241,16 @@ impl Docker {
                 .ok()
                 .map(|z| z.trim().to_string())
                 .filter(|z| !z.is_empty() && crate::system::check_timezone_name(z).is_ok()),
-            location: config.location.value(),
-            disk: match config.location {
-                Location::Disk(slot) => Some(slot),
-                Location::Auto => config.chosen,
-                Location::Stick | Location::Cache => None,
-            }
-            .map(|s| crate::names::member_name(Member::Data(s))),
+            location: self.place(&config),
+            disk: match (&config.pool, config.location) {
+                (Some(_), _) => self.pool_name(&config).map(|n| format!("the pool {n}")),
+                (None, location) => match location {
+                    Location::Disk(slot) => Some(slot),
+                    Location::Auto => config.chosen,
+                    Location::Stick | Location::Cache => None,
+                }
+                .map(|s| crate::names::member_name(Member::Data(s))),
+            },
             registries: self.registries(),
             graphics: self.has_graphics(),
             rocm: self.has_graphics() && self.programs.host(Path::new("/dev/kfd")).exists(),
@@ -1330,17 +1337,23 @@ impl Docker {
             config.no_update_checks = !on;
         }
         if let Some(location) = location {
-            let new = Location::parse(location)?;
-            if new != config.location {
-                config.chosen = None;
+            match crate::pools::named(location, self.config_file()?) {
+                Some(pool) => config.pool = Some(pool?.uuid),
+                None => {
+                    let new = Location::parse(location)?;
+                    if new != config.location || config.pool.is_some() {
+                        config.chosen = None;
+                    }
+                    (config.location, config.pool) = (new, None);
+                }
             }
-            config.location = new;
         }
         if let Some(enabled) = enabled {
             config.enabled = enabled;
         }
         self.save_config(&config)?;
-        if (config.enabled, config.location) == (before.enabled, before.location) {
+        let moved = (config.location, &config.pool) != (before.location, &before.pool);
+        if config.enabled == before.enabled && !moved {
             // Nothing the engine has to be started again for, unless it is
             // not running as it should be.
             if config.no_update_checks != before.no_update_checks {
@@ -1365,12 +1378,12 @@ impl Docker {
         }
         if let Err(e) = self.start_engine() {
             // Moved where it cannot run: back where it was, if it ran there.
-            if before.enabled && before.location != config.location {
+            if before.enabled && moved {
                 self.save_config(&before)?;
                 if self.start_engine().is_ok() {
                     return Err(format!(
                         "{e}: Docker's data stays where it was ({})",
-                        before.location.value()
+                        self.place(&before)
                     ));
                 }
             }
@@ -1433,6 +1446,7 @@ impl Docker {
                 .clone()
                 .ok_or("the array is stopped")?;
             let running = match config.location {
+                _ if config.pool.is_some() => self.on_pool(&mount_root, &config)?,
                 Location::Stick => self.mount_stick()?,
                 Location::Cache => self.on_cache(&mount_root)?,
                 Location::Disk(slot) => self.on_disk(&mount_root, slot)?,
@@ -1505,6 +1519,45 @@ impl Docker {
         })
     }
 
+    /// The UUID of the pool that Docker's data is on, also while it is off.
+    pub fn pool(&self) -> Option<String> {
+        self.config.as_ref()?;
+        self.config().pool
+    }
+
+    fn pool_name(&self, config: &DockerConfig) -> Option<String> {
+        let (uuid, file) = (config.pool.as_ref()?, self.config.as_ref()?);
+        let its = crate::pools::kept(uuid, file, Path::new("/"));
+        its.ok().map(|(name, _)| name)
+    }
+
+    /// Where its data is, as it is given: `disk2`, `pool:Fast`.
+    fn place(&self, config: &DockerConfig) -> String {
+        match &config.pool {
+            None => config.location.value(),
+            Some(uuid) => {
+                let name = self.pool_name(config);
+                format!("{}{}", crate::pools::WORD, name.as_ref().unwrap_or(uuid))
+            }
+        }
+    }
+
+    /// Docker on its pool, which must be mounted.
+    fn on_pool(&self, mount_root: &Path, config: &DockerConfig) -> Result<Running, String> {
+        let uuid = config.pool.as_deref().unwrap_or_default();
+        let (name, root) = crate::pools::kept(uuid, self.config_file()?, mount_root)?;
+        if !self.programs.mounted(&root) {
+            return Err(format!(
+                "the pool {name}, which holds Docker's data, is not in use"
+            ));
+        }
+        Ok(Running {
+            root,
+            slot: None,
+            stick: false,
+        })
+    }
+
     /// Docker on the cache, which must be mounted.
     fn on_cache(&self, mount_root: &Path) -> Result<Running, String> {
         let root = crate::cache::mount_point(mount_root);
@@ -1529,7 +1582,8 @@ impl Docker {
     /// Whether Docker's data is on the cache, also while it is off: its
     /// share [`APPDATA`] is kept there then, and the cache is needed.
     pub fn is_on_cache(&self) -> bool {
-        self.config.is_some() && self.config().location == Location::Cache
+        let config = self.config();
+        self.config.is_some() && config.location == Location::Cache && config.pool.is_none()
     }
 
     /// For [`Location::Auto`]: the disk chosen before if it is mounted,
@@ -2038,6 +2092,56 @@ mod tests {
     /// it, Docker stayed where it was, but was said to have moved.
     /// The engine gave up on a container, whose program ended: only what was
     /// mounted for it is left, which holds the disk.
+    /// On a pool, which is named and kept by its UUID: under another name it is
+    /// the same. One that is away is not replaced by another place.
+    #[test]
+    fn on_a_pool() {
+        let dir = std::env::temp_dir().join(format!("paritas-docker-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("mnt");
+        let keep = |name: &str| {
+            let pool = crate::pools::Pool {
+                uuid: "u-1".into(),
+                name: name.into(),
+                ..Default::default()
+            };
+            let file = crate::pools::PoolsFile { pools: vec![pool] };
+            file.save(&dir.join("pools.json")).unwrap();
+        };
+        keep("Tank");
+        let fake = Fake {
+            root: dir.clone(),
+            ..Fake::default()
+        };
+        let mounts = fake.mounts.clone();
+        let docker = Arc::new(Docker::with_programs(
+            Some(dir.join("docker.json")),
+            dir.join("compose"),
+            Box::new(fake),
+        ));
+        assert!(docker.set(Some(true), Some("pool:Other"), None).is_err());
+        docker.set(Some(true), Some("pool:tank"), None).unwrap();
+        docker.array_started(&root);
+        let info = docker.info();
+        assert!(info.error.unwrap().contains("the pool Tank"));
+        let at = root.join("pools/Tank");
+        mounts.lock().unwrap().insert(at.clone(), 1 << 40);
+        docker.array_started(&root);
+        let info = docker.info();
+        assert_eq!((info.location.as_str(), info.error), ("pool:Tank", None));
+        assert_eq!(info.disk.as_deref(), Some("the pool Tank"));
+        assert_eq!(info.data_dir, Some(at.join(DATA_DIR).display().to_string()));
+        assert!(!docker.is_on_cache());
+        keep("Fast");
+        assert_eq!(docker.info().location, "pool:Fast");
+        assert_eq!(docker.pool().as_deref(), Some("u-1"));
+        docker.array_stopping().unwrap();
+        docker.set(None, Some("auto"), None).unwrap();
+        assert_eq!(docker.pool(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn what_a_container_leaves_mounted() {
         let dir = std::env::temp_dir().join(format!("paritas-left-{}", std::process::id()));

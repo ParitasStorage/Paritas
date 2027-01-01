@@ -68,6 +68,8 @@ struct State {
     no_images: BTreeSet<String>,
     enabled: bool,
     location: Location,
+    /// The pool it is on, if it is on one.
+    pool: Option<String>,
     /// Whether the array is started: Docker runs with it.
     array: bool,
     projects: BTreeMap<String, Project>,
@@ -108,6 +110,7 @@ impl Default for DemoDocker {
             no_images: BTreeSet::new(),
             enabled: true,
             location: Location::Auto,
+            pool: None,
             array: true,
             look: true,
             looked: paritasd::record::now() - 5 * 3600,
@@ -217,12 +220,16 @@ impl DemoDocker {
         let s = self.0.lock().unwrap();
         let running = Self::running(&s);
         let slot = match s.location {
+            _ if s.pool.is_some() => None,
             Location::Auto => Some(AUTO_SLOT),
             Location::Disk(slot) => Some(slot),
             Location::Stick | Location::Cache => None,
         };
         let disk_root = Some(match slot {
             Some(d) => format!("/mnt/disk{}", d + 1),
+            None if s.pool.is_some() => {
+                format!("/mnt/pools/{}", s.pool.as_deref().unwrap_or_default())
+            }
             None if s.location == Location::Cache => "/mnt/cache".to_string(),
             None => paritasd::docker::STICK_MOUNT.to_string(),
         });
@@ -232,10 +239,15 @@ impl DemoDocker {
             rocm: false,
             unavailable: None,
             enabled: s.enabled,
-            location: s.location.value(),
-            disk: slot.map(|d| paritasd::names::member_name(paritasd::docker::Member::Data(d))),
+            location: match &s.pool {
+                Some(pool) => format!("{}{pool}", paritasd::pools::WORD),
+                None => s.location.value(),
+            },
+            disk: slot
+                .map(|d| paritasd::names::member_name(paritasd::docker::Member::Data(d)))
+                .or(s.pool.as_ref().map(|p| format!("the pool {p}"))),
             data_dir: disk_root.as_ref().filter(|_| running).map(|r| {
-                if slot.is_some() || s.location == Location::Cache {
+                if slot.is_some() || s.pool.is_some() || s.location == Location::Cache {
                     format!("{r}/{}", paritasd::docker::DATA_DIR)
                 } else {
                     format!("{r}/docker")
@@ -372,11 +384,14 @@ impl DemoDocker {
         let mut s = self.0.lock().unwrap();
         s.look = look.unwrap_or(s.look);
         if let Some(words) = disk {
-            match Location::parse(&words)? {
-                Location::Disk(slot) if slot >= 4 => {
-                    return Err(format!("{words} is not in the array"));
+            s.pool = words.strip_prefix(paritasd::pools::WORD).map(str::to_owned);
+            if s.pool.is_none() {
+                match Location::parse(&words)? {
+                    Location::Disk(slot) if slot >= 4 => {
+                        return Err(format!("{words} is not in the array"));
+                    }
+                    location => s.location = location,
                 }
-                location => s.location = location,
             }
         }
         if let Some(enabled) = enabled {

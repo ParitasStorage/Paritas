@@ -16,7 +16,7 @@ pub enum VmCommand {
     /// Let machines run while the array is started.
     Enable {
         /// The data disk their disks go on: auto (the one with the most
-        /// free space; the default) or one such as disk2.
+        /// free space; the default), one such as disk2, or a pool, pool:NAME.
         #[arg(long, value_name = "WHERE")]
         on: Option<String>,
     },

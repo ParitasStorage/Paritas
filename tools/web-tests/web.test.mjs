@@ -1695,6 +1695,21 @@ test('a pool is made, checked, given a disk, used by a share and deleted', async
   await d.until('!document.querySelector("[data-pool=Tank]")');
 });
 
+test('Docker and the machines can keep their disks in a pool', async () => {
+  const choose = (id, to) => d.js(`(() => { const s = document.getElementById('${id}'); s.value = '${to}'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()`);
+  await d.go('docker/settings');
+  await d.until('document.querySelector(\'#docker-disk option[value="pool:Fast"]\')');
+  assert.equal(await choose('docker-disk', 'pool:Fast'), 'pool:Fast');
+  assert.match(await d.text('#docker-location-note'), /^Docker’s data goes in this pool/);
+  await d.js('document.getElementById("docker-save").click()');
+  await d.until('/\\/mnt\\/pools\\/Fast/.test(document.getElementById("docker-now").textContent)');
+  await choose('docker-disk', 'auto');
+  await d.js('document.getElementById("docker-save").click()');
+  await d.until('!/pools/.test(document.getElementById("docker-now").textContent)');
+  await d.go('vms/settings');
+  await d.until('document.querySelector(\'#vm-disk option[value="pool:Fast"]\')');
+});
+
 test('notifications go to a syslog server', async () => {
   await d.go('settings/notifications');
   await d.until('!document.getElementById("notify-form").hidden');

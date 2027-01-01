@@ -300,8 +300,9 @@
       $('pools-none').hidden = $('pool-new').hidden = true;
       return;
     }
-    // The shares say which pool they are in.
-    if (route === 'shares') refresh();
+    // The shares say which pool they are in; Docker's data and the machines'
+    // disks can be in one.
+    if (['shares', 'docker/settings', 'vms/settings'].includes(route)) refresh();
     if (route !== 'storage/pools') return;
     refresh();
     timer = setInterval(refresh, EVERY_MS);
@@ -311,5 +312,14 @@
   $('pool-form').addEventListener('submit', submit);
   $('pool-form').addEventListener('input', sync);
 
-  window.paritasPools = { show, nameOf, known: () => (pools || []).filter((p) => !p.stranger) };
+  // Those that Docker's data or the machines' disks can be on, as options of a
+  // list. `now` is the place chosen, of which the pool may be away.
+  function options(now) {
+    const known = (pools || []).filter((p) => !p.stranger && p.mount_point);
+    const all = known.map((p) => el('option', { value: `pool:${p.pool.name}` }, `${p.pool.name}${p.space ? `, ${human(p.space.free)} free` : ''}`));
+    if (/^pool:/.test(now || '') && !all.some((o) => o.value === now)) all.push(el('option', { value: now }, now.slice(5)));
+    return all.length ? [el('optgroup', { label: 'Pool' }, ...all)] : [];
+  }
+
+  window.paritasPools = { options, show, nameOf, known: () => (pools || []).filter((p) => !p.stranger) };
 })();

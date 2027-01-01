@@ -1049,7 +1049,7 @@
 
   function settingsState() {
     const s = disksNow();
-    return JSON.stringify([info, s ? s.devices.map((v) => [v.name, v.filesystem, v.mount_point]) : null]);
+    return JSON.stringify([info, paritasPools.known().map((p) => [p.pool.name, Boolean(p.mount_point)]), s ? s.devices.map((v) => [v.name, v.filesystem, v.mount_point]) : null]);
   }
 
   function drawSettings() {
@@ -1071,6 +1071,7 @@
     // A disk set but not there now (missing, or the array stopped).
     if (/^disk/.test(d.location) && !diskOptions.some((o) => o.value === d.location)) diskOptions.unshift(el('option', { value: d.location }, capitalise(d.disk || d.location)));
     if (diskOptions.length) options.push(el('optgroup', { label: 'Data disk' }, ...diskOptions));
+    options.push(...paritasPools.options(d.location));
     $('docker-disk').replaceChildren(...options);
     $('docker-disk').value = d.location;
     drawLocationNote();
@@ -1171,6 +1172,8 @@
         ? 'Docker’s data goes on the data disk with the most free space when it first starts, and stays there while that disk is in the array; if it is gone, another is chosen and Docker starts afresh there.'
         : v === 'cache'
           ? 'Docker’s data goes on the cache, the fastest place, as no parity is written for it. So it is not protected by parity: only a cache on two disks survives losing one. The share appdata stays on the cache too, whatever it is set to, and the mover leaves it there.'
+        : v.startsWith('pool:')
+          ? 'Docker’s data goes in this pool: fast, and everything on two or three of its disks. The share appdata belongs to the pool too, whatever it is set to.'
         : v === 'usb'
           ? `Docker’s data goes in an image file on the boot stick (docker.img, 4 GiB, the most the stick’s FAT allows in one file; the stick needs 16 GB or more), outside the array: not protected by parity, and lost with the stick. Images and containers write often, which wears a USB stick out: a good stick, or few containers, is best.`
           : 'Docker’s data goes on this disk, protected by parity like the rest.';

@@ -20,7 +20,8 @@ pub enum DockerCommand {
     Enable {
         /// Where Docker's data goes: auto (the data disk with the most free
         /// space, kept while it is there; the default), cache, usb (an
-        /// image on the boot stick) or a data disk such as disk2.
+        /// image on the boot stick), a data disk such as disk2, or a pool,
+        /// pool:NAME.
         #[arg(long, visible_alias = "disk", value_name = "WHERE")]
         on: Option<String>,
     },

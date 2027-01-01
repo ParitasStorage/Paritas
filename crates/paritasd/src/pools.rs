@@ -143,6 +143,30 @@ impl PoolsFile {
     }
 }
 
+/// How a pool is written where a place for Docker's data or the machines' disks
+/// is given, before its name.
+pub const WORD: &str = "pool:";
+
+/// The pool that `words` name, as in `pool:Fast`, if they name one: looked up in
+/// the pools file beside `beside`.
+pub fn named(words: &str, beside: &Path) -> Option<Result<Pool, String>> {
+    let name = words.trim().strip_prefix(WORD)?.trim();
+    Some(PoolsFile::load(&file_beside(beside)).and_then(|file| {
+        let pool = file.get(name).cloned();
+        pool.ok_or_else(|| format!("there is no pool {name}"))
+    }))
+}
+
+/// The same for a UUID that is kept: the pool's name, and where it is mounted
+/// under `root`.
+pub fn kept(uuid: &str, beside: &Path, root: &Path) -> Result<(String, PathBuf), String> {
+    let file = PoolsFile::load(&file_beside(beside))?;
+    let pool = file
+        .get(uuid)
+        .ok_or("the pool it is on is not known here")?;
+    Ok((pool.name.clone(), mount_point(root, &pool.name)))
+}
+
 /// Checks the name of a pool: it is a folder's name, and is shown beside those
 /// of arrays.
 pub fn check_name(name: &str) -> Result<(), String> {
@@ -952,6 +976,13 @@ mod tests {
         assert_eq!(read, file);
         assert!(read.get("tank").is_some() && read.get("u-1").is_some());
         assert!(read.get("other").is_none());
+        // As Docker's settings, which are beside it, name it.
+        let docker = dir.join("docker.json");
+        assert_eq!(named("pool: tank", &docker).unwrap().unwrap().uuid, "u-1");
+        assert!(named("pool:other", &docker).unwrap().is_err());
+        assert!(named("disk2", &docker).is_none());
+        let (name, at) = kept("u-1", &docker, Path::new("/mnt")).unwrap();
+        assert_eq!((name.as_str(), at), ("Tank", "/mnt/pools/Tank".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

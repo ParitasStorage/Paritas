@@ -152,6 +152,10 @@ pub struct VmSettings {
     /// For [`Location::Auto`]: the disk chosen, kept while it is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<usize>,
+    /// The pool their disks are on, by UUID, whatever `location` says (see
+    /// [`crate::pools`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// An address a running machine has.
@@ -816,7 +820,8 @@ pub(crate) fn ask(
 struct Ready {
     /// Their folder: `/mnt/disk2/vms`.
     folder: PathBuf,
-    slot: usize,
+    /// The data disk, if it is on one.
+    slot: Option<usize>,
 }
 
 /// What a guest agent said: its machine's addresses, by network card, and
@@ -1379,15 +1384,23 @@ impl Vms {
             unavailable: self.config.is_none().then(|| NOT_MANAGED.to_string()),
             enabled: settings.enabled,
             ready: ready.is_some(),
-            location: settings.location.value(),
-            disk: ready
-                .as_ref()
-                .map(|r| r.slot)
-                .or(match settings.location {
-                    Location::Disk(slot) => Some(slot),
-                    _ => settings.chosen,
-                })
-                .map(|s| crate::names::member_name(Member::Data(s))),
+            location: match (&settings.pool, self.pool_name(&settings)) {
+                (None, _) => settings.location.value(),
+                (Some(uuid), name) => {
+                    format!("{}{}", crate::pools::WORD, name.as_ref().unwrap_or(uuid))
+                }
+            },
+            disk: match &settings.pool {
+                Some(_) => self.pool_name(&settings).map(|n| format!("the pool {n}")),
+                None => ready
+                    .as_ref()
+                    .and_then(|r| r.slot)
+                    .or(match settings.location {
+                        Location::Disk(slot) => Some(slot),
+                        _ => settings.chosen,
+                    })
+                    .map(|s| crate::names::member_name(Member::Data(s))),
+            },
             folder: ready.as_ref().map(|r| r.folder.display().to_string()),
             accelerated: self.kvm(),
             cpus: cpus(),
@@ -1613,18 +1626,24 @@ impl Vms {
         enabled: Option<bool>,
         location: Option<&str>,
     ) -> Result<String, String> {
-        self.config.as_ref().ok_or(NOT_MANAGED)?;
+        let file = self.config.as_ref().ok_or(NOT_MANAGED)?;
         let mut settings = self.settings();
         if let Some(words) = location {
-            let new = Location::parse(words)
-                .ok()
-                .filter(|l| !matches!(l, Location::Stick | Location::Cache))
-                .ok_or_else(|| {
-                    format!(
-                        "{words:?}: the machines' disks go on auto or a data disk such as disk2"
-                    )
-                })?;
-            if new != settings.location {
+            let pool = crate::pools::named(words, file).transpose()?;
+            let pool = pool.map(|p| p.uuid);
+            let new = match pool {
+                Some(_) => settings.location,
+                None => Location::parse(words)
+                    .ok()
+                    .filter(|l| !matches!(l, Location::Stick | Location::Cache))
+                    .ok_or_else(|| {
+                        format!(
+                            "{words:?}: the machines' disks go on auto, a data disk such as disk2 \
+                             or a pool such as pool:Fast"
+                        )
+                    })?,
+            };
+            if (new, &pool) != (settings.location, &settings.pool) {
                 if self.all().iter().any(|c| c.spec.disk_gib > 0) {
                     return Err(
                         "there are virtual machines with disks where they are now: remove them \
@@ -1634,7 +1653,7 @@ impl Vms {
                 }
                 settings.chosen = None;
             }
-            settings.location = new;
+            (settings.location, settings.pool) = (new, pool);
         }
         if let Some(on) = enabled {
             settings.enabled = on;
@@ -1782,6 +1801,38 @@ impl Vms {
         Ok(())
     }
 
+    /// The UUID of the pool that the machines' disks are on.
+    pub fn pool(&self) -> Option<String> {
+        self.config.as_ref()?;
+        self.settings().pool
+    }
+
+    fn pool_name(&self, settings: &VmSettings) -> Option<String> {
+        let (uuid, file) = (settings.pool.as_ref()?, self.config.as_ref()?);
+        let its = crate::pools::kept(uuid, file, Path::new("/"));
+        its.ok().map(|(name, _)| name)
+    }
+
+    /// The machines' folder on the pool with this UUID. It is a share there,
+    /// as on a disk: a volume of its own.
+    fn ready_on_pool(&self, root: &Path, uuid: &str) -> Result<Ready, String> {
+        let file = self.config.as_ref().ok_or(NOT_MANAGED)?;
+        let (name, point) = crate::pools::kept(uuid, file, root)?;
+        if !self.programs.mounted(&point) {
+            return Err(format!(
+                "the pool {name}, which holds the virtual machines' disks, is not in use"
+            ));
+        }
+        let folder = point.join(FOLDER);
+        let here = self.programs.host(&folder);
+        if !here.is_dir() {
+            let at = folder.to_string_lossy();
+            self.programs.run("btrfs", &["subvolume", "create", &at])?;
+            std::fs::create_dir_all(here).map_err(|e| format!("{at}: {e}"))?;
+        }
+        Ok(Ready { folder, slot: None })
+    }
+
     /// Chooses the data disk and makes the machines' folder on it.
     fn make_ready(&self) -> Result<(), String> {
         let result = (|| {
@@ -1793,6 +1844,9 @@ impl Vms {
                 .clone()
                 .ok_or("the array is stopped")?;
             let mut settings = self.settings();
+            if let Some(uuid) = &settings.pool {
+                return self.ready_on_pool(&root, uuid);
+            }
             let slot = match settings.location {
                 Location::Disk(slot) => slot,
                 _ => {
@@ -1820,7 +1874,10 @@ impl Vms {
             let folder = point.join(FOLDER);
             std::fs::create_dir_all(self.programs.host(&folder))
                 .map_err(|e| format!("{}: {e}", folder.display()))?;
-            Ok(Ready { folder, slot })
+            Ok(Ready {
+                folder,
+                slot: Some(slot),
+            })
         })();
         let mut s = self.state.lock().unwrap();
         match result {

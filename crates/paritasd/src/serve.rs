@@ -3371,6 +3371,24 @@ impl Shared<'_> {
             });
             config.cache = crate::cache::CacheMode::Only;
         }
+        // In a pool too, and so are the machines' disks: new files in these
+        // shares belong beside them.
+        let guests = [
+            (crate::docker::APPDATA, self.options.docker.pool()),
+            (crate::vms::FOLDER, self.options.vms.pool()),
+        ];
+        for (name, pool) in guests {
+            let Some(pool) = pool else { continue };
+            let (config, _) = shares.entry(name.into()).or_insert_with(|| {
+                let config = ShareConfig {
+                    name: name.into(),
+                    ..ShareConfig::default()
+                };
+                (config, false)
+            });
+            config.cache = crate::cache::CacheMode::No;
+            (config.pool, config.array, config.disks) = (Some(pool), None, None);
+        }
         Ok(shares.into_values().collect())
     }
 

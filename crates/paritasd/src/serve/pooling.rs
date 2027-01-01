@@ -348,12 +348,35 @@ impl Shared<'_> {
         self.mount_pools(&mut |_| {});
         if self.pool_point(pool).is_some() {
             self.sync_shares_quietly();
+            self.start_guests_on(&pool.uuid);
             self.options.notifier.notify(
                 Level::Info,
                 format!("The pool {} is in use again", pool.name),
                 "Its disks are back, and its shares have their files.",
             );
         }
+    }
+
+    /// Starts Docker and the machines that wait for this pool.
+    fn start_guests_on(&self, uuid: &str) {
+        let Some(root) = self.mount_root.clone() else {
+            return;
+        };
+        let (docker, vms) = (self.options.docker.clone(), self.options.vms.clone());
+        let its = |pool: Option<String>| pool.as_deref() == Some(uuid);
+        let (for_docker, for_vms) = (its(docker.pool()), its(vms.pool()));
+        let turn = Arc::clone(&self.options.guests);
+        let _ = thread::Builder::new()
+            .name("paritas-guests".into())
+            .spawn(move || {
+                let _turn = turn.lock().unwrap();
+                if for_docker {
+                    docker.array_started(&root);
+                }
+                if for_vms {
+                    vms.array_started(&root);
+                }
+            });
     }
 
     /// Looks whether disks of a pool are gone, or back, and have errors.
@@ -1291,6 +1314,13 @@ impl Shared<'_> {
                 "shares are in it: {}. Move them to an array, or delete them, first",
                 its.join(", ")
             ));
+        }
+        let called = format!("the pool {}", pool.name);
+        if let Some(why) = self
+            .guests_on(&called, &crate::shares::host_path(point))
+            .first()
+        {
+            return Err(why.clone());
         }
         let parts = self.live(&pool.uuid, |l| l.parts.clone());
         self.release_pool(pool, point)?;
