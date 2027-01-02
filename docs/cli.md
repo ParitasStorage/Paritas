@@ -551,16 +551,19 @@ The web page has it on **Storage › Array › Assignment**, as *Change…* besi
 
 Serves the web interface until Ctrl-C. A side menu leads to its pages, in
 groups that open and close: **Dashboard**; **Storage** (**Array**, with the tabs *Status*, *Assignment*
-and *Cache*; **Actions**; **Unassigned Disks**; **Settings**: parity checks, file checksums, self-tests and spinning
-down); **Shares**; **Users**;
+and *Cache*; **Actions**; **Pools**; **Encryption**; **Unassigned Disks**; **Settings**: parity checks, file checksums, self-tests, spinning
+down and spinning up); **Shares**, with the tabs *On This Server* and *Remote Shares*; **Users**;
 **Docker** (**Overview**, **Templates**, **Stacks**, **Containers**, **Images**,
 **Networks**, **Volumes**, **Docker Settings**); **VMs** (**Virtual Machines**, **Templates**, **VM Settings**);
-**Notifications**; **Tools** (**File Explorer**, **File Transfer**, **Mirror Backup**, **Console**, **Packages**, and **Hardware**, with the tabs
+**Notifications**; **Tools** (**File Explorer**, **File Transfer**, **Mirror Backup**, **Open Files**, **Deleted Files**, **Console**, **Packages**, and **Hardware**, with the tabs
 *Overview*, *PCI Devices*, *USB Devices*, *SAS Cards* and *Kernel Log*); and **Settings** (**System**, **Network**, **Remote Access**,
 **UPS**, **Boot Disk**, **Notification
 Delivery**, **Update**, **Logs**, **Diagnostics**).
 
-**Storage › Actions** leads through what is done to an array, step by step: replacing a disk
+**Quick Actions**, at the top of every page for an administrator, stops and starts the array, or all of them or one beside the first, and shuts
+the server down or reboots it (the last two on the Paritas OS only). Each is asked first, but for a start.
+
+**Storage › Actions** leads through what is done to an array, step by step: making one, also beside the one there is; replacing a disk
 (rebuilt if it is missing, copied if it still works), adding one, moving to a larger one, taking one out, a second
 parity disk, and a cache. Each step looks at how things are, so a guide goes on where it was after a
 restart; what was chosen is kept in the browser.
@@ -577,7 +580,7 @@ The array's identity, its generation and how many regions are being written to a
 Array page; parity that a crash left in doubt is told of there and on the Dashboard.
 *Find a page* (or `/`) narrows the menu to the pages whose name or
 keywords match ("ssh" finds System) and Enter opens the first. The header
-keeps the array's health and the notification bell on every page; the bell
+keeps the array's health, *Quick Actions* and the notification bell on every page; the bell
 shows how many notifications are unread and opens the latest few, with
 *Mark all read* and a link to the **Notifications** page. Each page has
 its own address (`#/storage`, `#/storage/actions/replace`, `#/storage/settings`, `#/storage/unassigned`,
@@ -797,7 +800,7 @@ Logged in, it can also:
   and press *Look for new disks* (as `paritas rescan` does) to find it.
 - **Format a disk** with no filesystem, as `paritas format` does: a
   *Format…* button next to it asks for the filesystem (XFS, Btrfs or ext4)
-  and for the disk's name to confirm.
+  and for the disk's name to confirm, and has *Encrypt it*.
 - **Manage shares**, as `paritas share` does: the Shares page lists them
   (to anyone who can see the page) with their free space and settings;
   logged in, *New share…*, *Edit…* and *Remove* create, change and remove
@@ -825,6 +828,12 @@ Logged in, it can also:
     other. Files brought here belong as those around them do. `rclone`, an
     optional package of the release, does it (`scp` for SCP): it is
     installed the first time.
+- **Make pools**, on Storage › Pools, as `paritas pool`.
+- **Encrypt disks, and unlock them**, on Storage › Encryption, as `paritas encryption` and `paritas unlock`: the passphrase is chosen and changed, the recovery
+  key shown and typed back, an array that has files encrypted, and a damaged header restored. *Encrypt it* is where a disk is formatted, and a cache or a pool made.
+- **Serve several arrays**, on Storage › Array, *Arrays*, as `paritas array`: made, started, stopped, named, taken in and forgotten.
+- **Use shares of other computers**, on Shares › Remote Shares, as `paritas remote-share`.
+- **Get deleted files back**, on Tools › Deleted Files, as `paritas undelete`, and see **what is in use**, on Tools › Open Files, as `paritas open-files`.
 - **Keep copies on another Paritas server** (logged in), on Mirror Backup, as `paritas mirror`: invitations
   are entered and made, the key is shown, printed and typed back, shares are sent and files got back.
 - **Turn the server off, or restart it** (logged in), on Settings › System: *Shut Down…* and *Restart…*, asked first. As
@@ -903,7 +912,7 @@ Logged in, it can also:
   errors, with a filter, *Refresh* and *Download*). Serial numbers are not
   shown.
 - **Choose where notifications go** (logged in), on Settings ›
-  Notifications: email, push services and how full a disk may get, each
+  Notification Delivery: email, push services, a syslog server and how full a disk may get, each
   destination with the least level it gets and how its last sending went;
   *Send a test* tries the settings on the page before they are applied.
   Passwords and tokens are never shown, only that they are set.
@@ -1154,7 +1163,7 @@ disks of all of them, but no longer than 20 seconds for an array of which nothin
 `add` starts the array at once, if the server runs its arrays. An array that lacks a
 disk it had when it was last stopped is not started; the others are, and that is told. Needs `paritas serve`.
 
-### `paritas pool [list | create <NAME> <DISK>... [--copies 2|3] [--erase] | adopt <POOL> | add <POOL> <DISK> [--erase] | replace <POOL> <NUMBER> <DISK> [--erase] | take-out <POOL> <NUMBER> | check <POOL> [--every <DAYS>] | stop <POOL> | rename <POOL> <NAME> | delete <POOL> --confirm <NAME>]`
+### `paritas pool [list | create <NAME> <DISK>... [--copies 2|3] [--encrypt] [--erase] | adopt <POOL> | add <POOL> <DISK> [--erase] | replace <POOL> <NUMBER> <DISK> [--erase] | take-out <POOL> <NUMBER> | check <POOL> [--every <DAYS>] | stop <POOL> | rename <POOL> <NAME> | delete <POOL> --confirm <NAME>]`
 
 Pools: several disks as one Btrfs filesystem, with everything on two of them, or three, whichever they are. A pool stands beside the arrays; a share is
 in one or the other (`paritas share set <NAME> --pool <POOL>`). Without an action, or with `list`, it shows each pool: where it is mounted
@@ -1354,7 +1363,7 @@ the hold message says.
 | --- | --- |
 | `--force` | Start even with members not found, or with more disks lost than parity covers. |
 
-### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--yes]`
+### `paritas format <DISK> [--filesystem xfs|btrfs|ext4] [--encrypt] [--erase] [--yes]`
 
 Makes a filesystem on a data disk's array device (`disk2` is
 `/dev/ublkb1`), labelled with the disk's name (`disk2`), and mounts it at
@@ -1371,6 +1380,57 @@ whose first blocks are damaged, which could still be repaired. `status`
 says *data that is not known* then. It asks to type the disk's name to
 confirm; `--yes` skips that, and is needed without a terminal. Nothing is discarded (TRIM): parity covers every block. A
 missing disk's device can be formatted too, through parity. Linux only.
+
+With `--encrypt` the disk is encrypted (see `paritas encryption`). All data disks of an array are, or none: a disk
+formatted beside encrypted ones is encrypted without it, and beside one that is not, it is refused.
+
+### `paritas encryption [setup [--stdin] | change-passphrase [--stdin] | renew-key [--stdin] | convert [--array <ARRAY>] [--keep-traces] [--yes] | go-on | end-convert | start-alone on|off [--stdin] | restore-header <DISK> [--stdin]]`
+
+Encrypted data disks: LUKS2 with AES-256 (XTS), under the filesystem, so that parity is made of what is encrypted. Alone it shows whether the server has
+a passphrase, whether it waits for it, each encrypted disk, and how far `convert` is. Linux only, and needs `paritas serve` running.
+
+- `setup` chooses the passphrase (12 characters or more, not one that is easily guessed), shows the recovery key once, and has it typed in. Nothing is
+  encrypted by it: disks are when they are formatted after it, or with `convert`.
+- `change-passphrase` takes the one in use, or the recovery key, and a new one. The old one does not open the disks after it. (A backup of the settings from before, together with a
+  disk, still opens with the old one.) No file is written anew. Cut short,
+  by a power cut for example, the new passphrase counts once the boot drive has it, and a disk that was not reached gets it when it is opened next.
+- `renew-key` makes another recovery key, for when the old one was lost or seen by others, and has it typed in. All encrypted disks have to be open.
+- `convert` encrypts an array that has files, and `go-on` and `end-convert` belong to it: see below.
+- `start-alone on` keeps a key on the boot drive (`config/paritas/encryption/start.key`) that opens the disks at each start, and `off` removes it. It is in no
+  backup of the settings, but in a copy of the whole drive. Whoever has that drive and a disk can read the disk. After `off`, an older copy of the drive
+  still opens them until the recovery key is renewed.
+- `restore-header` puts the copy of its header, which the boot drive keeps (`config/paritas/encryption/disk2.luks`), back on a disk that does not open any more, as
+  its first 3 MiB are damaged. It needs the passphrase, or the recovery key, and refuses where the disk can be opened as it is.
+
+Passphrases are typed in, or read from standard input with `--stdin`, a line each: never given as an argument, which other programs can read.
+
+In another Linux an encrypted data disk is opened with `cryptsetup open /dev/sdX2 mine` and mounted from `/dev/mapper/mine`. As with any data disk, parity
+does not follow what is written there.
+
+The cache and pools are encrypted with the same passphrase, by `--encrypt` where they are made (`paritas cache set`, `paritas pool create`), and disks that
+join them later are, too. Beside an encrypted array a new cache always is, and a data disk is not encrypted while there is a cache that is not. In the
+list they are called `cache`, `cache 2` and `Fast 1`, which `restore-header` takes as well.
+
+**An array that has files** is encrypted by `convert`, one data disk after the other, while it is used: the files of a disk are moved to the others (as by `paritas
+empty`), the disk is encrypted, overwritten, formatted with the filesystem it had, and used again. The emptiest one is first. From then on files go to the encrypted disks alone, where they
+have the room and the share may use them. It asks to type `encrypt`; `--yes` skips that, and is needed without a terminal.
+
+- `--keep-traces` does not overwrite what was on each disk. That is about twice as fast, but old files can still be found on the disks.
+- It is refused without a passphrase, with a cache that is not encrypted, with a single data disk, and while a disk is being emptied.
+- **Lost by it:** snapshots on these disks, and what the File Explorer could still undo. Nothing else is given up: a disk with any other file on it, also one in no share,
+  is not encrypted.
+- It waits while a disk is missing, a rebuild runs, a filesystem is checked or the passphrase has to be given, and goes on after a restart or a power cut where it was.
+- Where it cannot go on (files in use, no room, Docker's data or the machines' disks on that disk), it stops, and that is told. `go-on` has it try again.
+- `end-convert` ends it while files are moved. The disks that are encrypted stay so, and a later `convert` does the rest. Refused while a disk is being encrypted.
+- `paritas empty` and `paritas share gather` are refused meanwhile.
+
+On the page it is *Storage › Encryption*, *An Array That Has Files*.
+
+### `paritas unlock [--stdin]`
+
+Opens the encrypted disks with the passphrase, or the recovery key. After each start of the array, shares, Docker and virtual machines wait for it; the
+web page, the array's health, checks and rebuilds do not. The passphrase is kept in memory until the array stops. If the server waits for nothing, it
+lets disks be formatted encrypted.
 
 ### `paritas erase <DISK> [--confirm <NAME>]`
 
@@ -1555,7 +1615,7 @@ looked at, which spins the disks up.
 
 The server looks once by itself, some minutes after its first start with 0.9.13, and sends a notification if there are any. It never removes one unasked.
 
-### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--mirror <DISK>] | mirror <DISK> [--instead <DISK>] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
+### `paritas cache show | set <DISK> [--filesystem xfs|btrfs|ext4] [--erase] [--mirror <DISK>] [--encrypt] | mirror <DISK> [--instead <DISK>] [--erase] | remove [--force] | settings [--min-free <SIZE>] [--mover-at <HH:MM|off>] | mover start|stop`
 
 The cache: a fast disk outside the array, such as an SSD, that shares
 write to first (Unraid's cache pool, with one disk or two). New files of shares
@@ -2188,6 +2248,19 @@ paritas remote-share set "Old NAS" --from //192.168.1.20/films --user anna --rea
 - Who may do what there is for the other computer to say. Here, every program that sees the folder may use it.
 - **Containers:** give them the folder with `:rslave` (`/mnt/remotes/films:/films:rslave`), so that they see a share that is
   connected after they started. While it is not, the folder is empty and takes nothing.
+
+### `paritas wifi [scan | join <NAME> [--country <XX>] [--open] [--hidden] [--stdin] | forget]`
+
+Wi-Fi, on the Paritas OS only (*Settings › Network* on the web page). Needs `paritas serve`. Alone it shows the adapters, the network each is in, and how loud
+it is.
+
+- `scan` listens for networks, the loudest first. Those with a login of one's own, or with WEP, are not supported, and said to be so.
+- `join` asks for the password (or reads it from standard input), and waits up to half a minute until the server has an address. WPA2 and WPA3 work, and open
+  networks with `--open`. `--country` is needed the first time. Where it does not work, the reason is said, and the server goes back to the network it was
+  in. The password is kept on the boot drive, as WPA3 needs it.
+- `forget` leaves the network and deletes the password.
+
+Where a cable is plugged in too, that is used.
 
 ### `paritas tailscale show | on [--route <NETWORK>]… [--exit-node [BOOL]] [--names [BOOL]] [--server <URL>] | off | login [--key] | logout`
 

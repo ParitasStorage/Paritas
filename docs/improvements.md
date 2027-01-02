@@ -681,29 +681,25 @@ before it is done, and what is left of each is in its entry. The work for 0.9.10
     To be measured before it is chosen.
   - A recovery key at the making, and words that say it: without the
     passphrase or that key the files are gone.
-- **No encrypted array** (roadmap; called "No array encryption" until
-  2026-12-23). A disk pulled out, sent back under
-  warranty or stolen gives up its files. Wanted: encryption of the data
-  disks with LUKS2, as Unraid offers, chosen when formatting a disk (or
-  for every disk when creating the array):
-  - LUKS sits on each data slot's served device, under the filesystem, so
-    parity is computed over the encrypted data. Parity then gives nothing
-    away, and rebuilds, checks, adding and replacing disks work without
-    the key. The design doc's promise that a data disk can be mounted
-    elsewhere still holds, with `cryptsetup open` first.
-  - The key is asked for when the array starts (on the web page, or
-    `paritas start` from a terminal), and the array waits locked until
-    it is given; it is kept only in memory. Optional unattended start
-    from a key file or a TPM, with the trade-off stated: a key on the USB
-    stick protects nothing if the stick goes with the disks.
-  - One passphrase for the array, with a key slot per disk, changing it
-    and adding a recovery key from the web page, and a warning that a
-    lost passphrase loses the data.
-  - Encrypting a disk that already has files means emptying it first:
-    move the files to other disks, encrypt, then move them back. Paritas
-    could guide that, one disk at a time.
-  - AES with hardware acceleration (AES-NI, ARMv8 crypto) where there is
-    some; status showing whether each disk is encrypted and unlocked.
+- **No encrypted array** in a release yet. Data disks, the cache and pools can be encrypted on `development` (built 2027-01-01, [ADR 0010](adr/0010-encryption.md): `paritas encryption`,
+  `paritas unlock`, *Storage › Encryption*, a switch where a disk is formatted). Left:
+  - *A pool of another server* that is encrypted cannot be taken in: it is not shown. Its passphrase would have to be asked for.
+  - *A pool or cache in the clear* cannot be encrypted later: it is made anew. A pool in the clear beside an encrypted array is allowed, and said where
+    it is made, not afterwards.
+  - *TRIM* goes through to the disks of the cache and pools, so a stolen one shows how much of it is in use. A switch for that could come.
+  - *A recovery drive* finds no backup of the settings on encrypted disks before they are opened, which needs a login on the page, and that ends the
+    search. A downloaded backup, or setting a password, unlocking and restoring by hand, is the way now.
+  - *The key on the stick* (`paritas encryption start-alone`, 2027-01-01) opens the disks, not more: to format another one encrypted, the passphrase has to be given.
+  - *No key in the board's TPM* (asked for 2027-01-01): the server would start by itself, and a stolen disk or stick would still give nothing away. The key has
+    to be tied to what was started, or any other system started on that board can ask for it: that needs the image signed for Secure Boot. An
+    update changes what is started, so the key has to be tied anew before the restart, and the passphrase has to open the disks where that failed. It
+    does not help when the whole server is stolen.
+  - *The header copies in backups of the settings* are as old as the backup, and open with the passphrase of that day: changing it does not reach them.
+  - *An array with files* is encrypted one disk after the other (`paritas encryption convert`, `converting.rs`). Snapshots are lost by it, it has not been tried on real disks, and Docker's data
+    and the machines' disks have to be put elsewhere by hand before the disk they are on has its turn.
+  - *A new stick* without the folder `encryption` opens the disks with the passphrase, but cannot format another one encrypted, as it does not have the
+    recovery key. It should ask for it.
+  - *Speed with parity* has not been measured, and nothing was tried on real disks.
 - **Formatting holds a control request.** `format` answers when `mkfs`
   finishes, and a client gives up after 120 seconds. XFS, Btrfs and ext4
   (with lazy initialisation) format large disks in seconds, but a slow disk
@@ -1047,6 +1043,25 @@ which someone writing to the share could have made a link meanwhile.
 
 ## Cache
 
+- **A pool cannot be the cache, and there are no tiers** (asked about 2027-01-01). Left, in this order:
+  1. *A pool as the cache:* chosen where a disk is chosen now. Two fast disks then serve apps and new files, where a cache and a pool need disks of their
+     own today. A share's new files go to its folder in the pool, and the mover takes them to the array. What stays in the pool and what only waits there
+     has to be told apart, and the pool needs room that waiting files may not take.
+  2. *When files move,* for each share: after so many days without a change, or once the fast place is fuller than so much, the oldest first. The mover
+     takes all of them daily now.
+  3. *More than two places in a row* (NVMe, then SSDs, then hard disks): a share has a list of places, and the mover takes files one step down by
+     the same rules. Back up only when asked: moving what was merely read wakes disks and wears SSDs.
+  - Not: new files held in memory only. A power cut would lose them, and Linux already keeps what was read there.
+- **No disks over the network: NVMe-oF, iSCSI** (asked for 2027-01-01). Shares give files to other computers (SMB, NFS), not whole disks. Left,
+  in this order:
+  1. *Giving disks:* a volume of a fixed size, kept as a file on the array or in a pool, that another computer uses as a disk of its own: for its
+     virtual machines, databases or games. NVMe-oF over TCP first, as it needs ordinary network cards only, and iSCSI for what does not know
+     it. Debian's kernel has both (`nvmet-tcp`, LIO); neither is in use here or was tried. To settle: who may connect (the allowlists, and a login for each volume),
+     that the connection is not encrypted by itself, that two computers on one volume destroy its filesystem, and what snapshots and Mirror Backup make of a
+     volume in use.
+  2. *Using disks* of another computer or a shelf on the network, for a pool or the cache. As members of an array with parity only after it is clear what
+     happens when the network fails: every disk behind it is gone at once.
+  3. *Faster ways:* NVMe-oF over RDMA (RoCE, InfiniBand) and Fibre Channel, which need special cards. Only with somebody who has them to test.
 - **The cache is a first version** (2026-12-18). One disk, or two that mirror each other, shares set to
   `no`, `yes`, `only` or `prefer`, and a mover that keeps owners, modes,
   times, extended attributes and hard links and leaves files in use.

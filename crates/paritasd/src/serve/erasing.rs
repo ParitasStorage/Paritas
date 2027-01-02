@@ -95,7 +95,9 @@ impl Shared<'_> {
                 "{name} is missing: its files are made from the other disks. Replace it first"
             ));
         }
-        if self.probe(slot, &path)? == crate::fs::Contents::Nothing {
+        if self.probe(slot, &path)? == crate::fs::Contents::Nothing
+            && !self.lost_header(slot, &path)
+        {
             return Err(format!("{name} has no filesystem: it can be formatted"));
         }
         {
@@ -108,15 +110,25 @@ impl Shared<'_> {
         let done = (|| {
             let _waiting = self.snapshots_wait();
             self.take_away(slot, &path, &name)?;
+            if let Err(why) = self.let_go(slot, &path) {
+                self.back_in_use(slot, &path);
+                return Err(why);
+            }
+            let encrypted = crate::crypt::has_header(&path);
             let erased = BlockDevice::open(&path, true)
                 .and_then(|dev| {
                     eprintln!("paritasd: erasing the filesystem on {name}");
+                    if encrypted {
+                        // Its keys, without which nobody reads the rest.
+                        dev.zero(0, crate::crypt::DATA_OFFSET.min(dev.size()))?;
+                    }
                     wipe(&dev, &[])
                 })
                 .map_err(|e| format!("not erased, or not all of it: {e}"));
             // What was found by a check of it is of the old one.
             if erased.is_ok() {
                 self.fs_checks.lock().unwrap().remove(&slot);
+                self.forget_header(slot);
             }
             // Whatever is there now: nothing, or, had it failed, all of it.
             self.back_in_use(slot, &path);

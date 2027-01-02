@@ -250,6 +250,13 @@ pub fn serve_tailscale() -> paritasd::tailscale::Tailscale {
     Tailscale::new(crate::machines::managed().then(|| DEFAULT_CONFIG.into()))
 }
 
+/// Wi-Fi, for `paritas serve` and its own unit.
+#[cfg(target_os = "linux")]
+pub fn serve_wifi() -> paritasd::wifi::Wifi {
+    use paritasd::wifi::{DEFAULT_CONFIG, Wifi};
+    Wifi::new(crate::machines::managed().then(|| DEFAULT_CONFIG.into()))
+}
+
 /// Transfers with other computers, for `paritas serve`.
 #[cfg(target_os = "linux")]
 pub fn serve_transfers() -> paritasd::transfers::Transfers {

@@ -64,7 +64,7 @@ impl Shared<'_> {
         array: Option<&str>,
     ) -> std::result::Result<String, String> {
         if !self.ready.load(Ordering::SeqCst) {
-            return Err("the disks are still being mounted: try again in a moment".into());
+            return Err(self.not_ready());
         }
         let one = self.array_called(array)?;
         let one = &*one;
@@ -131,6 +131,8 @@ impl Shared<'_> {
             self.devices.write().unwrap().retain(|(s, _)| *s != slot);
         }
         self.filesystems.lock().unwrap().remove(&slot);
+        // That is of a disk taken out before.
+        self.forget_header(slot);
         self.fs_checks.lock().unwrap().remove(&slot);
         let slots = one.array.data_slots();
         let info = *slots

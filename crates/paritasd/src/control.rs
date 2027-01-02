@@ -143,6 +143,17 @@ pub enum Request {
         /// Format it even if it holds data that is not known.
         #[serde(default)]
         erase: bool,
+        /// Whether to encrypt it: as the other disks of its array if it is not
+        /// said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypt: Option<bool>,
+    },
+    /// What is encrypted (see [`crate::crypt`]).
+    Encryption,
+    /// Choose the passphrase, or open the disks with it.
+    ActOnEncryption {
+        /// What to do.
+        act: crate::crypt::Act,
     },
     /// The user shares (see [`crate::shares`]).
     Shares,
@@ -549,6 +560,9 @@ pub enum Request {
         /// filesystem is Btrfs then.
         #[serde(default)]
         mirror: Option<PathBuf>,
+        /// Whether to encrypt it: if an array is, unless said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypt: Option<bool>,
     },
     /// Mirror the cache on another disk, which is erased: one that is on one
     /// disk, or whose other disk is gone, or in place of one of the two.
@@ -782,6 +796,13 @@ pub enum Request {
         name: String,
         /// What to do.
         action: crate::remotes::RemoteAction,
+    },
+    /// Wi-Fi (see [`crate::wifi`]).
+    Wifi,
+    /// Listen for networks, join one, or leave it.
+    ActOnWifi {
+        /// What to do.
+        act: crate::wifi::WifiAct,
     },
     /// Tailscale (see [`crate::tailscale`]).
     Tailscale,
@@ -1230,6 +1251,7 @@ impl Request {
                 | Request::InstallPackage { .. }
                 | Request::RemovePackage { .. }
                 | Request::SetTailscale { .. }
+                | Request::ActOnWifi { .. }
                 | Request::SaveRemote { .. }
                 | Request::ActOnRemote { .. }
                 | Request::SetAllowlist { .. }
@@ -1276,6 +1298,7 @@ impl Request {
             self,
             Request::Status
                 | Request::Pools
+                | Request::Encryption
                 | Request::Disks
                 | Request::Shares
                 | Request::Snapshots { .. }
@@ -1304,6 +1327,7 @@ impl Request {
                 | Request::ContainerLogs { .. }
                 | Request::Packages
                 | Request::Tailscale
+                | Request::Wifi
                 | Request::OpenFiles
                 | Request::Undelete { .. }
                 | Request::Remotes
@@ -1396,6 +1420,10 @@ pub enum Response {
     Status(Box<ArrayStatus>),
     /// The answer to [`Request::Disks`].
     Disks(Vec<DiskInfo>),
+    /// The answer to [`Request::Encryption`].
+    Encryption(crate::crypt::EncryptionInfo),
+    /// The answer to [`crate::crypt::Act::Prepare`]: the recovery key.
+    RecoveryKey(String),
     /// The answer to [`Request::Shares`].
     Shares(Vec<crate::shares::ShareStatus>),
     /// The answer to [`Request::Users`].
@@ -1450,6 +1478,10 @@ pub enum Response {
     Remotes(Box<crate::remotes::RemotesInfo>),
     /// The answer to [`Request::Doubles`].
     Doubles(DoublesInfo),
+    /// The answer to [`Request::Wifi`].
+    Wifi(Box<crate::wifi::WifiInfo>),
+    /// The answer to [`crate::wifi::WifiAct::Scan`].
+    WifiNetworks(Vec<crate::wifi::HeardNetwork>),
     /// The answer to [`Request::Tailscale`].
     Tailscale(Box<crate::tailscale::TailscaleInfo>),
     /// The answer to [`Request::SpinUp`].
@@ -1670,6 +1702,25 @@ impl HealthSummary {
         let parts = (s.spare_redundancy, &s.members[..], &s.rebuilding[..]);
         let mut sum = HealthSummary::leaving(parts.0, parts.1, parts.2)
             .unwrap_or_else(|| HealthSummary::from_parts(parts.0, parts.1, parts.2));
+        let locked: Vec<String> = s
+            .devices
+            .iter()
+            .filter(|d| d.locked)
+            .map(|d| d.name.clone())
+            .collect();
+        if !locked.is_empty() {
+            let words = format!(
+                "{} {} encrypted, and locked: what is on {} is there once the passphrase was given \
+                 (Storage › Encryption, or paritas unlock).",
+                crate::names::capitalise(&crate::names::list(&locked)),
+                if locked.len() == 1 { "is" } else { "are" },
+                if locked.len() == 1 { "it" } else { "them" },
+            );
+            if ["ok", "busy"].contains(&sum.tone.as_str()) {
+                (sum.tone, sum.title) = ("warn".into(), "Locked".into());
+            }
+            sum.detail = format!("{words} {}", sum.detail).trim().to_owned();
+        }
         if let Some(c) = &s.catching_up {
             if sum.tone == "ok" {
                 sum.tone = "busy".into();
@@ -2169,6 +2220,12 @@ pub struct DeviceStatus {
     /// found, and it is not empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_data: bool,
+    /// Whether it is encrypted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
+    /// Whether it is encrypted and not open: what is on it is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// Where it is mounted, if it is.
     #[serde(default)]
     pub mount_point: Option<PathBuf>,
@@ -2347,6 +2404,8 @@ impl ArrayStatus {
                     emulated: !info.present,
                     filesystem: None,
                     unknown_data: false,
+                    encrypted: false,
+                    locked: false,
                     mount_point: None,
                     space: None,
                     mount_error: None,

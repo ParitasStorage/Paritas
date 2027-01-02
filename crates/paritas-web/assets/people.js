@@ -7,7 +7,7 @@
   // The pages for someone who does not have all of them.
   const SHOWN = {
     viewer: [
-      'dashboard', 'storage', 'storage/settings', 'storage/cache', 'storage/pools', 'storage/unassigned', 'disk', 'shares',
+      'dashboard', 'storage', 'storage/settings', 'storage/cache', 'storage/pools', 'storage/encryption', 'storage/unassigned', 'disk', 'shares',
       'docker', 'docker/stacks', 'docker/containers', 'docker/images', 'docker/networks', 'docker/volumes',
       'vms', 'notifications', 'packages', 'hardware', 'hardware/pci', 'hardware/usb', 'hardware/sas',
       'settings/update', 'my-login',

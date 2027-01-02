@@ -44,7 +44,7 @@ is for tests or other platforms only.
 | async-task | 4.8.0 | crates.io | Apache-2.0 OR MIT | async-executor, async-process, blocking | normal | all, cfg(any(windows, target_os = "linux")) | yes |
 | atomic-waker | 1.1.2 | crates.io | Apache-2.0 OR MIT | async-signal, hyper, piper | normal | Windows, all | yes |
 | autocfg | 1.5.1 | crates.io | Apache-2.0 OR MIT | async-io, num-traits | build | all | build |
-| aws-lc-rs | 1.20.0 | crates.io | ISC AND (Apache-2.0 OR ISC) | paritas-web, rcgen, rustls, rustls-webpki, x509-parser | normal | all | yes |
+| aws-lc-rs | 1.20.0 | crates.io | ISC AND (Apache-2.0 OR ISC) | paritas-web, paritasd, rcgen, rustls, rustls-webpki, x509-parser | normal | all | yes |
 | aws-lc-sys | 0.48.0 | crates.io | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | aws-lc-rs | normal | all | yes |
 | base64 | 0.22.1 | crates.io | MIT OR Apache-2.0 | paritasd, pem | normal | all | yes |
 | base64 | 0.23.1 | crates.io | MIT OR Apache-2.0 | email-encoding, lettre, ureq, ureq-proto | normal | all | yes |
@@ -419,6 +419,7 @@ paritas-cli v0.1.0
 |   |   |-- pin-project-lite v0.2.19
 |   |   `-- tokio v1.54.2 (*)
 |   |-- paritasd v0.1.0
+|   |   |-- aws-lc-rs v1.20.0 (*)
 |   |   |-- base64 v0.22.1
 |   |   |-- flate2 v1.1.11
 |   |   |   |-- crc32fast v1.5.6

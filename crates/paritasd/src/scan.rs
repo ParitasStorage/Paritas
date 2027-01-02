@@ -197,6 +197,17 @@ pub fn inventory(
     Ok(out)
 }
 
+/// Whether `device` is what is opened of an array's encrypted disk.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_an_arrays(device: &Path) -> bool {
+    let name = device.strip_prefix("/dev/mapper").ok();
+    let name = name.and_then(Path::to_str);
+    name.is_some_and(|n| crate::crypt::slot_of(n).is_some())
+}
+
+#[cfg(target_os = "linux")]
+pub use sys::tagged;
+
 #[cfg(target_os = "linux")]
 mod sys {
     use crate::{Error, Result};
@@ -224,10 +235,46 @@ mod sys {
             if sectors == 0 {
                 continue;
             }
-            out.push(Path::new("/dev").join(name));
+            let path = Path::new("/dev").join(name);
+            // What is opened of an encrypted disk is no disk of its own.
+            if crate::crypt::named(&path) != path {
+                continue;
+            }
+            out.push(path);
         }
         out.sort();
         Ok(out)
+    }
+
+    /// The disks and partitions that have `tag` (such as `UUID=…`, as `blkid`
+    /// names them): also what is opened of encrypted ones of the cache and the
+    /// pools. Never an array's own devices: while this server is not there yet,
+    /// whoever reads them waits for it, and it would wait for them.
+    pub fn tagged(tag: &str) -> Vec<PathBuf> {
+        let all = std::fs::read_dir("/sys/class/block").into_iter().flatten();
+        let mut devices: Vec<PathBuf> = all
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !SKIP_PREFIXES.iter().any(|p| name.starts_with(p)))
+            .map(|name| crate::crypt::named(&Path::new("/dev").join(name)))
+            .filter(|at| !super::is_an_arrays(at))
+            .collect();
+        devices.sort();
+        if devices.is_empty() {
+            // Without any named, all would be read.
+            return Vec::new();
+        }
+        let out = std::process::Command::new("blkid")
+            .args(["-c", "/dev/null", "-t", tag, "-o", "device"])
+            .args(&devices)
+            .stdin(std::process::Stdio::null())
+            .output();
+        let said = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        said.unwrap_or_default()
+            .lines()
+            .map(|l| PathBuf::from(l.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
     }
 
     /// Why a disk is in use, if it is: the kernel refuses to open it
@@ -481,6 +528,20 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::{is_mmc_hardware_area, mounted_at, transport_of};
+
+    #[test]
+    fn what_an_arrays_encrypted_disk_is_called() {
+        use super::is_an_arrays;
+        use std::path::Path;
+        assert!(is_an_arrays(Path::new("/dev/mapper/paritas-disk3")));
+        for other in [
+            "/dev/mapper/paritas-fast-6a0c1f0e-1111-4222-8333-444455556666",
+            "/dev/mapper/vg-root",
+            "/dev/sda1",
+        ] {
+            assert!(!is_an_arrays(Path::new(other)), "{other}");
+        }
+    }
 
     #[test]
     fn what_is_mounted_where() {

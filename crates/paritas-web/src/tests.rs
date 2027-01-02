@@ -488,7 +488,7 @@ fn status_api() {
         fn rescan(&self) -> Result<String, String> {
             unimplemented!()
         }
-        fn format(&self, _: &str, _: &str, _: bool) -> Result<String, String> {
+        fn format(&self, _: &str, _: &str, _: bool, _: Option<bool>) -> Result<String, String> {
             unimplemented!()
         }
         fn shares(&self) -> Result<Option<Vec<paritasd::shares::ShareStatus>>, String> {
@@ -2562,7 +2562,7 @@ fn erasing_a_disk() {
     assert_eq!(fs(), "btrfs");
     assert_eq!(send(&twice("disk2")).status, 200);
     assert!(fs().is_null());
-    demo.format("disk2", "ext4", false).unwrap();
+    demo.format("disk2", "ext4", false, None).unwrap();
     assert_eq!(fs(), "ext4");
 }
 

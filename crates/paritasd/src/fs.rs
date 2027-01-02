@@ -50,6 +50,9 @@ pub enum Contents {
     Filesystem(String),
     /// A partition table of this type.
     Partitioned(String),
+    /// A disk of LUKS (see [`crate::crypt`]): what is on it is seen once it is
+    /// opened.
+    Encrypted,
 }
 
 /// Space on a mounted filesystem, in bytes.
@@ -105,7 +108,7 @@ pub fn mount_points_in(mountinfo: &str, dev: &str, source: &Path) -> Vec<PathBuf
             let fields: Vec<&str> = before.split(' ').collect();
             let mounted_from = after.split(' ').nth(1).map(unescape);
             let matches = fields.get(2) == Some(&dev)
-                || mounted_from.is_some_and(|s| Path::new(&s) == source);
+                || mounted_from.is_some_and(|s| crate::crypt::named(Path::new(&s)) == source);
             if matches {
                 fields.get(4).map(|p| unescape(p).into())
             } else {
@@ -126,8 +129,8 @@ pub struct ArrayMount {
 }
 
 /// The mounts in a `mountinfo` listing that an array server makes: any
-/// filesystem on a ublk device (`/dev/ublkbN`), and the shares' mergerfs
-/// mounts (`share:<name>`). Deepest first, so they can be taken off in
+/// filesystem on a ublk device (`/dev/ublkbN`), or on what is opened of an
+/// encrypted one, and the shares' mergerfs mounts (`share:<name>`). Deepest first, so they can be taken off in
 /// order.
 pub fn array_mounts_in(mountinfo: &str) -> Vec<ArrayMount> {
     let mut found: Vec<ArrayMount> = mountinfo
@@ -138,19 +141,41 @@ pub fn array_mounts_in(mountinfo: &str) -> Vec<ArrayMount> {
             let mut after = after.split(' ');
             let fstype = after.next()?;
             let source = unescape(after.next()?);
+            let source = crate::crypt::named(Path::new(&source));
+            let source = source.to_string_lossy();
             let device = source
                 .strip_prefix("/dev/")
                 .filter(|n| {
                     n.strip_prefix("ublkb")
                         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
                 })
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| {
+                    let slot = crate::crypt::slot_of(source.strip_prefix("/dev/mapper/")?)?;
+                    Some(format!("ublkb{slot}"))
+                });
             let share = fstype == "fuse.mergerfs" && source.starts_with("share:");
             (device.is_some() || share).then_some(ArrayMount { point, device })
         })
         .collect();
     found.sort_by_key(|m| std::cmp::Reverse(m.point.components().count()));
     found
+}
+
+/// The mounts in a `mountinfo` listing of what is opened of encrypted partitions,
+/// the cache's and the pools': as long as one is there, in whichever namespace,
+/// they cannot be closed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn opened_mounts_in(mountinfo: &str) -> Vec<PathBuf> {
+    let its = mountinfo.lines().filter_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let source = unescape(after.split(' ').nth(1)?);
+        crate::crypt::part_of(&crate::crypt::named(Path::new(&source)))?;
+        Some(unescape(before.split(' ').nth(4)?).into())
+    });
+    let mut its: Vec<PathBuf> = its.collect();
+    its.reverse();
+    its
 }
 
 /// What a program that failed says of it: its last line, but not one that only
@@ -312,7 +337,8 @@ mod sys {
     /// ([`super::FILESYSTEMS`]): blkid's other probes read elsewhere on the
     /// device, and a read there that fails makes it find nothing at all.
     pub fn probe_filesystems(dev: &Path) -> Result<Contents, String> {
-        probe_with(dev, &["-n", &super::FILESYSTEMS.join(",")])
+        let known = format!("{},crypto_LUKS", super::FILESYSTEMS.join(","));
+        probe_with(dev, &["-n", &known])
     }
 
     fn probe_with(dev: &Path, extra: &[&str]) -> Result<Contents, String> {
@@ -342,6 +368,7 @@ mod sys {
                 .map(str::to_owned)
         };
         Ok(match (value("TYPE"), value("PTTYPE")) {
+            (Some(t), _) if t == "crypto_LUKS" => Contents::Encrypted,
             (Some(t), _) => Contents::Filesystem(t),
             (None, Some(t)) => Contents::Partitioned(t),
             (None, None) => Contents::Nothing,
@@ -451,9 +478,10 @@ mod sys {
         let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
             return;
         };
-        for m in array_mounts_in(&info) {
+        let its = array_mounts_in(&info).into_iter().map(|m| m.point);
+        for point in its.chain(super::opened_mounts_in(&info)) {
             use std::os::unix::ffi::OsStrExt;
-            if let Ok(c) = std::ffi::CString::new(m.point.as_os_str().as_bytes()) {
+            if let Ok(c) = std::ffi::CString::new(point.as_os_str().as_bytes()) {
                 // SAFETY: a valid C string; MNT_DETACH needs nothing else.
                 unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
             }
@@ -491,6 +519,7 @@ mod sys {
                 gone.push(m.point);
             }
         }
+        crate::crypt::close_dead();
         gone
     }
 
@@ -508,13 +537,28 @@ mod sys {
         }
     }
 
+    /// What is opened of the encrypted device `/dev/<name>`, if it is one and
+    /// this server opened it: as the kernel calls it (`dm-0`), and where it is.
+    pub fn opened(name: &str) -> Option<(String, PathBuf)> {
+        let holders = std::fs::read_dir(format!("/sys/class/block/{name}/holders")).ok()?;
+        holders.flatten().find_map(|holder| {
+            let dm = holder.file_name().to_string_lossy().into_owned();
+            let called = std::fs::read_to_string(format!("/sys/block/{dm}/dm/name")).ok()?;
+            let called = called.trim();
+            crate::crypt::is_ours(called).then(|| (dm, Path::new("/dev/mapper").join(called)))
+        })
+    }
+
     /// Where the device `/dev/<name>` is mounted in the system's mount
-    /// namespace.
+    /// namespace, or what is opened of it if it is encrypted.
     pub fn mount_points(name: &str) -> Vec<PathBuf> {
+        let (name, source) = match opened(name) {
+            Some((dm, at)) => (dm, at),
+            None => (name.to_owned(), Path::new("/dev").join(name)),
+        };
         let Ok(dev) = std::fs::read_to_string(format!("/sys/block/{name}/dev")) else {
             return Vec::new();
         };
-        let source = Path::new("/dev").join(name);
         std::fs::read_to_string("/proc/1/mountinfo")
             .map(|m| mount_points_in(&m, dev.trim(), &source))
             .unwrap_or_default()
@@ -727,20 +771,41 @@ mod tests {
 44 22 0:50 / /mnt/user/my\\040films rw shared:30 - fuse.mergerfs share:My__Films rw
 45 22 0:51 / /mnt/other rw shared:31 - fuse.mergerfs pool rw
 46 22 8:17 / /mnt/usb rw shared:32 - xfs /dev/sdb1 rw
-47 22 259:9 / /mnt/x rw shared:33 - xfs /dev/ublkbx rw";
+47 22 259:9 / /mnt/x rw shared:33 - xfs /dev/ublkbx rw
+48 22 253:0 / /mnt/disk4/deep/er rw shared:34 - xfs /dev/mapper/paritas-disk4 rw
+49 22 253:1 / /mnt/other rw shared:35 - xfs /dev/mapper/vg-root rw";
         let found = array_mounts_in(info);
         let points: Vec<&Path> = found.iter().map(|m| m.point.as_path()).collect();
         assert_eq!(
             points,
             [
+                Path::new("/mnt/disk4/deep/er"),
                 Path::new("/mnt/user/my films"),
                 Path::new("/mnt/disk1"),
                 Path::new("/mnt/disk2")
             ],
             "deepest first; not other mergerfs pools, other disks or other names"
         );
-        assert_eq!(found[0].device, None);
-        assert_eq!(found[2].device.as_deref(), Some("ublkb12"));
+        // What is opened of an encrypted disk: gone when that is.
+        assert_eq!(found[0].device.as_deref(), Some("ublkb3"));
+        assert_eq!(found[1].device, None);
+        assert_eq!(found[3].device.as_deref(), Some("ublkb12"));
+    }
+
+    #[test]
+    fn mounts_of_opened_partitions() {
+        let info = "\
+40 22 253:0 / /mnt/disk1 rw shared:20 - xfs /dev/mapper/paritas-disk1 rw
+41 22 0:47 / /mnt/cache rw - btrfs /dev/mapper/paritas-fast-6a0c1f0e-1111-4222-8333-444455556666 rw
+42 41 0:48 / /mnt/cache/in\\040it rw - btrfs /dev/mapper/paritas-fast-6a0c1f0e-1111-4222-8333-444455556666-2 rw
+43 22 8:1 / /mnt/other rw - xfs /dev/sdb1 rw";
+        assert_eq!(
+            opened_mounts_in(info),
+            [
+                PathBuf::from("/mnt/cache/in it"),
+                PathBuf::from("/mnt/cache")
+            ]
+        );
     }
 
     #[test]

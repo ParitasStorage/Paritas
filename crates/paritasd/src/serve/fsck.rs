@@ -97,7 +97,7 @@ impl Shared<'_> {
             for point in crate::fs::mount_points(&device_name(path)) {
                 unmount_busy(&point)?;
             }
-            if held_exclusively(path) {
+            if held_exclusively(&locking::inner(path)) {
                 return Err(format!("{name} ({}) is held open", path.display()));
             }
             Ok(())
@@ -122,6 +122,11 @@ impl Shared<'_> {
         let (path, name) = self.free_data_disk(slot)?;
         let filesystem = match self.probe(slot, &path)? {
             crate::fs::Contents::Filesystem(t) => t,
+            crate::fs::Contents::Encrypted => {
+                return Err(format!(
+                    "{name} is encrypted, and not open: unlock it first"
+                ));
+            }
             _ => {
                 // A superblock that is gone: as it was when last seen.
                 let states = self.filesystems.lock().unwrap();
@@ -232,7 +237,7 @@ impl Shared<'_> {
             return;
         };
         let point = crate::fs::mount_point(root, slot);
-        if crate::fs::mount(path, &point, filesystem).is_ok() {
+        if crate::fs::mount(&locking::inner(path), &point, filesystem).is_ok() {
             if let Err(e) = unmount_busy(&point) {
                 eprintln!("paritasd: {e}");
             }
@@ -256,7 +261,7 @@ impl Shared<'_> {
             .and_then(|t| crate::hardware::parse_meminfo(&t).1)
             .unwrap_or(1 << 30))
             >> 21;
-        let device = path.display().to_string();
+        let device = locking::inner(path).display().to_string();
         let started = command(
             &check.filesystem,
             &device,

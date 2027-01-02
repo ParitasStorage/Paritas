@@ -577,9 +577,11 @@ pub struct Demo {
     /// The demo's Docker.
     docker: crate::demo_docker::DemoDocker,
     vms: crate::demo_vms::DemoVms,
+    wifi: crate::demo_wifi::DemoWifi,
     tailscale: crate::demo_tailscale::DemoTailscale,
     remotes: crate::demo_remotes::DemoRemotes,
     pools: crate::demo_pools::DemoPools,
+    encryption: crate::demo_encryption::DemoEncryption,
     undelete: crate::demo_undelete::DemoUndelete,
     /// What the array was called by the user; *Main* before.
     array_name: Mutex<Option<String>>,
@@ -1248,6 +1250,8 @@ impl Backend for Demo {
                     mount_error: None,
                     fs_check: None,
                     unknown_data: false,
+                    encrypted: false,
+                    locked: false,
                     pending: false,
                 }
             })
@@ -1272,6 +1276,8 @@ impl Backend for Demo {
                 mount_error: None,
                 fs_check: None,
                 unknown_data: false,
+                encrypted: false,
+                locked: false,
                 pending: false,
             });
         }
@@ -1654,6 +1660,7 @@ impl Backend for Demo {
             files: Default::default(),
             docker: Default::default(),
             vms: crate::demo_vms::DemoVms::default(),
+            wifi: Default::default(),
             tailscale: Default::default(),
             remotes: Default::default(),
             undelete: Default::default(),
@@ -1668,6 +1675,7 @@ impl Backend for Demo {
             transfers: Default::default(),
             cache: Default::default(),
             pools: Default::default(),
+            encryption: Default::default(),
             emptying: Default::default(),
             growing: Default::default(),
         };
@@ -2102,6 +2110,7 @@ impl Backend for Demo {
         filesystem: Option<String>,
         erase: bool,
         mirror: Option<&Path>,
+        _encrypt: Option<bool>,
     ) -> Result<String, String> {
         let found = self.disk_for_cache(disk, erase)?;
         let mut blank = found.contents == DiskContents::Blank;
@@ -2541,6 +2550,20 @@ impl Backend for Demo {
         }])
     }
 
+    fn encryption(&self) -> Result<paritasd::crypt::EncryptionInfo, String> {
+        if self.status()?.is_none() {
+            return Err("the array is stopped: start it first".into());
+        }
+        Ok(self.encryption.info())
+    }
+
+    fn act_on_encryption(
+        &self,
+        act: paritasd::crypt::Act,
+    ) -> Result<crate::EncryptionDone, String> {
+        self.encryption.act(act)
+    }
+
     fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
         if self.status()?.is_none() {
             return Err("the array is stopped: start it first".into());
@@ -2549,6 +2572,11 @@ impl Backend for Demo {
     }
 
     fn act_on_pool(&self, pool: &str, act: paritasd::pools::PoolAct) -> Result<String, String> {
+        if matches!(act, paritasd::pools::PoolAct::Create { encrypt: true, .. })
+            && !self.encryption.info().unlocked
+        {
+            return Err("encryption is not set up yet: choose a passphrase first".into());
+        }
         let spares = self.disks()?;
         self.pools.act(pool, &act, &spares, &self.pooled_shares())
     }
@@ -2587,6 +2615,18 @@ impl Backend for Demo {
         action: paritasd::remotes::RemoteAction,
     ) -> Result<String, String> {
         self.remotes.act(name, &action)
+    }
+
+    fn wifi(&self) -> Result<paritasd::wifi::WifiInfo, String> {
+        Ok(self.wifi.info())
+    }
+
+    fn wifi_scan(&self) -> Result<Vec<paritasd::wifi::HeardNetwork>, String> {
+        Ok(crate::demo_wifi::heard())
+    }
+
+    fn act_on_wifi(&self, act: paritasd::wifi::WifiAct) -> Result<String, String> {
+        self.wifi.act(act)
     }
 
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
@@ -3518,7 +3558,18 @@ impl Backend for Demo {
         ))
     }
 
-    fn format(&self, member: &str, filesystem: &str, _erase: bool) -> Result<String, String> {
+    fn format(
+        &self,
+        member: &str,
+        filesystem: &str,
+        _erase: bool,
+        encrypt: Option<bool>,
+    ) -> Result<String, String> {
+        if encrypt == Some(true) {
+            return Err(
+                "disk 1 is not encrypted: an array has all of its disks encrypted, or none".into(),
+            );
+        }
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             return Err("the array is not running".into());
@@ -3709,20 +3760,23 @@ mod tests {
         let disk4 = |d: &Demo| d.status().unwrap().unwrap().devices[3].clone();
         assert_eq!(disk4(&demo).filesystem, None);
         assert!(
-            demo.format("disk1", "xfs", false)
+            demo.format("disk1", "xfs", false, None)
                 .unwrap_err()
                 .contains("already holds")
         );
-        assert!(demo.format("disk4", "ntfs", false).is_err());
+        assert!(demo.format("disk4", "ntfs", false, None).is_err());
         assert!(
-            demo.format("disk4", "ext4", false)
+            demo.format("disk4", "ext4", false, None)
                 .unwrap()
                 .contains("/mnt/disk4")
         );
         let d = disk4(&demo);
         assert_eq!(d.filesystem.as_deref(), Some("ext4"));
         assert!(d.space.unwrap().free > 0);
-        assert!(demo.format("disk4", "xfs", false).is_err(), "only once");
+        assert!(
+            demo.format("disk4", "xfs", false, None).is_err(),
+            "only once"
+        );
     }
 
     #[test]

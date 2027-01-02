@@ -122,10 +122,14 @@
 //! | `GET /api/arrays` | `{"arrays":[…]}` ([`ArrayInfo`](paritasd::arrays::ArrayInfo)): the arrays, started or not. Reads each disk's label. Logged in. |
 //! | `POST /api/arrays/act` | `{"array":"…","action":"start"}`, `stop`, `rename`, `add` (both with `"name"`) or `forget`. Logged in. |
 //! | `GET /api/pools` | `{"pools":[…]}` ([`PoolStatus`](paritasd::pools::PoolStatus)): the pools, and those on connected disks that are not known here. Logged in. |
+//! | `GET /api/encryption` | `{"encryption":{…}}` ([`EncryptionInfo`](paritasd::crypt::EncryptionInfo)): whether the server has a passphrase and waits for it, and the encrypted disks. Logged in. |
+//! | `POST /api/encryption` | `{"act":{"unlock":{"secret":"…"}}}`: an [`Act`](paritasd::crypt::Act). `prepare` is answered with `{"recovery_key":"…"}`. Logged in. |
 //! | `POST /api/pools` | `{"pool":"Fast","act":{"act":"create","disks":["/dev/sdb","/dev/sdc"],"copies":2}}`: a [`PoolAct`](paritasd::pools::PoolAct). Logged in. |
 //! | `GET /api/remotes` | `{"remotes":{…}}` ([`RemotesInfo`](paritasd::remotes::RemotesInfo)): shares of other computers mounted here. Logged in. |
 //! | `POST /api/remotes` | `{"share":{…},"was":"…"}`: a [`RemoteShare`](paritasd::remotes::RemoteShare), new or in place of `was`, kept and mounted. Logged in. |
 //! | `POST /api/remotes/act` | `{"name":"…","action":{"what":"connect"}}`, `disconnect` or `forget`, with `"force":true` even if in use. Logged in. |
+//! | `GET /api/wifi` | `{"wifi":{…}}` ([`WifiInfo`](paritasd::wifi::WifiInfo)): the adapters, and the network it joins, without its password. Logged in. |
+//! | `POST /api/wifi` | `{"act":"scan"}`, answered with `{"networks":[…]}`, or another [`WifiAct`](paritasd::wifi::WifiAct), such as `{"act":{"join":{"country":"DE","ssid":"Home","password":"…"}}}`. Logged in. |
 //! | `GET /api/tailscale` | `{"tailscale":{…}}` ([`TailscaleInfo`](paritasd::tailscale::TailscaleInfo)). Logged in. |
 //! | `POST /api/tailscale` | A [`TailscaleSettings`](paritasd::tailscale::TailscaleSettings), all of it. Logged in. |
 //! | `POST /api/stick/upload` | A backup of the stick's settings, as `GET /api/stick/archive` gives it: restored. Logged in. |
@@ -195,6 +199,7 @@ mod demo_cache;
 mod demo_console;
 mod demo_docker;
 mod demo_empty;
+mod demo_encryption;
 mod demo_files;
 mod demo_grow;
 mod demo_hardware;
@@ -211,6 +216,7 @@ mod demo_undelete;
 mod demo_ups;
 mod demo_usage;
 mod demo_vms;
+mod demo_wifi;
 pub mod diagnostics;
 mod qr;
 mod roles;
@@ -218,7 +224,7 @@ mod server;
 pub mod tls;
 
 use auth::{Auth, Login, Seen};
-pub use backend::{Backend, SocketBackend, StatusResult};
+pub use backend::{Backend, EncryptionDone, SocketBackend, StatusResult};
 use paritasd::web_users::{Role, may};
 use roles::user_of;
 pub use server::Web;
@@ -251,6 +257,8 @@ const STICK_JS: &str = include_str!("../assets/stick.js");
 const GROW_JS: &str = include_str!("../assets/grow.js");
 const ARRAYS_JS: &str = include_str!("../assets/arrays.js");
 const POOLS_JS: &str = include_str!("../assets/pools.js");
+const ENCRYPTION_JS: &str = include_str!("../assets/encryption.js");
+const WIFI_JS: &str = include_str!("../assets/wifi.js");
 const QUICK_JS: &str = include_str!("../assets/quick.js");
 const REMOTES_JS: &str = include_str!("../assets/remotes.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
@@ -286,9 +294,9 @@ pub(crate) const UPLOAD_PATH: &str = "/api/update/upload";
 pub(crate) const MAX_UPLOAD: u64 = 2 << 30;
 
 /// Where a backup of the stick's settings is uploaded, to be restored; and
-/// the largest there is.
+/// the largest there is: with encryption, it has 2 MiB and more for each disk.
 pub(crate) const STICK_UPLOAD_PATH: &str = "/api/stick/upload";
-pub(crate) const MAX_STICK_UPLOAD: u64 = 16 << 20;
+pub(crate) const MAX_STICK_UPLOAD: u64 = 128 << 20;
 /// Where a file is uploaded into a folder, its body streamed (see
 /// [`App::file_upload_start`]).
 pub(crate) const FILE_UPLOAD_PATH: &str = "/api/files/upload";
@@ -724,6 +732,8 @@ impl<'a> App<'a> {
             "/grow.js" => Reply::new(200, "text/javascript; charset=utf-8", GROW_JS),
             "/arrays.js" => Reply::new(200, "text/javascript; charset=utf-8", ARRAYS_JS),
             "/pools.js" => Reply::new(200, "text/javascript; charset=utf-8", POOLS_JS),
+            "/wifi.js" => Reply::new(200, "text/javascript; charset=utf-8", WIFI_JS),
+            "/encryption.js" => Reply::new(200, "text/javascript; charset=utf-8", ENCRYPTION_JS),
             "/quick.js" => Reply::new(200, "text/javascript; charset=utf-8", QUICK_JS),
             "/remotes.js" => Reply::new(200, "text/javascript; charset=utf-8", REMOTES_JS),
             "/drives.js" => Reply::new(200, "text/javascript; charset=utf-8", DRIVES_JS),
@@ -1085,16 +1095,22 @@ impl<'a> App<'a> {
                     Reply::json(200, json!({ "consoles": shells, "containers": containers }))
                 }
             },
-            "/api/packages" | "/api/tailscale" | "/api/allowlist" | "/api/spinup"
-            | "/api/pools" | "/api/remotes" | "/api/transfers" | "/api/checksums" | "/api/sas"
-            | "/api/ups" | "/api/usage" | "/api/vms" | "/api/vms/images" | "/api/mirror" => {
+            "/api/packages" | "/api/tailscale" | "/api/wifi" | "/api/allowlist" | "/api/spinup"
+            | "/api/pools" | "/api/encryption" | "/api/remotes" | "/api/transfers"
+            | "/api/checksums" | "/api/sas" | "/api/ups" | "/api/usage" | "/api/vms"
+            | "/api/vms/images" | "/api/mirror" => {
                 if self.logged_in(req).is_none() {
                     return Reply::error(401, "log in first");
                 }
                 let answer = match path {
                     "/api/packages" => self.backend.packages().map(|p| json!({ "packages": p })),
                     "/api/tailscale" => self.backend.tailscale().map(|t| json!({ "tailscale": t })),
+                    "/api/wifi" => self.backend.wifi().map(|w| json!({ "wifi": w })),
                     "/api/pools" => self.backend.pools().map(|p| json!({ "pools": p })),
+                    "/api/encryption" => self
+                        .backend
+                        .encryption()
+                        .map(|e| json!({ "encryption": e })),
                     "/api/remotes" => self.backend.remotes().map(|r| json!({ "remotes": r })),
                     "/api/spinup" => self.backend.spin_up().map(|s| json!({ "spinup": s })),
                     "/api/allowlist" => self.backend.allowlist().map(|a| json!({ "allowlist": a })),
@@ -2088,11 +2104,13 @@ impl<'a> App<'a> {
                 | "/api/packages/install"
                 | "/api/packages/remove"
                 | "/api/tailscale"
+                | "/api/wifi"
                 | "/api/remotes"
                 | "/api/remotes/act"
                 | "/api/undelete"
                 | "/api/arrays/act"
                 | "/api/pools"
+                | "/api/encryption"
                 | "/api/allowlist"
                 | "/api/spinup"
                 | "/api/ups"
@@ -2477,7 +2495,8 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("format {member} as {fs}"));
                 let erase = body["erase"].as_bool().unwrap_or(false);
-                Reply::done(self.backend.format(member, fs, erase))
+                let encrypt = body["encrypt"].as_bool();
+                Reply::done(self.backend.format(member, fs, erase, encrypt))
             }
             "/api/share" => {
                 let config: paritasd::shares::ShareConfig =
@@ -2853,6 +2872,7 @@ impl<'a> App<'a> {
                     filesystem,
                     erase,
                     mirror.map(Path::new),
+                    body["encrypt"].as_bool(),
                 ))
             }
             "/api/cache/mirror" => {
@@ -3124,6 +3144,22 @@ impl<'a> App<'a> {
                 log(req, &format!("pool {pool}: {act:?}"));
                 Reply::done(self.backend.act_on_pool(pool, act))
             }
+            "/api/encryption" => {
+                let act: paritasd::crypt::Act = match serde_json::from_value(body["act"].clone()) {
+                    Ok(act) => act,
+                    // Not what it was, which may be a passphrase.
+                    Err(_) => return Reply::error(400, "act: not known"),
+                };
+                // What is secret in it is not printed.
+                log(req, &format!("encryption: {act:?}"));
+                match self.backend.act_on_encryption(act) {
+                    Ok(crate::EncryptionDone::Said(said)) => Reply::done(Ok(said)),
+                    Ok(crate::EncryptionDone::RecoveryKey(key)) => {
+                        Reply::json(200, json!({ "recovery_key": key }))
+                    }
+                    Err(why) => Reply::done(Err(why)),
+                }
+            }
             "/api/arrays/act" => {
                 let (Some(array), Some(action)) = (body["array"].as_str(), body["action"].as_str())
                 else {
@@ -3157,6 +3193,22 @@ impl<'a> App<'a> {
                 };
                 log(req, &format!("remote share {name}: {action:?}"));
                 Reply::done(self.backend.act_on_remote(name, action))
+            }
+            "/api/wifi" => {
+                use paritasd::wifi::WifiAct;
+                match serde_json::from_value::<WifiAct>(body["act"].clone()) {
+                    Ok(WifiAct::Scan) => match self.backend.wifi_scan() {
+                        Ok(found) => Reply::json(200, json!({ "networks": found })),
+                        Err(e) => Reply::done(Err(e)),
+                    },
+                    Ok(act) => {
+                        // Its password is not printed.
+                        log(req, &format!("wifi: {act:?}"));
+                        Reply::done(self.backend.act_on_wifi(act))
+                    }
+                    // Not what it was, which may be a password.
+                    Err(_) => Reply::error(400, "act: not known"),
+                }
             }
             "/api/tailscale" => {
                 match serde_json::from_value::<paritasd::tailscale::TailscaleSettings>(body.clone())

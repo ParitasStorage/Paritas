@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set Up Paritas</title>
+<style>
+  :root { color-scheme: light dark; --back: #f3f4f8; --panel: #fff; --text: #14182b; --soft: #5b6478; --line: #d5d9e4; --own: #4f46e5; --bad: #b42318; }
+  @media (prefers-color-scheme: dark) { :root { --back: #0e1120; --panel: #171b2e; --text: #e8eaf4; --soft: #a0a8bd; --line: #333a55; --own: #7c75f5; --bad: #ff8a7a; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px 16px 40px; background: var(--back); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 460px; margin: 0 auto; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  p { margin: 8px 0; }
+  .soft { color: var(--soft); font-size: 14px; }
+  .bad { color: var(--bad); font-weight: 600; }
+  label.field { display: block; font-weight: 600; margin: 14px 0 4px; }
+  input[type=text], input[type=password], select { width: 100%; font: inherit; color: inherit; background: var(--back); border: 1px solid var(--line); border-radius: 9px; padding: 10px; }
+  .choice { display: flex; gap: 10px; align-items: center; border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; margin: 8px 0; overflow-wrap: anywhere; }
+  .choice:has(input:checked) { border-color: var(--own); }
+  .choice:has(input:disabled) { opacity: .5; }
+  .choice small { display: block; color: var(--soft); }
+  button, a.button { display: block; width: 100%; margin-top: 18px; padding: 12px; font: inherit; font-weight: 600; text-align: center; text-decoration: none; color: #fff; background: var(--own); border: 0; border-radius: 9px; }
+  button:disabled { opacity: .5; }
+  .big { font: 600 20px/1.4 ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
+  ol { padding-left: 22px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <form id="choose" hidden>
+    <h1>Connect Your Server to Wi-Fi</h1>
+    <p class="soft">No network cable is plugged in. Choose the Wi-Fi network that the server is to be in, or plug a cable in and restart it.</p>
+    <p class="bad" id="why" role="alert" hidden></p>
+    <label class="field" for="country">Country</label>
+    <select id="country" required></select>
+    <p class="soft">Its rules say which channels may be used.</p>
+    <div id="networks" role="radiogroup" aria-label="Networks"></div>
+    <div id="name-field" hidden><label class="field" for="name">Name of the network</label><input type="text" id="name" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div id="password-field" hidden><label class="field" for="password">Its password</label><input type="password" id="password" maxlength="63" autocomplete="off">
+      <label class="soft"><input type="checkbox" id="show"> Show it</label></div>
+    <button id="join" disabled>Connect</button>
+  </form>
+  <section id="trying" hidden>
+    <h1>Trying…</h1>
+    <p>The server leaves this network for up to a minute, to try <strong id="trying-name"></strong>. Then it comes back here and says how it went.</p>
+    <p><strong>Stay on this page.</strong> If your phone goes to another network meanwhile, connect it to <strong>PARITAS</strong> again.</p>
+    <p class="soft" id="lost" hidden>The server is away…</p>
+  </section>
+  <section id="joined" hidden>
+    <h1>Your Server Is Connected</h1>
+    <p>It is in <strong id="joined-name"></strong> now, at this address:</p>
+    <p class="big" id="address"></p>
+    <div id="code-field"><p>To choose its password, it asks for this code. Write it down:</p><p class="big" id="code"></p></div>
+    <ol>
+      <li>Choose <strong>Finish</strong>. This network, PARITAS, goes off.</li>
+      <li>Connect this device to <strong id="joined-again"></strong>.</li>
+      <li>Open <a id="link"></a> and set up your server. The browser warns once that it does not know the server's certificate: that is so with every new server.</li>
+    </ol>
+    <p class="soft" id="by-name"></p>
+    <button id="finish">Finish</button>
+  </section>
+  <section id="done" hidden>
+    <h1>Almost There</h1>
+    <p>Connect this device to <strong id="done-name"></strong>, then open:</p>
+    <p class="big" id="done-address"></p>
+    <p id="done-code"></p>
+    <a class="button" id="done-link">Set Up the Server</a>
+  </section>
+  <p class="soft" id="wait">Looking for the server…</p>
+</main>
+<script>
+'use strict';
+// Everything from the server, above all the names of networks, is inserted as text.
+const $ = (id) => document.getElementById(id);
+
+// ----- Keeping the password from who listens: see hotspot.rs, `Sealed` -----
+
+/* sealing */
+const hexOf = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+const bytesOf = (hex) => Uint8Array.from(hex.match(/../g) || [], (d) => parseInt(d, 16));
+
+function sha256(data) {
+  const roots = (n, of) => { const out = []; for (let p = 2; out.length < n; p++) { let prime = true; for (let d = 2; d * d <= p; d++) if (p % d === 0) { prime = false; break; } if (prime) out.push(of(p)); } return out; };
+  // The first 32 bits behind the point of the roots of the first primes, exactly.
+  const part = (p, root) => { const k = BigInt(root); const x = BigInt(p) << (32n * k); let lo = 0n, hi = 1n << 40n; while (lo < hi) { const m = (lo + hi + 1n) >> 1n; if (m ** k <= x) lo = m; else hi = m - 1n; } return Number(lo & 0xffffffffn); };
+  const K = roots(64, (p) => part(p, 3)), h = roots(8, (p) => part(p, 2));
+  const length = data.length, blocks = new Uint8Array(((length + 72) >> 6) << 6);
+  blocks.set(data); blocks[length] = 0x80;
+  new DataView(blocks.buffer).setUint32(blocks.length - 4, length * 8);
+  const r = (x, n) => (x >>> n) | (x << (32 - n)), w = new Int32Array(64), view = new DataView(blocks.buffer);
+  for (let at = 0; at < blocks.length; at += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(at + 4 * i);
+    for (let i = 16; i < 64; i++) { const a = w[i - 15], b = w[i - 2]; w[i] = w[i - 16] + (r(a, 7) ^ r(a, 18) ^ (a >>> 3)) + w[i - 7] + (r(b, 17) ^ r(b, 19) ^ (b >>> 10)); }
+    let [a, b, c, d, e, f, g, j] = h;
+    for (let i = 0; i < 64; i++) {
+      const t = (j + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      const u = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      j = g; g = f; f = e; e = (d + t) | 0; d = c; c = b; b = a; a = (t + u) | 0;
+    }
+    [a, b, c, d, e, f, g, j].forEach((x, i) => { h[i] = (h[i] + x) | 0; });
+  }
+  const out = new Uint8Array(32);
+  h.forEach((x, i) => new DataView(out.buffer).setUint32(4 * i, x));
+  return out;
+}
+
+// RFC 7748.
+function x25519(scalar, point) {
+  const P = (1n << 255n) - 19n, mod = (x) => ((x % P) + P) % P;
+  const number = (bytes) => bytes.reduceRight((n, b) => (n << 8n) | BigInt(b), 0n);
+  const s = Uint8Array.from(scalar); s[0] &= 248; s[31] = (s[31] & 127) | 64;
+  const k = number(s), x1 = mod(number(point) & ((1n << 255n) - 1n));
+  let [x2, z2, x3, z3, swap] = [1n, 0n, x1, 1n, 0n];
+  for (let t = 254n; t >= 0n; t--) {
+    const bit = (k >> t) & 1n;
+    if (swap ^ bit) [x2, x3, z2, z3] = [x3, x2, z3, z2];
+    swap = bit;
+    const a = mod(x2 + z2), b = mod(x2 - z2), aa = mod(a * a), bb = mod(b * b), e = mod(aa - bb);
+    const da = mod((x3 - z3) * a), cb = mod((x3 + z3) * b);
+    x3 = mod((da + cb) ** 2n); z3 = mod(x1 * mod((da - cb) ** 2n));
+    x2 = mod(aa * bb); z2 = mod(e * (aa + 121665n * e));
+  }
+  if (swap) [x2, z2] = [x3, z3];
+  let inverse = 1n, base = z2;
+  for (let e = P - 2n; e > 0n; e >>= 1n) { if (e & 1n) inverse = mod(inverse * base); base = mod(base * base); }
+  const out = new Uint8Array(32);
+  for (let i = 0, n = mod(x2 * inverse); i < 32; i++, n >>= 8n) out[i] = Number(n & 255n);
+  return out;
+}
+
+function seal(password, serverKey, own) {
+  const text = new TextEncoder(), typed = text.encode(password), clear = new Uint8Array(64);
+  clear[0] = typed.length; clear.set(typed.subarray(0, 63), 1);
+  const secret = x25519(own, bytesOf(serverKey));
+  const mixed = (...parts) => sha256(Uint8Array.from([secret, ...parts].flatMap((p) => [...p])));
+  const masks = [...mixed(text.encode('paritas 1')), ...mixed(text.encode('paritas 2'))];
+  const hidden = clear.map((b, i) => b ^ masks[i]);
+  const base = Uint8Array.from({ length: 32 }, (_, i) => (i ? 0 : 9));
+  return { key: hexOf(x25519(own, base)), text: hexOf(hidden), tag: hexOf(mixed(text.encode('paritas tag'), hidden)) };
+}
+/* end */
+
+// ----- The page -----
+
+let state = null;
+let finished = null;
+
+function show(id) {
+  for (const s of ['choose', 'trying', 'joined', 'done', 'wait']) $(s).hidden = s !== id;
+}
+
+function choice(n) {
+  const label = document.createElement('label');
+  label.className = 'choice';
+  const box = document.createElement('input');
+  box.type = 'radio'; box.name = 'network'; box.value = n ? n.ssid : '';
+  box.dataset.security = n ? n.security : '';
+  box.disabled = Boolean(n && n.security === 'other');
+  const words = document.createElement('span'), small = document.createElement('small');
+  words.append(n ? n.ssid : 'Another network');
+  small.textContent = !n ? 'One that hides its name' : n.security === 'other' ? 'Not supported' : `Signal ${n.signal}%${n.security === 'open' ? ', open' : ''}`;
+  words.append(small); label.append(box, words);
+  return label;
+}
+
+const chosen = () => document.querySelector('#networks input:checked');
+
+function sync() {
+  const c = chosen();
+  $('name-field').hidden = !c || c.value !== '';
+  $('password-field').hidden = !c || c.dataset.security === 'open';
+  $('join').disabled = !c || !$('country').value;
+}
+
+function drawChoose(s) {
+  $('why').hidden = s.state.phase !== 'failed';
+  $('why').textContent = s.state.why ? `That did not work: ${s.state.why}.` : '';
+  const country = $('country').value || (navigator.language.split('-')[1] || '').toUpperCase();
+  const first = new Option('Choose…', '');
+  $('country').replaceChildren(first, ...s.countries.map(([code, name]) => new Option(name, code)));
+  $('country').value = s.countries.some(([code]) => code === country) ? country : '';
+  $('networks').replaceChildren(...s.networks.map(choice), choice(null));
+  $('password').value = '';
+  sync();
+}
+
+function drawJoined(j) {
+  const at = `https://${j.address}/`;
+  finished = { ...j, link: j.code ? `${at}#setup=${encodeURIComponent(j.code)}` : at };
+  for (const id of ['joined-name', 'joined-again', 'done-name']) $(id).textContent = j.ssid;
+  for (const id of ['address', 'done-address']) $(id).textContent = at;
+  $('link').textContent = at; $('link').href = $('done-link').href = finished.link;
+  $('code-field').hidden = !j.code; $('code').textContent = j.code || '';
+  $('done-code').textContent = j.code ? `The code for the first password: ${j.code}` : '';
+  $('by-name').textContent = j.name ? `Most devices also find it as https://${j.name}.local/` : '';
+}
+
+let drawn = '';
+async function look() {
+  if (!$('done').hidden) return;
+  try {
+    const answer = await fetch('/state', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+    const s = await answer.json();
+    state = s;
+    $('lost').hidden = true;
+    const now = JSON.stringify(s.state);
+    if (now === drawn) return;
+    drawn = now;
+    if (s.state.phase === 'trying') { $('trying-name').textContent = s.state.ssid; show('trying'); }
+    else if (s.state.phase === 'joined') { drawJoined(s.state); show('joined'); }
+    else { drawChoose(s); show('choose'); }
+  } catch { $('lost').hidden = false; }
+}
+
+async function send(path, body) {
+  const answer = await fetch(path, { method: 'POST', body: JSON.stringify(body) });
+  const said = await answer.json();
+  if (!answer.ok) throw new Error(said.error);
+}
+
+$('choose').addEventListener('change', sync);
+$('show').addEventListener('change', () => { $('password').type = $('show').checked ? 'text' : 'password'; });
+$('choose').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const c = chosen(), hidden = c.value === '';
+  const ssid = hidden ? $('name').value : c.value;
+  const password = $('password-field').hidden ? '' : $('password').value;
+  const sealed = password ? seal(password, state.key, crypto.getRandomValues(new Uint8Array(32))) : null;
+  $('join').disabled = true;
+  try {
+    await send('/join', { country: $('country').value, ssid, hidden, password: sealed });
+    $('trying-name').textContent = ssid;
+    show('trying');
+  } catch (e) {
+    $('why').hidden = false; $('why').textContent = `That did not work: ${e.message}.`;
+    sync();
+  }
+});
+$('finish').addEventListener('click', async () => {
+  // It may be gone before it answers.
+  await send('/finish', {}).catch(() => {});
+  show('done');
+});
+look();
+setInterval(look, 2500);
+</script>
+</body>
+</html>

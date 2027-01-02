@@ -61,6 +61,10 @@ test('a new server takes the code from its screen, then a password', async () =>
     await d.load();
     await d.until('!document.getElementById("setup-form").hidden');
     assert.equal(await d.js('document.activeElement.id'), 'setup-code');
+    // Handed on by the page of a new server's own Wi-Fi network, and gone from the address.
+    await d.js('location.hash = "#setup=AB2D-XY7Z"; location.reload()');
+    await d.until('!document.getElementById("setup-form").hidden && document.getElementById("setup-code").value === "AB2D-XY7Z"');
+    assert.doesNotMatch(await d.js('location.href'), /AB2D/);
     const send = async (typed) => {
       await d.set('setup-code', typed);
       await d.set('setup-password', 'long enough');
@@ -1132,7 +1136,7 @@ test('the storage pages: tabs, one page of settings, and the old addresses', asy
   // Its panels come one by one.
   await d.until('/File Checksums[^]*Disk Self-Tests/.test(document.querySelector(\'[data-page="storage/settings"]\').innerText)');
   assert.match(await d.js('document.querySelector(\'[data-page="storage/settings"]\').innerText'), /Parity Check[^]*File Checksums[^]*Disk Self-Tests[^]*Spin Down/);
-  assert.equal(await d.js('document.querySelectorAll("#menu-storage li").length'), 5);
+  assert.equal(await d.js('document.querySelectorAll("#menu-storage li").length'), 6);
   assert.equal(await d.js('[...document.querySelectorAll("#menu > li")].map((l) => l.querySelector(".side-text").textContent).join()'), 'Dashboard,Storage,Shares,Users,Docker,VMs,Notifications,Tools,Settings');
   await d.js('location.hash = "#/hardware/usb"');
   await d.until('document.querySelector("#menu [aria-current]")?.dataset.route === "hardware"');
@@ -1617,6 +1621,151 @@ test('quick actions stop and start arrays and the server, from every page', asyn
   assert.match(await words(), /^Start Array\|/);
   await d.js('document.querySelector("#quick-list button").click()');
   await d.until('lastStatus && lastStatus.running');
+});
+
+test('a Wi-Fi network is joined, and left', async () => {
+  await d.go('settings/network');
+  await d.until('!document.getElementById("wifi-panel").hidden');
+  assert.match(await d.text('#wifi-now'), /wlan0: in no network/);
+  const pick = (name) => d.js(`document.querySelector('#wifi-networks input[value="${name}"]').click()`);
+  const join = () => d.js('document.getElementById("wifi-form").requestSubmit()');
+  await d.js('document.getElementById("wifi-choose").click()');
+  await d.until('document.querySelectorAll("#wifi-networks input").length === 5');
+  assert.equal(await d.js('document.querySelector(\'#wifi-networks input[value="Office"]\').disabled'), true);
+  await d.js('(() => { const c = document.getElementById("wifi-country"); c.value = "DE"; c.dispatchEvent(new Event("change", { bubbles: true })); })()');
+  await pick('Guests');
+  assert.equal(await d.js('document.getElementById("wifi-password-field").hidden'), true);
+  await pick('Home');
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/wifi.png`);
+  await d.set('wifi-password', 'wrong password');
+  await join();
+  await d.until('/password is not right/.test(document.getElementById("wifi-error").textContent)');
+  await d.set('wifi-password', 'the right one');
+  await join();
+  await d.until('!document.getElementById("wifi-dialog").open && /in Home \\(signal 86%/.test(document.getElementById("wifi-now").textContent)');
+  assert.equal(await d.js('document.getElementById("wifi-password").value'), '');
+  await d.js('(() => { const real = window.confirm; window.confirm = () => true; document.getElementById("wifi-forget").click(); window.confirm = real; })()');
+  await d.until('/in no network/.test(document.getElementById("wifi-now").textContent)');
+});
+
+test('a passphrase is chosen with a recovery key, and the disks are unlocked', async () => {
+  await d.go('storage/encryption');
+  await d.until('!document.getElementById("crypt-none").hidden');
+  const error = (id) => d.js(`document.getElementById("${id}").textContent`);
+  const next = () => d.js('document.getElementById("crypt-setup-form").requestSubmit()');
+  await d.js('document.getElementById("crypt-setup-open").click()');
+  await d.js('document.querySelector("[data-crypt-suggest=crypt-suggested]").click()');
+  await d.until('/^([a-z]+ ){5}[a-z]+$/.test(document.getElementById("crypt-suggested").textContent)');
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption-words.png`);
+  await d.set('crypt-new', 'correct horse');
+  await next();
+  assert.match(await error('crypt-setup-error'), /not the same/);
+  await d.set('crypt-new', '123456789012345');
+  await d.set('crypt-again', '123456789012345');
+  await next();
+  await d.until('/in a row/.test(document.getElementById("crypt-setup-error").textContent)');
+  await d.set('crypt-new', 'correct horse battery staple');
+  await d.set('crypt-again', 'correct horse battery staple');
+  await next();
+  await d.until('!document.getElementById("crypt-step-2").hidden');
+  const key = await d.text('#crypt-key');
+  assert.match(key, /^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$/);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption-key.png`);
+  await next();
+  await d.set('crypt-key-typed', '0000-0000-0000-0000-0000-0000-0000');
+  await next();
+  await d.until('/is not right: compare/.test(document.getElementById("crypt-setup-error").textContent)');
+  await d.set('crypt-key-typed', key.toLowerCase());
+  await next();
+  await d.until('!document.getElementById("crypt-setup").open && !document.getElementById("crypt-state").hidden');
+  // Nothing of it is left in the page.
+  assert.equal(await d.js('["crypt-new", "crypt-again", "crypt-key-typed"].map((i) => document.getElementById(i).value).join("") + document.getElementById("crypt-key").textContent'), '');
+
+  // The array has files: that is offered, and the demo does not do it.
+  await d.until('!document.getElementById("crypt-convert").hidden');
+  await d.js('document.querySelector("#crypt-convert-actions button").click()');
+  assert.match(await d.text('#crypt-convert-ask'), /emptied onto the others[^]*earlier versions/i);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption-convert-ask.png`);
+  await d.js('document.getElementById("crypt-convert-form").requestSubmit()');
+  await d.until('/demo encrypts nothing/i.test(document.getElementById("crypt-convert-error").textContent)');
+  await d.js('document.querySelector("#crypt-convert-ask [data-close]").click()');
+
+  // Another passphrase, and another key.
+  const open = async (button, secret) => {
+    await d.js(`document.getElementById("${button}").click()`);
+    await d.set('crypt-ask-secret', secret);
+  };
+  const submit = () => d.js('document.getElementById("crypt-ask-form").requestSubmit()');
+  await open('crypt-change', 'correct horse battery staple');
+  await d.set('crypt-ask-new', 'five other words for it');
+  await submit();
+  assert.match(await error('crypt-ask-error'), /new ones are not the same/);
+  await d.set('crypt-ask-again', 'five other words for it');
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption-change.png`);
+  await submit();
+  await d.until('!document.getElementById("crypt-ask").open');
+  await open('crypt-alone', 'five other words for it');
+  assert.match(await d.text('#crypt-ask-intro'), /stolen with the disks, they can be read/);
+  await submit();
+  await d.until('/^Ask for the Passphrase/.test(document.getElementById("crypt-alone").textContent)');
+  await open('crypt-alone', 'five other words for it');
+  await submit();
+  await d.until('document.getElementById("crypt-alone").textContent === "Start by Itself…"');
+  await open('crypt-renew', 'correct horse battery staple');
+  await submit();
+  await d.until('/not the passphrase/.test(document.getElementById("crypt-ask-error").textContent)');
+  await d.set('crypt-ask-secret', 'five other words for it');
+  await submit();
+  await d.until('document.getElementById("crypt-setup").open && !document.getElementById("crypt-step-2").hidden');
+  const other = await d.text('#crypt-key');
+  assert.notEqual(other, key);
+  await next();
+  await d.set('crypt-key-typed', other);
+  await next();
+  await d.until('!document.getElementById("crypt-setup").open');
+
+  // A server that waits, as the demo's never does: what it answers is made up.
+  await d.js(`(() => {
+    window.realFetch = window.fetch;
+    window.sent = [];
+    const info = { set_up: true, waiting: true, unlocked: false, disks: [
+      { name: 'disk 1', open: false, header_kept: true },
+      { name: 'disk 2', open: false, header_kept: true, problem: 'it does not open: damaged' },
+    ] };
+    window.fetch = async (url, options) => {
+      if (url !== '/api/encryption') return window.realFetch(url, options);
+      const say = (status, body) => new Response(JSON.stringify(body), { status });
+      if (!options || options.method !== 'POST') return say(200, { encryption: info });
+      const act = JSON.parse(options.body).act;
+      window.sent.push(act);
+      if (act.restore_header) return say(200, { done: 'the header of disk 2 is back, and it is open' });
+      if (act === 'go_on') return say(200, { done: 'it goes on' });
+      if (act.unlock.secret !== 'right') return say(400, { error: 'this is neither the passphrase nor the recovery key' });
+      info.waiting = false; info.unlocked = true; info.disks[0].open = true;
+      info.converting = { disk: 'disk 3', doing: 'moving its files to the other disks', percent: 42, problem: '1 file(s) could not be moved', done: ['disk 1'], left: ['disk 4'] };
+      return say(200, { done: 'unlocked, but for disk 2: see Storage › Array' });
+    };
+  })()`);
+  await d.until('!document.getElementById("crypt-waits").hidden');
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption-waits.png`);
+  await d.set('crypt-secret', 'wrong');
+  await d.js('document.getElementById("crypt-unlock-form").requestSubmit()');
+  await d.until('/neither the passphrase/.test(document.getElementById("crypt-open-error").textContent)');
+  await d.set('crypt-secret', 'right');
+  await d.js('document.getElementById("crypt-unlock-form").requestSubmit()');
+  await d.until('document.getElementById("crypt-waits").hidden');
+  assert.equal(await d.js('document.getElementById("crypt-secret").value'), '');
+  assert.match(await d.text('#crypt-disks'), /Disk 1[^]*Open[^]*Disk 2[^]*Locked[^]*It does not open: damaged\./);
+  assert.match(await d.text('#crypt-convert'), /Disk 3: moving its files[^]*42%[^]*Still to come: disk 4[^]*does not go on: 1 file[^]*Go On[^]*End It/);
+  if (process.env.SHOTS) await d.picture(`${process.env.SHOTS}/encryption.png`);
+  await d.js('document.querySelector("#crypt-convert-actions button").click()');
+  await d.until('window.sent.at(-1) === "go_on"');
+  await d.js('document.querySelector("#crypt-disks button").click()');
+  await d.set('crypt-ask-secret', 'right');
+  await d.js('document.getElementById("crypt-ask-form").requestSubmit()');
+  await d.until('!document.getElementById("crypt-ask").open');
+  assert.deepEqual(await d.js('window.sent.at(-1)'), { restore_header: { disk: 'disk 2', secret: 'right' } });
+  await d.js('window.fetch = window.realFetch');
 });
 
 test('a pool is made, checked, given a disk, used by a share and deleted', async () => {

@@ -35,6 +35,9 @@ pub struct PoolDisk {
     pub number: u32,
     /// The size of its part of the pool.
     pub bytes: u64,
+    /// The UUID of its partition, if that is encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 
 /// Work on a pool that goes on after a restart.
@@ -79,6 +82,9 @@ pub struct Pool {
     pub name: String,
     /// On how many disks everything is: 2 or 3.
     pub copies: u8,
+    /// Whether its disks are encrypted (see [`crate::crypt`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
     /// Its disks.
     pub disks: Vec<PoolDisk>,
     /// Those that missed what was written since, by their numbers.
@@ -327,6 +333,22 @@ impl Pool {
         Ok((how, new))
     }
 
+    /// The UUIDs of the encrypted partitions that are its, or are being filled.
+    pub fn encrypted_parts(&self) -> Vec<String> {
+        if !self.encrypted {
+            return Vec::new();
+        }
+        let filled = self.jobs.iter().filter_map(|j| match j {
+            Job::Fill { part, .. } => Some(part.clone()),
+            _ => None,
+        });
+        let mut all: Vec<String> = self.disks.iter().filter_map(|d| d.part.clone()).collect();
+        all.extend(filled);
+        all.sort();
+        all.dedup();
+        all
+    }
+
     /// Brings it in line with what Btrfs says its disks are: `there` are those
     /// with an ID, `gone` the numbers of those that are missing.
     pub fn settle(&mut self, there: &[PoolDisk], gone: &[u32]) {
@@ -499,6 +521,9 @@ pub enum PoolAct {
         /// Erase those that are not blank.
         #[serde(default)]
         erase: bool,
+        /// Encrypt them.
+        #[serde(default)]
+        encrypt: bool,
     },
     /// Take in one whose disks are there, and that is not known here.
     Adopt,
@@ -585,18 +610,27 @@ mod sys {
         out.unwrap_or_default()
     }
 
-    /// The own UUID of a partition.
+    /// The own UUID of a partition, also of the one that `part` was opened of.
     pub fn part_uuid(part: &Path) -> Option<String> {
+        if let Some(uuid) = crate::crypt::part_of(part) {
+            return Some(uuid);
+        }
         let path = part.to_string_lossy();
         let id = blkid(&["-p", "-s", "PART_ENTRY_UUID", "-o", "value", &path]);
         (!id.is_empty()).then_some(id)
     }
 
-    /// The partition with that UUID, if it is there.
+    /// The partition with that UUID, if it is there; what was opened of it, if it
+    /// is encrypted. Not one that is encrypted and closed: whoever wrote to that
+    /// would destroy its keys, and write in the clear.
     pub fn part_called(uuid: &str) -> Option<PathBuf> {
         let tag = format!("PARTUUID={uuid}");
-        let dev = blkid(&["-c", "/dev/null", "-t", &tag, "-o", "device"]);
-        dev.lines().next().map(|d| PathBuf::from(d.trim()))
+        let part = crate::scan::tagged(&tag).into_iter().next()?;
+        let name = part.file_name()?.to_string_lossy().into_owned();
+        match crate::fs::opened(&name) {
+            Some((_, at)) => Some(at),
+            None => (!crate::crypt::has_header(&part)).then_some(part),
+        }
     }
 
     /// Makes the filesystem on `parts`, which are erased.
@@ -649,14 +683,16 @@ mod sys {
             .filter(|d| d.number > 0)
         {
             match d.path.as_deref().and_then(crate::mirror::id_of) {
-                Some(id) => there.push((
-                    d.path.unwrap_or_default(),
-                    PoolDisk {
+                Some(id) => {
+                    let path = d.path.unwrap_or_default();
+                    let disk = PoolDisk {
                         id,
                         number: d.number,
                         bytes: d.bytes,
-                    },
-                )),
+                        part: crate::crypt::part_of(&path),
+                    };
+                    there.push((path, disk));
+                }
                 None => gone.push(d.number),
             }
         }
@@ -675,9 +711,13 @@ mod sys {
                 Job::Fill { part, .. } => part_called(part),
                 _ => None,
             });
+            // Nothing but these tells it of encrypted ones that are closed.
+            let closed = pool.encrypted_parts();
+            let closed = closed.iter().filter_map(|p| crate::crypt::partition(p));
             disks.extend(
                 parts
                     .chain(filled)
+                    .chain(closed)
                     .filter_map(|p| crate::cache::whole_disk(&p)),
             );
         }
@@ -691,7 +731,12 @@ mod sys {
     pub fn strangers(known: &PoolsFile) -> Vec<(Pool, Vec<Part>)> {
         let tag = format!("PARTLABEL={PARTITION_NAME}");
         let mut found: Vec<(Pool, Vec<Part>)> = Vec::new();
-        for dev in blkid(&["-c", "/dev/null", "-t", &tag, "-o", "device"]).lines() {
+        for dev in crate::scan::tagged(&tag) {
+            let dev = dev.to_string_lossy();
+            // Of an encrypted one, only its own server can tell.
+            if crate::crypt::has_header(Path::new(dev.trim())) {
+                continue;
+            }
             let value = |tag| blkid(&["-p", "-s", tag, "-o", "value", dev.trim()]);
             let uuid = value("UUID");
             let seen =
@@ -783,6 +828,7 @@ mod tests {
             id: ((b'a' + n as u8) as char).to_string(),
             number: n as u32 + 1,
             bytes: 100,
+            part: None,
         };
         Pool {
             name: "Tank".into(),

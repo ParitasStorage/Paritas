@@ -22,6 +22,15 @@ const FILES_HERE: &str = "files are browsed on Linux, with paritas serve running
 /// The array's state: `None` if it is not being served.
 pub type StatusResult = Result<Option<ArrayStatus>, String>;
 
+/// What came of an act on encryption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncryptionDone {
+    /// What was done.
+    Said(String),
+    /// A passphrase was chosen: its recovery key, to be shown once.
+    RecoveryKey(String),
+}
+
 /// What the web interface can ask of the array.
 pub trait Backend: Send + Sync {
     /// The array's state.
@@ -91,8 +100,15 @@ pub trait Backend: Send + Sync {
     fn rescan(&self) -> Result<String, String>;
     /// Makes a filesystem on a data disk's device, which must have none,
     /// and mounts it. Data on it that is not known is erased only with
-    /// `erase`.
-    fn format(&self, member: &str, filesystem: &str, erase: bool) -> Result<String, String>;
+    /// `erase`. Whether it is encrypted is as with the other disks of its array
+    /// if `encrypt` does not say.
+    fn format(
+        &self,
+        member: &str,
+        filesystem: &str,
+        erase: bool,
+        encrypt: Option<bool>,
+    ) -> Result<String, String>;
     /// The user shares; `None` if the array is not being served.
     fn shares(&self) -> Result<Option<Vec<ShareStatus>>, String>;
     /// Creates a share or changes its settings.
@@ -290,6 +306,7 @@ pub trait Backend: Send + Sync {
         _filesystem: Option<String>,
         _erase: bool,
         _mirror: Option<&Path>,
+        _encrypt: Option<bool>,
     ) -> Result<String, String> {
         Err(CACHE_HERE.into())
     }
@@ -439,6 +456,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, String> {
         Err("the arrays are not known here".into())
     }
+    /// What is encrypted.
+    fn encryption(&self) -> Result<paritasd::crypt::EncryptionInfo, String> {
+        Err("encryption is not known here".into())
+    }
+    /// Chooses the passphrase, or opens the disks with it.
+    fn act_on_encryption(&self, _act: paritasd::crypt::Act) -> Result<EncryptionDone, String> {
+        Err("encryption is not known here".into())
+    }
     /// The pools, and those on connected disks that are not known.
     fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
         Err("pools are not known here".into())
@@ -470,6 +495,18 @@ pub trait Backend: Send + Sync {
     /// Tailscale, as it is.
     fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
         Err(paritasd::tailscale::NOT_MANAGED.into())
+    }
+    /// Wi-Fi as it is.
+    fn wifi(&self) -> Result<paritasd::wifi::WifiInfo, String> {
+        Err(paritasd::wifi::NOT_MANAGED.into())
+    }
+    /// The Wi-Fi networks that are heard now.
+    fn wifi_scan(&self) -> Result<Vec<paritasd::wifi::HeardNetwork>, String> {
+        Err(paritasd::wifi::NOT_MANAGED.into())
+    }
+    /// Joins one, or leaves it.
+    fn act_on_wifi(&self, _act: paritasd::wifi::WifiAct) -> Result<String, String> {
+        Err(paritasd::wifi::NOT_MANAGED.into())
     }
     /// How disks spin up.
     fn spin_up(&self) -> Result<paritasd::spinup::SpinUpInfo, String> {
@@ -1137,11 +1174,18 @@ mod socket {
             self.done(&Request::Rescan)
         }
 
-        fn format(&self, member: &str, filesystem: &str, erase: bool) -> Result<String, String> {
+        fn format(
+            &self,
+            member: &str,
+            filesystem: &str,
+            erase: bool,
+            encrypt: Option<bool>,
+        ) -> Result<String, String> {
             self.done(&Request::Format {
                 member: member.into(),
                 filesystem: Some(filesystem.into()),
                 erase,
+                encrypt,
             })
         }
 
@@ -1486,12 +1530,14 @@ mod socket {
             filesystem: Option<String>,
             erase: bool,
             mirror: Option<&Path>,
+            encrypt: Option<bool>,
         ) -> Result<String, String> {
             self.done(&Request::SetCache {
                 disk: disk.into(),
                 filesystem,
                 erase,
                 mirror: mirror.map(Into::into),
+                encrypt,
             })
         }
 
@@ -1898,6 +1944,25 @@ mod socket {
             }
         }
 
+        fn encryption(&self) -> Result<paritasd::crypt::EncryptionInfo, String> {
+            match self.ask(&Request::Encryption)? {
+                Some(Response::Encryption(e)) => Ok(e),
+                Some(Response::Error(e)) => Err(e),
+                Some(_) => Err("unexpected answer from paritas serve".into()),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn act_on_encryption(&self, act: paritasd::crypt::Act) -> Result<EncryptionDone, String> {
+            match self.ask(&Request::ActOnEncryption { act })? {
+                Some(Response::Done(said)) => Ok(EncryptionDone::Said(said)),
+                Some(Response::RecoveryKey(key)) => Ok(EncryptionDone::RecoveryKey(key)),
+                Some(Response::Error(e)) => Err(e),
+                Some(_) => Err("unexpected answer from paritas serve".into()),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
         fn pools(&self) -> Result<Vec<paritasd::pools::PoolStatus>, String> {
             match self.ask(&Request::Pools)? {
                 Some(Response::Pools(p)) => Ok(p),
@@ -1951,6 +2016,29 @@ mod socket {
         ) -> Result<String, String> {
             let name = name.to_owned();
             self.done(&Request::ActOnRemote { name, action })
+        }
+
+        fn wifi(&self) -> Result<paritasd::wifi::WifiInfo, String> {
+            match self.ask(&Request::Wifi)? {
+                Some(Response::Wifi(w)) => Ok(*w),
+                Some(Response::Error(e)) => Err(e),
+                Some(_) => Err("unexpected answer from paritas serve".into()),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn wifi_scan(&self) -> Result<Vec<paritasd::wifi::HeardNetwork>, String> {
+            let act = paritasd::wifi::WifiAct::Scan;
+            match self.ask(&Request::ActOnWifi { act })? {
+                Some(Response::WifiNetworks(found)) => Ok(found),
+                Some(Response::Error(e)) => Err(e),
+                Some(_) => Err("unexpected answer from paritas serve".into()),
+                None => Err("paritas serve is not running".into()),
+            }
+        }
+
+        fn act_on_wifi(&self, act: paritasd::wifi::WifiAct) -> Result<String, String> {
+            self.done(&Request::ActOnWifi { act })
         }
 
         fn tailscale(&self) -> Result<paritasd::tailscale::TailscaleInfo, String> {
@@ -2465,7 +2553,7 @@ impl Backend for SocketBackend {
         Err("needs Linux".into())
     }
 
-    fn format(&self, _: &str, _: &str, _: bool) -> Result<String, String> {
+    fn format(&self, _: &str, _: &str, _: bool, _: Option<bool>) -> Result<String, String> {
         Err("needs Linux".into())
     }
 

@@ -21,6 +21,10 @@ pub(super) enum PoolAction {
         /// Erase those that are not blank.
         #[arg(long)]
         erase: bool,
+        /// Encrypt them: the server needs a passphrase first (paritas
+        /// encryption setup). Disks that come later are encrypted too.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Use a pool that is on connected disks and not known here, with what is
     /// in it.
@@ -114,12 +118,14 @@ pub(super) fn run(action: Option<PoolAction>) -> CmdResult {
             disks,
             copies,
             erase,
+            encrypt,
         } => act(
             name,
             PoolAct::Create {
                 disks,
                 copies,
                 erase,
+                encrypt,
             },
         ),
         PoolAction::Adopt { pool } => act(pool, PoolAct::Adopt),

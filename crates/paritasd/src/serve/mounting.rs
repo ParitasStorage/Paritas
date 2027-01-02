@@ -82,7 +82,9 @@ impl Shared<'_> {
             .into_iter()
             .filter(|(slot, _)| Some(*slot) != formatting && self.has_slot(*slot))
             // Or could not be looked at, which may go by itself too.
-            .filter(|(_, state)| state.mountable.is_some() || state.contents.is_none())
+            .filter(|(_, state)| {
+                state.mountable.is_some() || state.contents.is_none() || state.locked
+            })
             .filter_map(|(slot, state)| Some((slot, state.error?)))
             .collect()
     }
@@ -144,6 +146,7 @@ impl Shared<'_> {
         let points = crate::fs::mount_points(&device_name(path));
         if points.is_empty() {
             // Not used by anything of ours: what comes is new.
+            self.close_to_open_anew(slot, path);
             self.whose(slot).array.reconnect(slot);
             return Ok(false);
         }
@@ -166,6 +169,7 @@ impl Shared<'_> {
         self.sync_shares_quietly();
         let free = points.iter().try_for_each(|p| unmount_busy(p));
         if free.is_ok() {
+            self.close_to_open_anew(slot, path);
             self.whose(slot).array.reconnect(slot);
         }
         self.back_in_use(slot, path);

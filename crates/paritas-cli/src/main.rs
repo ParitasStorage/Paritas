@@ -9,6 +9,7 @@ mod arrays;
 mod cache;
 mod containers;
 mod empty;
+mod encryption;
 mod erase;
 mod machines;
 mod mirror;
@@ -18,6 +19,7 @@ mod sas;
 mod sums;
 mod undelete;
 mod ups;
+mod wifi;
 
 use clap::{Parser, Subcommand};
 use paritas_core::engine::ops::CheckPolicy;
@@ -662,9 +664,25 @@ enum Command {
         /// filesystem whose first blocks are damaged.
         #[arg(long)]
         erase: bool,
+        /// Encrypt it. All data disks of an array are encrypted, or none; the
+        /// server needs a passphrase first (paritas encryption setup).
+        #[arg(long)]
+        encrypt: bool,
         /// Do not ask to confirm.
         #[arg(long)]
         yes: bool,
+    },
+    /// Open the encrypted disks with the passphrase, or the recovery key. After
+    /// a start, shares, Docker and virtual machines wait for it.
+    Unlock {
+        /// Read it from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Encrypted disks: shows them; chooses the server's passphrase.
+    Encryption {
+        #[command(subcommand)]
+        action: Option<encryption::EncryptionAction>,
     },
     /// Check a data disk's filesystem, and wait for it: nothing is changed.
     /// The disk is unmounted meanwhile, and its files are not in the shares.
@@ -876,6 +894,12 @@ enum Command {
         #[command(subcommand)]
         action: machines::PackageCommand,
     },
+    /// Wi-Fi: the networks there are, and joining one. The Paritas OS only;
+    /// needs paritas serve.
+    Wifi {
+        #[command(subcommand)]
+        action: Option<wifi::WifiAction>,
+    },
     /// Docker Compose projects: their Compose files, kept with the
     /// settings, and their containers. Needs paritas serve.
     Compose {
@@ -1042,8 +1066,11 @@ fn main() -> ExitCode {
             disk,
             filesystem,
             erase,
+            encrypt,
             yes,
-        } => format_cmd(&disk, &filesystem, erase, yes),
+        } => format_cmd(&disk, &filesystem, erase, encrypt, yes),
+        Command::Unlock { stdin } => encryption::unlock(stdin),
+        Command::Encryption { action } => encryption::run(action),
         Command::Fsck {
             disk,
             repair,
@@ -1066,6 +1093,7 @@ fn main() -> ExitCode {
         Command::Package { action } => machines::package_cmd(action),
         Command::Transfers { action } => remote::transfers_cmd(action),
         Command::Mirror { action } => mirror::mirror_cmd(action),
+        Command::Wifi { action } => wifi::run(action),
         Command::Tailscale { action } => remote::tailscale_cmd(action),
         Command::RemoteShare { action } => remote::remotes_cmd(action),
         Command::Allowlist { change } => remote::allowlist_cmd(change),
@@ -1428,6 +1456,10 @@ fn done(response: Response) -> CmdResult {
         | Response::ContainerDetail(_)
         | Response::Allowlist(_)
         | Response::SpinUp(_)
+        | Response::Encryption(_)
+        | Response::Wifi(_)
+        | Response::WifiNetworks(_)
+        | Response::RecoveryKey(_)
         | Response::Text(_) => Err("unexpected answer from paritas serve".into()),
     }
 }
@@ -2709,6 +2741,7 @@ fn serve(
         docker: Arc::new(serve_docker()),
         vms: Arc::new(machines::serve_vms()),
         packages: Arc::new(machines::serve_packages()),
+        wifi: Arc::new(remote::serve_wifi()),
         tailscale: Arc::new(remote::serve_tailscale()),
         remotes: Arc::new(remotes),
         allowlist: Arc::new(paritasd::allowlist::Allowlist::new(
@@ -3210,7 +3243,7 @@ fn detach(disk: &Path) -> CmdResult {
     Ok(())
 }
 
-fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult {
+fn format_cmd(disk: &str, filesystem: &str, erase: bool, encrypt: bool, yes: bool) -> CmdResult {
     let member = match paritasd::names::parse_member(disk)? {
         Member::Data(slot) => member_name(Member::Data(slot)),
         _ => return Err("only data disks hold filesystems".into()),
@@ -3221,6 +3254,15 @@ fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult
     let Some(device) = status.device(&member) else {
         return Err(format!("{member} is not served").into());
     };
+    if device.locked {
+        return Err(format!(
+            "{member} ({}) is encrypted and locked, and the server may be waiting for its passphrase: unlock \
+             it (paritas unlock), or, to format it anyway, erase it first (paritas erase {})",
+            device.path.display(),
+            member.replace(' ', "")
+        )
+        .into());
+    }
     if let Some(fs) = &device.filesystem {
         return Err(format!(
             "{member} ({}) already holds {fs}; to format it anyway, erase it first (paritas erase {})",
@@ -3265,6 +3307,7 @@ fn format_cmd(disk: &str, filesystem: &str, erase: bool, yes: bool) -> CmdResult
         member,
         filesystem: Some(filesystem.to_owned()),
         erase,
+        encrypt: encrypt.then_some(true),
     };
     match ask_server(&req)? {
         Some(response) => done(response),
@@ -5376,6 +5419,7 @@ fn print_live(s: &ArrayStatus) {
                 human(space.bytes)
             ),
             (_, Some(point), None) => format!("mounted on {}", point.display()),
+            _ if d.locked => "encrypted, locked (paritas unlock)".into(),
             (Some(fs), None, _) => format!("{fs}, not mounted"),
             (None, None, _) if d.pending => "being looked at (just started)".into(),
             (None, None, _) if d.unknown_data => "data that is not known, not mounted".into(),
@@ -5386,10 +5430,15 @@ fn print_live(s: &ArrayStatus) {
             .as_ref()
             .map_or_else(String::new, |e| format!(": {e}"));
         println!(
-            "  {:<9} {:<18} {:>10}  {fs}{error}{}",
+            "  {:<9} {:<18} {:>10}  {fs}{}{error}{}",
             d.name,
             d.path.display(),
             human(d.bytes),
+            if d.encrypted && !d.locked {
+                ", encrypted"
+            } else {
+                ""
+            },
             match (d.emulated, s.spare_redundancy.is_some()) {
                 (false, _) => "",
                 (true, true) => "  (emulated from parity)",

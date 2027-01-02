@@ -1,6 +1,7 @@
 # ADR 0008: Several Arrays, and Room for Pools Beside Them
 
-- **Status:** Accepted (2026-12-26); steps 1 to 3 are built, but for what is named under *As Built*
+- **Status:** Accepted (2026-12-26); steps 1 to 5 are built. What is left is in
+  [improvements.md](../improvements.md), *Several arrays are half built*
 - **Date:** 2026-12-25
 
 ## Context
@@ -100,7 +101,7 @@ stand back there. To be decided then, and not now:
 - After a crash the devices of all are taken over, or of none.
 - `paritas status` shows them all. `tools/vm-tests/two-arrays-test.sh` serves two, kills the server, takes a disk away.
 - `paritas array` lists the arrays, lets one in (`add`), names it and forgets it. That counts from the next start on.
-- **Not yet:** they start and stop together, not each by itself. Adding, changing and growing a disk, replacing a parity disk and starting a check mean the first
+- **Not yet** (built with steps 4 and 5): they start and stop together, not each by itself. Adding, changing and growing a disk, replacing a parity disk and starting a check mean the first
   array.
 
 ## As Built: Step 3
@@ -111,7 +112,7 @@ stand back there. To be decided then, and not now:
 - A share found on the disks belongs to the array it is found in, the first one before the others.
 - While its array is not in use, a share gets no new files on the disks of another.
 - The page asks for the array only where there are several.
-- **Not yet:** moving a share to another array.
+- **Not yet** (built with step 5): moving a share to another array.
 
 ## As Built: Step 4
 

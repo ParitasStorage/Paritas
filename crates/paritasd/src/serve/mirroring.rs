@@ -33,7 +33,7 @@ pub(super) fn run(shared: &Shared<'_>) {
     let mut next = Instant::now() + LOOK;
     let mut next_errors = Instant::now() + LOOK;
     while !shared.finished.load(Ordering::SeqCst) {
-        if Instant::now() >= next && !shared.stopping() {
+        if Instant::now() >= next && !shared.stopping() && !shared.waiting() {
             next = Instant::now() + LOOK;
             let look_errors = Instant::now() >= next_errors;
             shared.mind_mirror(look_errors);
@@ -45,10 +45,7 @@ pub(super) fn run(shared: &Shared<'_>) {
     }
 }
 
-fn present(part: &Path) -> bool {
-    part.file_name()
-        .is_some_and(|n| Path::new("/sys/class/block").join(n).exists())
-}
+use crate::cache::present;
 
 impl Shared<'_> {
     /// The mirror's record, if the cache is one.
@@ -65,6 +62,17 @@ impl Shared<'_> {
         file.save(&self.shares_file)
     }
 
+    /// Keeps which encrypted partitions are the cache's.
+    fn keep_encrypted(&self, parts: Vec<String>) -> std::result::Result<(), String> {
+        let mut file = SharesFile::load(&self.shares_file)?;
+        let cache = file.cache.as_mut().ok_or("there is no cache")?;
+        if cache.encrypted == parts {
+            return Ok(());
+        }
+        cache.encrypted = parts;
+        file.save(&self.shares_file)
+    }
+
     /// Mounts the mirrored cache on `point`: one of its partitions.
     pub(super) fn mount_mirror(
         &self,
@@ -74,6 +82,7 @@ impl Shared<'_> {
         let mirror = config.mirror.clone().unwrap_or_default();
         let since = Instant::now();
         let parts = loop {
+            self.open_parts(&config.encrypted);
             // Not one that another took the place of, and that is back.
             let parts = crate::pools::newest(mirror::parts(&config.uuid));
             let there = |id: &String| parts.iter().any(|p| p.id == *id);
@@ -94,7 +103,9 @@ impl Shared<'_> {
         let mut live = Live::default();
         let device = match how {
             How::Both => {
-                let _ = mirror::btrfs(&["device", "scan"]);
+                for part in &parts {
+                    let _ = mirror::btrfs(&["device", "scan", &part.path.to_string_lossy()]);
+                }
                 live.parts = parts
                     .iter()
                     .map(|p| (p.path.clone(), p.id.clone()))
@@ -144,6 +155,17 @@ impl Shared<'_> {
             .map(|(p, _)| p)
             .chain(&live.fill)
             .filter_map(|p| crate::cache::whole_disk(p))
+            .collect()
+    }
+
+    /// Its partitions.
+    pub(super) fn mirror_parts(&self) -> Vec<PathBuf> {
+        let live = self.mirror.lock().unwrap();
+        live.parts
+            .iter()
+            .map(|(p, _)| p)
+            .chain(&live.fill)
+            .cloned()
             .collect()
     }
 
@@ -237,6 +259,7 @@ impl Shared<'_> {
             self.fill_mirror(&mirror, &part, &point)
         } else if let Some(stale) = &mirror.stale {
             // Back while the array runs: not used as it is, but filled anew.
+            self.open_parts(&config.encrypted);
             let back = mirror::parts(&config.uuid)
                 .into_iter()
                 .find(|p| p.id == *stale)
@@ -388,6 +411,8 @@ impl Shared<'_> {
             uneven: true,
         };
         self.keep_mirror(&new)?;
+        let its = [&good.0, &part.to_path_buf()].map(|p| crate::crypt::part_of(p));
+        self.keep_encrypted(its.into_iter().flatten().collect())?;
         {
             let mut live = self.mirror.lock().unwrap();
             live.parts = vec![good, (part.into(), id)];
@@ -459,7 +484,24 @@ impl Shared<'_> {
         let disk = usable_disk(disk, erase, &members, &self.disks_beside())?;
         let at = point.to_string_lossy();
         let shown = mirror::shown(&mirror::btrfs(&["filesystem", "show", "--raw", &at])?);
+        let encrypted = !config.encrypted.is_empty();
         let need = shown.iter().map(|d| d.bytes).max().unwrap_or(0);
+        let need = need + locking::header_of(encrypted);
+        let _keys = self.keys_stay();
+        if encrypted {
+            self.can_encrypt()?;
+        }
+        let prepare = || {
+            let part = crate::cache::prepare_sized(&disk, Some(need))?;
+            let part = self.encrypted_if(encrypted, part)?;
+            if let Some(uuid) = crate::crypt::part_of(&part) {
+                let mut file = SharesFile::load(&self.shares_file)?;
+                let cache = file.cache.as_mut().ok_or("there is no cache")?;
+                cache.encrypted.push(uuid);
+                file.save(&self.shares_file)?;
+            }
+            Ok::<PathBuf, String>(part)
+        };
         let room = BlockDevice::open(&disk, false).map_or(0, |d| crate::cache::room(&d));
         if room < need {
             return Err(format!(
@@ -490,19 +532,19 @@ impl Shared<'_> {
                 if m.uneven || m.stale.as_ref().is_some_and(|s| *s != id) {
                     return Err("some of the cache's files are on that disk only".into());
                 }
-                let part = crate::cache::prepare_sized(&disk, Some(need))?;
+                let part = prepare()?;
                 self.keep_mirror(&Mirror {
                     stale: Some(id),
                     ..m.clone()
                 })?;
                 fill(part);
             }
-            (Some(_), None) => fill(crate::cache::prepare_sized(&disk, Some(need))?),
+            (Some(_), None) => fill(prepare()?),
             (None, None) => {
                 let first = self.cache_found.lock().unwrap().0.clone();
                 let first = first.ok_or("the cache's disk is not known")?;
                 let id = mirror::id_of(&first).ok_or("the cache's disk cannot be read")?;
-                let part = crate::cache::prepare_sized(&disk, Some(need))?;
+                let part = prepare()?;
                 let to = part.to_string_lossy();
                 mirror::btrfs(&["device", "add", "-f", &to, &at])?;
                 let new = mirror::id_of(&part).ok_or("the new disk cannot be read")?;

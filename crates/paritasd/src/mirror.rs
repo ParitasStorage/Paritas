@@ -170,7 +170,7 @@ pub fn shown(text: &str) -> Vec<Shown> {
                 path: words
                     .get(path + 1)
                     .filter(|p| p.starts_with("/dev/") && words.last() != Some(&"MISSING"))
-                    .map(PathBuf::from),
+                    .map(|p| crate::crypt::named(Path::new(p))),
             })
         })
         .collect()
@@ -204,14 +204,15 @@ pub fn errors(text: &str) -> Vec<(PathBuf, u64)> {
         else {
             continue;
         };
+        let device = &crate::crypt::named(Path::new(device));
         let n: u64 = rest
             .split_whitespace()
             .last()
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
-        match out.iter_mut().find(|(d, _)| d == Path::new(device)) {
+        match out.iter_mut().find(|(d, _)| d == device) {
             Some((_, sum)) => *sum += n,
-            None => out.push((device.into(), n)),
+            None => out.push((device.to_path_buf(), n)),
         }
     }
     out
@@ -255,12 +256,12 @@ mod sys {
 
     /// The partitions of the filesystem `uuid` that are there.
     pub fn parts(uuid: &str) -> Vec<Part> {
-        let tag = format!("UUID={uuid}");
-        blkid(&["-c", "/dev/null", "-t", &tag, "-o", "device"])
-            .lines()
+        crate::scan::tagged(&format!("UUID={uuid}"))
+            .into_iter()
             .filter_map(|dev| {
-                let path = PathBuf::from(dev.trim());
-                let text = btrfs(&["inspect-internal", "dump-super", dev.trim()]).ok()?;
+                let path = crate::crypt::named(&dev);
+                let at = dev.to_string_lossy();
+                let text = btrfs(&["inspect-internal", "dump-super", &at]).ok()?;
                 let generation = text
                     .lines()
                     .find_map(|l| l.strip_prefix("generation")?.trim().parse().ok())?;

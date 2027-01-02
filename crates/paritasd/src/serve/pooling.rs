@@ -53,6 +53,7 @@ pub(super) fn run(shared: &Shared<'_>) {
             }
             if Instant::now() >= next {
                 next = Instant::now() + LOOK;
+                shared.close_what_is_over();
                 let errors = Instant::now() >= next_errors;
                 if errors {
                     next_errors = Instant::now() + LOOK_ERRORS;
@@ -77,10 +78,7 @@ enum Work {
     Check,
 }
 
-fn present(part: &Path) -> bool {
-    part.file_name()
-        .is_some_and(|n| Path::new("/sys/class/block").join(n).exists())
-}
+use crate::cache::present;
 
 fn disk_of(part: &Path) -> PathBuf {
     crate::cache::whole_disk(part).unwrap_or(part.into())
@@ -221,6 +219,7 @@ impl Shared<'_> {
     fn mount_pool(&self, pool: &Pool, point: &Path) -> Done {
         let since = Instant::now();
         let parts = loop {
+            self.open_parts(&pool.encrypted_parts());
             let parts = mirror::parts(&pool.uuid);
             let mut wanted = pool
                 .disks
@@ -333,6 +332,9 @@ impl Shared<'_> {
     /// are there.
     fn mount_pool_again(&self, pool: &Pool) {
         let waits = self.live(&pool.uuid, |l| l.error.is_some() && !l.hidden);
+        if waits {
+            self.open_parts(&pool.encrypted_parts());
+        }
         let parts = match waits {
             true => mirror::parts(&pool.uuid),
             false => return,
@@ -438,6 +440,7 @@ impl Shared<'_> {
         if wanted.is_empty() {
             return Ok(());
         }
+        self.open_parts(&pool.encrypted_parts());
         for part in mirror::parts(&pool.uuid) {
             let number = pool.number_of(&part.id).filter(|n| wanted.contains(n));
             let used = mounted
@@ -962,12 +965,14 @@ impl Shared<'_> {
         }
         // One at a time: two could take the same disk.
         let _one = self.pool_act.lock().unwrap();
+        let _keys = self.keys_stay();
         match act {
             PoolAct::Create {
                 disks,
                 copies,
                 erase,
-            } => return self.create_pool(name, disks, *copies, *erase),
+                encrypt,
+            } => return self.create_pool(name, disks, (*copies, *erase, *encrypt)),
             PoolAct::Adopt => return self.adopt_pool(name),
             _ => {}
         }
@@ -1037,7 +1042,12 @@ impl Shared<'_> {
         }
     }
 
-    fn create_pool(&self, name: &str, disks: &[PathBuf], copies: u8, erase: bool) -> Done<String> {
+    fn create_pool(
+        &self,
+        name: &str,
+        disks: &[PathBuf],
+        (copies, erase, encrypt): (u8, bool, bool),
+    ) -> Done<String> {
         self.free_pool_name(name, None)?;
         if !(2..=3).contains(&copies) {
             return Err("a pool keeps everything on 2 or 3 disks".into());
@@ -1046,6 +1056,9 @@ impl Shared<'_> {
             return Err(format!(
                 "everything on {copies} disks needs at least {copies} disks"
             ));
+        }
+        if encrypt {
+            self.can_encrypt()?;
         }
         // All of them are looked at before the first is written to.
         let spare = self.disks_beside();
@@ -1065,7 +1078,8 @@ impl Shared<'_> {
             let room = BlockDevice::open(disk, false).map_or(0, |d| crate::cache::room(&d));
             let bytes = room.saturating_sub(SPARE_ROOM).max(1 << 30);
             let name = pools::PARTITION_NAME;
-            parts.push(crate::cache::prepare_named(disk, Some(bytes), name)?);
+            let part = crate::cache::prepare_named(disk, Some(bytes), name)?;
+            parts.push(self.encrypted_if(encrypt, part)?);
         }
         pools::make(name, copies, &parts)?;
         self.disks.forget();
@@ -1073,6 +1087,7 @@ impl Shared<'_> {
             uuid: crate::cache::uuid_of(&parts[0])?,
             name: name.into(),
             copies,
+            encrypted: encrypt,
             check_every: pools::CHECK_EVERY,
             since: now_secs(),
             ..Pool::default()
@@ -1161,7 +1176,11 @@ impl Shared<'_> {
         let disk = usable_disk(disk, erase, &self.array_disks(), &self.disks_beside())?;
         let room = BlockDevice::open(&disk, false).map_or(0, |d| crate::cache::room(&d));
         let bytes = room.saturating_sub(SPARE_ROOM).max(1 << 30);
+        if pool.encrypted {
+            self.can_encrypt()?;
+        }
         let part = crate::cache::prepare_named(&disk, Some(bytes), pools::PARTITION_NAME)?;
+        let part = self.encrypted_if(pool.encrypted, part)?;
         self.disks.forget();
         let at = point.to_string_lossy();
         mirror::btrfs(&["device", "add", "-f", &part.to_string_lossy(), &at])?;
@@ -1189,15 +1208,20 @@ impl Shared<'_> {
         }
         let disk = usable_disk(disk, erase, &self.array_disks(), &self.disks_beside())?;
         let room = BlockDevice::open(&disk, false).map_or(0, |d| crate::cache::room(&d));
-        if room < old.bytes {
+        let need = old.bytes + locking::header_of(pool.encrypted);
+        if room < need {
             return Err(format!(
                 "{} is too small: it is {} MiB short of the one it is to take the place of",
                 disk.display(),
-                (old.bytes - room).div_ceil(1 << 20)
+                (need - room).div_ceil(1 << 20)
             ));
         }
-        let bytes = room.saturating_sub(SPARE_ROOM).max(old.bytes);
+        let bytes = room.saturating_sub(SPARE_ROOM).max(need);
+        if pool.encrypted {
+            self.can_encrypt()?;
+        }
         let part = crate::cache::prepare_named(&disk, Some(bytes), pools::PARTITION_NAME)?;
+        let part = self.encrypted_if(pool.encrypted, part)?;
         self.disks.forget();
         let id = pools::part_uuid(&part).ok_or("the new disk cannot be read")?;
         let about = |j: &Job| match j {
@@ -1337,6 +1361,13 @@ impl Shared<'_> {
         for (part, _) in parts.iter().filter(|(p, _)| present(p)) {
             let erased = mirror::erase(part).and_then(|()| {
                 let disk = disk_of(part);
+                let under = self.close_part(part)?;
+                if let Some(under) = under {
+                    // Its keys, without which nobody reads the rest.
+                    let dev = BlockDevice::open(&under, true).map_err(|e| e.to_string())?;
+                    dev.zero(0, crate::crypt::DATA_OFFSET)
+                        .map_err(|e| e.to_string())?;
+                }
                 let dev = BlockDevice::open(&disk, true).map_err(|e| e.to_string())?;
                 crate::erase::wipe(&dev, &crate::erase::partitions(&disk))
                     .map_err(|e| e.to_string())?;

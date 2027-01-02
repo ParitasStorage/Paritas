@@ -1437,6 +1437,7 @@ dependencies = [
 name = "paritasd"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "flate2",
  "getrandom 0.3.4",

@@ -115,13 +115,16 @@ function fsCell(device) {
     const bar = el('progress', { max: 100, value: pct, className: pct >= 90 ? 'usage full' : 'usage' });
     bar.setAttribute('aria-label', `${capitalise(device.name)} space used`);
     cell.append(
-      el('div', {}, el('span', { className: 'mono' }, device.mount_point), ` · ${device.filesystem || ''}`),
+      el('div', {}, el('span', { className: 'mono' }, device.mount_point), ` · ${device.filesystem || ''}${device.encrypted ? ', encrypted' : ''}`),
       el('div', { className: 'bar' }, bar, el('span', {}, `${human(free)} free of ${human(bytes)}`)),
     );
     return cell;
   }
   if (device.pending) {
     cell.append(el('span', { className: 'muted' }, 'Being looked at…'));
+  } else if (device.locked) {
+    cell.append(el('span', { className: 'warn-text' }, 'Encrypted, locked'), ' ');
+    if (session.logged_in) cell.append(el('a', { className: 'button small', href: '#/storage/encryption' }, 'Unlock…'));
   } else if (device.filesystem) {
     cell.append(el('span', {}, device.filesystem), el('span', { className: 'muted' }, ', not mounted'));
   } else {
@@ -502,6 +505,7 @@ const PAGES = {
   'storage/actions': { title: 'Storage › Actions' },
   'storage/settings': { title: 'Storage › Settings' },
   'storage/pools': { title: 'Storage › Pools' },
+  'storage/encryption': { title: 'Storage › Encryption' },
   'storage/unassigned': { title: 'Storage › Unassigned Disks' },
   shares: { title: 'Shares' },
   'shares/remote': { title: 'Shares › Remote Shares', menu: 'shares' },
@@ -987,6 +991,8 @@ function showRoute() {
   if (window.paritasArrays) window.paritasArrays.show();
   if (window.paritasRemotes) window.paritasRemotes.show();
   if (window.paritasPools) window.paritasPools.show();
+  if (window.paritasEncryption) window.paritasEncryption.show();
+  if (window.paritasWifi) window.paritasWifi.show();
   if (window.paritasRemote) window.paritasRemote.show();
   if (window.paritasMirror) window.paritasMirror.show();
   if (window.paritasUps) window.paritasUps.show();
@@ -1052,6 +1058,14 @@ function renderLocks() {
     dashSystem = null;
     dashStick = null;
   }
+}
+
+// The setup code, handed on by the page of the server's own Wi-Fi network
+// (hotspot.html): it is taken out of the address at once.
+const handedCode = /^#setup=([A-Za-z0-9-]{4,40})$/.exec(location.hash);
+if (handedCode) {
+  $('setup-code').value = handedCode[1];
+  history.replaceState(null, '', location.pathname);
 }
 
 window.addEventListener('hashchange', () => {
@@ -5354,8 +5368,41 @@ function openFormat(name) {
   $('format-word').value = '';
   $('format-fs').value = 'xfs';
   $('format-error').textContent = '';
+  askToEncrypt(name);
   $('format-dialog').showModal();
   $('format-word').focus();
+}
+
+// All data disks of an array are encrypted, or none.
+async function askToEncrypt(name) {
+  const box = $('format-encrypt');
+  const all = disksNow();
+  // Those of its own array: each is encrypted or not by itself.
+  const its = [all, ...(all?.beside || [])].find((a) => a?.devices?.some((d) => d.name === name));
+  const others = (its?.devices || []).filter((d) => d.name !== name && !d.pending);
+  const encrypted = others.some((d) => d.encrypted);
+  const plain = others.some((d) => !d.encrypted && (d.filesystem || d.unknown_data));
+  box.checked = encrypted;
+  box.disabled = true;
+  const note = $('format-encrypt-note');
+  note.textContent = '';
+  if (plain && !encrypted) {
+    note.textContent = 'It cannot be encrypted, as the other disks of the array are not: all of them are, or none.';
+    return;
+  }
+  const state = window.paritasEncryption ? await window.paritasEncryption.state() : null;
+  if (formatting !== name) return;
+  const ready = Boolean(state && state.unlocked);
+  box.disabled = encrypted || !ready;
+  if (encrypted) {
+    note.textContent = ready
+      ? 'The other disks of the array are encrypted, so this one is, too.'
+      : 'The other disks of the array are encrypted, so this one has to be, too: give the passphrase under Storage › Encryption first.';
+  } else {
+    note.textContent = ready
+      ? 'Then all disks of this array have to be. Without the passphrase and the recovery key, nobody can read them. Files that were on the disk before are not overwritten by this: old ones could still be found on it.'
+      : 'To encrypt it, choose a passphrase, or give it, under Storage › Encryption first.';
+  }
 }
 
 async function submitFormat(event) {
@@ -5370,6 +5417,7 @@ async function submitFormat(event) {
     member: cliName(formatting),
     filesystem: $('format-fs').value,
     erase: formattingErases,
+    ...($('format-encrypt').checked ? { encrypt: true } : {}),
   });
   $('format-submit').textContent = 'Format';
   $('format-submit').disabled = false;

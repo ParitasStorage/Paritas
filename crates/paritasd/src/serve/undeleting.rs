@@ -118,6 +118,11 @@ impl Shared<'_> {
                 let device = self.device_of(slot)?;
                 let kind = match crate::fs::probe(&device)? {
                     crate::fs::Contents::Filesystem(kind) => Some(kind),
+                    crate::fs::Contents::Encrypted => {
+                        return Err(format!(
+                            "{disk} is encrypted, and not open: unlock it first"
+                        ));
+                    }
                     _ => None,
                 };
                 if kind.as_deref() != Some("xfs") {
@@ -165,7 +170,7 @@ impl Shared<'_> {
         let devices = self.devices();
         let device = devices.into_iter().find(|(s, _)| *s == slot);
         device
-            .map(|(_, d)| d)
+            .map(|(_, d)| locking::inner(&d))
             .ok_or_else(|| "the disk is not served".into())
     }
 

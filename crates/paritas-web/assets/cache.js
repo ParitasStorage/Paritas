@@ -309,6 +309,7 @@
     $('cache-pick').replaceChildren(...disks.map(diskOption));
     $('cache-pick-none').hidden = disks.length > 0;
     $('cache-pick').hidden = !disks.length;
+    if (window.paritasEncryption) window.paritasEncryption.offer('cache', true);
     pickChanged();
   }
 
@@ -323,6 +324,7 @@
       filesystem: $('cache-fs').value,
       erase: $('cache-erase').checked,
       ...($('cache-mirror').value ? { mirror: $('cache-mirror').value } : {}),
+      ...($('cache-encrypt').checked ? { encrypt: true } : {}),
     });
     $('cache-submit').textContent = 'Make cache';
     if (!ok) {

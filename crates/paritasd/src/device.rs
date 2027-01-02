@@ -247,7 +247,20 @@ impl BlockDevice {
     /// partitions, or outside Linux.
     pub fn reread_partitions(&self) -> Result<()> {
         if self.is_block_device {
-            sys::reread_partitions(&self.file).map_err(Error::io(&self.path, "re-read partitions"))
+            // Whoever looks at what was just written there, such as udev, holds a
+            // partition for a moment.
+            let since = std::time::Instant::now();
+            loop {
+                match sys::reread_partitions(&self.file) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ResourceBusy
+                            && since.elapsed() < std::time::Duration::from_secs(5) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    done => return done.map_err(Error::io(&self.path, "re-read partitions")),
+                }
+            }
         } else {
             Ok(())
         }

@@ -16,7 +16,7 @@ use crate::snapshots::name_of;
 /// What the snapshots are called that are taken for this.
 const LABEL: &str = "For Mirror Backup";
 /// Where restic keeps what it knows of the other side, on a data disk.
-const CACHE: &str = ".paritas/mirror-cache";
+pub(super) const CACHE: &str = ".paritas/mirror-cache";
 /// How long after the start the first is sent: the network comes up meanwhile.
 const SETTLES: Duration = Duration::from_secs(60);
 

@@ -35,6 +35,8 @@
 <script src="/arrays.js" defer></script>
 <script src="/quick.js" defer></script>
 <script src="/pools.js" defer></script>
+<script src="/encryption.js" defer></script>
+<script src="/wifi.js" defer></script>
 <script src="/remotes.js" defer></script>
 <script src="/remote.js" defer></script>
 <script src="/ups.js" defer></script>
@@ -121,6 +123,7 @@
         <li><a href="#/storage" data-route="storage" data-keywords="status disks parity start stop format members boot startup automatic autostart wait missing assign assignment roles slots create cache ssd nvme mover pool mirror trim"><span class="side-text">Array</span><span class="mark" id="mark-array" hidden></span><span class="mark" id="mark-cache" hidden></span></a></li>
         <li><a href="#/storage/actions" data-route="storage/actions" data-keywords="guide wizard walk through help create make new array how to replace failing failed broken disk drive add new grow expand larger bigger upgrade capacity shrink remove take out second parity cache"><span class="side-text">Actions</span></a></li>
         <li><a href="#/storage/pools" data-route="storage/pools" data-keywords="pool btrfs mirror raid raid1 copies zfs fast ssd nvme scrub check create new"><span class="side-text">Pools</span></a></li>
+        <li><a href="#/storage/encryption" data-route="storage/encryption" data-keywords="encrypt encrypted luks passphrase password unlock lock locked recovery key aes stolen secret privacy"><span class="side-text">Encryption</span></a></li>
         <li><a href="#/storage/unassigned" data-route="storage/unassigned" data-keywords="new disk add rescan detach spin down"><span class="side-text">Unassigned Disks</span><span class="mark" id="mark-unassigned" hidden></span></a></li>
         <li><a href="#/storage/settings" data-route="storage/settings" data-keywords="spin up staggered sequential power watts limit supply psu parity check checksums silent damage bit rot bitrot corruption hash sha-256 scrub verify schedule mismatch smart self-test extended spin down standby sleep idle power noise"><span class="side-text">Settings</span><span class="mark" id="mark-check" hidden></span></a></li>
       </ul>
@@ -166,7 +169,7 @@
       <button type="button" class="group-button" aria-expanded="false" aria-controls="menu-settings" title="Settings"><svg class="side-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="side-text">Settings</span><svg class="side-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span class="mark dot" id="mark-settings-dot" hidden></span></button>
       <ul class="sub-menu" id="menu-settings">
         <li><a href="#/settings/system" data-route="settings/system" data-keywords="shut down turn off power poweroff switch restart reboot host name time zone clock ssh keys root password two-step 2fa totp authenticator kernel options boot parameters quirks log out logout timeout session idle web page temperature units celsius fahrenheit certificate https tls ssl pem fullchain warning"><span class="side-text">System</span></a></li>
-        <li><a href="#/settings/network" data-route="settings/network" data-keywords="vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
+        <li><a href="#/settings/network" data-route="settings/network" data-keywords="wifi wi-fi wlan wireless ssid vlan 802.1q trunk tagged ip address dhcp static fixed gateway router dns interface ethernet subnet diagram map topology docker containers"><span class="side-text">Network</span></a></li>
         <li><a href="#/settings/remote" data-route="settings/remote" data-keywords="allowlist firewall whitelist block open port ipv6 public network who may reach tailscale vpn wireguard headscale outside internet away anywhere exit node subnet router magicdns"><span class="side-text">Remote Access</span></a></li>
         <li><a href="#/settings/ups" data-route="settings/ups" data-keywords="ups battery power cut outage mains apc nut uninterruptible shutdown shut down"><span class="side-text">UPS</span></a></li>
         <li><a href="#/settings/boot" data-route="settings/boot" data-keywords="boot disk usb stick flash drive settings backup restore download system"><span class="side-text">Boot Disk</span></a></li>
@@ -871,6 +874,66 @@
   </div>
 
   <!-- Storage › Unassigned Disks -->
+  <div class="page" data-page="storage/encryption" hidden>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/storage">Storage</a> <span aria-hidden="true">›</span></p>
+        <h1>Encryption</h1>
+      </div>
+    </div>
+    <section class="panel locked" data-locked hidden>
+      <p>Log in to unlock the disks.</p>
+    </section>
+    <p class="callout warn" id="crypt-error" hidden></p>
+    <section class="panel" id="crypt-waits" hidden>
+      <h2>The Server Waits for Its Passphrase</h2>
+      <p>Shares, Docker and virtual machines start once the disks are open. That takes a few seconds.</p>
+      <form id="crypt-unlock-form" class="settings-form">
+        <label for="crypt-secret">Passphrase, or recovery key</label>
+        <input type="password" id="crypt-secret" autocomplete="off" spellcheck="false" required>
+        <p class="form-error" id="crypt-open-error" role="alert"></p>
+        <div class="panel-actions"><button type="submit" class="button primary" id="crypt-open">Unlock</button></div>
+      </form>
+    </section>
+    <section class="panel" id="crypt-none" hidden>
+      <h2>Nothing Is Encrypted</h2>
+      <p>Whoever gets hold of a disk can read it: one that is sent in under warranty, sold, or stolen. Encrypted with
+        AES-256, it is of no use to anyone without the passphrase.</p>
+      <p>The passphrase has to be typed in here each time the server starts. Until then no share, container or virtual
+        machine runs, also after a power cut at night.</p>
+      <p>It does not protect files from someone who takes the server while it runs, or who may log in to it. Choosing it
+        encrypts nothing yet: disks are when they are formatted after it, a cache and pools when they are made, and an array
+        that has files one disk after the other.</p>
+      <div class="panel-actions"><button type="button" class="button primary" id="crypt-setup-open">Choose a Passphrase…</button></div>
+    </section>
+    <section class="panel" id="crypt-state" hidden>
+      <div class="panel-head">
+        <h2>Encrypted Disks</h2>
+        <span class="panel-head-end"><button type="button" class="button small secondary" id="crypt-unlock" hidden>Give the Passphrase…</button>
+          <button type="button" class="button small secondary" id="crypt-change" hidden>Change the Passphrase…</button>
+          <button type="button" class="button small secondary" id="crypt-renew" hidden>New Recovery Key…</button></span>
+      </div>
+      <p id="crypt-words"></p>
+      <p id="crypt-alone-words"></p>
+      <div class="panel-actions" id="crypt-alone-field"><button type="button" class="button small secondary" id="crypt-alone"></button></div>
+      <p class="muted" id="crypt-empty" hidden>No disk is encrypted yet. Format one under <a href="#/storage">Storage › Array</a>, with <em>Encrypt it</em>.</p>
+      <div class="table-wrap" id="crypt-table" hidden>
+        <table>
+          <thead><tr><th scope="col">Disk</th><th scope="col">State</th><th scope="col">Notes</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="crypt-disks"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="panel" id="crypt-convert" hidden>
+      <h2 id="crypt-convert-title"></h2>
+      <p id="crypt-convert-text"></p>
+      <div class="bar" id="crypt-convert-bar" hidden><progress max="100" id="crypt-convert-far" aria-label="How far it is"></progress><span id="crypt-convert-pct"></span></div>
+      <p class="muted" id="crypt-convert-left"></p>
+      <p class="callout warn" id="crypt-convert-problem" hidden></p>
+      <div class="panel-actions" id="crypt-convert-actions"></div>
+    </section>
+  </div>
+
   <div class="page" data-page="storage/pools" hidden>
     <div class="page-head">
       <div>
@@ -2804,6 +2867,19 @@
           <button type="submit" class="button primary" id="network-submit" disabled>Apply</button>
         </div>
       </form>
+      <section class="panel" id="wifi-panel" hidden>
+        <div class="panel-head">
+          <h2>Wi-Fi</h2>
+          <span class="panel-head-end">
+            <button type="button" class="button small secondary" id="wifi-forget" hidden>Leave This Network</button>
+            <button type="button" class="button small primary" id="wifi-choose">Choose a Network…</button>
+          </span>
+        </div>
+        <p id="wifi-now"></p>
+        <p class="note">Much slower than a cable, and less steady: good for a server that stands where no cable goes, not for
+          moving large files. Where a cable is plugged in as well, that is used. Virtual machines cannot have addresses of their
+          own on it.</p>
+      </section>
       <section class="panel netmap-panel">
         <h2>Network diagram</h2>
         <div class="netmap" id="netmap" role="group" aria-label="The server's networks"></div>
@@ -3891,6 +3967,8 @@
       <input type="checkbox" id="cache-erase">
       <span id="cache-erase-text"></span>
     </label>
+    <label class="confirm"><input type="checkbox" id="cache-encrypt"> <span>Encrypt it</span></label>
+    <p class="note" id="cache-encrypt-note"></p>
     <p class="form-error" id="cache-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
@@ -3950,12 +4028,113 @@
       <option value="btrfs">Btrfs</option>
       <option value="ext4">ext4</option>
     </select>
+    <label class="confirm" id="format-encrypt-field"><input type="checkbox" id="format-encrypt"> <span>Encrypt it</span></label>
+    <p class="note" id="format-encrypt-note"></p>
     <label for="format-word" id="format-word-label"></label>
     <input type="text" id="format-word" autocomplete="off" spellcheck="false" required>
     <p class="form-error" id="format-error" role="alert"></p>
     <div class="dialog-actions">
       <button type="button" class="button secondary" data-close>Cancel</button>
       <button type="submit" class="button danger" id="format-submit">Format</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="crypt-setup" class="mirror-dialog wide" aria-labelledby="crypt-setup-title">
+  <form id="crypt-setup-form" class="settings-form" novalidate>
+    <h2 id="crypt-setup-title">Choose a Passphrase</h2>
+    <div id="crypt-step-1">
+      <p>One passphrase opens all encrypted disks of this server. Take five words or more that have nothing to do with
+        each other, or with you: a short one can be found by trying.</p>
+      <div class="crypt-suggest"><button type="button" class="button small secondary" data-crypt-suggest="crypt-suggested">Suggest Random Words</button>
+        <output id="crypt-suggested" class="mono"></output></div>
+      <label for="crypt-new">Passphrase</label>
+      <input type="password" id="crypt-new" autocomplete="new-password" spellcheck="false">
+      <label for="crypt-again">Again</label>
+      <input type="password" id="crypt-again" autocomplete="new-password" spellcheck="false">
+    </div>
+    <div id="crypt-step-2" hidden>
+      <p>This recovery key opens the disks as well, should the passphrase be forgotten. It is not shown again.
+        <strong>Without both, the files are gone for good: nobody can bring them back.</strong></p>
+      <p class="mirror-key mono" id="crypt-key"></p>
+      <p class="note">Write it down exactly as shown, or print it, and keep it away from the server: in a password manager, or
+        with your papers somewhere else.</p>
+    </div>
+    <div id="crypt-step-3" hidden>
+      <label for="crypt-key-typed">Type the key as you wrote it down</label>
+      <input type="text" id="crypt-key-typed" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+      <p class="note">This checks what you wrote down, before anything depends on it.</p>
+    </div>
+    <p class="form-error" id="crypt-setup-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="button" class="button secondary" id="crypt-key-print" hidden>Print</button>
+      <button type="submit" class="button primary" id="crypt-setup-next">Next</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="crypt-convert-ask" class="mirror-dialog wide" aria-labelledby="crypt-convert-ask-title">
+  <form id="crypt-convert-form" class="settings-form">
+    <h2 id="crypt-convert-ask-title"></h2>
+    <p>One data disk after the other is emptied onto the others, encrypted, and used again. The array can be used
+      meanwhile, and a power cut only makes it take longer. It takes hours for each disk, and the others need room for the
+      files of one.</p>
+    <p><strong>Lost by it:</strong> earlier versions of files (snapshots) and the recycled files of <em>Undo</em> on these disks. Have a
+      copy of what matters elsewhere, as before anything that moves all files.</p>
+    <label class="confirm"><input type="checkbox" id="crypt-convert-overwrite" checked> <span>Overwrite what was on each disk</span></label>
+    <p class="note">Without this it takes about half the time, but old files can still be found on a stolen disk until new ones take
+      their place.</p>
+    <p class="form-error" id="crypt-convert-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="crypt-convert-submit">Encrypt the Array</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="wifi-dialog" aria-labelledby="wifi-title">
+  <form id="wifi-form" class="settings-form" novalidate>
+    <h2 id="wifi-title">Choose a Wi-Fi Network</h2>
+    <label for="wifi-country">Country</label>
+    <select id="wifi-country"></select>
+    <p class="note">Its rules say which channels may be used.</p>
+    <div class="guide-choices" id="wifi-networks" role="radiogroup" aria-label="Networks"></div>
+    <div id="wifi-name-field" hidden>
+      <label for="wifi-name">Name</label>
+      <input type="text" id="wifi-name" maxlength="32" autocomplete="off" spellcheck="false">
+    </div>
+    <div id="wifi-password-field" hidden>
+      <label for="wifi-password">Password</label>
+      <input type="password" id="wifi-password" maxlength="63" autocomplete="off" spellcheck="false">
+    </div>
+    <p class="form-error" id="wifi-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="wifi-again">Look Again</button>
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="wifi-join" disabled>Join</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="crypt-ask" aria-labelledby="crypt-ask-title">
+  <form id="crypt-ask-form">
+    <h2 id="crypt-ask-title">Unlock</h2>
+    <p id="crypt-ask-intro"></p>
+    <label for="crypt-ask-secret" id="crypt-ask-label">Passphrase, or recovery key</label>
+    <input type="password" id="crypt-ask-secret" autocomplete="off" spellcheck="false" required>
+    <div id="crypt-ask-change" hidden>
+      <div class="crypt-suggest"><button type="button" class="button small secondary" data-crypt-suggest="crypt-ask-suggested">Suggest Random Words</button>
+        <output id="crypt-ask-suggested" class="mono"></output></div>
+      <label for="crypt-ask-new">New passphrase</label>
+      <input type="password" id="crypt-ask-new" autocomplete="new-password" spellcheck="false">
+      <label for="crypt-ask-again">Again</label>
+      <input type="password" id="crypt-ask-again" autocomplete="new-password" spellcheck="false">
+    </div>
+    <p class="form-error" id="crypt-ask-error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" data-close>Cancel</button>
+      <button type="submit" class="button primary" id="crypt-ask-submit">Unlock</button>
     </div>
   </form>
 </dialog>
@@ -4484,6 +4663,10 @@
     </div>
     <div class="guide-choices" id="pool-disks" role="group" aria-label="Disks"></div>
     <p class="note" id="pool-room"></p>
+    <div id="pool-encrypt-field">
+      <label class="confirm"><input type="checkbox" id="pool-encrypt"> <span>Encrypt it</span></label>
+      <p class="note" id="pool-encrypt-note"></p>
+    </div>
     <label class="confirm" id="pool-erase-field" hidden><input type="checkbox" id="pool-erase"> <span id="pool-erase-text"></span></label>
     <p class="form-error" id="pool-error" role="alert"></p>
     <div class="dialog-actions">

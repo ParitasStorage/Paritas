@@ -2084,3 +2084,8 @@ pre.diag-text { max-height: 70vh; }
   #of-table th:nth-child(3), #of-table td:nth-child(3) { display: none; }
   #of-rows td.wrap, #un-rows td.wrap { min-width: 7rem; }
 }
+
+#crypt-unlock-form { display: grid; gap: 8px; max-width: 460px; margin-top: 12px; }
+#crypt-unlock-form .panel-actions { justify-content: flex-start; margin-top: 4px; }
+.crypt-suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0; }
+.crypt-suggest output { overflow-wrap: anywhere; }

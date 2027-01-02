@@ -26,6 +26,9 @@ pub enum CacheCommand {
         /// and either may fail. The filesystem is btrfs then.
         #[arg(long, value_name = "DISK")]
         mirror: Option<PathBuf>,
+        /// Encrypt it. Beside an encrypted array it always is.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Mirror the cache on another disk, which is erased: a btrfs cache that
     /// is on one disk, or whose other disk is gone, or in place of one of the
@@ -80,11 +83,13 @@ pub fn cache_cmd(action: CacheCommand) -> CmdResult {
             filesystem,
             erase,
             mirror,
+            encrypt,
         } => ask(Request::SetCache {
             disk,
             filesystem,
             erase,
             mirror,
+            encrypt: encrypt.then_some(true),
         }),
         CacheCommand::Mirror {
             disk,

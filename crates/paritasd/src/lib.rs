@@ -23,6 +23,8 @@ pub mod change;
 pub mod check;
 pub mod console;
 pub mod control;
+pub mod converting;
+pub mod crypt;
 pub mod damage;
 pub mod deadline;
 pub mod device;
@@ -109,6 +111,10 @@ mod chunkio;
 mod fault;
 #[cfg(test)]
 mod hostile;
+pub mod hotspot;
 mod random;
+pub mod wifi;
+pub mod words;
+pub mod xts;
 
 pub use error::{Error, Result};

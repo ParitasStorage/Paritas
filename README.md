@@ -26,25 +26,29 @@ the USB drive is [Paritas Installer](https://github.com/ParitasStorage/Paritas-I
 
 - **The array**: disks of different sizes, each with a filesystem of its own (XFS, Btrfs or
   ext4), protected by one or more parity disks. Files of a missing disk are made from the others
-  while it is replaced. Disks can be added, taken out and changed for larger ones.
+  while it is replaced. Disks can be added, taken out and changed for larger ones. Several arrays\* can be served at once.
+- **Pools**\* beside the arrays: several disks as one Btrfs filesystem, with everything on two or three of them.
+- **Encrypted disks**\* (LUKS2) in arrays, pools and the cache, opened with one passphrase after each start.
 - **Crash safety**: what is on the disks is never half-written, writes are tracked so that only
   the affected parts get their parity checked after a crash, and rebuilds and disk changes go on
   where they were.
-- **Looking after files**: snapshots of shares, scheduled parity checks, checksums against silent damage and
-  its repair from parity, disk health (SMART) with self-tests, filesystem checks and repair.
+- **Looking after files**: snapshots of shares\*, scheduled parity checks, checksums against silent damage and
+  its repair from parity\*, deleted files brought back from XFS\*, disk health (SMART) with self-tests, filesystem checks and repair.
 - **Shares** that span disks, over SMB and NFS, with users, a recycle bin and Time Machine; a cache
-  on one SSD, or two that mirror each other.
+  on one SSD, or two that mirror each other. Shares of other computers, mounted here\*.
 - **Docker** with Compose stacks and registries of your own, and **virtual machines** with USB and PCI devices passed through.
 - **The web page**, for a computer and a phone: all of the above, a file explorer, file transfers
   to and from other computers, also on a schedule, encrypted copies of shares on another Paritas server (*Mirror
-  Backup*), a console, guides through changing disks, a drawing of the server with its
+  Backup*\*), logins for several people\*, a console, guides through changing disks, a drawing of the server with its
   drive bays, notifications, updates and settings backups. It is plain HTML, CSS and JavaScript,
   without libraries.
 - **The `paritas` command**, for the same things in a terminal: its
   [manual](docs/cli.md).
 
-Wanted, and not there yet: encryption, more than one cache, tiers of
-storage by speed, testing a new disk before it is used, starting disks in stages, and plugins. What comes
+\* On the branch `development`, and not in a release yet.
+
+Wanted, and not there yet: encrypted shares, more than one cache, tiers of
+storage by speed, testing a new disk before it is used, and plugins. What comes
 when is in the [roadmap](https://github.com/ParitasStorage/ParitasOS/blob/main/docs/roadmap.md).
 
 ## Status

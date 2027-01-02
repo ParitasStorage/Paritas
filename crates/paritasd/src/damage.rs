@@ -43,6 +43,21 @@ pub fn files_using(mount: &Path, ranges: &[[u64; 2]]) -> Result<Vec<PathBuf>, St
     files_with(&*crate::docker::system_programs(), mount, ranges)
 }
 
+/// Whether what is mounted at `mount` is a disk that is encrypted.
+fn is_encrypted(mount: &Path) -> bool {
+    let mounts = std::fs::read_to_string("/proc/1/mountinfo").unwrap_or_default();
+    mounts.lines().any(|line| {
+        let Some((before, after)) = line.split_once(" - ") else {
+            return false;
+        };
+        let point = before.split(' ').nth(4).map(crate::fs::unescape);
+        let from = after.split(' ').nth(1).unwrap_or_default();
+        let from = crate::crypt::named(Path::new(from));
+        let from = from.strip_prefix("/dev/mapper").ok().and_then(Path::to_str);
+        point.is_some_and(|p| Path::new(&p) == mount) && from.is_some_and(crate::crypt::is_ours)
+    })
+}
+
 fn files_with(
     programs: &dyn Programs,
     mount: &Path,
@@ -50,7 +65,16 @@ fn files_with(
 ) -> Result<Vec<PathBuf>, String> {
     let at = mount.to_string_lossy();
     let mut inodes = BTreeSet::new();
+    // On an encrypted disk, the filesystem begins after the header.
+    let before = match is_encrypted(mount) {
+        true => crate::crypt::DATA_OFFSET,
+        false => 0,
+    };
     for [a, b] in ranges {
+        let (a, b) = (a.saturating_sub(before), b.saturating_sub(before));
+        if a == b {
+            continue;
+        }
         // In 512-byte units, both ends included.
         let query = format!("fsmap -d {} {}", a / 512, (b - 1) / 512);
         let out = programs.run("xfs_io", &["-r", "-c", &query, &at])?;

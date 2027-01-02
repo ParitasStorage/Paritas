@@ -358,7 +358,10 @@ impl Shared<'_> {
             name,
             top: host_path(&point),
             point,
-            device: device.map(device_name),
+            // What was opened of an encrypted one has a name of its own there.
+            device: device.map(|d| {
+                device_name(&std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+            }),
             pool: false,
         };
         let mut places = Vec::new();
@@ -371,7 +374,10 @@ impl Shared<'_> {
             let devices = self.devices();
             let device = devices.iter().find(|(s, _)| *s == slot);
             let name = member_name(Member::Data(slot));
-            places.push(place(name, point, device.map(|(_, d)| d.as_path())));
+            places.push(Place {
+                device: device.map(|(_, d)| locking::inner_name(d)),
+                ..place(name, point, None)
+            });
         }
         for (pool, point) in self.mounted_pools() {
             places.push(Place {

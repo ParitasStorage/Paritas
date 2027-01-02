@@ -32,12 +32,14 @@ mod adding;
 mod apart;
 mod changing;
 mod checksums;
+mod converting;
 mod counting;
 mod doubles;
 mod emptying;
 mod erasing;
 mod fsck;
 mod growing;
+mod locking;
 mod mirroring;
 mod mounting;
 mod pooling;
@@ -165,6 +167,8 @@ pub struct ServeOptions {
     pub guests: Arc<Mutex<()>>,
     /// The optional packages installed.
     pub packages: Arc<crate::packages::Packages>,
+    /// Wi-Fi.
+    pub wifi: Arc<crate::wifi::Wifi>,
     /// Tailscale, to reach the server from elsewhere.
     pub tailscale: Arc<crate::tailscale::Tailscale>,
     /// The shares of other computers that are mounted here.
@@ -236,6 +240,7 @@ impl Default for ServeOptions {
             vms: Arc::default(),
             guests: Arc::default(),
             packages: Arc::default(),
+            wifi: Arc::default(),
             tailscale: Arc::default(),
             remotes: Arc::default(),
             allowlist: Arc::default(),
@@ -971,6 +976,10 @@ fn answer_common(
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
     };
+    let req = match crate::wifi::answer(&options.wifi, req) {
+        Ok(answer) => return Ok(answer),
+        Err(req) => *req,
+    };
     let req = match crate::tailscale::answer(&options.tailscale, &options.packages, req) {
         Ok(answer) => return Ok(answer),
         Err(req) => *req,
@@ -1349,6 +1358,9 @@ struct Shared<'a> {
     /// Data disks taken out of the array since it started: their devices
     /// are still there, and not to be used.
     leaving: Mutex<std::collections::BTreeSet<usize>>,
+    /// Encrypted disks, and an array that is being encrypted.
+    locking: locking::Locking,
+    converting: converting::Live,
     /// Held while an array beside the first is started by itself.
     starting_one: Mutex<()>,
     /// Such an array goes here, to be looked after.
@@ -1362,6 +1374,9 @@ struct FsState {
     contents: Option<String>,
     /// Whether it has data that is not known.
     unknown: bool,
+    /// Whether it is encrypted, and whether it is not open.
+    encrypted: bool,
+    locked: bool,
     /// Its filesystem type, if it can be mounted.
     mountable: Option<String>,
     /// Why mounting it failed.
@@ -1382,7 +1397,8 @@ fn transfer_when_due(shared: &Shared<'_>) {
     options.transfers.set_ending(false);
     let mut next = Instant::now() + Duration::from_secs(60);
     while !shared.finished.load(Ordering::SeqCst) {
-        if Instant::now() >= next && !shared.stop.load(Ordering::SeqCst) {
+        let waits = shared.waiting() || shared.stop.load(Ordering::SeqCst);
+        if Instant::now() >= next && !waits {
             next = Instant::now() + Duration::from_secs(10);
             options
                 .transfers
@@ -1445,6 +1461,10 @@ fn configured_cache_disks(shares_file: &Path) -> Vec<PathBuf> {
             .collect(),
         None => crate::cache::find(&config.uuid).into_iter().collect(),
     };
+    // Nothing but these tells it of encrypted ones that are closed.
+    let closed = config.encrypted.iter();
+    let closed = closed.filter_map(|p| crate::crypt::partition(p));
+    let parts: Vec<PathBuf> = parts.into_iter().chain(closed).collect();
     pools.extend(parts.iter().filter_map(|p| crate::cache::whole_disk(p)));
     pools
 }
@@ -1543,6 +1563,9 @@ impl Shared<'_> {
 
     /// Mounts the cache, if there is one and it is not mounted yet.
     fn mount_cache(&self, events: &mut impl FnMut(Event)) {
+        if self.waiting() {
+            return;
+        }
         let mut found = self.cache_found.lock().unwrap();
         let (Some(root), Some(config)) = (&self.mount_root, self.cache_config()) else {
             *found = (None, None);
@@ -1557,7 +1580,15 @@ impl Shared<'_> {
         }
         let device = match mirrored {
             true => self.mount_mirror(&config, &point),
-            false => crate::cache::find(&config.uuid),
+            false => {
+                self.open_parts(&config.encrypted);
+                crate::cache::find(&config.uuid).map_err(|e| {
+                    match self.is_locked(&config.encrypted) {
+                        true => "it is encrypted, and does not open (Storage › Encryption)".into(),
+                        false => e,
+                    }
+                })
+            }
         };
         found.0 = device.as_ref().ok().cloned();
         if there {
@@ -1649,6 +1680,7 @@ impl Shared<'_> {
         fs: Option<&str>,
         erase: bool,
         mirror: Option<&Path>,
+        encrypt: Option<bool>,
     ) -> std::result::Result<String, String> {
         use crate::fs::{DEFAULT_FILESYSTEM, FILESYSTEMS};
         let fs = match (fs, mirror) {
@@ -1693,12 +1725,19 @@ impl Shared<'_> {
             Some(second) => format!("{} and {}", disk.display(), second.display()),
             None => disk.display().to_string(),
         };
+        let encrypt = self.cache_to_encrypt(encrypt)?;
+        let _keys = self.keys_stay();
+        let prepare = |disk: &Path, bytes: Option<u64>| {
+            let part = crate::cache::prepare_sized(disk, bytes)?;
+            self.encrypted_if(encrypt, part)
+        };
         eprintln!("paritasd: making the cache on {words} ({fs})");
         let size = |p: &Path| BlockDevice::open(p, false).map_or(0, |d| d.size());
         let mut halves = None;
+        let mut both = None;
         let part = match &second {
             None => {
-                let part = crate::cache::prepare(&disk)?;
+                let part = prepare(&disk, None)?;
                 crate::fs::make(&part, fs, "cache")?;
                 part
             }
@@ -1706,8 +1745,9 @@ impl Shared<'_> {
                 // Both as large as the smaller, less room for the tables, so
                 // that a disk like either can take the other's place.
                 let bytes = size(&disk).min(size(second)).saturating_sub(4 << 20);
-                let one = crate::cache::prepare_sized(&disk, Some(bytes))?;
-                let two = crate::cache::prepare_sized(second, Some(bytes))?;
+                let one = prepare(&disk, Some(bytes))?;
+                let two = prepare(second, Some(bytes))?;
+                both = Some(two.clone());
                 crate::mirror::make([&one, &two])?;
                 let id = |p: &Path| {
                     crate::mirror::id_of(p).ok_or(format!("{} cannot be read", p.display()))
@@ -1722,6 +1762,8 @@ impl Shared<'_> {
         let uuid = crate::cache::uuid_of(&part)?;
         let mut config = crate::cache::CacheConfig::new(uuid, fs.into(), size(&part));
         config.mirror = halves;
+        let its = [Some(part.clone()), both].into_iter().flatten();
+        config.encrypted = its.filter_map(|p| crate::crypt::part_of(&p)).collect();
         file.cache = Some(config);
         file.save(&self.shares_file)?;
         let mut problems = Vec::new();
@@ -1812,7 +1854,16 @@ impl Shared<'_> {
             }
             let _ = std::fs::remove_dir(crate::shares::host_path(point));
         }
+        let halves = self.mirror_parts();
         let device = self.cache_found.lock().unwrap().0.take();
+        // The disk is known by what was opened of it.
+        let disk = device.as_deref().and_then(crate::cache::whole_disk);
+        let single = device.as_ref().filter(|d| !halves.contains(d));
+        for part in halves.iter().chain(single) {
+            if let Err(e) = self.close_part(part) {
+                eprintln!("paritasd: the cache: {e}");
+            }
+        }
         self.forget_mirror();
         *self.cache_unprotected.lock().unwrap() = None;
         {
@@ -1820,7 +1871,7 @@ impl Shared<'_> {
             health.remove("cache");
             health.remove("cache 2");
         }
-        let message = match device.as_deref().and_then(crate::cache::whole_disk) {
+        let message = match disk {
             Some(disk) => format!(
                 "the cache is no longer used; its disk ({}) keeps its files",
                 disk.display()
@@ -2350,7 +2401,10 @@ impl Shared<'_> {
                 member,
                 filesystem,
                 erase,
-            } => self.format(&member, filesystem.as_deref(), erase),
+                encrypt,
+            } => self.format(&member, filesystem.as_deref(), erase, encrypt),
+            Request::Encryption => return Response::Encryption(self.encryption()),
+            Request::ActOnEncryption { act } => return self.act_on_encryption(act),
             Request::ParityCheck {
                 action,
                 policy,
@@ -2371,8 +2425,15 @@ impl Shared<'_> {
                 filesystem,
                 erase,
                 mirror,
+                encrypt,
             } => self
-                .set_cache(&disk, filesystem.as_deref(), erase, mirror.as_deref())
+                .set_cache(
+                    &disk,
+                    filesystem.as_deref(),
+                    erase,
+                    mirror.as_deref(),
+                    encrypt,
+                )
                 .inspect_err(|e| eprintln!("paritasd: the cache was not made: {e}")),
             Request::MirrorCache {
                 disk,
@@ -2396,13 +2457,21 @@ impl Shared<'_> {
                 to,
                 order,
                 share,
-            } => self.empty(
-                &action,
-                disk.as_deref(),
-                &to,
-                order.as_deref(),
-                share.as_deref(),
-            ),
+            } => match self.conversion() {
+                // What is moved for it is ended with it.
+                Some(_) => Err(
+                    "an array is being encrypted, which moves files itself: end that \
+                                first (Storage › Encryption)"
+                        .into(),
+                ),
+                None => self.empty(
+                    &action,
+                    disk.as_deref(),
+                    &to,
+                    order.as_deref(),
+                    share.as_deref(),
+                ),
+            },
             Request::TakeOut { disk, with_files } => self.take_out(&disk, with_files),
             Request::Users => {
                 return match crate::users::list() {
@@ -2522,6 +2591,8 @@ impl Shared<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Wifi
+            | Request::ActOnWifi { .. }
             | Request::OpenFiles
             | Request::Remotes
             | Request::SaveRemote { .. }
@@ -2800,7 +2871,6 @@ impl Shared<'_> {
         }
         status.self_test_days = self.options.self_test_schedule.every_days();
         status.spin_down_minutes = self.options.spin_down.settings().minutes;
-        status.summary = crate::control::HealthSummary::of(&status);
         let filesystems = self.filesystems.lock().unwrap().clone();
         let checks = self.fs_checks.lock().unwrap().clone();
         for (device, (slot, _)) in status.devices.iter_mut().zip(&devices) {
@@ -2808,6 +2878,7 @@ impl Shared<'_> {
             let state = filesystems.get(slot).cloned().unwrap_or_default();
             device.filesystem = state.contents;
             device.unknown_data = state.unknown;
+            (device.encrypted, device.locked) = (state.encrypted, state.locked);
             device.mount_error = state.error;
             device.fs_check = checks.get(slot).cloned();
             device.mount_point = crate::fs::mount_points(&device_name(&device.path))
@@ -2815,15 +2886,19 @@ impl Shared<'_> {
                 .next();
             device.space = device.mount_point.as_deref().and_then(crate::fs::space);
         }
+        // With what was found on the disks.
+        status.summary = crate::control::HealthSummary::of(&status);
         status
     }
 
-    /// Looks at what is on `slot`'s device: [`crate::fs::probe`], but while
+    /// Looks at what is on `slot`'s device, or on what is opened of it if it is
+    /// encrypted: [`crate::fs::probe`], but while
     /// bytes of the slot are lost, an empty answer is checked with
     /// [`crate::fs::probe_filesystems`], and an error if that finds nothing
     /// too: the disk is never taken as empty because a read failed.
     fn probe(&self, slot: usize, path: &Path) -> std::result::Result<crate::fs::Contents, String> {
         use crate::fs::Contents;
+        let path = &locking::inner(path);
         let found = crate::fs::probe(path)?;
         // blkid reads many places, and takes one that fails as finding
         // nothing there: with bytes lost, an empty answer is not one.
@@ -2853,26 +2928,33 @@ impl Shared<'_> {
         slot: usize,
         path: &Path,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        use crate::fs::{Contents, FILESYSTEMS};
-        let mut state = FsState::default();
-        let found = self.probe(slot, path);
-        match &found {
-            Ok(Contents::Nothing) => {}
-            Ok(Contents::Unknown) => state.unknown = true,
-            Ok(Contents::Filesystem(t)) => {
-                state.contents = Some(t.clone());
-                state.mountable = FILESYSTEMS.contains(&t.as_str()).then(|| t.clone());
+        let mut found = self.probe(slot, path);
+        let mut closed = None;
+        if found == Ok(crate::fs::Contents::Encrypted) {
+            match self.open_slot(slot, path) {
+                Some(Ok(())) => found = self.probe(slot, path),
+                Some(Err(e)) => closed = Some(format!("it does not open: {e}")),
+                None => {}
             }
-            Ok(Contents::Partitioned(t)) => state.contents = Some(format!("partitioned ({t})")),
-            Err(e) => state.error = Some(e.clone()),
+        }
+        let at = &locking::inner(path);
+        let mut state = Self::what_was_found(&found);
+        if self.lost_header(slot, path) && state.mountable.is_none() {
+            (state.locked, state.unknown) = (true, false);
+            state.contents = Some("encrypted".into());
+            closed = Some(locking::DAMAGED.into());
+        }
+        state.encrypted = at != path || state.locked;
+        if state.locked {
+            state.error = closed;
         }
         let mut result = Ok(None);
         if let (Some(root), Some(fs)) = (&self.mount_root, &state.mountable) {
             if crate::fs::mount_points(&device_name(path)).is_empty() {
                 let point = crate::fs::mount_point(root, slot);
-                match crate::fs::mount(path, &point, fs).inspect(|()| {
+                match crate::fs::mount(at, &point, fs).inspect(|()| {
                     // Its disk may have been changed for a larger one.
-                    crate::fs::grow(path, &point, fs);
+                    crate::fs::grow(at, &point, fs);
                 }) {
                     Ok(()) => result = Ok(Some(point)),
                     Err(e) => {
@@ -2884,7 +2966,7 @@ impl Shared<'_> {
         } else if let Some(t) = state
             .contents
             .as_ref()
-            .filter(|_| state.mountable.is_none())
+            .filter(|_| state.mountable.is_none() && !state.locked)
         {
             if self.mount_root.is_some() {
                 state.error = Some(format!("{t} is not a filesystem Paritas mounts"));
@@ -2892,9 +2974,43 @@ impl Shared<'_> {
         }
         if let Err(e) = found {
             result = Err(e);
+        } else if let Some(e) = state.error.as_ref().filter(|_| state.locked) {
+            result = Err(e.clone());
         }
         self.filesystems.lock().unwrap().insert(slot, state);
         result
+    }
+
+    /// Looks at what is on `slot`'s device, without opening or mounting it.
+    fn look_only(&self, slot: usize, path: &Path) {
+        let mut state = Self::what_was_found(&self.probe(slot, path));
+        if self.lost_header(slot, path) && state.mountable.is_none() {
+            (state.locked, state.unknown) = (true, false);
+            state.contents = Some("encrypted".into());
+            state.error = Some(locking::DAMAGED.into());
+        }
+        state.encrypted = state.locked;
+        self.filesystems.lock().unwrap().insert(slot, state);
+    }
+
+    fn what_was_found(found: &std::result::Result<crate::fs::Contents, String>) -> FsState {
+        use crate::fs::{Contents, FILESYSTEMS};
+        let mut state = FsState::default();
+        match found {
+            Ok(Contents::Nothing) => {}
+            Ok(Contents::Encrypted) => {
+                state.contents = Some("encrypted".into());
+                state.locked = true;
+            }
+            Ok(Contents::Unknown) => state.unknown = true,
+            Ok(Contents::Filesystem(t)) => {
+                state.contents = Some(t.clone());
+                state.mountable = FILESYSTEMS.contains(&t.as_str()).then(|| t.clone());
+            }
+            Ok(Contents::Partitioned(t)) => state.contents = Some(format!("partitioned ({t})")),
+            Err(e) => state.error = Some(e.clone()),
+        }
+        state
     }
 
     /// Before mounting at the start: a data disk whose filesystem changed
@@ -2903,7 +3019,7 @@ impl Shared<'_> {
     fn written_elsewhere(&self) {
         let changed = self.options.signatures.changed(
             &self.main.array.superblock().array_uuid.to_string(),
-            &self.devices(),
+            &self.readable(&self.devices()),
         );
         for one in self.arrays() {
             let slots = crate::arrays::slots(&one.array.superblock());
@@ -3111,7 +3227,7 @@ impl Shared<'_> {
     /// In the background: the server can be asked to stop meanwhile (see
     /// [`Shared::stop_docker_and_vms`]).
     fn start_docker_and_vms(&self) {
-        let Some(root) = self.mount_root.clone() else {
+        let Some(root) = self.mount_root.clone().filter(|_| !self.waiting()) else {
             return;
         };
         let (docker, vms) = (self.options.docker.clone(), self.options.vms.clone());
@@ -3149,8 +3265,23 @@ impl Shared<'_> {
             .collect()
     }
 
+    /// Mounts what there is and starts what runs on it: at the start, or once
+    /// the passphrase was given.
+    fn come_up(&self, events: &mut impl FnMut(Event)) {
+        self.end_waiting();
+        self.written_elsewhere();
+        self.mount_all(events);
+        self.recover_stick();
+        self.sync_shares(events);
+        self.ready.store(true, Ordering::SeqCst);
+        self.start_docker_and_vms();
+    }
+
     /// Mounts every device holding a filesystem, then the cache.
     fn mount_all(&self, events: &mut impl FnMut(Event)) {
+        if self.waiting() {
+            return;
+        }
         for (slot, path) in self.devices() {
             match self.probe_and_mount(slot, &path) {
                 Ok(Some(point)) => events(Event::Mounted { slot, point }),
@@ -3172,6 +3303,7 @@ impl Shared<'_> {
         member: &str,
         fs: Option<&str>,
         erase: bool,
+        encrypt: Option<bool>,
     ) -> std::result::Result<String, String> {
         use crate::fs::{Contents, DEFAULT_FILESYSTEM, FILESYSTEMS};
         let fs = fs.unwrap_or(DEFAULT_FILESYSTEM);
@@ -3192,6 +3324,13 @@ impl Shared<'_> {
         if let Some(why) = self.away(slot) {
             return Err(format!("{why}: put it back, or replace it, first"));
         }
+        if self.waiting() {
+            return Err(self.not_ready());
+        }
+        if self.is_being_converted(slot) {
+            return Err(format!("{name} is being encrypted (Storage › Encryption)"));
+        }
+        let encrypt = self.to_encrypt(slot, encrypt)?;
         {
             let mut formatting = self.formatting.lock().unwrap();
             if formatting.is_some() {
@@ -3206,7 +3345,17 @@ impl Shared<'_> {
             if let Some(point) = crate::fs::mount_points(&device_name(path)).first() {
                 return Err(format!("{name} is mounted on {}", point.display()));
             }
-            match self.probe(slot, path)? {
+            let found = self.probe(slot, path)?;
+            if matches!(found, Contents::Nothing | Contents::Unknown)
+                && self.lost_header(slot, path)
+            {
+                return Err(format!(
+                    "{name}: {}; or, to give up what is on it, erase it first (paritas erase disk{})",
+                    locking::DAMAGED,
+                    slot + 1
+                ));
+            }
+            match found {
                 Contents::Nothing => {}
                 Contents::Unknown if erase => {}
                 Contents::Unknown => {
@@ -3224,6 +3373,14 @@ impl Shared<'_> {
                         slot + 1
                     ));
                 }
+                Contents::Encrypted => {
+                    return Err(format!(
+                        "{name} ({}) is encrypted, and not open: unlock it, or, to format it \
+                         anyway, erase it first (paritas erase disk{})",
+                        path.display(),
+                        slot + 1
+                    ));
+                }
                 Contents::Partitioned(t) => {
                     return Err(format!(
                         "{name} ({}) holds a {t} partition table; to format it anyway, \
@@ -3237,13 +3394,23 @@ impl Shared<'_> {
                 "paritasd: making a {fs} filesystem on {name} ({})",
                 path.display()
             );
-            crate::fs::make(path, fs, &format!("disk{}", slot + 1))?;
+            let (at, fs_as) = match encrypt {
+                true => (self.encrypt_disk(slot, path)?, format!("{fs}, encrypted")),
+                false => {
+                    self.let_go(slot, path)?;
+                    (path.clone(), fs.to_owned())
+                }
+            };
+            crate::fs::make(&at, fs, &format!("disk{}", slot + 1))?;
             Ok(match self.probe_and_mount(slot, path) {
                 Ok(Some(point)) => {
-                    format!("{name} formatted ({fs}) and mounted on {}", point.display())
+                    format!(
+                        "{name} formatted ({fs_as}) and mounted on {}",
+                        point.display()
+                    )
                 }
-                Ok(None) => format!("{name} formatted ({fs})"),
-                Err(e) => format!("{name} formatted ({fs}), but not mounted: {e}"),
+                Ok(None) => format!("{name} formatted ({fs_as})"),
+                Err(e) => format!("{name} formatted ({fs_as}), but not mounted: {e}"),
             })
         })();
         *self.formatting.lock().unwrap() = None;
@@ -3466,6 +3633,13 @@ impl Shared<'_> {
     /// Mounts every share not mounted yet, brings mounted ones up to date,
     /// and shares them over the network as set.
     fn sync_shares(&self, events: &mut impl FnMut(Event)) {
+        if self.waiting() {
+            // No disk is mounted, and nothing is shared.
+            if let Err(e) = self.apply_exports(false) {
+                events(Event::Error(format!("network sharing: {e}")));
+            }
+            return;
+        }
         self.refill_settings();
         self.mount_shares(events);
         self.mount_snapshots();
@@ -4684,6 +4858,8 @@ fn in_use(name: &str, ours: Option<&Path>) -> Option<String> {
     let held: Vec<String> = holders
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        // What is opened of an encrypted disk is this server's own.
+        .filter(|h| crate::fs::opened(name).is_none_or(|(dm, _)| dm != *h))
         .collect();
     (!held.is_empty()).then(|| format!("/dev/{name} is held by {}; remove it", held.join(", ")))
 }
@@ -4870,6 +5046,8 @@ pub fn serve(
             main: Arc::clone(&ones[0]),
             beside: others.into(),
             starting_one: Mutex::new(()),
+            locking: locking::Locking::default(),
+            converting: converting::Live::default(),
             hire,
             disks: DiskCache::new(),
             options,
@@ -4960,6 +5138,7 @@ pub fn serve(
                 s.spawn(move || run_mover_when_due(shared));
                 s.spawn(move || transfer_when_due(shared));
                 s.spawn(move || emptying::run(shared));
+                s.spawn(move || converting::run(shared));
                 s.spawn(move || mirroring::run(shared));
                 s.spawn(move || pooling::run(shared));
                 s.spawn(move || mounting::run(shared));
@@ -5037,12 +5216,9 @@ pub fn serve(
                     }
                 });
             }
-            shared.written_elsewhere();
-            shared.mount_all(&mut events);
-            shared.recover_stick();
-            shared.sync_shares(&mut events);
-            shared.ready.store(true, Ordering::SeqCst);
-            shared.start_docker_and_vms();
+            if !shared.waits_for_passphrase() {
+                shared.come_up(&mut events);
+            }
             // Each of the others is looked after by threads of its own, also one
             // that is started later.
             let (say, said) = mpsc::channel();
@@ -5576,6 +5752,8 @@ impl Idle<'_> {
             | Request::InstallPackage { .. }
             | Request::RemovePackage { .. }
             | Request::Tailscale
+            | Request::Wifi
+            | Request::ActOnWifi { .. }
             | Request::OpenFiles
             | Request::Remotes
             | Request::SaveRemote { .. }
@@ -5691,6 +5869,8 @@ impl Idle<'_> {
             | Request::CancelChange { .. }
             | Request::Grow { .. }
             | Request::Format { .. }
+            | Request::Encryption
+            | Request::ActOnEncryption { .. }
             | Request::Shares
             | Request::SaveShare { .. }
             | Request::RemoveShare { .. }
@@ -6258,15 +6438,13 @@ fn back_up_stick(options: &ServeOptions) -> std::result::Result<Vec<crate::stick
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // Read and written as the system sees them (see `SYSTEM_MOUNTS`).
+    let settings = crate::stick::archive(&in_system(Path::new(crate::system::STICK)), "config")
+        .map_err(|e| format!("reading the stick's settings: {e}"))?;
     let mut made = Vec::new();
     let mut failed = Vec::new();
     for dir in dirs {
-        // Read and written as the system sees them (see `SYSTEM_MOUNTS`).
-        match crate::stick::back_up(
-            &in_system(Path::new(crate::system::STICK)),
-            &in_system(&dir),
-            now,
-        ) {
+        match crate::stick::keep(&settings, &in_system(&dir), now) {
             Ok(Some(b)) => made.push(crate::stick::Backup {
                 path: dir.join(b.path.file_name().unwrap_or_default()),
                 ..b
@@ -7192,6 +7370,7 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
             shared.stop_undelete();
             let asked = Instant::now();
             while shared.sums_busy.load(Ordering::SeqCst)
+                || shared.conversion_busy()
                 || shared.undelete_runs()
                 || shared.walking.load(Ordering::SeqCst) > 0
             {
@@ -7230,7 +7409,7 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                         let held: Vec<String> = shared
                             .devices()
                             .iter()
-                            .filter(|(_, path)| held_exclusively(path))
+                            .filter(|(_, path)| held_exclusively(&locking::inner(path)))
                             .map(|(slot, path)| {
                                 format!(
                                     "{} ({}) is still mounted (perhaps in another mount namespace) or held open",
@@ -7239,14 +7418,25 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                                 )
                             })
                             .collect();
+                        // Stopping cleanly: what each filesystem is now, to
+                        // notice one written elsewhere. Where none was opened,
+                        // what was kept last still holds.
+                        let signatures = &shared.options.signatures;
+                        let uuid = shared.main.array.uuid();
+                        let keep = held.is_empty() && !shared.waiting();
+                        if keep {
+                            signatures.keep(&uuid, &shared.readable(&shared.devices()));
+                        }
+                        let held = match held.is_empty() {
+                            true => shared.close_all(),
+                            false => held,
+                        };
                         if held.is_empty() {
-                            // Stopping cleanly: what each filesystem is
-                            // now, to notice one written elsewhere.
-                            shared.options.signatures.keep(
-                                &shared.main.array.superblock().array_uuid.to_string(),
-                                &shared.devices(),
-                            );
                             return;
+                        }
+                        if keep {
+                            // Not stopped after all.
+                            signatures.changed(&uuid, &[]);
                         }
                         shared.mount_all(events);
                         shared.sync_shares(events);
@@ -7317,6 +7507,9 @@ fn maintain(shared: &Shared<'_>, said: &mpsc::Receiver<Event>, events: &mut impl
                 end_refused = Some((Instant::now(), Instant::now()));
             }
             stop.store(false, Ordering::Relaxed);
+        }
+        if shared.opened_now() {
+            shared.come_up(events);
         }
         let worked = look_after(shared, &shared.main, &mut kept, events);
         said.try_iter().for_each(&mut *events);

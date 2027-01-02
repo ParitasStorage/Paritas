@@ -182,12 +182,21 @@ impl Shared<'_> {
             for point in crate::fs::mount_points(&device_name(path)) {
                 unmount_busy(&point)?;
             }
-            match held_exclusively(path) {
+            match held_exclusively(&locking::inner(path)) {
                 true => Err(format!("{} is held open", member_name(Member::Data(*slot)))),
                 false => Ok(()),
             }
         });
+        let uuid = one.array.uuid();
+        let signatures = self.signatures_of(&uuid);
+        let gone = gone.and_then(|()| {
+            signatures.keep(&uuid, &self.readable(&its));
+            its.iter()
+                .try_for_each(|(slot, path)| self.let_go(*slot, path))
+        });
         if let Err(why) = gone {
+            // Not stopped after all.
+            signatures.changed(&uuid, &[]);
             self.leaving.lock().unwrap().retain(|s| !slots.contains(s));
             for (slot, path) in &its {
                 if let Err(e) = self.probe_and_mount(*slot, path) {
@@ -210,8 +219,6 @@ impl Shared<'_> {
         for (_, point) in mounted.iter().filter(|(s, _)| slots.contains(s)) {
             let _ = std::fs::remove_dir(crate::shares::host_path(point));
         }
-        let uuid = one.array.uuid();
-        self.signatures_of(&uuid).keep(&uuid, &its);
         // From here on nobody finds it, and its own threads end.
         one.ended.store(true, Ordering::SeqCst);
         let is_it = |o: &Arc<whose::One>| Arc::ptr_eq(o, &one);
@@ -260,7 +267,7 @@ impl Shared<'_> {
     /// Whether something is under way that needs all disks as they are.
     fn calm(&self) -> std::result::Result<(), String> {
         if !self.ready.load(Ordering::SeqCst) {
-            return Err("the disks are still being mounted: try again in a moment".into());
+            return Err(self.not_ready());
         }
         if self.stopping() {
             return Err("the arrays are stopping".into());
@@ -362,7 +369,9 @@ impl Shared<'_> {
             its.push((info.slot, format!("/dev/ublkb{}", info.slot).into()));
         }
         let uuid = one.array.uuid();
-        let changed = self.signatures_of(&uuid).changed(&uuid, &its);
+        let changed = self
+            .signatures_of(&uuid)
+            .changed(&uuid, &self.readable(&its));
         {
             let mut all = self.devices.write().unwrap();
             all.extend(its.iter().cloned());

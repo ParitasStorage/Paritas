@@ -148,6 +148,11 @@ pub struct CacheConfig {
     /// Its two halves, if it is on two disks that mirror each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<crate::mirror::Mirror>,
+    /// The UUIDs of its partitions, if they are encrypted (see
+    /// [`crate::crypt`]): until they are opened, nothing else tells that they
+    /// are its.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypted: Vec<String>,
 }
 
 fn default_min_free() -> u64 {
@@ -168,6 +173,7 @@ impl CacheConfig {
             min_free: default_min_free().min(bytes / 10),
             mover_at: default_mover_at(),
             mirror: None,
+            encrypted: Vec::new(),
         }
     }
 }
@@ -1424,11 +1430,44 @@ mod sys {
         })
     }
 
-    /// The whole disk a partition is on (or the disk itself).
+    /// What the kernel's device `name` was opened of, if that is an encrypted
+    /// partition.
+    fn under(name: &str) -> Option<String> {
+        let sys = Path::new("/sys/class/block").join(name);
+        let called = std::fs::read_to_string(sys.join("dm/name")).ok()?;
+        if !crate::crypt::is_ours(called.trim()) {
+            return None;
+        }
+        let mut of = std::fs::read_dir(sys.join("slaves")).ok()?;
+        Some(of.next()?.ok()?.file_name().to_string_lossy().into_owned())
+    }
+
+    /// Whether the partition `part` is there, or, if it is what was opened of
+    /// one, whether that is: what was opened outlives a disk that is pulled out.
+    pub fn present(part: &Path) -> bool {
+        let Ok(dev) = std::fs::canonicalize(part) else {
+            return false;
+        };
+        let there = |name: &str| Path::new("/sys/class/block").join(name).exists();
+        let name = dev.file_name().unwrap_or_default().to_string_lossy();
+        if !there(&name) {
+            return false;
+        }
+        match crate::crypt::part_of(part) {
+            Some(_) => under(&name).is_some_and(|of| there(&of)),
+            None => true,
+        }
+    }
+
+    /// The whole disk a partition is on (or the disk itself), also of what was
+    /// opened of an encrypted one.
     pub fn whole_disk(device: &Path) -> Option<PathBuf> {
         let dev = std::fs::canonicalize(device).ok()?;
         let name = dev.file_name()?.to_str()?;
         let sys = Path::new("/sys/class/block").join(name);
+        if let Some(under) = under(name) {
+            return whole_disk(&Path::new("/dev").join(under));
+        }
         if !sys.join("partition").exists() {
             return Some(dev);
         }
@@ -1460,9 +1499,9 @@ mod sys {
 
     /// The device holding the filesystem with UUID `uuid`.
     pub fn find(uuid: &str) -> Result<PathBuf, String> {
-        match blkid(&["-U", uuid])? {
-            Some(dev) if !dev.is_empty() => Ok(PathBuf::from(dev)),
-            _ => Err(format!(
+        match crate::scan::tagged(&format!("UUID={uuid}")).first() {
+            Some(dev) => Ok(crate::crypt::named(dev)),
+            None => Err(format!(
                 "its disk (filesystem {uuid}) is not found: put it back in"
             )),
         }

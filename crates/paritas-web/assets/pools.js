@@ -48,8 +48,9 @@
 
   function may(p) {
     if (!p.mount_point) return `${capitalise(p.error || 'it is not mounted')}.`;
+    const sealed = p.pool.encrypted ? ' They are encrypted.' : '';
     const left = ['If a disk fails now, files are lost.', 'Any one disk may fail without loss.', 'Any two disks may fail without loss.'];
-    return `Everything is on ${p.pool.copies} disks. ${left[Math.min(p.may_fail, 2)]}`;
+    return `Everything is on ${p.pool.copies} disks. ${left[Math.min(p.may_fail, 2)]}${sealed}`;
   }
 
   function button(words, p, act, kind = 'secondary', number = null) {
@@ -233,6 +234,8 @@
     $('pool-name').value = '';
     $('pool-copies').value = '2';
     $('pool-erase').checked = false;
+    $('pool-encrypt-field').hidden = !create;
+    if (create && window.paritasEncryption) window.paritasEncryption.offer('pool', false);
     $('pool-error').textContent = '';
     $('pool-submit').textContent = { create: 'Create Pool', add: 'Add Disk', replace: 'Use This Disk' }[act];
     $('pool-disks').replaceChildren(el('p', { className: 'note' }, 'Looking for disks…'));
@@ -271,7 +274,7 @@
     const disks = picked().map((d) => d.path);
     const { act, pool, number } = asked;
     const body = { act, erase: $('pool-erase').checked };
-    if (act === 'create') Object.assign(body, { disks, copies: Number($('pool-copies').value) });
+    if (act === 'create') Object.assign(body, { disks, copies: Number($('pool-copies').value), encrypt: $('pool-encrypt').checked });
     else body.disk = disks[0];
     if (act === 'replace') body.number = number;
     const words = $('pool-submit').textContent;

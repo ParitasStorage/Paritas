@@ -166,6 +166,7 @@ impl Shared<'_> {
             return Err("its disk is missing: its files are made from parity as it is".into());
         }
         let filesystem = self.filesystems.lock().unwrap().get(slot).cloned();
+        let encrypted = filesystem.as_ref().is_some_and(|f| f.encrypted);
         let filesystem = filesystem.and_then(|f| f.mountable).unwrap_or_default();
         if !["xfs", "ext4"].contains(&filesystem.as_str()) {
             return Err(format!(
@@ -181,9 +182,17 @@ impl Shared<'_> {
             return Err("it was written to since its checksum was taken".into());
         }
         let extents = crate::mend::extents(&file)?;
-        let disk = SlotDisk(&one.array, *slot);
+        let plain = SlotDisk(&one.array, *slot);
+        let sealed;
+        let disk: &dyn crate::mend::Disk = match encrypted {
+            true => {
+                sealed = SealedDisk(&plain, self.reader_of(*slot)?);
+                &sealed
+            }
+            false => &plain,
+        };
         let mut go = |_| !self.stopping() && !self.finished.load(Ordering::SeqCst);
-        let done = crate::mend::mend(&disk, &extents, was.0, &sum, &mut go, &|| is(&file))?;
+        let done = crate::mend::mend(disk, &extents, was.0, &sum, &mut go, &|| is(&file))?;
         let said = match done {
             Outcome::Stopped => return Ok(None),
             Outcome::Not => {
@@ -216,7 +225,7 @@ impl Shared<'_> {
             .devices()
             .iter()
             .find(|(s, _)| *s == slot)
-            .map(|(_, path)| device_name(path))
+            .map(|(_, path)| locking::inner_name(path))
             .unwrap_or_default();
         let known: Vec<String> = sums.info().damaged.into_iter().map(|d| d.path).collect();
         let mut others = Others::new(&device);
@@ -283,6 +292,28 @@ impl crate::mend::Disk for SlotDisk<'_> {
     fn put(&self, offset: u64, wrong: &[u8], right: &[u8]) -> std::result::Result<bool, String> {
         let put = self.0.put_right(self.1, offset, wrong, right);
         put.map_err(|e| e.to_string())
+    }
+}
+
+/// The same where it is encrypted: a file's place is counted from behind the
+/// header, and parity gives back what is encrypted.
+struct SealedDisk<'a>(&'a SlotDisk<'a>, crate::xts::Xts);
+
+impl crate::mend::Disk for SealedDisk<'_> {
+    fn held(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), String> {
+        self.0.held(offset + crate::crypt::DATA_OFFSET, buf)?;
+        self.1.open(offset, buf)
+    }
+    fn made(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), String> {
+        self.0.made(offset + crate::crypt::DATA_OFFSET, buf)?;
+        self.1.open(offset, buf)
+    }
+    fn put(&self, offset: u64, wrong: &[u8], right: &[u8]) -> std::result::Result<bool, String> {
+        let (mut wrong, mut right) = (wrong.to_vec(), right.to_vec());
+        self.1.seal(offset, &mut wrong)?;
+        self.1.seal(offset, &mut right)?;
+        self.0
+            .put(offset + crate::crypt::DATA_OFFSET, &wrong, &right)
     }
 }
 

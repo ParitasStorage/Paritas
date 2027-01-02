@@ -42,6 +42,7 @@ fn disk_of(name: &str, number: u32, bytes: u64) -> PoolDisk {
         id: format!("{name}-{number}"),
         number,
         bytes,
+        part: None,
     }
 }
 
@@ -207,6 +208,7 @@ impl DemoPools {
             disks,
             copies,
             erase,
+            encrypt,
         } = act
         {
             DemoPools::free(&all, name)?;
@@ -218,7 +220,10 @@ impl DemoPools {
             let sizes = disks.iter().map(|d| take(spares, d, *erase));
             let sizes = sizes.collect::<Result<Vec<_>, _>>()?;
             all.push(One {
-                pool: pool(name, *copies, &sizes),
+                pool: Pool {
+                    encrypted: *encrypt,
+                    ..pool(name, *copies, &sizes)
+                },
                 disks: disks.clone(),
                 used: 0,
                 work: None,

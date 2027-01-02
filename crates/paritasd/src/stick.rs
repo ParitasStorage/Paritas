@@ -228,8 +228,9 @@ pub fn archive_without(root: &Path, name: &str, without: &[&str]) -> io::Result<
     // then renamed over) can be gone by the time it is read: left out.
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for (name, path, dir) in entries {
-        // Half-written: the file it becomes is in the archive.
-        if !dir && name.ends_with(".tmp") {
+        // Half-written: the file it becomes is in the archive. And the key that
+        // opens encrypted disks at a start stays on the stick.
+        if !dir && (name.ends_with(".tmp") || name.ends_with("encryption/start.key")) {
             continue;
         }
         if name
@@ -377,10 +378,15 @@ pub fn backups_in(dirs: &[PathBuf]) -> Vec<Backup> {
 /// `stick-<time>.tar`, unless the newest backup there is the same. Keeps
 /// the newest [`KEEP`]. Returns the new backup, if one was made.
 pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>> {
-    let data = archive(config, "config")?;
+    keep(&archive(config, "config")?, dir, now)
+}
+
+/// [`back_up`] of an archive made before: for several disks, so that they
+/// have the same one, also when a setting or a record changes meanwhile.
+pub fn keep(data: &[u8], dir: &Path, now: u64) -> io::Result<Option<Backup>> {
     let existing = backups(dir);
     if let Some(newest) = existing.first() {
-        if fs::read(&newest.path).is_ok_and(|old| settings(&old) == settings(&data)) {
+        if fs::read(&newest.path).is_ok_and(|old| settings(&old) == settings(data)) {
             return Ok(None);
         }
     }
@@ -402,7 +408,7 @@ pub fn back_up(config: &Path, dir: &Path, now: u64) -> io::Result<Option<Backup>
     {
         use io::Write;
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(&data)?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
@@ -752,6 +758,9 @@ pub fn restore_parts(tar: &[u8], config: &Path, parts: &[Part]) -> Result<Restor
     walk(config, Path::new("config"), &mut found).map_err(|x| err(config, x))?;
     for (name, path, dir) in found {
         let name = name.replace('\\', "/");
+        if name.ends_with("encryption/start.key") {
+            continue;
+        }
         // The copies kept beside files stay, or go, with them.
         if !dir && let Some(of) = name.strip_suffix(".tmp") {
             if wanted(of) && !kept.contains(of) && !is_record(of) && of != "config/users/numbers" {
@@ -1197,8 +1206,12 @@ mod tests {
         let dirs: Vec<PathBuf> = (1..=3)
             .map(|d| root.join(format!("disk{d}")).join(BACKUP_DIR))
             .collect();
+        // What the server notes meanwhile makes no difference between them.
+        let data = archive(&config, "config").unwrap();
         for d in &dirs {
-            back_up(&config, d, 1000).unwrap().unwrap();
+            keep(&data, d, 1000).unwrap().unwrap();
+            fs::create_dir_all(config.join("state")).unwrap();
+            fs::write(config.join("state/notifications.json"), "[1]").unwrap();
         }
         // Disk 3 also has an older one of its own.
         fs::write(config.join("hostname"), "old\n").unwrap();

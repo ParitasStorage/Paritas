@@ -277,7 +277,10 @@ impl Shared<'_> {
     /// What has to be over before files are moved, if anything.
     fn emptying_waits(&self) -> Option<String> {
         if !self.ready.load(Ordering::SeqCst) {
-            return Some("the disks are being mounted".into());
+            return Some(match self.waiting() {
+                true => "the server waits for its passphrase".into(),
+                false => "the disks are being mounted".into(),
+            });
         }
         if self.has_operations() {
             return Some("a rebuild or fold is running".into());
@@ -711,6 +714,10 @@ impl Shared<'_> {
             crate::notify::human_bytes(s.bytes)
         );
         eprintln!("paritasd: {}: {moved}, {} left", s.disk, s.left_count);
+        if s.share.is_none() && self.is_converting(s.slot) {
+            // Told of by who asked for it.
+            return;
+        }
         let notifier = &self.options.notifier;
         if let Some(share) = &s.share {
             let moved = format!(
@@ -780,7 +787,7 @@ impl Shared<'_> {
             return Err(format!("{name} is not a data disk of the array"));
         }
         if !self.ready.load(Ordering::SeqCst) {
-            return Err("the disks are still being mounted: try again in a moment".into());
+            return Err(self.not_ready());
         }
         if self.stop.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
             return Err("the array is stopping".into());
@@ -848,9 +855,7 @@ impl Shared<'_> {
             for point in crate::fs::mount_points(&device_name(&path)) {
                 unmount_busy(&point)?;
             }
-            if held_exclusively(&path) {
-                return Err(format!("{name} ({}) is held open", path.display()));
-            }
+            self.let_go(slot, &path)?;
             self.whose(slot)
                 .array
                 .take_out(member)
